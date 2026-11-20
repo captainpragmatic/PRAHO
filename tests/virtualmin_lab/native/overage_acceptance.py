@@ -183,6 +183,8 @@ class Run:
             self.evidence.record(
                 "hold",
                 {
+                    # verified_at moves with every hourly check; the first hold request is the audit trail's.
+                    "first_hold_requested_at": self._first_hold_request(episode.pk),
                     "episode_id": str(episode.pk),
                     "state": str(episode.state),
                     "verified_at": episode.verified_at.isoformat(),
@@ -194,18 +196,32 @@ class Run:
         hold = bound("hold", generation=True)
         fields["held_verified"] = hold is not None
         if hold is not None:
-            fields["hold_after_deadline"] = datetime.fromisoformat(hold["verified_at"]) >= datetime.fromisoformat(
-                hold["deadline_at"]
-            )
+            first = hold.get("first_hold_requested_at")
+            fields["hold_after_deadline"] = first is not None and datetime.fromisoformat(
+                first
+            ) >= datetime.fromisoformat(hold["deadline_at"])
         checks = bound("tenant-checks", generation=True) or {}
         fields["tenant_checked"] = checks.get("complete") is True
-        fields["insert_failed"] = (checks.get("insert") or {}).get("refused") is False
+        # A working INSERT is a failure of the run, whatever hold generation came after it.
+        fields["insert_failed"] = self.evidence.result("insert-failure") is not None
         shrink = self.evidence.result("shrink")
         if episode.closed_at is not None and shrink is not None:
             dropped = datetime.fromisoformat(shrink["dropped_at"])
             fields["close_span_hours"] = (episode.closed_at - dropped).total_seconds() / 3600
         self.episode, self.notices = episode, notices
         return logic.Observation(**fields)
+
+    @staticmethod
+    def _first_hold_request(episode_id: UUID) -> str | None:
+        from apps.audit.models import AuditEvent  # noqa: PLC0415
+
+        first = (
+            AuditEvent.objects.filter(action="database_overage_hold_requested", object_id=str(episode_id))
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .first()
+        )
+        return first.isoformat() if first is not None else None
 
     @staticmethod
     def _schedules_ready() -> bool:
@@ -274,13 +290,15 @@ class Run:
         runs a schedule whose cluster matches. This writes only the isolated canary database (guarded in main).
         """
         from django.conf import settings  # noqa: PLC0415
+        from django.db.models import Q  # noqa: PLC0415
         from django_q.models import Schedule  # noqa: PLC0415
 
         cluster = settings.Q_CLUSTER["name"]
         present = set(Schedule.objects.filter(name__in=REQUIRED_SCHEDULES).values_list("name", flat=True))
         if present != set(REQUIRED_SCHEDULES):
             raise ValueError("Run make native-virtualmin-schedules first: the readings and overage sweep aren't set up")
-        stale = Schedule.objects.filter(cluster=SCHEDULE_CLUSTER)
+        # Some schedules name praho-cluster, others no cluster at all (only a worker named like the default runs those).
+        stale = Schedule.objects.filter(Q(cluster=SCHEDULE_CLUSTER) | Q(cluster__isnull=True))
         names = sorted(stale.values_list("name", flat=True))
         stale.update(cluster=cluster)
         return names
@@ -447,7 +465,7 @@ class Run:
             and recorded.get("hold_generation") == self.episode.hold_generation
         )
         done = dict(recorded) if bound else {}
-        if (done.get("insert") or {}).get("refused") is False:
+        if self.evidence.result("insert-failure") is not None:
             raise ValueError("An INSERT worked while the account was held; the hold is not in place")
         done.update(episode_id=str(self.episode.pk), hold_generation=self.episode.hold_generation)
         checks = (
@@ -466,8 +484,9 @@ class Run:
         if "insert" not in done:
             result = self.tenant([f"INSERT INTO {ROWS} VALUES (3, 'written while held')"])["results"][0]
             if result["rc"] == 0:
-                done["insert"] = {"rc": 0, "refused": False}
-                self.evidence.record("tenant-checks", done)
+                self.evidence.record(
+                    "insert-failure", {"episode_id": str(self.episode.pk), "hold_generation": self.episode.hold_generation}
+                )
                 raise ValueError("The held tenant could still INSERT: the hold is not in place")
             if not logic.insert_refused(result["rc"], result["stderr"]):
                 raise Waiting("the INSERT failed for another reason; try again: " + result["stderr"][-200:])
