@@ -252,3 +252,27 @@ def test_a_failed_run_records_why_and_exits_one(tmp_path):
     run = StubRun(tmp_path, [observed(**{**OPENED, "episode_state": "closed", "close_reason": "waived"})])
     assert run.module.advance(run, wait_minutes=0, poll_seconds=1) == 1
     assert run.evidence.result("failure")["reason"] == "the episode closed out of turn (waived)"
+
+
+@pytest.mark.parametrize(
+    ("fields", "mode", "reason"),
+    [
+        ({**OPENED, "grace_hours": 0.5}, "hold", "grace"),  # A clock that moved, or a grace setting that didn't take.
+        ({**HELD, "hold_after_deadline": False}, "hold", "deadline"),  # Held before the deadline.
+        ({**HELD, "insert_failed": True}, "hold", "INSERT"),  # A held INSERT that worked stays a failure on resume.
+        (
+            {**HOLD_DONE, "shrunk": True, "episode_state": "closed", "close_reason": "under_allowance", "close_span_hours": 2},
+            "close",
+            "24",
+        ),
+    ],
+)
+def test_the_time_boundaries_and_a_failed_insert_fail_the_run(fields, mode, reason):
+    step = logic.next_step(observed(**fields), mode)
+    assert step.kind == "fail" and reason in step.reason
+
+
+def test_the_boundaries_pass_when_real_time_was_respected():
+    assert logic.next_step(observed(**HELD, grace_hours=24.0, hold_after_deadline=True), "hold").name == "tenant-checks"
+    closed = {**HOLD_DONE, "shrunk": True, "episode_state": "closed", "close_reason": "under_allowance"}
+    assert logic.next_step(observed(**closed, close_span_hours=24.5), "close").name == "insert-check"

@@ -208,3 +208,45 @@ def test_overage_acceptance_passes_the_mode_as_data(tmp_path: Path) -> None:
     assert records[0]["argv"][-2:] == ["--mode", hostile]
     assert not (tmp_path / "injected").exists()
     assert report.exists()
+
+
+def test_the_overage_run_repeats_while_waiting_and_ends_with_the_harness_status(tmp_path: Path) -> None:
+    calls = tmp_path / "calls"
+    spy = tmp_path / "waiting-python"
+    # Waits twice (75), then finishes (0).
+    spy.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        f'count=$(wc -l < "{calls}")\n'
+        '[ "$count" -ge 3 ] && exit 0\n'
+        "exit 75\n"
+    )
+    spy.chmod(0o700)
+    environment = {
+        **os.environ,
+        "NATIVE_VM_MANIFEST": str(tmp_path / "vm.json"),
+        "PRAHO_NATIVE_SMTP_MANIFEST": str(tmp_path / "smtp.json"),
+        "NATIVE_OVERAGE_RETRY_SECONDS": "0",
+    }
+    environment.pop("PRAHO_NATIVE_CLEANUP_ONLY", None)
+
+    def run(retry: str = "0") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- The canonical recipe with its Python replaced by a recorder.
+            [shutil.which("make") or "make", "--no-print-directory", "native-overage-run", "PYTHON_SHARED=" + str(spy)],
+            cwd=ROOT,
+            env={**environment, "NATIVE_OVERAGE_RETRY_SECONDS": retry},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    assert run().returncode == 0
+    assert len(calls.read_text().splitlines()) == 3
+    failing = tmp_path / "failing-python"
+    failing.write_text("#!/bin/sh\nexit 1\n")
+    failing.chmod(0o700)
+    spy.write_text(failing.read_text())
+    assert run().returncode != 0
+    invalid = run("15m")
+    assert invalid.returncode != 0 and "whole seconds" in invalid.stderr

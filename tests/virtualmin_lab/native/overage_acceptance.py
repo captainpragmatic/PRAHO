@@ -35,6 +35,9 @@ from apps.infrastructure.native_lab import NativeAuthority, native_authority, na
 FILL, ROWS, DROPPED = "praho_overage_fill", "praho_overage_rows", "praho_overage_drop"
 FILL_BATCH = 64  # 1 MiB rows per tenant call: 64 MiB of incompressible data, then measure again.
 PLAN_GIB = 1  # The run's own plan: a 1 GiB allowance, so a modest real fill goes over it.
+# The schedules this run depends on: the readings and the overage sweep (notices, deadline, hold, release).
+REQUIRED_SCHEDULES = ("virtualmin-usage-sync", "database-overages")
+SCHEDULE_CLUSTER = "praho-cluster"  # What setup_scheduled_tasks writes; the native worker runs another cluster.
 FILL_ROW = (
     "SET STATEMENT group_concat_max_len=2097152 FOR "
     f"INSERT INTO {FILL} (data) SELECT GROUP_CONCAT(RANDOM_BYTES(1024) SEPARATOR '') FROM seq_1_to_1024"
@@ -107,21 +110,19 @@ class Run:
             SettingsService.get_setting("provisioning.database_overage_enabled", False) is True
             and SettingsService.get_setting("provisioning.database_overage_grace_days", 14) == 1
             and self.evidence.result("setup") is not None
+            and self._schedules_ready()
         )
         account = self.evidence.result("account")
-        grown = self.evidence.result("grow")
+        started, grown = self.evidence.result("grow-start"), self.evidence.result("grow")
         fields: dict[str, Any] = {
             "settings_ready": settings_ready,
             "account_ready": account is not None and self._account_active(account),
             "grown": grown is not None and grown.get("completed_at") is not None,
-            "day0_sink": self.evidence.result("verify-day0") is not None,
-            "tenant_checked": (self.evidence.result("tenant-checks") or {}).get("complete") is True,
-            "day14_sink": self.evidence.result("verify-day14") is not None,
             "shrunk": self.evidence.result("shrink") is not None,
             "insert_after_close": self.evidence.result("insert-check") is not None,
-            "held_verified": self.evidence.result("hold") is not None,
         }
-        if account is None or not fields["grown"]:
+        self.episode, self.notices = None, {}
+        if account is None or not fields["grown"] or started is None:
             return logic.Observation(**fields)
         episode = (
             DatabaseOverageEpisode.objects.filter(account_id=account["account_id"])
@@ -131,12 +132,14 @@ class Run:
         )
         if episode is None:
             return logic.Observation(**fields)
-        filled = datetime.fromisoformat(grown["completed_at"])
-        opened_after = episode.opened_reading is not None and episode.opened_reading.taken_at > filled
+        # A reading taken during the fill can open the episode: the fill is what put the account over.
+        fill_started = datetime.fromisoformat(started["started_at"])
+        opened_after = episode.opened_reading is not None and episode.opened_reading.taken_at >= fill_started
         fields.update(
             episode_state=str(episode.state),
             opened_after_fill=opened_after,
             close_reason=episode.close_reason,
+            grace_hours=(episode.deadline_at - episode.opened_at - episode.paused_total).total_seconds() / 3600,
             deadline_at=episode.deadline_at.isoformat(),
             below_since=episode.below_since.isoformat() if episode.below_since else None,
         )
@@ -148,24 +151,39 @@ class Run:
                     "opened_at": episode.opened_at.isoformat(),
                     "deadline_at": episode.deadline_at.isoformat(),
                     "opened_reading_taken_at": episode.opened_reading.taken_at.isoformat(),
-                    "grace_hours": (episode.deadline_at - episode.opened_at).total_seconds() / 3600,
+                    "grace_hours": fields["grace_hours"],
                 },
             )
+
+        def bound(phase: str, *, generation: bool = False) -> dict[str, Any] | None:
+            """Evidence only counts for this episode, and for its current hold where the hold matters."""
+            result = self.evidence.result(phase)
+            if not isinstance(result, dict) or result.get("episode_id") != str(episode.pk):
+                return None
+            if generation and result.get("hold_generation") != episode.hold_generation:
+                return None
+            return result
+
         notices = {notice.kind: notice for notice in DatabaseOverageNotice.objects.filter(episode=episode)}
         day0, day14 = notices.get(NoticeKind.DAY0), notices.get(NoticeKind.DAY14)
         fields["day0_accepted"] = day0 is not None and day0.accepted_at is not None and day0.email_log_id is not None
         fields["day0_ticket"] = day0 is not None and day0.ticket_id is not None
+        fields["day0_sink"] = bound("verify-day0") is not None
         fields["day14_accepted"] = (
             day14 is not None
             and day14.accepted_at is not None
             and day14.email_log_id is not None
             and day14.hold_generation == episode.hold_generation
         )
-        live_held = episode.state == EpisodeState.HELD and episode.verified_at is not None and not episode.sessions_remaining
-        if live_held and not fields["held_verified"]:
+        fields["day14_sink"] = bound("verify-day14", generation=True) is not None
+        live_held = (
+            episode.state == EpisodeState.HELD and episode.verified_at is not None and not episode.sessions_remaining
+        )
+        if live_held and bound("hold", generation=True) is None:
             self.evidence.record(
                 "hold",
                 {
+                    "episode_id": str(episode.pk),
                     "state": str(episode.state),
                     "verified_at": episode.verified_at.isoformat(),
                     "deadline_at": episode.deadline_at.isoformat(),
@@ -173,9 +191,31 @@ class Run:
                     "held_digest": episode.held_digest,
                 },
             )
-            fields["held_verified"] = True
+        hold = bound("hold", generation=True)
+        fields["held_verified"] = hold is not None
+        if hold is not None:
+            fields["hold_after_deadline"] = datetime.fromisoformat(hold["verified_at"]) >= datetime.fromisoformat(
+                hold["deadline_at"]
+            )
+        checks = bound("tenant-checks", generation=True) or {}
+        fields["tenant_checked"] = checks.get("complete") is True
+        fields["insert_failed"] = (checks.get("insert") or {}).get("refused") is False
+        shrink = self.evidence.result("shrink")
+        if episode.closed_at is not None and shrink is not None:
+            dropped = datetime.fromisoformat(shrink["dropped_at"])
+            fields["close_span_hours"] = (episode.closed_at - dropped).total_seconds() / 3600
         self.episode, self.notices = episode, notices
         return logic.Observation(**fields)
+
+    @staticmethod
+    def _schedules_ready() -> bool:
+        from django.conf import settings  # noqa: PLC0415
+        from django_q.models import Schedule  # noqa: PLC0415
+
+        cluster = settings.Q_CLUSTER["name"]
+        return Schedule.objects.filter(name__in=REQUIRED_SCHEDULES, cluster=cluster).count() == len(
+            REQUIRED_SCHEDULES
+        )
 
     @staticmethod
     def _account_active(account: dict[str, Any]) -> bool:
@@ -201,6 +241,7 @@ class Run:
                 f"The VM authority expires at {expires.isoformat()}: too soon for the {self.mode} mode "
                 f"({logic.REQUIRED_HOURS[self.mode]} h). Create the run with a longer NATIVE_LAB_LIFETIME_HOURS."
             )
+        relabelled = self._relabel_schedules()
         previous = {
             key: SettingsService.get_setting(key)
             for key in ("provisioning.database_overage_enabled", "provisioning.database_overage_grace_days")
@@ -220,9 +261,29 @@ class Run:
                 "database_overage_enabled": True,
                 "database_overage_grace_days": 1,
                 "lifetime_hours": self.authority.manifest.get("lifetime_hours", self.driver.DEFAULT_LIFETIME_HOURS),
+                "schedules_relabelled": relabelled,
                 "expires_at": expires.isoformat(),
             },
         )
+
+    @staticmethod
+    def _relabel_schedules() -> list[str]:
+        """Point the canary's schedules at its own worker.
+
+        setup_scheduled_tasks names praho-cluster, but the native worker runs as its own cluster and django-q only
+        runs a schedule whose cluster matches. This writes only the isolated canary database (guarded in main).
+        """
+        from django.conf import settings  # noqa: PLC0415
+        from django_q.models import Schedule  # noqa: PLC0415
+
+        cluster = settings.Q_CLUSTER["name"]
+        present = set(Schedule.objects.filter(name__in=REQUIRED_SCHEDULES).values_list("name", flat=True))
+        if present != set(REQUIRED_SCHEDULES):
+            raise ValueError("Run make native-virtualmin-schedules first: the readings and overage sweep aren't set up")
+        stale = Schedule.objects.filter(cluster=SCHEDULE_CLUSTER)
+        names = sorted(stale.values_list("name", flat=True))
+        stale.update(cluster=cluster)
+        return names
 
     def do_account(self) -> None:
         from decimal import Decimal  # noqa: PLC0415
@@ -314,6 +375,8 @@ class Run:
         row = VirtualminAccount.objects.get(pk=account["account_id"])
         state = AccountUsageState.objects.filter(account=row).select_related("disk_reading").first()
         reading = getattr(state, "disk_reading", None)
+        if self.evidence.result("grow-start") is None:
+            self.evidence.record("grow-start", {"started_at": datetime.now(UTC).isoformat()})
         target = logic.fill_target_bytes(
             account["allowance_bytes"],
             getattr(reading, "disk_total_bytes", None),
@@ -356,6 +419,7 @@ class Run:
         self.evidence.record(
             "verify-" + kind,
             {
+                "episode_id": str(self.episode.pk),
                 "notice_id": str(notice.pk),
                 "email_log_id": str(notice.email_log_id),
                 "ticket_id": notice.ticket_id,
@@ -377,7 +441,15 @@ class Run:
         self.observe()
         if self.episode.state != EpisodeState.HELD or self.episode.verified_at is None:
             raise Waiting("the hold is not verified in place right now; the tenant checks run only while held")
-        done = dict(self.evidence.result("tenant-checks") or {})
+        recorded = self.evidence.result("tenant-checks") or {}
+        bound = (
+            recorded.get("episode_id") == str(self.episode.pk)
+            and recorded.get("hold_generation") == self.episode.hold_generation
+        )
+        done = dict(recorded) if bound else {}
+        if (done.get("insert") or {}).get("refused") is False:
+            raise ValueError("An INSERT worked while the account was held; the hold is not in place")
+        done.update(episode_id=str(self.episode.pk), hold_generation=self.episode.hold_generation)
         checks = (
             ("select", f"SELECT COUNT(*) FROM {FILL}"),
             ("delete", f"DELETE FROM {ROWS} WHERE id = 1"),

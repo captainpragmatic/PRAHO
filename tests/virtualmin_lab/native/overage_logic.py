@@ -41,6 +41,10 @@ class Observation:
     day14_sink: bool = False
     shrunk: bool = False  # Evidence: the fill table was dropped.
     insert_after_close: bool = False
+    insert_failed: bool = False  # Evidence: an INSERT worked while held; a resume never forgets it.
+    grace_hours: float | None = None  # The episode's deadline minus its opening.
+    hold_after_deadline: bool | None = None  # The hold was first verified at or after the deadline.
+    close_span_hours: float | None = None  # From the drop to the close, in real time.
     deadline_at: str | None = None
     below_since: str | None = None
 
@@ -60,6 +64,10 @@ def next_step(obs: Observation, mode: str) -> Step:  # noqa: C901, PLR0911, PLR0
             return Step("act", name)
     if obs.episode_state is None or not obs.opened_after_fill:
         return Step("wait", "reading", "waiting for a collector reading over the allowance to open an episode")
+    if obs.grace_hours is not None and obs.grace_hours < 24:
+        return Step("fail", "grace", f"the grace was {obs.grace_hours:.1f} h, not at least one real day")
+    if obs.insert_failed:
+        return Step("fail", "tenant-checks", "an INSERT worked while the account was held")
     hold_complete = obs.held_verified and obs.tenant_checked and obs.day14_accepted and obs.day14_sink
     if obs.episode_state == "closed" and not (mode == "close" and obs.shrunk and hold_complete):
         if mode == "hold" and hold_complete:
@@ -71,6 +79,8 @@ def next_step(obs: Observation, mode: str) -> Step:  # noqa: C901, PLR0911, PLR0
         return Step("act", "verify-day0")
     if not obs.held_verified:
         return Step("wait", "hold", f"waiting for the hold after the deadline {obs.deadline_at or '(unknown)'}")
+    if obs.hold_after_deadline is False:
+        return Step("fail", "hold", f"the hold was verified before its deadline {obs.deadline_at}")
     if not obs.tenant_checked:
         return Step("act", "tenant-checks")
     if not obs.day14_accepted:
@@ -87,6 +97,8 @@ def next_step(obs: Observation, mode: str) -> Step:  # noqa: C901, PLR0911, PLR0
         )
     if obs.close_reason != "under_allowance":
         return Step("fail", "closed", f"the episode closed for {obs.close_reason}, not under_allowance")
+    if obs.close_span_hours is not None and obs.close_span_hours < 24:
+        return Step("fail", "closed", f"it closed {obs.close_span_hours:.1f} h after the drop, not after 24 observed hours")
     if not obs.insert_after_close:
         return Step("act", "insert-check")
     return Step("done", "close")

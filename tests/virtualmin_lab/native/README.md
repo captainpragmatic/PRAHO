@@ -192,9 +192,10 @@ NATIVE_ACCEPTANCE_LIFETIME_SECONDS=108000 make native-smtp-serve
 make native-virtualmin-schedules
 caffeinate -i make native-worker
 
-# Terminal 1, with PRAHO_NATIVE_SMTP_MANIFEST exported: run until it exits 0. Exit 75 means real time
-# has to pass; 1 means the run failed, and the reason is in evidence/overage-acceptance.json.
-while :; do make native-overage-acceptance; rc=$?; [ "$rc" -eq 75 ] || break; sleep 900; done; echo "exit $rc"
+# Terminal 1, with PRAHO_NATIVE_SMTP_MANIFEST exported: repeats advance every 15 minutes until it stops
+# waiting. It ends with 0 when the mode completed, or fails with the reason in evidence/overage-acceptance.json.
+# (make native-overage-acceptance runs one advance; through make, its waiting exit 75 shows as a failure.)
+make native-overage-run
 
 make native-vm-fresh-destroy
 ```
