@@ -40,7 +40,7 @@ MIN_PORT = 1024
 MAX_PORT = 65535
 SMTP_READY = 220
 MAX_LINE_BYTES = 65536
-MAX_LIFETIME_SECONDS = 6 * 60 * 60
+MAX_LIFETIME_SECONDS = 72 * 60 * 60  # A long lab run's ceiling; the VM manifest's expiry still bounds it.
 MANIFEST_FIELDS = {
     "schema",
     "owner",
@@ -264,7 +264,7 @@ class NativeSMTPCapture:
     def __init__(self, authority: NativeAuthority, path: Path, *, lifetime_seconds: int = 3600) -> None:
         current = _current(authority)
         if type(lifetime_seconds) is not int or not 1 <= lifetime_seconds <= MAX_LIFETIME_SECONDS:
-            raise ValueError("Native SMTP lifetime must be between one second and six hours")
+            raise ValueError("Native SMTP lifetime must be between one second and 72 hours")
         self.authority, self.path = current, path.absolute()
         self.instance = str(uuid4())
         self.expiry = min(

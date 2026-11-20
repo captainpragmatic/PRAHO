@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -113,6 +114,57 @@ class NativeVMManifestTests(SimpleTestCase):
             self.assertTrue(key.read_text().startswith("-----BEGIN OPENSSH PRIVATE KEY-----"))
             self.assertEqual(trust.read_text(), "")
             self.assertNotIn("PRIVATE KEY", path.read_text())
+
+    def intent(self, directory: str, lifetime: str | None) -> Path:
+        path = Path(directory) / "fresh.json"
+        environment = {
+            "PRAHO_NATIVE_ADMIN_CIDR": "192.0.2.17/32",
+            "PRAHO_NATIVE_LOCATION": "fsn1",
+            "PRAHO_NATIVE_SERVER_TYPE": "cx33",
+        }
+        if lifetime is not None:
+            environment["NATIVE_LAB_LIFETIME_HOURS"] = lifetime
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(self.vm, "client", side_effect=AssertionError("Intent must make no provider call")),
+        ):
+            if lifetime is None:
+                os.environ.pop("NATIVE_LAB_LIFETIME_HOURS", None)
+            self.vm.fresh_intent(path)
+        return path
+
+    def test_the_lab_lifetime_defaults_to_six_hours_and_is_recorded(self):
+        for lifetime, hours in ((None, 6), ("", 6), ("30", 30), ("72", 72), ("1", 1)):
+            with self.subTest(lifetime=lifetime), TemporaryDirectory() as directory:
+                before = datetime.now(UTC)
+                manifest = self.vm.read_manifest(self.intent(directory, lifetime))
+                self.assertEqual(manifest["lifetime_hours"], hours)
+                expiry = datetime.fromisoformat(manifest["expires_at"])
+                self.assertLessEqual(abs(expiry - before - timedelta(hours=hours)), timedelta(minutes=1))
+
+    def test_an_out_of_range_lifetime_refuses_before_any_authority_is_written(self):
+        for lifetime in ("0", "-1", "73", "1.5", "abc", " 30", "30h"):
+            with self.subTest(lifetime=lifetime), TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, "NATIVE_LAB_LIFETIME_HOURS"):
+                    self.intent(directory, lifetime)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_create_reads_the_same_lifetime_before_any_provider_call(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "created.json"
+            environment = {
+                "PRAHO_NATIVE_ADMIN_CIDR": "192.0.2.17/32",
+                "PRAHO_NATIVE_LOCATION": "fsn1",
+                "PRAHO_NATIVE_SERVER_TYPE": "cx33",
+                "NATIVE_LAB_LIFETIME_HOURS": "73",
+            }
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(self.vm, "client", side_effect=AssertionError("A bad lifetime must refuse first")),
+                self.assertRaisesRegex(ValueError, "NATIVE_LAB_LIFETIME_HOURS"),
+            ):
+                self.vm.create(path)
+            self.assertFalse(path.exists())
 
     def test_registration_resume_cannot_certify_the_fresh_provider_dns_path(self):
         manifest = {
