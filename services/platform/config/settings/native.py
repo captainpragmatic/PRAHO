@@ -81,5 +81,7 @@ if os.environ.get("PRAHO_NATIVE_SMTP_MANIFEST") and os.environ.get("PRAHO_NATIVE
         globals().update(smtp_settings(_native, Path(os.environ["PRAHO_NATIVE_SMTP_MANIFEST"])))
     except (OSError, ValueError, TypeError) as error:
         raise ImproperlyConfigured("A current private owned native SMTP capture is required for this opt-in") from error
-Q_CLUSTER = {**Q_CLUSTER, "name": "native-acceptance", "orm": "default", "sync": False}
+# Keep production's cluster name: schedules name praho-cluster or none, and a worker runs only its own cluster's
+# (and, as the default cluster, the unnamed). The ORM broker lives in the isolated praho_native_ database.
+Q_CLUSTER = {**Q_CLUSTER, "orm": "default", "sync": False}
 ALLOWED_HOSTS = ["127.0.0.1"]

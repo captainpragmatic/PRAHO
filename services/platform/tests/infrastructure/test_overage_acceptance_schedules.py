@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from django.conf import settings
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils import timezone
 from django_q.models import Schedule
 
@@ -30,23 +30,14 @@ def _harness():
     return module
 
 
-@override_settings(Q_CLUSTER={**settings.Q_CLUSTER, "name": "native-acceptance"})
 class OverageAcceptanceScheduleTests(TestCase):
-    def test_the_real_schedules_run_on_the_native_worker_after_setup(self) -> None:
-        harness = _harness()
-        setup_virtualmin_scheduled_tasks()  # As make native-virtualmin-schedules does: praho-cluster and NULL.
-        run = harness.Run
+    def test_the_overage_run_needs_the_schedules_the_native_worker_runs(self) -> None:
+        run = _harness().Run
         self.assertFalse(run._schedules_ready())
-        relabelled = run._relabel_schedules()
-        self.assertIn("database-overages", relabelled)
-        self.assertIn("virtualmin-usage-sync", relabelled)
+        setup_virtualmin_scheduled_tasks()  # As make native-virtualmin-schedules does.
         self.assertTrue(run._schedules_ready())
-        self.assertFalse(Schedule.objects.exclude(cluster="native-acceptance").exists())
-
-    def test_setup_refuses_until_the_schedules_exist(self) -> None:
-        with self.assertRaisesRegex(ValueError, "native-virtualmin-schedules"):
-            _harness().Run._relabel_schedules()
-
+        Schedule.objects.filter(name="database-overages").update(cluster="another-cluster")
+        self.assertFalse(run._schedules_ready())  # Installed, but no native worker would run it.
 
 class OverageAcceptanceProofTests(TestCase):
     def episode(self, label: str = "acceptance") -> DatabaseOverageEpisode:

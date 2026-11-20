@@ -37,7 +37,6 @@ FILL_BATCH = 64  # 1 MiB rows per tenant call: 64 MiB of incompressible data, th
 PLAN_GIB = 1  # The run's own plan: a 1 GiB allowance, so a modest real fill goes over it.
 # The schedules this run depends on: the readings and the overage sweep (notices, deadline, hold, release).
 REQUIRED_SCHEDULES = ("virtualmin-usage-sync", "database-overages")
-SCHEDULE_CLUSTER = "praho-cluster"  # What setup_scheduled_tasks writes; the native worker runs another cluster.
 FILL_ROW = (
     "SET STATEMENT group_concat_max_len=2097152 FOR "
     f"INSERT INTO {FILL} (data) SELECT GROUP_CONCAT(RANDOM_BYTES(1024) SEPARATOR '') FROM seq_1_to_1024"
@@ -226,12 +225,12 @@ class Run:
     @staticmethod
     def _schedules_ready() -> bool:
         from django.conf import settings  # noqa: PLC0415
+        from django.db.models import Q  # noqa: PLC0415
         from django_q.models import Schedule  # noqa: PLC0415
 
-        cluster = settings.Q_CLUSTER["name"]
-        return Schedule.objects.filter(name__in=REQUIRED_SCHEDULES, cluster=cluster).count() == len(
-            REQUIRED_SCHEDULES
-        )
+        # The native worker runs its own cluster's schedules and, as the default cluster, the unnamed ones.
+        worker = Q(cluster=settings.Q_CLUSTER["name"]) | Q(cluster__isnull=True)
+        return Schedule.objects.filter(worker, name__in=REQUIRED_SCHEDULES).count() == len(REQUIRED_SCHEDULES)
 
     @staticmethod
     def _account_active(account: dict[str, Any]) -> bool:
@@ -257,7 +256,8 @@ class Run:
                 f"The VM authority expires at {expires.isoformat()}: too soon for the {self.mode} mode "
                 f"({logic.REQUIRED_HOURS[self.mode]} h). Create the run with a longer NATIVE_LAB_LIFETIME_HOURS."
             )
-        relabelled = self._relabel_schedules()
+        if not self._schedules_ready():
+            raise ValueError("Run make native-virtualmin-schedules first: the readings and overage sweep aren't set up")
         previous = {
             key: SettingsService.get_setting(key)
             for key in ("provisioning.database_overage_enabled", "provisioning.database_overage_grace_days")
@@ -277,31 +277,9 @@ class Run:
                 "database_overage_enabled": True,
                 "database_overage_grace_days": 1,
                 "lifetime_hours": self.authority.manifest.get("lifetime_hours", self.driver.DEFAULT_LIFETIME_HOURS),
-                "schedules_relabelled": relabelled,
                 "expires_at": expires.isoformat(),
             },
         )
-
-    @staticmethod
-    def _relabel_schedules() -> list[str]:
-        """Point the canary's schedules at its own worker.
-
-        setup_scheduled_tasks names praho-cluster, but the native worker runs as its own cluster and django-q only
-        runs a schedule whose cluster matches. This writes only the isolated canary database (guarded in main).
-        """
-        from django.conf import settings  # noqa: PLC0415
-        from django.db.models import Q  # noqa: PLC0415
-        from django_q.models import Schedule  # noqa: PLC0415
-
-        cluster = settings.Q_CLUSTER["name"]
-        present = set(Schedule.objects.filter(name__in=REQUIRED_SCHEDULES).values_list("name", flat=True))
-        if present != set(REQUIRED_SCHEDULES):
-            raise ValueError("Run make native-virtualmin-schedules first: the readings and overage sweep aren't set up")
-        # Some schedules name praho-cluster, others no cluster at all (only a worker named like the default runs those).
-        stale = Schedule.objects.filter(Q(cluster=SCHEDULE_CLUSTER) | Q(cluster__isnull=True))
-        names = sorted(stale.values_list("name", flat=True))
-        stale.update(cluster=cluster)
-        return names
 
     def do_account(self) -> None:
         from decimal import Decimal  # noqa: PLC0415
