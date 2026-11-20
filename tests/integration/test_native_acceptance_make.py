@@ -179,3 +179,32 @@ def test_missing_authority_refuses_before_launching_python(tmp_path: Path, targe
     assert result.returncode != 0
     assert field in result.stderr
     assert records == []
+
+
+def test_overage_acceptance_receives_literal_owned_paths_and_defaults_to_the_hold_mode(tmp_path: Path) -> None:
+    result, records = _invoke(tmp_path, "native-overage-acceptance")
+    assert result.returncode == 0, result.stderr
+    assert len(records) == 1
+    assert records[0]["argv"] == [
+        "tests/virtualmin_lab/native/overage_acceptance.py",
+        "advance",
+        "--manifest",
+        str(tmp_path / "primary authority ' $(not-a-command).json"),
+        "--smtp-manifest",
+        str(tmp_path / "smtp authority.json"),
+        "--mode",
+        "hold",
+    ]
+    assert records[0]["cleanup"] is None
+
+
+def test_overage_acceptance_passes_the_mode_as_data(tmp_path: Path) -> None:
+    report = tmp_path / "invocations.jsonl"
+    hostile = "close; touch " + str(tmp_path / "injected")
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setenv("NATIVE_OVERAGE_MODE", hostile)
+        result, records = _invoke(tmp_path, "native-overage-acceptance")
+    assert result.returncode == 0, result.stderr
+    assert records[0]["argv"][-2:] == ["--mode", hostile]
+    assert not (tmp_path / "injected").exists()
+    assert report.exists()

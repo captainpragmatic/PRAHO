@@ -1562,6 +1562,7 @@ NATIVE_UI_AUTHORITY ?=
 NATIVE_SMTP_EMAIL_LOG_ID ?=
 NATIVE_BOUNDARY_MINUTES ?= 75
 NATIVE_ACCEPTANCE_LIFETIME_SECONDS ?= 10800
+NATIVE_OVERAGE_MODE ?= hold
 override NATIVE_VM_MANIFEST := $(value NATIVE_VM_MANIFEST)
 override NATIVE_PEER_MANIFEST := $(value NATIVE_PEER_MANIFEST)
 override PRAHO_NATIVE_SMTP_MANIFEST := $(value PRAHO_NATIVE_SMTP_MANIFEST)
@@ -1569,8 +1570,9 @@ override NATIVE_UI_AUTHORITY := $(value NATIVE_UI_AUTHORITY)
 override NATIVE_SMTP_EMAIL_LOG_ID := $(value NATIVE_SMTP_EMAIL_LOG_ID)
 override NATIVE_BOUNDARY_MINUTES := $(value NATIVE_BOUNDARY_MINUTES)
 override NATIVE_ACCEPTANCE_LIFETIME_SECONDS := $(value NATIVE_ACCEPTANCE_LIFETIME_SECONDS)
+override NATIVE_OVERAGE_MODE := $(value NATIVE_OVERAGE_MODE)
 export NATIVE_PEER_MANIFEST PRAHO_NATIVE_SMTP_MANIFEST NATIVE_UI_AUTHORITY NATIVE_SMTP_EMAIL_LOG_ID
-export NATIVE_BOUNDARY_MINUTES NATIVE_ACCEPTANCE_LIFETIME_SECONDS
+export NATIVE_BOUNDARY_MINUTES NATIVE_ACCEPTANCE_LIFETIME_SECONDS NATIVE_OVERAGE_MODE
 
 # The Platform runner changes cwd. Export the absolute manifest as data before
 # entering it; shell expansion cannot execute metacharacters inside its value.
@@ -1597,7 +1599,7 @@ $(PYTHON_PLATFORM_MANAGE) hosting_native_acceptance $(1) --manifest "$$NATIVE_VM
     --boundary-minutes "$$NATIVE_BOUNDARY_MINUTES" --settings=config.settings.native
 endef
 
-.PHONY: native-peer-manifest native-smtp-manifest native-ui-authority native-commercial-staff-setup native-commercial-setup native-peer-intent native-peer-create native-peer-export native-commercial-verify native-peer-destroy test-virtualmin-peer-quotas native-smtp-serve native-smtp-verify native-portal-serve native-virtualmin-schedules native-billing-schedules native-worker
+.PHONY: native-peer-manifest native-smtp-manifest native-ui-authority native-commercial-staff-setup native-commercial-setup native-peer-intent native-peer-create native-peer-export native-commercial-verify native-peer-destroy test-virtualmin-peer-quotas native-smtp-serve native-smtp-verify native-overage-acceptance native-portal-serve native-virtualmin-schedules native-billing-schedules native-worker
 native-peer-manifest:
 	@test -n "$$NATIVE_PEER_MANIFEST" || { echo 'Set NATIVE_PEER_MANIFEST to the private approved child manifest path.' >&2; exit 2; }
 
@@ -1647,6 +1649,12 @@ native-portal-serve: native-vm-manifest native-ui-authority
 	@$(NATIVE_ACCEPTANCE_ENV) unset PRAHO_NATIVE_CLEANUP_ONLY; \
 	$(PYTHON_SHARED) tests/virtualmin_lab/native/portal_runner.py serve --manifest "$$NATIVE_VM_MANIFEST" \
 	    --ui-authority "$$NATIVE_UI_AUTHORITY" --lifetime-seconds "$$NATIVE_ACCEPTANCE_LIFETIME_SECONDS"
+
+# Database-overage end-to-end acceptance (#776). Resumable: exit 75 means real time must pass, run it again.
+native-overage-acceptance: native-vm-manifest native-smtp-manifest
+	@$(NATIVE_ACCEPTANCE_ENV) unset PRAHO_NATIVE_CLEANUP_ONLY; \
+	$(PYTHON_SHARED) tests/virtualmin_lab/native/overage_acceptance.py advance --manifest "$$NATIVE_VM_MANIFEST" \
+	    --smtp-manifest "$$PRAHO_NATIVE_SMTP_MANIFEST" --mode "$$NATIVE_OVERAGE_MODE"
 
 native-virtualmin-schedules: native-vm-manifest
 	@$(NATIVE_ACCEPTANCE_ENV) unset PRAHO_NATIVE_CLEANUP_ONLY; \

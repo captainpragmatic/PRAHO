@@ -151,3 +151,54 @@ cannot dispatch. Issued or uncertain mutations retain the permanent-fence path.
 The resumed parent must verify current per-account storage, caps and receipt
 before activation. Resolving a partially restored standalone job instead leaves
 the account disabled with its existing half-restored hold.
+
+## Database-overage acceptance (#776)
+
+This run proves the database over-allowance feature end to end on the owned VM, with real readings and no
+clock changes: an account's database grows past its allowance, an episode opens, the day-0 email reaches the
+owned SMTP capture and its ticket exists, the hold applies at the real deadline (the tenant can `SELECT`,
+`DELETE` and `DROP TABLE`, and `INSERT` is refused), and the day-14 notice follows. The optional `close` mode
+then drops the data and waits for the episode to close after 24 observed hours under the allowance, the hold
+to release and `INSERT` to work again. Migrating a held account is not part of this run.
+
+The harness (`overage_acceptance.py`) only observes. The canary Platform's own schedules and worker take the
+readings, open the episode, send the notices and apply the hold. The harness turns
+`provisioning.database_overage_enabled` on and `provisioning.database_overage_grace_days` to 1, but only in the
+isolated `praho_native_` database bound to this manifest. It creates its own run-owned account on a 1 GiB plan
+through the public provisioning service and writes incompressible data as that tenant. The tenant's database
+password stays on the node.
+
+The run needs real time: about 26 hours for `hold` (the default) and about 50 for `close`. A run normally lasts
+six hours. Choose a longer one when the run is created, with `NATIVE_LAB_LIFETIME_HOURS` (a whole number of hours,
+1 to 72; anything else refuses). It is recorded in the manifest, fixed at creation and never renewed. The VM
+authority, the canary Platform and the SMTP capture still stop at its `expires_at`, and the armed teardown works
+from it as before. The harness refuses to start unless the remaining lifetime covers the mode (28 h for `hold`,
+54 h for `close`).
+
+```bash
+# Private run environment (DB_*, HCLOUD_TOKEN, NATIVE_* paths) as for the qualification runs.
+export NATIVE_LAB_LIFETIME_HOURS=30          # 56 or more for NATIVE_OVERAGE_MODE=close
+make native-vm-fresh-intent
+make native-vm-migrate
+make native-vm-fresh-deploy
+make native-vm-register
+make test-virtualmin-native-workflow         # adopts the node; needs the storage and mail fixtures
+
+# Terminal 2, for the whole run: the owned SMTP capture (clamped to the VM's expiry).
+NATIVE_ACCEPTANCE_LIFETIME_SECONDS=108000 make native-smtp-serve
+
+# Terminal 3, with PRAHO_NATIVE_SMTP_MANIFEST exported, for the whole run. Keep the Mac awake: a gap of
+# more than three hours in readings resets the 24-hour close clock.
+make native-virtualmin-schedules
+caffeinate -i make native-worker
+
+# Terminal 1, with PRAHO_NATIVE_SMTP_MANIFEST exported: run until it exits 0. Exit 75 means real time
+# has to pass; 1 means the run failed, and the reason is in evidence/overage-acceptance.json.
+while :; do make native-overage-acceptance; rc=$?; [ "$rc" -eq 75 ] || break; sleep 900; done; echo "exit $rc"
+
+make native-vm-fresh-destroy
+```
+
+Each `advance` checks every precondition again, so it is safe to stop and rerun at any point. Its evidence goes
+into the manifest's directory: `logs/overage-NN-<phase>.log`, `evidence/overage-acceptance.json` and, when the
+mode completes, `evidence/overage-acceptance-proof.json`, all private.
