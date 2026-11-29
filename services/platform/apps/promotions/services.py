@@ -368,8 +368,9 @@ class CouponService:
                     error_code="NO_ELIGIBLE_PRODUCTS",
                 )
 
-        # Check if already applied to this order
-        if CouponRedemption.objects.filter(coupon=coupon, order=order).exists():
+        # Check if already applied to this order. A reversed row is history: the coupon was removed and
+        # may be applied again as a new row (#421).
+        if CouponRedemption.objects.filter(coupon=coupon, order=order, status__in=("pending", "applied")).exists():
             return ValidationResult(
                 is_valid=False,
                 error_message="This coupon is already applied to the order",
