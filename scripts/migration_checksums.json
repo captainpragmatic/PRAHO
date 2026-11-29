@@ -112,6 +112,7 @@
     "services/platform/apps/promotions/migrations/0001_initial.py": "9ec0052e14ebe42f20aaf1fa66d6e1a0dc09fae94e8b4f9032aa761de21e5ea9",
     "services/platform/apps/promotions/migrations/0002_initial.py": "07378a1226f0b16c3d26ba820685198d05c21409e2c3c2cff09ff0966be7f762",
     "services/platform/apps/promotions/migrations/0003_redemption_currency_has_no_default.py": "50f7c18afa83cf8a8f26170f53544d31f0ff815ce6981412a59f60637f08da82",
+    "services/platform/apps/promotions/migrations/0004_partial_unique_coupon_per_order.py": "ac7a64083a02173c833f3cb8094d4a9c05b42837c640452b91dd4b6364a85447",
     "services/platform/apps/provisioning/migrations/0001_initial.py": "78b75317c4c6e0156b09d3e8ebb585bb658a192a3f75133e2bd1ba45ce19ad4f",
     "services/platform/apps/provisioning/migrations/0002_initial.py": "b2c06f8b0430d7d0a0713407f1ef7a79ef9f73bd30ba5d4b831fa527cd280527",
     "services/platform/apps/provisioning/migrations/0003_virtualmin_default_template_name.py": "b8ddbfa4e117284248cbc52388fcf67dd6b1fb6309a9a6193aa7de3abfd27468",

@@ -888,10 +888,12 @@ class CouponRedemption(models.Model):
             models.Index(fields=["customer", "status"], name="idx_redemption_customer"),
         )
         constraints: ClassVar[tuple[models.UniqueConstraint, ...]] = (
-            # Prevent same coupon being applied to same order twice
+            # One live application per coupon and order. A removed coupon leaves its row reversed, as
+            # history, and a re-apply is a new row beside it (#421); pending exists only inside apply.
             models.UniqueConstraint(
                 fields=["coupon", "order"],
-                name="unique_coupon_per_order",
+                condition=models.Q(status__in=("pending", "applied")),
+                name="unique_active_coupon_per_order",
             ),
         )
 
@@ -899,7 +901,11 @@ class CouponRedemption(models.Model):
         return f"{self.coupon.code} on {self.order.order_number}"
 
     def mark_applied(self, discount_cents: int) -> None:
-        """Mark redemption as successfully applied."""
+        """Mark redemption as successfully applied.
+
+        Runs once, on the pending row apply_coupon just created. A reversed row is never applied again:
+        re-applying a removed coupon creates a new row (#421).
+        """
         self.status = "applied"  # fsm-bypass: CouponRedemption uses CharField, not FSMField
         self.discount_cents = discount_cents
         self.applied_at = timezone.now()
@@ -932,7 +938,7 @@ class CouponRedemption(models.Model):
 
     @transaction.atomic
     def mark_reversed(self) -> bool:
-        """Mark redemption as reversed (e.g., order cancelled).
+        """Mark redemption as reversed (e.g., order cancelled). The row then stays as history.
 
         Returns True when THIS call performed the reversal, False when the row was
         already reversed (by a concurrent caller or an earlier call).

@@ -200,6 +200,28 @@ class CouponServiceTests(TestCase):
         self.assertFalse(result.is_valid)
         self.assertEqual(result.error_code, "ALREADY_APPLIED")
 
+
+    def test_validate_coupon_reversed_on_the_order_is_not_already_applied(self):
+        """A removed coupon left a reversed row; it may be applied again (#421)."""
+        CouponRedemption.objects.create(
+            coupon=self.coupon,
+            order=self.order,
+            customer=self.customer,
+            status="reversed",
+            discount_type="percent",
+            discount_value=Decimal("20.00"),
+            discount_cents=2000,
+            order_subtotal_cents=10000,
+            order_total_cents=8000,
+        )
+
+        result = CouponService.validate_coupon(
+            code="TEST20",
+            order=self.order,
+            customer=self.customer,
+        )
+        self.assertNotEqual(result.error_code, "ALREADY_APPLIED")
+        self.assertTrue(result.is_valid, result.error_message)
     def test_calculate_discount_percent(self):
         """Test calculating percentage discount."""
         result = CouponService.calculate_discount(
