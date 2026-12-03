@@ -578,12 +578,14 @@ def cleanup_expired_password_reset_tokens() -> dict[str, Any]:
             timestamp__lt=audit_cutoff,
         )
 
-        audit_count = old_reset_events.count()
+        expired_events = list(old_reset_events)
+        audit_count = len(expired_events)
         if audit_count > 0:
-            from apps.audit.models import audit_mutation_allowed  # noqa: PLC0415  # ADR-0007
+            from apps.audit.services import AuditIntegrityService  # noqa: PLC0415  # ADR-0007
 
-            with audit_mutation_allowed("password_reset_cleanup"):
-                old_reset_events.delete()
+            # Tombstoned first, like every audit deletion: untombstoned, it reads as an attacker's DELETE.
+            with transaction.atomic():
+                AuditIntegrityService.delete_with_tombstones(expired_events, "password_reset_cleanup")
             results["cleaned_audit_events"] = audit_count
             logger.info(f"🔑 [UserSecurity] Cleaned {audit_count} old password reset audit events")
 

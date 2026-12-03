@@ -83,6 +83,11 @@ def run_integrity_check(
     }
 
     check_types = ["hash_verification", "sequence_check", "gdpr_compliance"] if check_type == "all" else [check_type]
+    # With the chain ledger live, the daily "all" walks it and checks its anchors too, as the
+    # run_integrity_check command does: scheduling the anchor writer without its verifier left
+    # tampering with the ledger undetected unless someone ran the check by hand.
+    if check_type == "all" and getattr(settings, "AUDIT_CHAIN_ENABLED", False):
+        check_types[1:1] = ["chain_verification", "anchor_verification"]
 
     for ct in check_types:
         try:

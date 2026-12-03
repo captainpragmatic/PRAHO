@@ -28,8 +28,11 @@ from apps.audit.services import AuditIntegrityService
 
 
 def _unlinked_events() -> Any:
-    """Events with no chain link yet, in deterministic chain order."""
-    has_link = AuditChainLink.objects.filter(event_id=OuterRef("pk"))
+    """Events with no live chain link yet, in deterministic chain order.
+
+    A tombstone never links an event: one hung on a forged row's FK must not hide it from the backfill.
+    """
+    has_link = AuditChainLink.objects.filter(event_id=OuterRef("pk"), is_tombstone=False)
     return AuditEvent.objects.annotate(_linked=Exists(has_link)).filter(_linked=False).order_by("timestamp", "id")
 
 
@@ -54,13 +57,19 @@ class Command(BaseCommand):
             return
 
         done = 0
+        refused: set[Any] = set()
         while True:
             # Re-take the head lock per batch so a concurrent live append (if the flag were on)
             # cannot interleave. Everything in the batch chains under this single lock.
             with transaction.atomic():
                 head, _created = AuditChainHead.objects.select_for_update().get_or_create(pk=1)
-                batch = list(_unlinked_events()[:batch_size])
-                if not batch:
+                candidates = list(_unlinked_events().exclude(pk__in=refused)[:batch_size])
+                # A link vouches for the event it commits to, so only a row whose keyed stamp verifies
+                # is chained. A forged row planted before the backfill stays unlinked, where the
+                # verifier reports it critical, rather than being adopted into the ledger.
+                batch = [event for event in candidates if AuditIntegrityService._is_authentic(event)]
+                refused.update(event.pk for event in candidates if event not in batch)
+                if not candidates:
                     if not head.backfill_complete:
                         head.backfill_complete = True
                         head.save(update_fields=["backfill_complete", "updated_at"])
@@ -111,6 +120,11 @@ class Command(BaseCommand):
             done += len(batch)
             self.stdout.write(f"  linked {done}/{pending}")
 
+        if refused:
+            raise CommandError(
+                f"Backfill refused {len(refused)} events whose integrity stamp does not verify; they stay "
+                f"unlinked and are reported by chain_verification - investigate before re-running"
+            )
         remaining = _unlinked_events().count()
         if remaining:
             raise CommandError(f"Backfill incomplete: {remaining} events still unlinked - re-run to resume")

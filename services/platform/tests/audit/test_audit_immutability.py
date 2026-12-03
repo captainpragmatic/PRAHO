@@ -14,12 +14,14 @@ from io import StringIO
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
-from django.test import TestCase
+from django.core.management.base import CommandError
+from django.test import TestCase, override_settings
 from django.utils.translation import gettext_lazy
 
 from apps.audit.models import AuditEvent, AuditImmutabilityError, audit_mutation_allowed
 from apps.audit.services import AuditContext, AuditEventData, AuditIntegrityService, AuditService
 from apps.users.models import User
+from tests.audit.test_audit_integrity_hash import make_v2_row
 
 
 class AuditEventImmutabilityGuardTestCase(TestCase):
@@ -123,7 +125,7 @@ class AuditEventImmutabilityGuardTestCase(TestCase):
 
 
 class RestampCommandTestCase(TestCase):
-    """The v1->v2 cutover vehicle: batched, idempotent, self-asserting."""
+    """The upgrade vehicle: batched, idempotent, self-asserting, and never a signer of unverified rows."""
 
     def setUp(self) -> None:
         self.user = User.objects.create_user(email="restamp@example.com", password="testpass123")
@@ -154,19 +156,26 @@ class RestampCommandTestCase(TestCase):
                     }
                 )
 
-    def test_restamp_upgrades_v1_rows_and_they_verify(self) -> None:
+    def test_restamp_adopts_v1_rows_only_when_asked_and_they_verify(self) -> None:
+        """v1 is unkeyed, so a v1 row cannot be verified: stamping it is an explicit adoption."""
         events = self._events(5)
         self._strip_to_v1(events)
 
+        with self.assertRaisesMessage(CommandError, "Refused 5 rows"):
+            call_command("restamp_audit_integrity", "--batch-size=2", stdout=StringIO())
+        for event in events:
+            event.refresh_from_db()
+            self.assertEqual(event.metadata["integrity_hash_version"], 1)
+
         out = StringIO()
-        call_command("restamp_audit_integrity", "--batch-size=2", stdout=out)
+        call_command("restamp_audit_integrity", "--batch-size=2", "--adopt-legacy", stdout=out)
 
         for event in events:
             event.refresh_from_db()
             self.assertEqual(event.metadata["integrity_hash_version"], AuditIntegrityService.HASH_VERSION)
             self.assertIn("integrity_key_id", event.metadata)
         self.assertEqual(AuditIntegrityService._verify_hash_chain([*events]), [])
-        self.assertIn("all rows now carry v2 markers", out.getvalue())
+        self.assertIn("all rows now carry current markers", out.getvalue())
 
     def test_restamp_is_idempotent(self) -> None:
         self._events(3)  # already stamped v2 at creation
@@ -215,3 +224,50 @@ class SerializedEvidenceTestCase(TestCase):
         self.assertEqual(event.new_values["amount"], "21.00")
         self.assertEqual(event.old_values["label"], "Yes")
         self.assertIn("2026-01-01", event.old_values["when"])
+
+
+class RestampRefusesUnverifiedRowsTestCase(TestCase):
+    """The restamp re-signs a row only after its existing keyed stamp verifies: it never launders tampering."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(email="refuse@example.com", password="testpass123")
+
+    def _event(self, description: str) -> AuditEvent:
+        event = AuditEvent.objects.create(
+            user=self.user, action="login_success", category="authentication", severity="low", description=description
+        )
+        event.refresh_from_db()
+        return event
+
+    def _tamper(self, event: AuditEvent, **values: object) -> None:
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=event.pk).update(**values)
+
+    def test_tampered_rows_are_refused_and_left_unchanged(self) -> None:
+        rewritten = self._event("rewritten")
+        self._tamper(rewritten, description="rewritten by an attacker")
+        stripped = self._event("stripped")
+        self._tamper(stripped, description="stripped and rewritten", metadata={})
+        relabelled = self._event("relabelled")
+        relabelled.description = "relabelled and rewritten"
+        self._tamper(
+            relabelled,
+            description=relabelled.description,
+            metadata={"integrity_hash": AuditIntegrityService._calculate_event_hash(relabelled), "integrity_hash_version": 1},
+        )
+        before = {e.pk: AuditEvent.objects.get(pk=e.pk).metadata for e in (rewritten, stripped, relabelled)}
+
+        with self.assertRaisesMessage(CommandError, "Refused 3 rows"):
+            call_command("restamp_audit_integrity", "--all", stdout=StringIO())
+
+        for pk, metadata in before.items():
+            self.assertEqual(AuditEvent.objects.get(pk=pk).metadata, metadata)
+
+    def test_a_genuine_v2_row_is_upgraded_in_the_window(self) -> None:
+        event = make_v2_row(self.user)
+
+        with override_settings(AUDIT_INTEGRITY_REQUIRE_V2=False):
+            call_command("restamp_audit_integrity", stdout=StringIO())
+        event.refresh_from_db()
+        self.assertEqual(event.metadata["integrity_hash_version"], AuditIntegrityService.HASH_VERSION)
+        self.assertEqual(AuditIntegrityService._verify_hash_chain([event]), [])

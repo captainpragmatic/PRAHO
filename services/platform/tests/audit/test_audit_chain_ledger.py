@@ -20,11 +20,14 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -359,6 +362,24 @@ class ChainBackfillTests(TestCase):
 
         self.assertEqual(AuditChainLink.objects.count(), history_count + 1)
         self.assertEqual(self._verify(), [])
+
+    def test_a_forged_row_present_during_the_backfill_is_not_chained(self) -> None:
+        """A link vouches for its event, so the backfill chains only rows whose keyed stamp verifies."""
+        self._event("genuine history")
+        forged = self._event("will be forged")
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=forged.pk).update(
+                description="planted before the backfill", timestamp=timezone.now() - timezone.timedelta(days=400)
+            )
+
+        with self.assertRaisesMessage(CommandError, "refused 1 events"):
+            call_command("backfill_audit_chain", verbosity=0)
+
+        self.assertFalse(AuditChainLink.objects.filter(event_id_str=str(forged.id)).exists())
+        self.assertTrue(AuditChainHead.objects.get(pk=1).backfill_complete)
+        with override_settings(AUDIT_CHAIN_ENABLED=True):
+            missing = [f for f in self._verify() if f["type"] == "chain_link_missing_for_event"]
+        self.assertEqual([(str(forged.id) in f["description"], f["severity"]) for f in missing], [(True, "critical")])
 
 
 class ChainAnchorTests(AuditChainLedgerTestCase):
@@ -965,3 +986,282 @@ class ChainAnchorHardeningTests(ChainAnchorTests):
 
         self.assertIn("anchor_record_malformed", types)
         self.assertIn("anchor_missing_from_sink", types)
+
+
+class ChainLinkIdentityTests(AuditChainLedgerTestCase):
+    """A link must point at the event its MAC committed to.
+
+    The chain MAC is rebuilt from the link's stored identity, never from the live FK, so a link
+    repointed at another event still verifies. Without comparing the two, an attacker deletes an
+    event, repoints its link at a forged row, and the ledger reports both rows as accounted for.
+    """
+
+    def _db_uuid(self, value: Any) -> Any:
+        return AuditEvent._meta.pk.get_db_prep_value(value, connection)
+
+    def test_a_link_repointed_at_a_forged_event_is_critical(self) -> None:
+        victim = self._event(description="incriminating")
+        with override_settings(AUDIT_CHAIN_ENABLED=False):
+            forged = self._event(description="harmless replacement")
+        link = AuditChainLink.objects.get(event_id_str=str(victim.id))
+        self.assertFalse(AuditChainLink.objects.filter(event_id_str=str(forged.id)).exists())
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE audit_chain_links SET event_id = %s WHERE sequence = %s",
+                [self._db_uuid(forged.id), link.sequence],
+            )
+            cursor.execute("DELETE FROM audit_events WHERE id = %s", [self._db_uuid(victim.id)])
+
+        # The attack leaves every older check satisfied: the link's MAC verifies from its snapshot,
+        # its FK is set, and the forged row now reads as linked.
+        link.refresh_from_db()
+        self.assertEqual(link.event_id, forged.id)
+        self.assertTrue(AuditEvent.objects.filter(pk=forged.pk, chain_links__isnull=False).exists())
+        findings = self._verify()
+        types = self._finding_types(findings)
+        self.assertNotIn("chain_mac_mismatch", types)
+        self.assertNotIn("chain_link_event_deleted_without_tombstone", types)
+
+        mismatches = [f for f in findings if f["type"] == "chain_link_event_mismatch"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["severity"], "critical")
+        self.assertIn(f"Chain link {link.sequence} ", mismatches[0]["description"])
+
+    def test_an_event_whose_timestamp_moved_under_its_link_is_critical(self) -> None:
+        event = self._event(description="dated")
+        link = AuditChainLink.objects.get(event_id_str=str(event.id))
+        backdated = event.timestamp - timezone.timedelta(days=400)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE audit_events SET timestamp = %s WHERE id = %s", [backdated, self._db_uuid(event.id)]
+            )
+        event.refresh_from_db()
+        self.assertEqual(event.timestamp, backdated)
+
+        mismatches = [f for f in self._verify() if f["type"] == "chain_link_event_mismatch"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertIn(f"Chain link {link.sequence} ", mismatches[0]["description"])
+
+    def test_a_tombstone_pointed_at_a_forged_event_is_critical(self) -> None:
+        """A forged row hung on a tombstone's FK must not read as linked."""
+        retired = self._event(description="retired")
+        self.assertEqual(AuditIntegrityService.append_tombstone_links([retired]), 1)
+        tombstone = AuditChainLink.objects.get(event_id_str=str(retired.id), is_tombstone=True)
+        self.assertIsNone(tombstone.event_id)
+        with override_settings(AUDIT_CHAIN_ENABLED=False):
+            forged = self._event(description="forged and backdated")
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE audit_chain_links SET event_id = %s WHERE sequence = %s",
+                [self._db_uuid(forged.id), tombstone.sequence],
+            )
+        self.assertTrue(AuditChainLink.objects.filter(event_id=forged.id, is_tombstone=True).exists())
+
+        for required in (False, True):
+            with self.subTest(required=required), override_settings(AUDIT_CHAIN_REQUIRE=required):
+                findings = self._verify()
+                types = self._finding_types(findings)
+                self.assertIn("chain_tombstone_has_event", types)
+                missing = [f for f in findings if f["type"] == "chain_link_missing_for_event"]
+                self.assertTrue(any(str(forged.id) in f["description"] for f in missing))
+
+    def test_an_anonymized_event_still_matches_its_link(self) -> None:
+        """Anonymization rewrites object_id and evidence, never the identity the link covers."""
+        from apps.audit.services import AuditRetentionService  # noqa: PLC0415  # local to this test
+
+        event = self._event(description="personal")
+        self.assertEqual(AuditRetentionService._anonymize_events([event]), 1)
+        event.refresh_from_db()
+        self.assertTrue(event.metadata.get("anonymized"))
+
+        self.assertNotIn("chain_link_event_mismatch", self._finding_types(self._verify()))
+
+
+class ChainUnlinkedEventGradingTests(AuditChainLedgerTestCase):
+    """Before AUDIT_CHAIN_REQUIRE, an unlinked event is graded by its own keyed MAC, not its timestamp.
+
+    The window is keyed to timestamp, which the attacker writes, so a forged row backdated outside it
+    was invisible to every check. A database attacker cannot produce a valid MAC; a genuine cutover
+    leftover has one.
+    """
+
+    def _forge(self, *, days_ago: int, metadata: dict[str, Any]) -> str:
+        forged_id = uuid.uuid4()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO audit_events
+                    (id, action, category, severity, description, object_id, metadata,
+                     old_values, new_values, timestamp, is_sensitive, requires_review,
+                     user_agent, request_id, session_key, actor_type, content_type_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    AuditEvent._meta.pk.get_db_prep_value(forged_id, connection),
+                    "login_success",
+                    "authentication",
+                    "low",
+                    "forged and backdated",
+                    "",
+                    json.dumps(metadata),
+                    "{}",
+                    "{}",
+                    timezone.now() - timezone.timedelta(days=days_ago),
+                    False,
+                    False,
+                    "",
+                    "",
+                    "",
+                    "system",
+                    self.content_type.id,
+                ],
+            )
+        event = AuditEvent.objects.get(pk=forged_id)
+        # Precondition: the row sits outside the window _verify passes.
+        self.assertLess(event.timestamp, timezone.now() - timezone.timedelta(days=2))
+        return str(forged_id)
+
+    def _missing(self, event_id: str) -> list[dict[str, Any]]:
+        return [
+            f for f in self._verify() if f["type"] == "chain_link_missing_for_event" and event_id in f["description"]
+        ]
+
+    def test_a_forged_row_backdated_outside_the_window_is_critical(self) -> None:
+        marker = {
+            "integrity_hash": "f" * 64,
+            "integrity_hash_version": AuditIntegrityService.HASH_VERSION,
+            "integrity_key_id": "deadbeef",
+        }
+        cases = {"fake keyed marker": marker, "stripped marker": {}}
+        for label, metadata in cases.items():
+            with self.subTest(label), override_settings(AUDIT_CHAIN_REQUIRE=False):
+                forged_id = self._forge(days_ago=400, metadata=metadata)
+                missing = self._missing(forged_id)
+                self.assertEqual([f["severity"] for f in missing], ["critical"])
+
+    def test_a_computed_v1_hash_does_not_pass_as_authentic(self) -> None:
+        """v1 is unkeyed: anyone can compute it, so it never vouches for an unlinked row."""
+        forged_id = self._forge(days_ago=400, metadata={})
+        event = AuditEvent.objects.get(pk=forged_id)
+        v1 = {"integrity_hash": AuditIntegrityService._calculate_event_hash(event), "integrity_hash_version": 1}
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE audit_events SET metadata = %s WHERE id = %s",
+                [json.dumps(v1), AuditEvent._meta.pk.get_db_prep_value(event.id, connection)],
+            )
+        with override_settings(AUDIT_CHAIN_REQUIRE=False, AUDIT_INTEGRITY_REQUIRE_V2=False):
+            self.assertEqual(AuditIntegrityService._verify_hash_chain([AuditEvent.objects.get(pk=forged_id)]), [])
+            self.assertEqual([f["severity"] for f in self._missing(forged_id)], ["critical"])
+
+    def test_a_genuine_leftover_outside_the_window_is_not_reported(self) -> None:
+        with override_settings(AUDIT_CHAIN_ENABLED=False):
+            leftover = self._event(
+                description="predates the backfill", timestamp=timezone.now() - timezone.timedelta(days=400)
+            )
+        self.assertTrue(AuditIntegrityService._is_authentic(leftover))
+        with override_settings(AUDIT_CHAIN_REQUIRE=False):
+            self.assertEqual(self._missing(str(leftover.id)), [])
+        with override_settings(AUDIT_CHAIN_REQUIRE=True):
+            self.assertEqual([f["severity"] for f in self._missing(str(leftover.id))], ["critical"])
+
+    def test_a_retired_event_reinserted_verbatim_is_critical(self) -> None:
+        retired = self._event(description="retired")
+        row = AuditEvent.objects.filter(pk=retired.pk).values().get()
+        self.assertEqual(AuditIntegrityService.append_tombstone_links([retired]), 1)
+        with audit_mutation_allowed("test_retention_delete"):
+            AuditEvent.objects.filter(pk=retired.pk).delete()
+        # The attacker restores the deleted row exactly as it was: its MAC is genuine.
+        AuditEvent._base_manager.bulk_create([AuditEvent(**row)])  # a plain INSERT, as raw SQL would be
+        self.assertTrue(AuditIntegrityService._is_authentic(AuditEvent.objects.get(pk=retired.pk)))
+
+        for required in (False, True):
+            with self.subTest(required=required), override_settings(AUDIT_CHAIN_REQUIRE=required):
+                reappeared = [f for f in self._verify() if f["type"] == "chain_tombstoned_event_reappeared"]
+                self.assertEqual(len(reappeared), 1)
+                self.assertIn(str(retired.id), reappeared[0]["description"])
+
+
+
+class ChainTombstoneAuthenticityTests(AuditChainLedgerTestCase):
+    """A tombstone vouches that a removal was authorized: it is never signed for a tampered row."""
+
+    def test_a_backdated_event_deleted_by_a_cleanup_stays_a_finding(self) -> None:
+        from apps.users.tasks import cleanup_expired_password_reset_tokens  # noqa: PLC0415
+
+        genuine = self._event(description="reset requested", action="password_reset_requested")
+        self.assertTrue(AuditChainLink.objects.filter(event_id_str=str(genuine.id), is_tombstone=False).exists())
+        # The attacker backdates a recent event into the cleanup's reach, hoping the cleanup signs its removal.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE audit_events SET timestamp = %s WHERE id = %s",
+                [
+                    timezone.now() - timezone.timedelta(days=45),
+                    AuditEvent._meta.pk.get_db_prep_value(genuine.id, connection),
+                ],
+            )
+
+        cleanup_expired_password_reset_tokens()
+
+        self.assertFalse(AuditEvent.objects.filter(pk=genuine.pk).exists())
+        self.assertFalse(AuditChainLink.objects.filter(event_id_str=str(genuine.id), is_tombstone=True).exists())
+        deleted = [f for f in self._verify() if f["type"] == "chain_link_event_deleted_without_tombstone"]
+        self.assertEqual(len(deleted), 1)
+        self.assertIn(str(genuine.id), deleted[0]["description"])
+
+    def test_a_genuine_expired_event_is_tombstoned_by_the_cleanup(self) -> None:
+        from apps.users.tasks import cleanup_expired_password_reset_tokens  # noqa: PLC0415
+
+        expired = self._event(
+            description="reset requested long ago",
+            action="password_reset_requested",
+            timestamp=timezone.now() - timezone.timedelta(days=45),
+        )
+
+        cleanup_expired_password_reset_tokens()
+
+        self.assertFalse(AuditEvent.objects.filter(pk=expired.pk).exists())
+        self.assertTrue(AuditChainLink.objects.filter(event_id_str=str(expired.id), is_tombstone=True).exists())
+        self.assertNotIn("chain_link_event_deleted_without_tombstone", self._finding_types(self._verify()))
+
+
+class ChainHeadReadOrderTests(AuditChainLedgerTestCase):
+    def test_a_link_appended_during_the_walk_is_not_truncation(self) -> None:
+        """The head is read before the walk; a link committed meanwhile lies beyond it, not behind it."""
+        self._event(description="before the check")
+        real = AuditIntegrityService._link_identity_findings
+        appended: list[AuditEvent] = []
+
+        def append_once(link: Any) -> list[dict[str, Any]]:
+            if not appended:
+                appended.append(self._event(description="committed mid-walk"))
+            return real(link)
+
+        with patch.object(AuditIntegrityService, "_link_identity_findings", side_effect=append_once):
+            findings = self._verify()
+
+        self.assertEqual(len(appended), 1)
+        self.assertNotIn("chain_head_ahead_of_ledger", self._finding_types(findings))
+
+
+class ScheduledIntegrityCheckTests(AuditChainLedgerTestCase):
+    def test_the_daily_check_walks_the_ledger_while_the_chain_is_on(self) -> None:
+        from apps.audit.models import AuditIntegrityCheck  # noqa: PLC0415
+        from apps.audit.tasks import run_integrity_check  # noqa: PLC0415
+
+        self._event()
+        run_integrity_check("all", "24h", send_alerts=False)
+        self.assertEqual(
+            set(AuditIntegrityCheck.objects.values_list("check_type", flat=True))
+            & {"chain_verification", "anchor_verification"},
+            {"chain_verification", "anchor_verification"},
+        )
+
+        AuditIntegrityCheck.objects.all().delete()
+        with override_settings(AUDIT_CHAIN_ENABLED=False):
+            run_integrity_check("all", "24h", send_alerts=False)
+        self.assertFalse(
+            AuditIntegrityCheck.objects.filter(check_type__in=["chain_verification", "anchor_verification"]).exists()
+        )

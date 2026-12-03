@@ -6,13 +6,18 @@ when it was absent — and nothing ever wrote it, so every integrity check repor
 regardless of how rows had been altered (#217).
 
 v2: events are stamped with an HMAC-SHA256 over the evidence payload (old/new values and
-metadata included; user_id/ip_address deliberately excluded so GDPR anonymization does not
-raise false criticals), keyed via the audit-integrity derivation domains with key-id
-rotation. Post-cutover, a missing or downgraded marker is COMPROMISED, not legacy.
+metadata included), keyed via the audit-integrity derivation domains with key-id rotation.
+Post-cutover, a missing or downgraded marker is COMPROMISED, not legacy.
+
+v3 also covers who and where: user, address, user agent, request, session and the review flag.
+v2 left them out because anonymization cleared them unsigned; every writer of them now re-stamps.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 from datetime import timedelta
 from unittest.mock import patch
@@ -117,18 +122,111 @@ class AuditEventIntegrityHashTestCase(TestCase):
         self.assertEqual(issues[0]["type"], "hash_mismatch")
 
     def test_gdpr_anonymization_causes_no_false_positive(self) -> None:
-        """The M1 kill-shot: v1 covered user_id and ip_address, so GDPR anonymization made
-        every anonymized row a false CRITICAL. v2 excludes both fields."""
-        event = self._event()
-        event.refresh_from_db()
+        """The M1 kill-shot: v1 covered user_id and ip_address, and anonymization cleared them
+        unsigned, so every anonymized row was a false CRITICAL. The real paths now re-stamp."""
+        from apps.audit.person_events import capture_subject, remove_identity  # noqa: PLC0415
+        from apps.audit.services import AuditRetentionService  # noqa: PLC0415
 
-        with audit_mutation_allowed("gdpr_anonymization"):
-            AuditEvent.objects.filter(pk=event.pk).update(ip_address="0.0.0.0", user_agent="Anonymized", user=None)
-        event.refresh_from_db()
+        anonymized = self._event(description="anonymized")
+        identity_removed = self._event(description="identity removed")
+        self.assertEqual(AuditRetentionService._anonymize_events([anonymized]), 1)
+        with audit_mutation_allowed("gdpr_identity_removal"):
+            self.assertTrue(
+                remove_identity(identity_removed, capture_subject(self.user), removed_at=timezone.now().isoformat())
+            )
 
-        issues = AuditIntegrityService._verify_hash_chain([event])
+        for event in (anonymized, identity_removed):
+            event.refresh_from_db()
+            self.assertIsNone(event.user_id)
+            self.assertIsNone(event.ip_address)
+        self.assertEqual(AuditIntegrityService._verify_hash_chain([anonymized, identity_removed]), [])
 
-        self.assertEqual(issues, [])
+    def test_a_tampered_row_is_scrubbed_but_never_re_signed(self) -> None:
+        """Anonymization and identity removal still remove the person, but do not launder the tampering."""
+        from apps.audit.person_events import capture_subject, remove_identity  # noqa: PLC0415
+        from apps.audit.services import AuditRetentionService  # noqa: PLC0415
+
+        to_anonymize = self._event(description="to anonymize")
+        to_scrub = self._event(description=f"note by {self.user.email}")
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=to_anonymize.pk).update(severity="critical")
+            AuditEvent.objects.filter(pk=to_scrub.pk).update(category="security_event")
+        to_anonymize.refresh_from_db()
+        to_scrub.refresh_from_db()
+
+        self.assertEqual(AuditRetentionService._anonymize_events([to_anonymize]), 1)
+        with audit_mutation_allowed("gdpr_identity_removal"):
+            remove_identity(to_scrub, capture_subject(self.user), removed_at=timezone.now().isoformat())
+
+        for event in (to_anonymize, to_scrub):
+            event.refresh_from_db()
+            self.assertIsNone(event.user_id)
+            self.assertEqual(
+                [issue["type"] for issue in AuditIntegrityService._verify_hash_chain([event])], ["hash_mismatch"]
+            )
+        self.assertNotIn(self.user.email, to_scrub.description)
+
+    def test_rewriting_who_or_where_is_detected(self) -> None:
+        """v3 covers the actor and network identity: re-attributing an action is tampering."""
+        other = User.objects.create_user(email="framed@example.com", password="testpass123")
+        rewrites = {
+            "user": {"user": other},
+            "user cleared": {"user": None},
+            "ip_address": {"ip_address": "10.9.8.7"},
+            "user_agent": {"user_agent": "curl/8"},
+            "request_id": {"request_id": "forged-request"},
+            "session_key": {"session_key": "s1:forged"},
+            "requires_review": {"requires_review": True},
+        }
+        for label, values in rewrites.items():
+            with self.subTest(label):
+                event = self._event(user_agent="Mozilla/5.0", request_id="req-1", session_key="sess-1")
+                with audit_mutation_allowed("test tamper"):
+                    AuditEvent.objects.filter(pk=event.pk).update(**values)
+                event.refresh_from_db()
+                issues = AuditIntegrityService._verify_hash_chain([event])
+                self.assertEqual([issue["type"] for issue in issues], ["hash_mismatch"])
+
+    def test_identity_values_verify_in_the_form_the_database_stores(self) -> None:
+        """The stamp is computed on the instance before INSERT; the verifier reads the stored row."""
+        shapes = {
+            "blank address": {"ip_address": ""},
+            "no address": {"ip_address": None},
+            "non-canonical IPv6": {"ip_address": "2001:0DB8:0000:0000:0000:0000:0000:0001"},
+            "IPv4-mapped": {"ip_address": "::ffff:192.0.2.1"},
+            "review flag as int": {"requires_review": 1},
+            "review flag as string": {"requires_review": "0"},
+            "user id as string": {"user_id": str(self.user.pk)},
+            "raw session key": {"session_key": "raw-session-key-value"},
+            "long user agent": {"user_agent": "x" * 2000},
+        }
+        for label, values in shapes.items():
+            with self.subTest(label):
+                actor = {} if "user_id" in values else {"user": self.user}
+                created = AuditEvent.objects.create(
+                    action="login_success",
+                    category="authentication",
+                    severity="low",
+                    content_type=self.content_type,
+                    object_id=str(self.user.id),
+                    description="created",
+                    **actor,
+                    **values,
+                )
+                bulk = AuditEvent(
+                    action="login_success",
+                    category="authentication",
+                    severity="low",
+                    content_type=self.content_type,
+                    object_id=str(self.user.id),
+                    description="bulk",
+                    **actor,
+                    **values,
+                )
+                AuditEvent.objects.bulk_create([bulk])
+                for event in (created, bulk):
+                    event.refresh_from_db()
+                    self.assertEqual(AuditIntegrityService._verify_hash_chain([event]), [])
 
     def test_hashed_era_event_with_a_stripped_hash_is_critical(self) -> None:
         """Deleting the hash must not buy an attacker a clean report.
@@ -250,10 +348,10 @@ class AuditEventIntegrityHashTestCase(TestCase):
 
         real_mac = AuditIntegrityService._compute_event_mac.__func__
 
-        def mac(event: AuditEvent, key: bytes) -> str:
+        def mac(event: AuditEvent, key: bytes, version: int | None = None) -> str:
             if event.pk == broken.pk:
                 raise RuntimeError("verification boom")
-            return real_mac(AuditIntegrityService, event, key)
+            return real_mac(AuditIntegrityService, event, key, version)
 
         with patch.object(AuditIntegrityService, "_compute_event_mac", side_effect=mac):
             issues = AuditIntegrityService._verify_hash_chain([broken, tampered])
@@ -470,3 +568,90 @@ class AtomicCreateAndStampTestCase(TestCase):
         # The row now fails verification, which is exactly the intent.
         findings = AuditIntegrityService._verify_hash_chain([event])
         self.assertEqual(findings[0]["type"], "hash_mismatch")
+
+
+def make_v2_row(user: User) -> AuditEvent:
+    """A row as v2 left it: stamped from the literal v2 payload, the exact pre-v3 format."""
+    event = AuditEvent.objects.create(
+        user=user,
+        action="login_success",
+        category="authentication",
+        severity="low",
+        description="written under v2",
+        ip_address="192.168.1.1",
+    )
+    payload = {
+        "version": 2,
+        "id": str(event.id),
+        "timestamp": event.timestamp.isoformat(),
+        "action": "login_success",
+        "actor_type": event.actor_type,
+        "is_sensitive": False,
+        "content_type_id": None,
+        "object_id": "",
+        "description": "written under v2",
+        "old_values": {},
+        "new_values": {},
+        "category": "authentication",
+        "severity": "low",
+        "metadata": {},
+    }
+    key = derive_key("audit-integrity")
+    mac = hmac.new(
+        key, json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(), hashlib.sha256
+    ).hexdigest()
+    marker = {
+        "integrity_hash": mac,
+        "integrity_hash_version": 2,
+        "integrity_key_id": hashlib.sha256(key).hexdigest()[:8],
+    }
+    with audit_mutation_allowed("test fixture"):
+        AuditEvent.objects.filter(pk=event.pk).update(metadata=marker)
+    event.refresh_from_db()
+    return event
+
+
+class AuditIntegrityV2UpgradeWindowTests(TestCase):
+    """v2 rows written before v3 stay verifiable only in the upgrade window, and never vouch for identity.
+
+    The v2 stamp is rebuilt here from a literal payload (the exact v2 format), not through the service's
+    builder, so a change to the builder cannot hide a compatibility break.
+    """
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(email="v2row@example.com", password="testpass123")
+
+    def _v2_row(self) -> AuditEvent:
+        return make_v2_row(self.user)
+
+    def test_a_v2_row_verifies_only_in_the_upgrade_window(self) -> None:
+        event = self._v2_row()
+        with override_settings(AUDIT_INTEGRITY_REQUIRE_V2=False):
+            self.assertEqual(AuditIntegrityService._verify_hash_chain([event]), [])
+            self.assertTrue(AuditIntegrityService._is_authentic(event))
+        issues = AuditIntegrityService._verify_hash_chain([event])
+        self.assertEqual([issue["type"] for issue in issues], ["integrity_marker_downgrade"])
+        self.assertFalse(AuditIntegrityService._is_authentic(event))
+
+    def test_a_v2_stamp_relabelled_as_v3_does_not_verify(self) -> None:
+        event = self._v2_row()
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=event.pk).update(metadata={**event.metadata, "integrity_hash_version": 3})
+        event.refresh_from_db()
+        issues = AuditIntegrityService._verify_hash_chain([event])
+        self.assertEqual([issue["type"] for issue in issues], ["hash_mismatch"])
+        self.assertFalse(AuditIntegrityService._is_authentic(event))
+
+    def test_a_replayed_v2_stamp_cannot_launder_an_identity_rewrite(self) -> None:
+        """A v2 MAC survives in chain links; replayed onto a row, it does not cover who acted."""
+        event = self._v2_row()
+        other = User.objects.create_user(email="framed@example.com", password="testpass123")
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=event.pk).update(user=other)
+        event.refresh_from_db()
+        # Outside the upgrade window the replay is a downgrade, and nothing will re-sign the row.
+        self.assertEqual(
+            [issue["type"] for issue in AuditIntegrityService._verify_hash_chain([event])],
+            ["integrity_marker_downgrade"],
+        )
+        self.assertFalse(AuditIntegrityService._is_authentic(event))

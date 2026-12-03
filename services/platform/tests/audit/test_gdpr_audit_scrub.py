@@ -69,6 +69,7 @@ class GDPRAuditScrubTests(TestCase):
             old_values=fields.pop("old_values", {}),
             new_values=fields.pop("new_values", {}),
             metadata=fields.pop("metadata", {}),
+            request_id=fields.pop("request_id", ""),
         )
 
     def erase(self, user: Any) -> None:
@@ -115,9 +116,8 @@ class GDPRAuditScrubTests(TestCase):
             about=self.other,
             description=f"Note on {self.other.email} written by {EMAIL}",
             new_values={"email": self.other.email},
+            request_id="req-ana-123",
         )
-        with audit_mutation_allowed("test fixture"):
-            AuditEvent.objects.filter(pk=actor_only.pk).update(request_id="req-ana-123")
         # A security event names the person only in its metadata, with no actor and no object.
         security_probe = AuditEvent.objects.create(
             action="security_event",

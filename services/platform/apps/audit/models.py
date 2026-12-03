@@ -1088,7 +1088,10 @@ class AuditEvent(models.Model):
     user_agent = models.TextField(blank=True)
 
     # Who
-    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    # DO_NOTHING, not SET_NULL: the actor is covered by the integrity MAC, so a deleted user's events are
+    # detached and re-stamped by a pre_delete receiver (signals.detach_deleted_user_from_audit_events). Any
+    # event naming the user that it missed fails the delete at commit instead of being nulled unsigned.
+    user = models.ForeignKey(User, on_delete=models.DO_NOTHING, null=True, blank=True)
     actor_type = models.CharField(max_length=20, default="user")  # user, system, api
 
     # What
@@ -1128,9 +1131,9 @@ class AuditEvent(models.Model):
 
     class Meta:
         # base_manager_name deliberately NOT set to "objects": Django's deletion
-        # collector runs FK cascades (User SET_NULL) through _base_manager, which must
-        # stay a plain Manager or every user deletion would trip the guard. user_id is
-        # outside the v2 MAC payload precisely so that cascade cannot break stamps.
+        # collector runs FK cascades through _base_manager, which must stay a plain
+        # Manager or a cascade would trip the guard. The user FK no longer cascades
+        # (DO_NOTHING): user_id is MAC-covered, so the detach receiver re-stamps instead.
         db_table = "audit_events"
         ordering: ClassVar[tuple[str, ...]] = ("-timestamp",)
         indexes: ClassVar[tuple[models.Index, ...]] = (

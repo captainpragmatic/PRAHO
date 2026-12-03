@@ -790,10 +790,8 @@ class TestAuditRetentionService(TestCase):
             "metadata": {},
         }
         defaults.update(kwargs)
-        event = AuditEvent.objects.create(**defaults)
-        with audit_mutation_allowed("test fixture"):
-            AuditEvent.objects.filter(pk=event.pk).update(timestamp=timezone.now() - timedelta(days=days_ago))
-        return event
+        # Dated at creation, so the row is stamped as it stands: a later unsigned update would be tampering.
+        return AuditEvent.objects.create(timestamp=timezone.now() - timedelta(days=days_ago), **defaults)
 
     def test_apply_retention_policies_unknown_action_is_per_policy_error(self):
         """A stale action value (e.g. the removed "archive") must be a loud per-policy

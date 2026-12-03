@@ -14,6 +14,7 @@ user's email and name.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
 
     from apps.audit.models import AuditEvent, ComplianceLog
     from apps.users.models import User
+
+logger = logging.getLogger(__name__)
 
 REMOVED = "[removed]"
 # Network identity copied into metadata, which the column scrub alone would miss. It is the actor's.
@@ -288,6 +291,8 @@ def _remove_identity_locked(event: AuditEvent, subject: ErasureSubject, *, remov
     )
     if not has_network and scrubbed == (event.description, event.old_values, event.new_values, metadata):
         return False
+    # Judged before the scrub: a row tampered with first loses the person all the same, but is never re-signed.
+    authentic = AuditIntegrityService._is_authentic(event)
     if network:
         event.user = None
         event.ip_address = None
@@ -296,7 +301,10 @@ def _remove_identity_locked(event: AuditEvent, subject: ErasureSubject, *, remov
         event.session_key = ""
     event.description, event.old_values, event.new_values, kept_metadata = scrubbed
     event.metadata = {**kept_metadata, "identity_removed_at": removed_at}
-    event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
+    if authentic:
+        event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
+    else:
+        logger.error(f"🔥 [Audit Integrity] Event {event.pk} does not verify; identity removed without a re-stamp")
     event.save(update_fields=list(AuditIntegrityService.EVIDENCE_FIELDS))
     return True
 
