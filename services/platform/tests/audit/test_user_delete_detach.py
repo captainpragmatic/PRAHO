@@ -6,9 +6,12 @@ the user's events, re-stamping each one that verified, so no delete path nulls t
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
+from unittest.mock import patch
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models.signals import pre_delete
 from django.test import TestCase, TransactionTestCase
 
@@ -108,3 +111,60 @@ class LateWriterBoundaryTests(TransactionTestCase):
             pre_delete.disconnect(sender=User, dispatch_uid="test_late_audit_writer")
 
         self.assertTrue(User.objects.filter(pk=user_pk).exists())
+
+
+class UserDeleteRaceTests(TransactionTestCase):
+    """An ordinary delete racing a GDPR erasure of the same user: same lock order, so no deadlock."""
+
+    def test_a_delete_racing_an_erasure_finishes_without_deadlock(self) -> None:
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        user = User.objects.create_user(email="raced@example.com", password="testpass123")
+        user_pk = user.pk
+        _event(user, "their own")
+        staff = User.objects.create_user(email="raced-staff@example.com", password="testpass123")
+        _event(staff, f"staff acted on {user.email}")
+        user_locked, resume = threading.Event(), threading.Event()
+        revoke = GDPRDeletionService._revoke_user_exports
+
+        def hold_after_the_user_lock(target: User) -> None:
+            revoke(target)  # takes the user's row lock
+            user_locked.set()
+            resume.wait(10)
+
+        errors: list[BaseException] = []
+        outcomes: dict[str, Any] = {}
+
+        def erase() -> None:
+            try:
+                with patch.object(GDPRDeletionService, "_revoke_user_exports", side_effect=hold_after_the_user_lock):
+                    outcomes["erasure"] = GDPRDeletionService._delete_user_data(User.objects.get(pk=user_pk))
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        def delete() -> None:
+            try:
+                outcomes["delete"] = User.objects.filter(pk=user_pk).delete()
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        eraser = threading.Thread(target=erase)
+        eraser.start()
+        self.assertTrue(user_locked.wait(10))
+        deleter = threading.Thread(target=delete)
+        deleter.start()
+        time.sleep(0.5)  # The plain delete now waits on the user's row lock, not on the chain head
+        resume.set()
+        eraser.join(20)
+        deleter.join(20)
+
+        self.assertFalse(eraser.is_alive() or deleter.is_alive(), "both deletes finished")
+        self.assertEqual(errors, [])
+        self.assertTrue(outcomes["erasure"].is_ok(), outcomes["erasure"])
+        self.assertFalse(User.objects.filter(pk=user_pk).exists())
+        self.assertFalse(AuditEvent.objects.filter(user_id=user_pk).exists())
+        self.assertEqual(AuditIntegrityService._verify_hash_chain(list(AuditEvent.objects.all())), [])
