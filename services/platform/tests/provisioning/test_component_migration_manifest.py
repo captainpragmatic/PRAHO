@@ -18,7 +18,7 @@ def component_manifest():
             "domain": "example.test",
             "owner": "customer",
             "home": "/home/customer",
-            "webmin": "2.670",
+            "webmin": "2.680",
             "virtualmin": "8.3.0",
         },
         "paths": [

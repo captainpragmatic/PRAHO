@@ -839,7 +839,7 @@ def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and
     )
     if username == "root":
         _fail("the API identity is root")
-    if (versions := evidence["versions"]) != {"webmin": "2.670", "virtualmin": "8.3.0"}:
+    if (versions := evidence["versions"]) != {"webmin": "2.680", "virtualmin": "8.3.0"}:
         found = cast("dict[str, str]", versions)
         _fail(f"unreviewed versions: webmin {found.get('webmin')!r}, virtualmin {found.get('virtualmin')!r}")
     _verify_principals(cast("list[dict[str, str]]", evidence["principals"]), username, cidrs)

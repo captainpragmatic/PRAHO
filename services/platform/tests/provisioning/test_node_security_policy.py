@@ -163,7 +163,7 @@ def node_policy_evidence():
     return {
         "schema": 1,
         "identity": "a" * 64,
-        "versions": {"webmin": "2.670", "virtualmin": "8.3.0"},
+        "versions": {"webmin": "2.680", "virtualmin": "8.3.0"},
         "principals": [
             {"name": "root", "access": "allow=127.0.0.1/32;deny=;modules=acl"},
             {"name": "praho-api", "access": "allow=192.0.2.1/32 2001:db8::1/128;deny=;modules=virtual-server"},
@@ -392,7 +392,7 @@ class NodePolicyProofTests(TestCase):
         principals = node_policy_evidence()
         principals["principals"][0] = {"name": "root", "access": "allow=0.0.0.0/0;deny=;modules=acl"}
         versions = node_policy_evidence()
-        versions["versions"] = {"webmin": "2.680", "virtualmin": "8.3.0"}
+        versions["versions"] = {"webmin": "2.690", "virtualmin": "8.3.0"}
         grants = node_policy_evidence()
         grants["firewall"] = [
             line for line in grants["firewall"] if not ("--dport 10000" in line and "192.0.2.1" in line)
@@ -403,7 +403,7 @@ class NodePolicyProofTests(TestCase):
             (services, "usermin install ok installed 2.0"),
             (principals, "Webmin principal 'root' access: 'allow=0.0.0.0/0;deny=;modules=acl'"),
             (firewall, "PRAHO_NFT_INPUT_INSPECTED"),
-            (versions, "unreviewed versions: webmin '2.680', virtualmin '8.3.0'"),
+            (versions, "unreviewed versions: webmin '2.690', virtualmin '8.3.0'"),
             (grants, "missing admin grants: 10000 from 192.0.2.1/32"),
         ):
             with self.subTest(named=named):

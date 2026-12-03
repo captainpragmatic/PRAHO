@@ -209,7 +209,7 @@ class ComponentManifest:
 
     def assert_ready(self) -> None:
         data = self.as_json()
-        if (data["source"]["webmin"], data["source"]["virtualmin"]) != ("2.670", "8.3.0"):
+        if (data["source"]["webmin"], data["source"]["virtualmin"]) != ("2.680", "8.3.0"):
             raise ValidationError(
                 _("Qualify the installed native backup and restore callbacks before migrating components.")
             )

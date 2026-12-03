@@ -29,7 +29,7 @@ class SecurityWorkflowTests(TestCase):
         self.evidence = {
             "schema": 1,
             "identity": connection_identity(self.server),
-            "versions": {"webmin": "2.670", "virtualmin": "8.3.0"},
+            "versions": {"webmin": "2.680", "virtualmin": "8.3.0"},
             "listeners": ["tcp 0.0.0.0:25"],
             "principals": [{"name": "root", "access": "all"}],
             "services": ["postfix"],

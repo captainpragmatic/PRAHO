@@ -2,7 +2,7 @@
 # Opt-in imported source: the pinned native stack plus real mail and DNS services.
 ARG VIRTUALMIN_LAB_BASE_IMAGE=praho-virtualmin-lab:8.3.0
 FROM ${VIRTUALMIN_LAB_BASE_IMAGE}
-ARG VIRTUALMIN_SOURCE_STACK_VERSION=8.2.0-1
+ARG VIRTUALMIN_SOURCE_STACK_VERSION=8.4.0-1
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 

@@ -306,7 +306,7 @@ def _callbacks() -> tuple[dict[str, str], list[str]]:
         for name in QUALIFIED_CALLBACKS
     }
     preparation = []
-    if versions != {"webmin": "2.670", "virtualmin": "8.3.0"} or hashes != QUALIFIED_CALLBACKS:
+    if versions != {"webmin": "2.680", "virtualmin": "8.3.0"} or hashes != QUALIFIED_CALLBACKS:
         preparation.append(
             "Qualify the installed native backup and restore callbacks before migrating website components."
         )

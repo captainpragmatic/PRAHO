@@ -160,7 +160,7 @@ class InspectorTests(TestCase):
                     patch.object(self.module, "Path", side_effect=hooks.__getitem__),
                     patch.object(self.module.os, "access", side_effect=access),
                     patch.object(self.module, "forwarding_flags", return_value={"ipv4": 0, "ipv6": {"all": 0}}),
-                    patch.object(self.module, "versions", return_value={"webmin": "2.670", "virtualmin": "8.3.0"}),
+                    patch.object(self.module, "versions", return_value={"webmin": "2.680", "virtualmin": "8.3.0"}),
                     patch.object(self.module, "inspect_ssh", return_value=ssh_policy_services()),
                 ):
                     result = self.module.inspect("a" * 64)

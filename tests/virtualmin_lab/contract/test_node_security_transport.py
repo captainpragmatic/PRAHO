@@ -23,7 +23,7 @@ def test_security_read_playbook_returns_identity_bound_native_evidence(lab: Lab)
     assert len(matches) == 1
     evidence = json.loads(base64.b64decode(matches[0], validate=True))
     assert evidence["identity"] == identity
-    assert evidence["versions"] == {"webmin": "2.670", "virtualmin": "8.3.0"}
+    assert evidence["versions"] == {"webmin": "2.680", "virtualmin": "8.3.0"}
     assert evidence["schema"] == 1
     assert evidence["listeners"] and evidence["principals"] and evidence["firewall"]
     password = lab.server.get_api_password()

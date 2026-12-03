@@ -73,7 +73,7 @@ def create(path: Path) -> None:
         raise ValueError("A manifest already exists; inspect or clean up that exact fixture first")
     image = json.loads(command(["docker", "image", "inspect", IMAGE]))[0]
     if (
-        image["Config"]["Labels"].get("io.virtualmin.webmin.version") != "2.670"
+        image["Config"]["Labels"].get("io.virtualmin.webmin.version") != "2.680"
         or image["Config"]["Labels"].get("io.virtualmin.virtual-server.version") != "8.3.0-1-gpl"
     ):
         raise ValueError("Build the pinned full-mail fixture image before native notification tests")

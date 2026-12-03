@@ -20,7 +20,7 @@
     - name: Require qualified native callbacks before conversion
       ansible.builtin.assert:
         that:
-          - policy_webmin_version.content | b64decode | trim == '2.670'
+          - policy_webmin_version.content | b64decode | trim == '2.680'
           - (policy_virtualmin_version.content | b64decode | regex_search('(?m)^version=8\\.3\\.0$')) is not none
         fail_msg: "This native version needs policy qualification. Import and source acknowledgment remain available."
     - name: Require an approved conversion or a newly generated node
