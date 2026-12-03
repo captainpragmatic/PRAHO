@@ -3708,6 +3708,10 @@ provisioning_audit_service = ProvisioningAuditService()
 # ===============================================================================
 
 
+# The stored form of an integrity MAC: HMAC-SHA256 as lowercase hex.
+_MAC_HEX = re.compile(r"[0-9a-f]{64}")
+
+
 class UnverifiableAuditEventError(ValueError):
     """The chain refuses an event whose MAC no longer verifies: it is quarantined, not retried."""
 
@@ -3931,18 +3935,17 @@ class AuditIntegrityService:
         """The identity fields as the database will hand them back, so stamp and verify agree.
 
         An instance holds what the caller passed; the row holds what the field stored: a blank
-        address is NULL, IPv6 is canonicalized, 1/"0" are booleans, a numeric string id is an int,
-        a session key is digested by save(), and a user agent is capped at creation.
+        address is NULL, IPv6 is canonicalized, 1/"0" are booleans, a numeric string id is an int, and
+        a session key is digested by save(). The user agent is covered whole: save() and bulk_create
+        cap it before the stamp, so a cap here would leave anything appended past it unsigned.
         """
-        from .models import USER_AGENT_MAX_LENGTH  # noqa: PLC0415  # Deferred: avoids app-load cycle
-
         fields = AuditEvent._meta
         user_pk = AuditEvent.user.field.target_field
         ip_address = event.ip_address or None
         return {
             "user_id": None if event.user_id is None else user_pk.to_python(event.user_id),
             "ip_address": None if ip_address is None else fields.get_field("ip_address").get_prep_value(ip_address),
-            "user_agent": (event.user_agent or "")[:USER_AGENT_MAX_LENGTH],
+            "user_agent": event.user_agent or "",
             "request_id": str(event.request_id or ""),
             "session_key": session_key_digest(event.session_key),
             "requires_review": fields.get_field("requires_review").to_python(event.requires_review),
@@ -3976,14 +3979,19 @@ class AuditIntegrityService:
         metadata = event.metadata if isinstance(event.metadata, dict) else {}
         stored_hash = metadata.get("integrity_hash")
         version = metadata.get("integrity_hash_version")
-        if not isinstance(stored_hash, str) or version not in cls.KEYED_HASH_VERSIONS:
+        # A malformed marker is simply not authentic: it must never raise and block a scrub or a delete.
+        if not isinstance(stored_hash, str) or not _MAC_HEX.fullmatch(stored_hash):
+            return False
+        if isinstance(version, bool) or version not in cls.KEYED_HASH_VERSIONS:
             return False
         if version != cls.HASH_VERSION and bool(getattr(settings, "AUDIT_INTEGRITY_REQUIRE_V2", True)):
             return False
         keys = cls._integrity_keys()
         keys_by_id = dict(keys)
         key_id = metadata.get("integrity_key_id")
-        candidates = [keys_by_id[key_id]] if key_id in keys_by_id else [key for _, key in keys]
+        candidates = (
+            [keys_by_id[key_id]] if isinstance(key_id, str) and key_id in keys_by_id else [key for _, key in keys]
+        )
         return any(hmac.compare_digest(cls._compute_event_mac(event, key, version), stored_hash) for key in candidates)
 
     # ---------------------------------------------------------------------------
@@ -4178,9 +4186,11 @@ class AuditIntegrityService:
                 return 0
 
             locked = list(AuditEvent.objects.select_for_update().filter(pk__in=[e.pk for e in events]).order_by("pk"))
-            authentic = [event for event in locked if cls._is_authentic(event)]
+            authentic: list[AuditEvent] = []
             for event in locked:
-                if event not in authentic:
+                if cls._is_authentic(event):
+                    authentic.append(event)
+                else:
                     logger.error(f"🔥 [Audit Chain] Event {event.pk} does not verify; deleted without a tombstone")
 
             sequence = head.last_sequence
@@ -4662,6 +4672,19 @@ class AuditIntegrityService:
             ]
         return []
 
+    @staticmethod
+    def _head_rewound(last_walked_sequence: int) -> bool:
+        """Whether the head sits behind links the walk saw, after a re-read.
+
+        The head was read before the walk, so a concurrent append can leave the walk past it. Such an
+        append committed its link and the head together, so a re-read head reaches the walk's end; a
+        head reset to an earlier genuine link does not, and the next append would reuse its sequence.
+        """
+        from apps.audit.models import AuditChainHead  # noqa: PLC0415  # avoid app-load cycle
+
+        current = AuditChainHead.objects.filter(pk=1).first()
+        return current is not None and current.last_sequence < last_walked_sequence
+
     @classmethod
     def _verify_chain_ledger(cls, period_start: datetime, period_end: datetime) -> list[dict[str, Any]]:
         """Walk the append-only chain ledger and detect insert/delete/reorder/tamper (#313).
@@ -4776,7 +4799,9 @@ class AuditIntegrityService:
                         ),
                     }
                 )
-            elif head_link is None or head_link.chain_mac != head.last_chain_mac:
+            elif (
+                head_link is None or head_link.chain_mac != head.last_chain_mac or cls._head_rewound(prev_link.sequence)
+            ):
                 findings.append(
                     {
                         "type": "chain_head_ahead_of_ledger",

@@ -589,6 +589,8 @@ def detach_deleted_user_from_audit_events(sender: type[User], instance: User, **
     that reads as tampered. Never skipped when audit signals are disabled, for the same reason.
 
     The user's row is locked first, then the chain head, then the events, the order GDPR erasure takes.
+    A queryset delete of several users takes each user's lock after the head; two such deletes over the
+    same users can deadlock, which PostgreSQL detects and aborts (retryable, operator-only, accepted).
     A row whose stamp no longer verifies is detached but not re-stamped: re-signing it would launder
     whatever was changed, so it stays a finding.
     """

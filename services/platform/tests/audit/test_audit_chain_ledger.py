@@ -1246,6 +1246,17 @@ class ChainHeadReadOrderTests(AuditChainLedgerTestCase):
         self.assertNotIn("chain_head_ahead_of_ledger", self._finding_types(findings))
 
 
+class ChainHeadRewindTests(AuditChainLedgerTestCase):
+    def test_a_head_reset_to_an_earlier_link_is_critical(self) -> None:
+        """Rewinding the head to a genuine earlier link leaves later links behind it, and reuses sequences."""
+        first = self._event(description="first")
+        self._event(description="second")
+        earlier = AuditChainLink.objects.get(event_id_str=str(first.id))
+        AuditChainHead.objects.filter(pk=1).update(last_sequence=earlier.sequence, last_chain_mac=earlier.chain_mac)
+
+        self.assertIn("chain_head_ahead_of_ledger", self._finding_types(self._verify()))
+
+
 class ScheduledIntegrityCheckTests(AuditChainLedgerTestCase):
     def test_the_daily_check_walks_the_ledger_while_the_chain_is_on(self) -> None:
         from apps.audit.models import AuditIntegrityCheck  # noqa: PLC0415

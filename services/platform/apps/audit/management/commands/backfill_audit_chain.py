@@ -67,8 +67,12 @@ class Command(BaseCommand):
                 # A link vouches for the event it commits to, so only a row whose keyed stamp verifies
                 # is chained. A forged row planted before the backfill stays unlinked, where the
                 # verifier reports it critical, rather than being adopted into the ledger.
-                batch = [event for event in candidates if AuditIntegrityService._is_authentic(event)]
-                refused.update(event.pk for event in candidates if event not in batch)
+                batch = []
+                for event in candidates:
+                    if AuditIntegrityService._is_authentic(event):
+                        batch.append(event)
+                    else:
+                        refused.add(event.pk)
                 if not candidates:
                     if not head.backfill_complete:
                         head.backfill_complete = True

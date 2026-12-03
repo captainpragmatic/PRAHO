@@ -187,6 +187,31 @@ class AuditEventIntegrityHashTestCase(TestCase):
                 issues = AuditIntegrityService._verify_hash_chain([event])
                 self.assertEqual([issue["type"] for issue in issues], ["hash_mismatch"])
 
+    def test_text_appended_past_the_user_agent_cap_is_detected(self) -> None:
+        event = self._event(user_agent="x" * 2000)
+        event.refresh_from_db()
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=event.pk).update(user_agent=event.user_agent + " appended")
+        event.refresh_from_db()
+        self.assertEqual(
+            [issue["type"] for issue in AuditIntegrityService._verify_hash_chain([event])], ["hash_mismatch"]
+        )
+
+    def test_a_malformed_marker_is_not_authentic_and_does_not_raise(self) -> None:
+        # The key id is only a hint (outside the MAC): a malformed one falls back to trying every key.
+        markers = {
+            "list key id": ({"integrity_key_id": ["x"]}, True),
+            "non-ascii hash": ({"integrity_hash": "é" * 64}, False),
+            "short hash": ({"integrity_hash": "abc"}, False),
+            "bool version": ({"integrity_hash_version": True}, False),
+        }
+        for label, (override, expected) in markers.items():
+            with self.subTest(label):
+                event = self._event()
+                event.refresh_from_db()
+                event.metadata = {**event.metadata, **override}
+                self.assertIs(AuditIntegrityService._is_authentic(event), expected)
+
     def test_identity_values_verify_in_the_form_the_database_stores(self) -> None:
         """The stamp is computed on the instance before INSERT; the verifier reads the stored row."""
         shapes = {
