@@ -7,7 +7,7 @@ the user's events, re-stamping each one that verified, so no delete path nulls t
 from __future__ import annotations
 
 import threading
-import time
+from contextlib import ExitStack
 from typing import Any
 from unittest.mock import patch
 
@@ -18,6 +18,7 @@ from django.test import TestCase, TransactionTestCase
 from apps.audit.models import AuditEvent, audit_mutation_allowed
 from apps.audit.services import AuditIntegrityService, GDPRDeletionService
 from apps.users.models import User
+from tests.common.postgres_locking import database_worker, wait_for_blocker
 
 
 def _event(user: User, description: str = "acted") -> AuditEvent:
@@ -130,41 +131,28 @@ class UserDeleteRaceTests(TransactionTestCase):
         def hold_after_the_user_lock(target: User) -> None:
             revoke(target)  # takes the user's row lock
             user_locked.set()
-            resume.wait(10)
+            resume.wait(20)
 
-        errors: list[BaseException] = []
-        outcomes: dict[str, Any] = {}
+        def erase() -> Any:
+            return GDPRDeletionService._delete_user_data(User.objects.get(pk=user_pk))
 
-        def erase() -> None:
-            try:
-                with patch.object(GDPRDeletionService, "_revoke_user_exports", side_effect=hold_after_the_user_lock):
-                    outcomes["erasure"] = GDPRDeletionService._delete_user_data(User.objects.get(pk=user_pk))
-            except BaseException as error:
-                errors.append(error)
-            finally:
-                connection.close()
+        def delete() -> Any:
+            return User.objects.filter(pk=user_pk).delete()
 
-        def delete() -> None:
-            try:
-                outcomes["delete"] = User.objects.filter(pk=user_pk).delete()
-            except BaseException as error:
-                errors.append(error)
-            finally:
-                connection.close()
+        with (
+            patch.object(GDPRDeletionService, "_revoke_user_exports", side_effect=hold_after_the_user_lock),
+            ExitStack() as workers,
+        ):
+            eraser_pid, erased = workers.enter_context(database_worker(erase))
+            self.assertTrue(user_locked.wait(10))
+            deleter_pid, deleted = workers.enter_context(database_worker(delete))
+            # The plain delete must wait on the erasure's user-row lock, not hold the chain head against it.
+            wait_for_blocker(deleter_pid, eraser_pid, deleted, table=User._meta.db_table)
+            resume.set()
+            erasure = erased.result(timeout=30)
+            deleted.result(timeout=30)
 
-        eraser = threading.Thread(target=erase)
-        eraser.start()
-        self.assertTrue(user_locked.wait(10))
-        deleter = threading.Thread(target=delete)
-        deleter.start()
-        time.sleep(0.5)  # The plain delete now waits on the user's row lock, not on the chain head
-        resume.set()
-        eraser.join(20)
-        deleter.join(20)
-
-        self.assertFalse(eraser.is_alive() or deleter.is_alive(), "both deletes finished")
-        self.assertEqual(errors, [])
-        self.assertTrue(outcomes["erasure"].is_ok(), outcomes["erasure"])
+        self.assertTrue(erasure.is_ok(), erasure)
         self.assertFalse(User.objects.filter(pk=user_pk).exists())
         self.assertFalse(AuditEvent.objects.filter(user_id=user_pk).exists())
         self.assertEqual(AuditIntegrityService._verify_hash_chain(list(AuditEvent.objects.all())), [])

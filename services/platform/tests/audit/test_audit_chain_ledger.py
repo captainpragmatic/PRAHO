@@ -1256,6 +1256,13 @@ class ChainHeadRewindTests(AuditChainLedgerTestCase):
 
         self.assertIn("chain_head_ahead_of_ledger", self._finding_types(self._verify()))
 
+    def test_a_head_reset_to_genesis_is_critical(self) -> None:
+        self._event(description="first")
+        self._event(description="second")
+        AuditChainHead.objects.filter(pk=1).update(last_sequence=0, last_chain_mac="")
+
+        self.assertIn("chain_head_ahead_of_ledger", self._finding_types(self._verify()))
+
 
 class ScheduledIntegrityCheckTests(AuditChainLedgerTestCase):
     def test_the_daily_check_walks_the_ledger_while_the_chain_is_on(self) -> None:

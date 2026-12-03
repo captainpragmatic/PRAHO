@@ -4683,7 +4683,7 @@ class AuditIntegrityService:
         from apps.audit.models import AuditChainHead  # noqa: PLC0415  # avoid app-load cycle
 
         current = AuditChainHead.objects.filter(pk=1).first()
-        return current is not None and current.last_sequence < last_walked_sequence
+        return current is None or current.last_sequence < last_walked_sequence
 
     @classmethod
     def _verify_chain_ledger(cls, period_start: datetime, period_end: datetime) -> list[dict[str, Any]]:
@@ -4787,7 +4787,20 @@ class AuditIntegrityService:
         # head is attacker-writable, so this is a free in-database tell, not a substitute
         # for the external anchor; it closes the window between the last anchor and now,
         # which is exactly the residual the runbook tells operators to shrink.
-        if head is not None and head.last_sequence:
+        if prev_link is not None and (head is None or not head.last_sequence):
+            # A ledger with links and a head at genesis (or no head): reset, unless an append raced the read.
+            if cls._head_rewound(prev_link.sequence):
+                findings.append(
+                    {
+                        "type": "chain_head_ahead_of_ledger",
+                        "severity": "critical",
+                        "description": (
+                            f"Chain head records no sequence but the ledger reaches {prev_link.sequence} - "
+                            f"the head was reset"
+                        ),
+                    }
+                )
+        elif head is not None and head.last_sequence:
             if prev_link is None:
                 findings.append(
                     {
