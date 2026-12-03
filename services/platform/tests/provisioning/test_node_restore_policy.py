@@ -75,7 +75,7 @@ class NativeArchiveInspectionTests(TestCase):
                     self.domain,
                     list(WEB_ONLY_VIRTUALMIN_FEATURES),
                 )
-        for feature in ("mail", "dns", "webmin", "virtualmin-awstats"):
+        for feature in ("mail", "dns", "webmin", "virtualmin-awstats", "virtualmin-goaccess"):
             with self.subTest(native_flag=feature), self.assertRaises(ValidationError):
                 inspect_web_archive(self.archive(fields={feature: "1"}), self.domain)
 

@@ -41,6 +41,7 @@ OTHER_FEATURES = frozenset(
         "status",
         "postgres",
         "virtualmin-awstats",
+        "virtualmin-goaccess",
         "virtualmin-mailman",
         "virtualmin-dav",
         "virtualmin-sqlite",
