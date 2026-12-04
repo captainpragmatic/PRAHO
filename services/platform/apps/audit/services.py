@@ -4258,6 +4258,8 @@ class AuditIntegrityService:
         Fail-open on the ledger: a ledger fault must not block a deletion the law or the policy requires.
         """
         with transaction.atomic():
+            # The head row lock is lock ordering, not ledger work: every evidence writer takes it, chain on or
+            # off, so a failure here is a database failure and is not swallowed like a ledger fault below.
             cls.lock_for_evidence_write(None)
             locked_qs = AuditEvent.objects.select_for_update().filter(pk__in=[event.pk for event in events])
             if scope is not None:

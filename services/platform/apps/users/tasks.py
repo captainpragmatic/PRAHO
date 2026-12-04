@@ -583,13 +583,14 @@ def cleanup_expired_password_reset_tokens() -> dict[str, Any]:
 
             # Tombstoned first, like every audit deletion: untombstoned, it reads as an attacker's DELETE.
             with transaction.atomic():
-                AuditIntegrityService.delete_with_tombstones(
+                cleaned = AuditIntegrityService.delete_with_tombstones(
                     expired_events,
                     "password_reset_cleanup",
                     scope=Q(action__in=reset_actions, timestamp__lt=audit_cutoff),
                 )
-            results["cleaned_audit_events"] = audit_count
-            logger.info(f"🔑 [UserSecurity] Cleaned {audit_count} old password reset audit events")
+            # What was deleted, not what was selected: a row that stopped matching under the lock stays.
+            results["cleaned_audit_events"] = cleaned
+            logger.info(f"🔑 [UserSecurity] Cleaned {cleaned} old password reset audit events")
 
         # Clean up cache-based password reset data
         cache_patterns = ["password_reset_*", "reset_token_*", "pwd_reset_*"]
