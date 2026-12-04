@@ -26,6 +26,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.db.models import Q
 
+from .session_digest import session_key_digest
+
 if TYPE_CHECKING:
     from django.db.models import Model, QuerySet
 
@@ -301,6 +303,8 @@ def _remove_identity_locked(event: AuditEvent, subject: ErasureSubject, *, remov
         event.session_key = ""
     event.description, event.old_values, event.new_values, kept_metadata = scrubbed
     event.metadata = {**kept_metadata, "identity_removed_at": removed_at}
+    # The stamp covers the session key as stored, and save() would digest a raw one after stamping.
+    event.session_key = session_key_digest(event.session_key)
     if authentic:
         event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
     else:

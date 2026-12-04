@@ -1227,6 +1227,22 @@ class ChainTombstoneAuthenticityTests(AuditChainLedgerTestCase):
         self.assertNotIn("chain_link_event_deleted_without_tombstone", self._finding_types(self._verify()))
 
 
+class DeletionSelectionUnderLockTests(AuditChainLedgerTestCase):
+    def test_a_row_that_no_longer_matches_under_the_lock_is_not_deleted(self) -> None:
+        """A row made to match only while the caller selected must not be deleted, nor tombstoned."""
+        from django.db.models import Q  # noqa: PLC0415
+
+        bystander = self._event(description="not a reset event", timestamp=timezone.now() - timezone.timedelta(days=45))
+
+        deleted = AuditIntegrityService.delete_with_tombstones(
+            [bystander], "password_reset_cleanup", scope=Q(action__in=["password_reset_requested"])
+        )
+
+        self.assertEqual(deleted, 0)
+        self.assertTrue(AuditEvent.objects.filter(pk=bystander.pk).exists())
+        self.assertFalse(AuditChainLink.objects.filter(event_id_str=str(bystander.id), is_tombstone=True).exists())
+
+
 class ChainHeadReadOrderTests(AuditChainLedgerTestCase):
     def test_a_link_appended_during_the_walk_is_not_truncation(self) -> None:
         """The head is read before the walk; a link committed meanwhile lies beyond it, not behind it."""

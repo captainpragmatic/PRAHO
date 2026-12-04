@@ -29,6 +29,7 @@ from .actor_context import current_actor
 from .models import AuditEvent, ComplianceLog, audit_mutation_allowed
 from .person_events import note_erasure_write
 from .services import AuditContext, AuditEventData, AuditService
+from .session_digest import session_key_digest
 from .switches import audit_signals_disabled
 
 if TYPE_CHECKING:
@@ -610,6 +611,8 @@ def detach_deleted_user_from_audit_events(sender: type[User], instance: User, **
             event.user = None
             metadata = event.metadata if isinstance(event.metadata, dict) else {}
             event.metadata = {**metadata, "actor_deleted_at": deleted_at}
+            # The stamp covers the session key as stored, and save() would digest a raw one after stamping.
+            event.session_key = session_key_digest(event.session_key)
             if authentic:
                 event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
             else:

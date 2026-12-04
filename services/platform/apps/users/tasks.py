@@ -16,7 +16,7 @@ from django.contrib.sessions.models import Session
 from django.core.cache import cache
 from django.core.mail import send_mail
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django_q.models import Schedule
@@ -573,10 +573,8 @@ def cleanup_expired_password_reset_tokens() -> dict[str, Any]:
 
         # Clean up old password reset related audit events (keep last 30 days)
         audit_cutoff = timezone.now() - timedelta(days=30)
-        old_reset_events = AuditEvent.objects.filter(
-            action__in=["password_reset_requested", "password_reset_completed", "password_reset_failed"],
-            timestamp__lt=audit_cutoff,
-        )
+        reset_actions = ["password_reset_requested", "password_reset_completed", "password_reset_failed"]
+        old_reset_events = AuditEvent.objects.filter(action__in=reset_actions, timestamp__lt=audit_cutoff)
 
         expired_events = list(old_reset_events)
         audit_count = len(expired_events)
@@ -585,7 +583,11 @@ def cleanup_expired_password_reset_tokens() -> dict[str, Any]:
 
             # Tombstoned first, like every audit deletion: untombstoned, it reads as an attacker's DELETE.
             with transaction.atomic():
-                AuditIntegrityService.delete_with_tombstones(expired_events, "password_reset_cleanup")
+                AuditIntegrityService.delete_with_tombstones(
+                    expired_events,
+                    "password_reset_cleanup",
+                    scope=Q(action__in=reset_actions, timestamp__lt=audit_cutoff),
+                )
             results["cleaned_audit_events"] = audit_count
             logger.info(f"🔑 [UserSecurity] Cleaned {audit_count} old password reset audit events")
 

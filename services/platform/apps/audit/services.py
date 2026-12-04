@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -3935,9 +3935,10 @@ class AuditIntegrityService:
         """The identity fields as the database will hand them back, so stamp and verify agree.
 
         An instance holds what the caller passed; the row holds what the field stored: a blank
-        address is NULL, IPv6 is canonicalized, 1/"0" are booleans, a numeric string id is an int, and
-        a session key is digested by save(). The user agent is covered whole: save() and bulk_create
-        cap it before the stamp, so a cap here would leave anything appended past it unsigned.
+        address is NULL, IPv6 is canonicalized, 1/"0" are booleans, and a numeric string id is an int.
+        The session key and user agent are covered verbatim: every writer digests the key and caps the
+        agent before it stamps, so a stored digest swapped for its raw key, or text appended past the
+        cap, does not verify.
         """
         fields = AuditEvent._meta
         user_pk = AuditEvent.user.field.target_field
@@ -3947,7 +3948,7 @@ class AuditIntegrityService:
             "ip_address": None if ip_address is None else fields.get_field("ip_address").get_prep_value(ip_address),
             "user_agent": event.user_agent or "",
             "request_id": str(event.request_id or ""),
-            "session_key": session_key_digest(event.session_key),
+            "session_key": event.session_key or "",
             "requires_review": fields.get_field("requires_review").to_python(event.requires_review),
         }
 
@@ -4237,19 +4238,39 @@ class AuditIntegrityService:
             return len(links)
 
     @classmethod
-    def delete_with_tombstones(cls, events: list[AuditEvent], reason: str) -> int:
+    def delete_with_tombstones(
+        cls,
+        events: list[AuditEvent],
+        reason: str,
+        *,
+        scope: Q | None = None,
+        still_deletable: Callable[[AuditEvent], bool] | None = None,
+    ) -> int:
         """Delete audit events, tombstoning each authentic one first so the chain records the removal.
 
         Every deleter goes through here (retention, erasure, the password-reset cleanup): an event
         deleted without its tombstone reads to the verifier exactly like an attacker's DELETE.
-        Fail-open: a ledger fault must not block a deletion the law or the policy requires.
+
+        The selection is re-applied to the rows as they stand under the chain-head and event locks
+        (`scope` for the query, `still_deletable` for checks only Python can make). Otherwise a row
+        made to match only while the caller selected, and restored before this re-read, would be
+        deleted outside the policy with a genuine tombstone vouching for it.
+        Fail-open on the ledger: a ledger fault must not block a deletion the law or the policy requires.
         """
-        try:
-            cls.append_tombstone_links(events)
-        except Exception as e:
-            logger.error(f"🔥 [Audit Chain] Failed to append tombstones ({reason}): {e}")
-        with audit_mutation_allowed(reason):
-            return int(AuditEvent.objects.filter(id__in=[event.id for event in events]).delete()[0])
+        with transaction.atomic():
+            cls.lock_for_evidence_write(None)
+            locked_qs = AuditEvent.objects.select_for_update().filter(pk__in=[event.pk for event in events])
+            if scope is not None:
+                locked_qs = locked_qs.filter(scope)
+            locked = [e for e in locked_qs.order_by("pk") if still_deletable is None or still_deletable(e)]
+            if not locked:
+                return 0
+            try:
+                cls.append_tombstone_links(locked)
+            except Exception as e:
+                logger.error(f"🔥 [Audit Chain] Failed to append tombstones ({reason}): {e}")
+            with audit_mutation_allowed(reason):
+                return int(AuditEvent.objects.filter(id__in=[event.id for event in locked]).delete()[0])
 
     # ---------------------------------------------------------------------------
     # #313 — external anchor over the chain head
@@ -5569,7 +5590,16 @@ class AuditRetentionService:
             # ledger off, which falsified "deploying changes nothing".
             deletable_id_set = set(deletable_ids)
             deletable = [event for event in events if event.id in deletable_id_set]
-            deleted_count = AuditIntegrityService.delete_with_tombstones(deletable, "retention_delete")
+            cutoff = (now or timezone.now()) - timedelta(days=policy.retention_days)
+            scope = Q(timestamp__lt=cutoff, category=policy.category)
+            if policy.severity:
+                scope &= Q(severity=policy.severity)
+            deleted_count = AuditIntegrityService.delete_with_tombstones(
+                deletable,
+                "retention_delete",
+                scope=scope,
+                still_deletable=lambda event: not cls.is_retained(event, now, claims_cutoff=claims_cutoff),
+            )
 
         return deleted_count
 

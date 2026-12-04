@@ -197,6 +197,17 @@ class AuditEventIntegrityHashTestCase(TestCase):
             [issue["type"] for issue in AuditIntegrityService._verify_hash_chain([event])], ["hash_mismatch"]
         )
 
+    def test_a_stored_session_digest_swapped_for_its_raw_key_is_detected(self) -> None:
+        event = self._event(session_key="raw-session-key-value")
+        event.refresh_from_db()
+        self.assertNotEqual(event.session_key, "raw-session-key-value")  # stored digested
+        with audit_mutation_allowed("test tamper"):
+            AuditEvent.objects.filter(pk=event.pk).update(session_key="raw-session-key-value")
+        event.refresh_from_db()
+        self.assertEqual(
+            [issue["type"] for issue in AuditIntegrityService._verify_hash_chain([event])], ["hash_mismatch"]
+        )
+
     def test_a_malformed_marker_is_not_authentic_and_does_not_raise(self) -> None:
         # The key id is only a hint (outside the MAC): a malformed one falls back to trying every key.
         markers = {
