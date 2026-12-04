@@ -4272,7 +4272,9 @@ class AuditIntegrityService:
             except Exception as e:
                 logger.error(f"🔥 [Audit Chain] Failed to append tombstones ({reason}): {e}")
             with audit_mutation_allowed(reason):
-                return int(AuditEvent.objects.filter(id__in=[event.id for event in locked]).delete()[0])
+                _total, per_model = AuditEvent.objects.filter(id__in=[event.id for event in locked]).delete()
+            # Audit events only: reviews and alert links cascade with them and are not what was cleaned.
+            return int(per_model.get(AuditEvent._meta.label, 0))
 
     # ---------------------------------------------------------------------------
     # #313 — external anchor over the chain head
