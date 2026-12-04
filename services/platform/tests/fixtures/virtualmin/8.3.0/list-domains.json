@@ -300,7 +300,7 @@
                 "Yes"
               ],
               "webmin_module_access": [
-                "dns=1 mail=1 web=1 mysql=1 postgres=1 spam=1 filemin=1 passwd=1 proc=2 cron=1 systemd=0 xterm=0 updown=0 change-user=1 htaccess-htpasswd=1 mailboxes=1 custom=0 webminlog=1 logviewer=1 phpini=1 virtualmin-awstats=0"
+                "dns=1 mail=1 web=1 mysql=1 postgres=1 spam=1 filemin=1 passwd=1 proc=2 cron=1 systemd=0 xterm=0 updown=0 change-user=1 htaccess-htpasswd=1 mailboxes=1 custom=0 webminlog=1 logviewer=1 phpini=1"
               ],
               "website_hostnames": [
                 "contract.praho.test www.contract.praho.test mail.contract.praho.test webmail.contract.praho.test admin.contract.praho.test"
@@ -627,7 +627,7 @@
                 "Yes"
               ],
               "webmin_module_access": [
-                "dns=1 mail=1 web=1 mysql=1 postgres=1 spam=1 filemin=1 passwd=1 proc=2 cron=1 systemd=0 xterm=0 updown=0 change-user=1 htaccess-htpasswd=1 mailboxes=1 custom=0 webminlog=1 logviewer=1 phpini=1 virtualmin-awstats=0"
+                "dns=1 mail=1 web=1 mysql=1 postgres=1 spam=1 filemin=1 passwd=1 proc=2 cron=1 systemd=0 xterm=0 updown=0 change-user=1 htaccess-htpasswd=1 mailboxes=1 custom=0 webminlog=1 logviewer=1 phpini=1"
               ],
               "website_hostnames": [
                 "contract.praho.test www.contract.praho.test mail.contract.praho.test webmail.contract.praho.test admin.contract.praho.test"
