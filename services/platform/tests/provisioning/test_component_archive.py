@@ -73,7 +73,7 @@ class ComponentArchiveTests(SimpleTestCase):
             metadata = (
                 "id="
                 + domain_id
-                + "\ndom=example.test\nuser=customer\nunix=1\ndir=1\nweb=1\nssl=0\nlogrotate=1\nmysql=1\nmail=1\ndns=1\nwebmin=1\n"
+                + "\ndom=example.test\nuser=customer\nunix=1\ndir=1\nweb=1\nssl=0\nlogrotate=1\nmysql=1\nmail=1\ndns=1\nwebmin=1\nvirtualmin-goaccess=1\n"
                 + "pass=retained-unix-plaintext\nmysql_user=retained_mail\nmysql_pass=retained-private-password\nmysql_enc_pass=retained-private-hash\n"
                 + "disabled_oldmysql=retained-old-hash\nprovision_mysql=retained-remote-provider\n"
                 + "postgres_pass=retained-postgres-password\nprovision_postgres=retained-postgres-provider\n"
@@ -158,6 +158,7 @@ class ComponentArchiveTests(SimpleTestCase):
             self.assertIn(b"mail=0\n", metadata)
             self.assertIn(b"dns=0\n", metadata)
             self.assertIn(b"webmin=0\n", metadata)
+            self.assertIn(b"virtualmin-goaccess=0\n", metadata)
             self.assertNotIn(b"retained-private", metadata)
             self.assertNotIn(b"retained-unix-plaintext", metadata)
             self.assertNotIn(b"retained-postgres", metadata)

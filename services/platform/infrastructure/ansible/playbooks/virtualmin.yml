@@ -11,7 +11,7 @@
     # current packages of its major line. These are the versions the lab
     # (deploy/virtualmin-lab) proves PRAHO against.
     virtualmin_version: "8.3.0"
-    webmin_version: "2.670"
+    webmin_version: "2.680"
     # The Virtualmin 8 installer. The old software.virtualmin.com/gpl/scripts URL
     # serves installer 7.5.2, which sets up the Virtualmin 7 repository.
     virtualmin_install_script_url: "https://raw.githubusercontent.com/virtualmin/virtualmin-install/232a23d6aebf3ff9ad43d4d2823773ad14770509/virtualmin-install.sh"

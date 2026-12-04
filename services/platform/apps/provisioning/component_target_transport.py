@@ -137,7 +137,7 @@ def target_operation_refusal(  # noqa: PLR0911 -- separate current lease, contra
     review = approval.review
     try:
         manifest = ComponentManifest.parse(review.manifest)
-        manifest.assert_ready()
+        manifest.assert_ready(approved=True)
         expected = target_operation_variables(
             migration,
             token,

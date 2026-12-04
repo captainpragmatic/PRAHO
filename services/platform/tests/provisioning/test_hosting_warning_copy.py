@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
+from freezegun import freeze_time
 
 from apps.notifications.models import EmailLog, EmailTemplate
 from apps.notifications.services import EmailService
@@ -38,6 +39,9 @@ def bodies(log):
     return log.get_decrypted_body_text(), log.get_decrypted_body_html()
 
 
+# The 80% cases publish again 23 hours later. Bandwidth is metered per calendar month (Europe/Bucharest),
+# so a real clock near a month end puts the second reading in a new month and the intent is refused (#901).
+@freeze_time("2026-11-15 10:00:00", tick=True)
 @override_settings(EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend", LANGUAGE_CODE="en")
 class WarningThresholdCopyTests(WarningFixture, TestCase):
     def check_threshold(self, locale, threshold, resource="disk"):

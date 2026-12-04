@@ -71,11 +71,11 @@ The official `virtualmin-install.sh --minimal --bundle LAMP` runs in four phases
 2. **Packages (build time).**
    - The installer's own commands, with recommends: first `webmin`, then `virtualmin-core` and `virtualmin-lamp-stack-minimal`.
    - Pinned versions:
-     - `webmin=2.670`;
+     - `webmin=2.680`;
      - `webmin-virtual-server=8.3.0-1-gpl`;
-     - `virtualmin-core=8.2.0-1`;
+     - `virtualmin-core=8.4.0-1`;
      - `virtualmin-config=8.3.0-1`;
-     - `virtualmin-lamp-stack-minimal=8.2.0-1`.
+     - `virtualmin-lamp-stack-minimal=8.4.0-1`.
    - The pinned packages are held with `apt-mark hold`.
    - A temporary `policy-rc.d` stops services from starting during the build.
 3. **Configuration (first boot).** `virtualmin-lab-firstboot.service` runs the installer's phase-4 command, `virtualmin-config-system --bundle MiniLAMP`. It then writes the files the installer writes on success:

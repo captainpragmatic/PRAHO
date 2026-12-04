@@ -19,6 +19,7 @@ from django.db.models.signals import post_save, pre_delete, pre_save
 from django.db.transaction import atomic, on_commit
 from django.dispatch import Signal, receiver
 from django.http import HttpRequest
+from django.utils import timezone
 
 from apps.common.request_ip import get_safe_client_ip
 from apps.common.transactions import best_effort_atomic, swallow_application_errors
@@ -28,6 +29,7 @@ from .actor_context import current_actor
 from .models import AuditEvent, ComplianceLog, audit_mutation_allowed
 from .person_events import note_erasure_write
 from .services import AuditContext, AuditEventData, AuditService
+from .session_digest import session_key_digest
 from .switches import audit_signals_disabled
 
 if TYPE_CHECKING:
@@ -576,6 +578,46 @@ def audit_customer_membership_deletion(
                 **actor,
             )
         )
+
+
+@receiver(pre_delete, sender=User, dispatch_uid="audit_detach_deleted_user")
+def detach_deleted_user_from_audit_events(sender: type[User], instance: User, **kwargs: Any) -> None:
+    """A deleted user's events stay, without them, each re-stamped: the actor is covered by the MAC.
+
+    AuditEvent.user is DO_NOTHING, so this receiver is the only writer of that column on a user delete:
+    an event naming the user that it did not detach (one written by a later receiver, or a concurrent
+    insert) makes the delete fail at commit, where SET_NULL used to null it unsigned and leave a row
+    that reads as tampered. Never skipped when audit signals are disabled, for the same reason.
+
+    The user's row is locked first, then the chain head, then the events, the order GDPR erasure takes.
+    A queryset delete of several users takes each user's lock after the head; two such deletes over the
+    same users can deadlock, which PostgreSQL detects and aborts (retryable, operator-only, accepted).
+    A row whose stamp no longer verifies is detached but not re-stamped: re-signing it would launder
+    whatever was changed, so it stays a finding.
+    """
+    from .services import AuditIntegrityService  # noqa: PLC0415  # Deferred: avoids circular import
+
+    alias = kwargs.get("using") or instance._state.db or "default"
+    deleted_at = timezone.now().isoformat()
+    with atomic(using=alias), audit_mutation_allowed("user_delete_detach"):
+        # Locked before looking, so an event naming the user cannot be inserted between the look and the delete.
+        list(User.objects.using(alias).select_for_update().filter(pk=instance.pk).values_list("pk", flat=True))
+        if not AuditEvent.objects.using(alias).filter(user_id=instance.pk).exists():
+            return
+        AuditIntegrityService.lock_for_evidence_write(None, alias)
+        events = list(AuditEvent.objects.using(alias).select_for_update().filter(user_id=instance.pk).order_by("pk"))
+        for event in events:
+            authentic = AuditIntegrityService._is_authentic(event)
+            event.user = None
+            metadata = event.metadata if isinstance(event.metadata, dict) else {}
+            event.metadata = {**metadata, "actor_deleted_at": deleted_at}
+            # The stamp covers the session key as stored, and save() would digest a raw one after stamping.
+            event.session_key = session_key_digest(event.session_key)
+            if authentic:
+                event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
+            else:
+                logger.error(f"🔥 [Audit Integrity] Event {event.pk} does not verify; detached without a re-stamp")
+            event.save(update_fields=list(AuditIntegrityService.EVIDENCE_FIELDS))
 
 
 # ===============================================================================

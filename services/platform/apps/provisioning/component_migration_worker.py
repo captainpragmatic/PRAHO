@@ -73,7 +73,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             raise ValueError(
                 "The component worker requires its consumed approval and unresolved retained source obligation"
             )
-        ComponentManifest.parse(approval.review.manifest).assert_ready()
+        ComponentManifest.parse(approval.review.manifest).assert_ready(approved=True)
 
     def _quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
         self._state(migration, token, component_source_hold_issued=True)

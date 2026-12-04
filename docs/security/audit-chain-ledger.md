@@ -53,6 +53,11 @@ The attacker has **database write access** and cannot read application secrets.
 | Reorder rows | monotonic `sequence` | |
 | **Truncate the tail** | **external anchor only** | Undetectable without a shipped-off-host sink |
 | Delete rows **and** re-run backfill | anchor | Backfill cannot reproduce anchored sequences it no longer has |
+| Repoint a link (or a tombstone) at a forged row | link identity check | A link must point at the event its MAC covers; a tombstone at none |
+| Forged insert backdated outside the window | unlinked sweep, graded by MAC | Critical with or without `AUDIT_CHAIN_REQUIRE`: a forger has no valid keyed MAC |
+| Re-insert a deleted event verbatim | tombstone check | Its MAC is genuine; the ledger's tombstone gives it away |
+| Backdate an event into a cleanup's reach | tombstones sign only authentic rows | The tampered row is deleted untombstoned, so its link stays a finding |
+| Rewrite who acted, or from where | per-row MAC (v3) | v2 did not cover identity; a replayed v2 MAC verifies only during the upgrade window |
 
 ## Keys — provision three, separately
 
@@ -75,6 +80,9 @@ operator walks the sequence below; the append hook stays dark until the historic
 has run, because live appends interleaving with the backfill would corrupt the sequence.
 
 1. **Deploy** with `AUDIT_CHAIN_ENABLED=false` (the default). Zero behavior change.
+   Before the backfill, every row must carry a current (v3) stamp: the backfill and the verifier
+   trust only rows whose keyed stamp verifies. After the v3 upgrade, run `restamp_audit_integrity`
+   with `AUDIT_INTEGRITY_REQUIRE_V2=false`, then set it back to true (ADR-0043, 2026-12 amendment).
 2. **Provision** `AUDIT_CHAIN_SECRET` and `AUDIT_ANCHOR_SECRET`.
 3. **Backfill** the existing events:
    ```bash
@@ -118,6 +126,9 @@ has run, because live appends interleaving with the backfill would corrupt the s
    been live long enough that no unchained events remain.
 
 ## Verifying
+
+With the chain enabled, the daily `audit-integrity-daily` task runs `chain_verification` and
+`anchor_verification` along with the per-row checks.
 
 ```bash
 python manage.py run_integrity_check --type chain_verification   # walks the whole ledger

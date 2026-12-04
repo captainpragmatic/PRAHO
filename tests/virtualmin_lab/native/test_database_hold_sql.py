@@ -170,7 +170,11 @@ def server():
         deadline = monotonic() + 60
         while True:
             try:
-                version = instance.sql("SELECT VERSION()")
+                # The image's entrypoint first runs a temporary init server (socket only, skip_networking on),
+                # then restarts: a probe answered by that server would let the tests run into the restart.
+                version, skip_networking = instance.sql("SELECT VERSION(), @@skip_networking").split("\t")
+                if skip_networking != "0":
+                    raise AssertionError("the image's init server is still running")
                 break
             except AssertionError:
                 if monotonic() >= deadline:

@@ -4,12 +4,13 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -21,7 +22,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 from apps.billing.currency_service import default_selling_currency
@@ -2037,6 +2038,9 @@ class GDPRDeletionService:
             # audit-event deletion and the export revocation back instead of committing them.
             with transaction.atomic():
                 cls._revoke_user_exports(user)
+                # Then the chain head, whatever the chain flag: every evidence writer takes it before any
+                # event row, so the deletes below cannot lock events ahead of a retention run's head lock.
+                AuditIntegrityService.lock_for_evidence_write(None)
 
                 # The person's own events go, tombstoned first so the audit chain records an
                 # authorised removal. The rest stay without the person: evidence the law still
@@ -2044,13 +2048,7 @@ class GDPRDeletionService:
                 # other people's data. The lock was taken by the export revocation above.
                 subject = capture_subject(user)
                 own, keep = cls._route_audit_events(subject)
-                try:
-                    AuditIntegrityService.append_tombstone_links(own)
-                except Exception as e:
-                    # Fail-open like retention: a ledger fault must not block an erasure the law requires.
-                    logger.error(f"🔥 [Audit Chain] Failed to append erasure tombstones: {e}")
-                with audit_mutation_allowed("gdpr_erasure"):
-                    AuditEvent.objects.filter(id__in=[event.id for event in own]).delete()
+                AuditIntegrityService.delete_with_tombstones(own, "gdpr_erasure")
                 cls._remove_audit_identity(keep, subject)
 
                 with audit_mutation_allowed("gdpr_erasure"):
@@ -3710,6 +3708,10 @@ provisioning_audit_service = ProvisioningAuditService()
 # ===============================================================================
 
 
+# The stored form of an integrity MAC: HMAC-SHA256 as lowercase hex.
+_MAC_HEX = re.compile(r"[0-9a-f]{64}")
+
+
 class UnverifiableAuditEventError(ValueError):
     """The chain refuses an event whose MAC no longer verifies: it is quarantined, not retried."""
 
@@ -3727,7 +3729,10 @@ class AuditIntegrityService:
     - GDPR compliance validation (required fields, retention periods)
     """
 
-    HASH_VERSION = 2
+    HASH_VERSION = 3
+    # Keyed stamp versions a row may carry. Only HASH_VERSION verifies once AUDIT_INTEGRITY_REQUIRE_V2
+    # (require the current version) is on; v2 verifies during the upgrade window (ADR-0043).
+    KEYED_HASH_VERSIONS: ClassVar[tuple[int, ...]] = (2, 3)
     RESERVED_METADATA_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "integrity_hash",
@@ -3893,48 +3898,102 @@ class AuditIntegrityService:
         return keys
 
     @classmethod
-    def _integrity_payload_v2(cls, event: AuditEvent) -> str:
-        """v2 authenticated payload: the evidence fields plus canonicalized metadata.
+    def _integrity_payload(cls, event: AuditEvent, version: int) -> str:
+        """The authenticated payload of a keyed stamp: the evidence, plus from v3 who and where.
 
-        Covers old/new values and metadata (minus the reserved marker keys) so evidence
-        tampering changes the MAC. Deliberately excludes user_id and ip_address: GDPR
-        anonymization clears those, and under v1 that made every anonymized row a false
-        CRITICAL.
+        v2 covers the evidence fields and metadata (minus the reserved marker keys). It left out
+        the actor and network identity because anonymization cleared them unsigned, which under v1
+        made every anonymized row a false CRITICAL. Every writer of those fields now re-stamps
+        (anonymization, identity removal, the user-delete detach), so v3 covers them too: an
+        action can no longer be re-attributed to another person, address or session unnoticed.
+        The version is part of the payload, so relabelling a stamp's version breaks it.
         """
         metadata = event.metadata if isinstance(event.metadata, dict) else {}
         covered_metadata = {k: v for k, v in metadata.items() if k not in cls.RESERVED_METADATA_KEYS}
-        return cls._canonical_json(
-            {
-                "version": cls.HASH_VERSION,
-                "id": str(event.id),
-                "timestamp": event.timestamp.isoformat(),
-                "action": event.action,
-                "actor_type": event.actor_type,
-                "is_sensitive": event.is_sensitive,
-                "content_type_id": event.content_type_id,
-                "object_id": event.object_id,
-                "description": event.description,
-                "old_values": event.old_values,
-                "new_values": event.new_values,
-                "category": event.category,
-                "severity": event.severity,
-                "metadata": covered_metadata,
-            }
-        )
+        payload: dict[str, Any] = {
+            "version": version,
+            "id": str(event.id),
+            "timestamp": event.timestamp.isoformat(),
+            "action": event.action,
+            "actor_type": event.actor_type,
+            "is_sensitive": event.is_sensitive,
+            "content_type_id": event.content_type_id,
+            "object_id": event.object_id,
+            "description": event.description,
+            "old_values": event.old_values,
+            "new_values": event.new_values,
+            "category": event.category,
+            "severity": event.severity,
+            "metadata": covered_metadata,
+        }
+        if version >= 3:  # noqa: PLR2004  # the first version that covers identity
+            payload.update(cls._persisted_identity(event))
+        return cls._canonical_json(payload)
+
+    @staticmethod
+    def _persisted_identity(event: AuditEvent) -> dict[str, Any]:
+        """The identity fields as the database will hand them back, so stamp and verify agree.
+
+        An instance holds what the caller passed; the row holds what the field stored: a blank
+        address is NULL, IPv6 is canonicalized, 1/"0" are booleans, and a numeric string id is an int.
+        The session key and user agent are covered verbatim: every writer digests the key and caps the
+        agent before it stamps, so a stored digest swapped for its raw key, or text appended past the
+        cap, does not verify.
+        """
+        fields = AuditEvent._meta
+        user_pk = AuditEvent.user.field.target_field
+        ip_address = event.ip_address or None
+        return {
+            "user_id": None if event.user_id is None else user_pk.to_python(event.user_id),
+            "ip_address": None if ip_address is None else fields.get_field("ip_address").get_prep_value(ip_address),
+            "user_agent": event.user_agent or "",
+            "request_id": str(event.request_id or ""),
+            "session_key": event.session_key or "",
+            "requires_review": fields.get_field("requires_review").to_python(event.requires_review),
+        }
 
     @classmethod
-    def _compute_event_mac(cls, event: AuditEvent, key: bytes) -> str:
-        return hmac.new(key, cls._integrity_payload_v2(event).encode(), hashlib.sha256).hexdigest()
+    def _compute_event_mac(cls, event: AuditEvent, key: bytes, version: int | None = None) -> str:
+        payload = cls._integrity_payload(event, cls.HASH_VERSION if version is None else version)
+        return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
 
     @classmethod
     def integrity_stamp_marker(cls, event: AuditEvent) -> dict[str, Any]:
-        """Compute the v2 stamp for an event: keyed MAC + version + key id."""
+        """Compute the current stamp for an event: keyed MAC + version + key id."""
         key_id, key = cls._integrity_keys()[0]
         return {
             "integrity_hash": cls._compute_event_mac(event, key),
             "integrity_hash_version": cls.HASH_VERSION,
             "integrity_key_id": key_id,
         }
+
+    @classmethod
+    def _is_authentic(cls, event: AuditEvent) -> bool:
+        """Whether this row still carries the keyed stamp it was given: the gate for re-signing it.
+
+        Nothing re-stamps, chains, tombstones or upgrades a row that fails this, so tampering is never
+        laundered into a valid stamp. Legacy v1 and unmarked rows are never authentic (v1 is unkeyed:
+        anyone can compute it). A v2 stamp counts only while AUDIT_INTEGRITY_REQUIRE_V2 is off (the
+        upgrade window): a v2 MAC survives in each chain link, and replayed onto an upgraded row it
+        would vouch for identity fields v2 never covered.
+        """
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        stored_hash = metadata.get("integrity_hash")
+        version = metadata.get("integrity_hash_version")
+        # A malformed marker is simply not authentic: it must never raise and block a scrub or a delete.
+        if not isinstance(stored_hash, str) or not _MAC_HEX.fullmatch(stored_hash):
+            return False
+        if isinstance(version, bool) or version not in cls.KEYED_HASH_VERSIONS:
+            return False
+        if version != cls.HASH_VERSION and bool(getattr(settings, "AUDIT_INTEGRITY_REQUIRE_V2", True)):
+            return False
+        keys = cls._integrity_keys()
+        keys_by_id = dict(keys)
+        key_id = metadata.get("integrity_key_id")
+        candidates = (
+            [keys_by_id[key_id]] if isinstance(key_id, str) and key_id in keys_by_id else [key for _, key in keys]
+        )
+        return any(hmac.compare_digest(cls._compute_event_mac(event, key, version), stored_hash) for key in candidates)
 
     # ---------------------------------------------------------------------------
     # #313 — hash-chain ledger crypto (distinct "audit-chain" key domain)
@@ -4111,6 +4170,11 @@ class AuditIntegrityService:
 
         Returns the number of tombstones appended. Fail-open like the append hook: retention
         must not be blocked by a ledger problem, but a failure is loud in the log.
+
+        A tombstone vouches that the removal was authorized, so it is signed only for an event that
+        still carries its genuine stamp, read under the lock. A row tampered with first (backdated
+        into a cleanup's reach, say) still goes, but untombstoned: its link stays an orphan and the
+        verifier keeps reporting the deletion.
         """
         from apps.audit.models import AuditChainHead, AuditChainLink  # noqa: PLC0415  # avoid app-load cycle
 
@@ -4122,11 +4186,19 @@ class AuditIntegrityService:
             if not head.backfill_complete:
                 return 0
 
+            locked = list(AuditEvent.objects.select_for_update().filter(pk__in=[e.pk for e in events]).order_by("pk"))
+            authentic: list[AuditEvent] = []
+            for event in locked:
+                if cls._is_authentic(event):
+                    authentic.append(event)
+                else:
+                    logger.error(f"🔥 [Audit Chain] Event {event.pk} does not verify; deleted without a tombstone")
+
             sequence = head.last_sequence
             prev = head.last_chain_mac
             key_id, key = cls._chain_keys()[0]
             links = []
-            for event in events:
+            for event in authentic:
                 sequence += 1
                 payload = cls._chain_payload(
                     sequence=sequence,
@@ -4164,6 +4236,45 @@ class AuditIntegrityService:
             AuditChainLink.objects.bulk_create(links)
             AuditChainHead.objects.filter(pk=1).update(last_sequence=sequence, last_chain_mac=prev)
             return len(links)
+
+    @classmethod
+    def delete_with_tombstones(
+        cls,
+        events: list[AuditEvent],
+        reason: str,
+        *,
+        scope: Q | None = None,
+        still_deletable: Callable[[AuditEvent], bool] | None = None,
+    ) -> int:
+        """Delete audit events, tombstoning each authentic one first so the chain records the removal.
+
+        Every deleter goes through here (retention, erasure, the password-reset cleanup): an event
+        deleted without its tombstone reads to the verifier exactly like an attacker's DELETE.
+
+        The selection is re-applied to the rows as they stand under the chain-head and event locks
+        (`scope` for the query, `still_deletable` for checks only Python can make). Otherwise a row
+        made to match only while the caller selected, and restored before this re-read, would be
+        deleted outside the policy with a genuine tombstone vouching for it.
+        Fail-open on the ledger: a ledger fault must not block a deletion the law or the policy requires.
+        """
+        with transaction.atomic():
+            # The head row lock is lock ordering, not ledger work: every evidence writer takes it, chain on or
+            # off, so a failure here is a database failure and is not swallowed like a ledger fault below.
+            cls.lock_for_evidence_write(None)
+            locked_qs = AuditEvent.objects.select_for_update().filter(pk__in=[event.pk for event in events])
+            if scope is not None:
+                locked_qs = locked_qs.filter(scope)
+            locked = [e for e in locked_qs.order_by("pk") if still_deletable is None or still_deletable(e)]
+            if not locked:
+                return 0
+            try:
+                cls.append_tombstone_links(locked)
+            except Exception as e:
+                logger.error(f"🔥 [Audit Chain] Failed to append tombstones ({reason}): {e}")
+            with audit_mutation_allowed(reason):
+                _total, per_model = AuditEvent.objects.filter(id__in=[event.id for event in locked]).delete()
+            # Audit events only: reviews and alert links cascade with them and are not what was cleaned.
+            return int(per_model.get(AuditEvent._meta.label, 0))
 
     # ---------------------------------------------------------------------------
     # #313 — external anchor over the chain head
@@ -4542,6 +4653,63 @@ class AuditIntegrityService:
         head = AuditChainHead.objects.filter(pk=1).first()
         return head.last_chain_mac if head else ""
 
+    @staticmethod
+    def _link_identity_findings(link: Any) -> list[dict[str, Any]]:
+        """A link must point at the event its MAC committed to, and a tombstone at none.
+
+        The chain MAC is rebuilt from the link's stored identity, never from the live FK, so a link
+        repointed at a forged event still verifies; and a forged event attached to a tombstone's FK
+        reads as linked. Only the immutable identity is compared: anonymization rewrites object_id.
+        `link` carries the live event's timestamp, action and content type as annotations.
+        """
+        if link.is_tombstone:
+            if link.event_id is None:
+                return []
+            return [
+                {
+                    "type": "chain_tombstone_has_event",
+                    "severity": "critical",
+                    "description": (
+                        f"Chain tombstone {link.sequence} for event {link.event_id_str} points at live event "
+                        f"{link.event_id} - a tombstone never carries an event"
+                    ),
+                }
+            ]
+        if link.event_id is None:
+            return []  # A deleted event: the orphan check decides whether a tombstone excuses it.
+        # A NULL annotation on a set FK is a dangling reference: the event row is gone.
+        if (
+            str(link.event_id) != link.event_id_str
+            or link.live_timestamp != link.event_timestamp
+            or link.live_action != link.event_action
+            or link.live_content_type_id != link.event_content_type_id
+        ):
+            return [
+                {
+                    "type": "chain_link_event_mismatch",
+                    "severity": "critical",
+                    "description": (
+                        f"Chain link {link.sequence} committed to event {link.event_id_str} but points at "
+                        f"event {link.event_id} whose identity differs - the link was repointed or the "
+                        f"event's identity rewritten"
+                    ),
+                }
+            ]
+        return []
+
+    @staticmethod
+    def _head_rewound(last_walked_sequence: int) -> bool:
+        """Whether the head sits behind links the walk saw, after a re-read.
+
+        The head was read before the walk, so a concurrent append can leave the walk past it. Such an
+        append committed its link and the head together, so a re-read head reaches the walk's end; a
+        head reset to an earlier genuine link does not, and the next append would reuse its sequence.
+        """
+        from apps.audit.models import AuditChainHead  # noqa: PLC0415  # avoid app-load cycle
+
+        current = AuditChainHead.objects.filter(pk=1).first()
+        return current is None or current.last_sequence < last_walked_sequence
+
     @classmethod
     def _verify_chain_ledger(cls, period_start: datetime, period_end: datetime) -> list[dict[str, Any]]:
         """Walk the append-only chain ledger and detect insert/delete/reorder/tamper (#313).
@@ -4550,8 +4718,9 @@ class AuditIntegrityService:
         the genesis link — not windowed — regardless of the period passed for the enclosing
         check row. Findings: sequence gaps, broken prev-linkage, chain-MAC mismatch, links
         whose event row was deleted without a retention tombstone, events left marked
-        chain_link_pending by a failed append, events with no link at all, and a head that
-        disagrees with the ledger.
+        chain_link_pending by a failed append, events with no link at all, a head that
+        disagrees with the ledger, a link pointing at an event other than the one it committed
+        to, and a tombstone pointing at any event.
 
         The walk deliberately does NOT compare a live event against the MAC its link
         committed to. Review proposed it (it would make live-row tampering detectable with
@@ -4564,9 +4733,19 @@ class AuditIntegrityService:
 
         findings: list[dict[str, Any]] = []
         keys_by_id = dict(cls._chain_keys())
+        # Read before the walk: links appended while the walk runs then lie beyond the head, never
+        # behind it, so a busy ledger cannot read as truncated.
+        head = AuditChainHead.objects.filter(pk=1).first()
+        head_link: AuditChainLink | None = None
 
+        # The live event's immutable identity, beside each link, without loading any evidence.
+        walk = AuditChainLink.objects.annotate(
+            live_timestamp=F("event__timestamp"),
+            live_action=F("event__action"),
+            live_content_type_id=F("event__content_type_id"),
+        ).order_by("sequence")
         prev_link: AuditChainLink | None = None
-        for link in AuditChainLink.objects.order_by("sequence").iterator():
+        for link in walk.iterator():
             expected_seq = 1 if prev_link is None else prev_link.sequence + 1
             if link.sequence != expected_seq:
                 findings.append(
@@ -4617,6 +4796,9 @@ class AuditIntegrityService:
                             "description": f"Chain link {link.sequence} MAC does not verify",
                         }
                     )
+            findings.extend(cls._link_identity_findings(link))
+            if head is not None and link.sequence == head.last_sequence:
+                head_link = link
             prev_link = link
 
         # A non-tombstone link whose event row has vanished. SET_NULL means a raw
@@ -4630,8 +4812,20 @@ class AuditIntegrityService:
         # head is attacker-writable, so this is a free in-database tell, not a substitute
         # for the external anchor; it closes the window between the last anchor and now,
         # which is exactly the residual the runbook tells operators to shrink.
-        head = AuditChainHead.objects.filter(pk=1).first()
-        if head is not None and head.last_sequence:
+        if prev_link is not None and (head is None or not head.last_sequence):
+            # A ledger with links and a head at genesis (or no head): reset, unless an append raced the read.
+            if cls._head_rewound(prev_link.sequence):
+                findings.append(
+                    {
+                        "type": "chain_head_ahead_of_ledger",
+                        "severity": "critical",
+                        "description": (
+                            f"Chain head records no sequence but the ledger reaches {prev_link.sequence} - "
+                            f"the head was reset"
+                        ),
+                    }
+                )
+        elif head is not None and head.last_sequence:
             if prev_link is None:
                 findings.append(
                     {
@@ -4643,7 +4837,9 @@ class AuditIntegrityService:
                         ),
                     }
                 )
-            elif head.last_sequence != prev_link.sequence or head.last_chain_mac != prev_link.chain_mac:
+            elif (
+                head_link is None or head_link.chain_mac != head.last_chain_mac or cls._head_rewound(prev_link.sequence)
+            ):
                 findings.append(
                     {
                         "type": "chain_head_ahead_of_ledger",
@@ -4655,8 +4851,10 @@ class AuditIntegrityService:
                     }
                 )
 
-        orphaned = AuditChainLink.objects.filter(event__isnull=True, is_tombstone=False)
-        tombstoned_ids = set(AuditChainLink.objects.filter(is_tombstone=True).values_list("event_id_str", flat=True))
+        # The orphan and its tombstone are read in one statement: a legitimate tombstone-and-delete
+        # committing between two reads would otherwise show the orphan without its tombstone.
+        tombstone = AuditChainLink.objects.filter(is_tombstone=True, event_id_str=OuterRef("event_id_str"))
+        orphaned = AuditChainLink.objects.filter(event__isnull=True, is_tombstone=False).filter(~Exists(tombstone))
         findings.extend(
             {
                 "type": "chain_link_event_deleted_without_tombstone",
@@ -4666,62 +4864,126 @@ class AuditIntegrityService:
                     f"longer exists and has no retention tombstone - the event row was deleted"
                 ),
             }
-            for link in orphaned.iterator()
-            if link.event_id_str not in tombstoned_ids
+            for link in orphaned.order_by("sequence").iterator()
         )
 
         # Commit callbacks and the one-minute recovery schedule normally complete quickly.
         # A short grace period distinguishes that latency from work requiring intervention.
         pending_now = timezone.now()
-        pending_cutoff = pending_now - timedelta(seconds=cls.CHAIN_PENDING_GRACE_SECONDS)
-        pending_future_limit = pending_now + timedelta(seconds=cls.CHAIN_PENDING_FUTURE_SKEW_SECONDS)
-        pending_events = list(AuditEvent.objects.filter(metadata__chain_link_pending=True))
-        # An attacker cannot obtain latency grace by flagging a forged or future-dated
-        # INSERT as pending. The required-chain sweep remains global for those rows.
-        invalid_pending_ids = {issue.get("event_id") for issue in cls._verify_hash_chain(pending_events)}
-        recent_pending_ids = {
-            event.pk
-            for event in pending_events
-            if pending_cutoff <= event.timestamp <= pending_future_limit
-            and str(event.pk) not in invalid_pending_ids
-            and event.metadata.get("integrity_hash_version") == cls.HASH_VERSION
-        }
+        grace = (
+            pending_now - timedelta(seconds=cls.CHAIN_PENDING_GRACE_SECONDS),
+            pending_now + timedelta(seconds=cls.CHAIN_PENDING_FUTURE_SKEW_SECONDS),
+        )
         findings.extend(
             {
                 "type": "chain_link_pending",
-                "severity": "info" if event.pk in recent_pending_ids else "critical",
+                "severity": "info" if cls._within_pending_grace(event, grace) else "critical",
                 "description": (f"Audit event {event.id} is waiting for chain linking"),
             }
-            for event in pending_events
+            for event in AuditEvent.objects.filter(metadata__chain_link_pending=True).order_by("pk").iterator()
+        )
+        findings.extend(cls._unlinked_event_findings(period_start, period_end, grace))
+        findings.extend(cls._reappeared_event_findings())
+        return findings
+
+    @classmethod
+    def _within_pending_grace(cls, event: AuditEvent, grace: tuple[datetime, datetime]) -> bool:
+        """A pending event the linker has not reached yet: recent, current, authentic, not quarantined.
+
+        An attacker cannot obtain latency grace by flagging a forged or future-dated INSERT as pending:
+        it fails the keyed MAC. Judged on the row as read, so an event committed mid-check is graded on
+        its own state rather than on an earlier read of the pending set.
+        """
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        return (
+            metadata.get("chain_link_pending") is True
+            and not metadata.get("chain_link_quarantined")
+            and grace[0] <= event.timestamp <= grace[1]
+            and metadata.get("integrity_hash_version") == cls.HASH_VERSION
+            and cls._is_authentic(event)
         )
 
-        # Events in the window with no chain link (forged INSERT, or a failed/pending append).
-        #
-        # Severity is gated on AUDIT_CHAIN_REQUIRE rather than hardcoded: until the operator
-        # confirms the backfill ran to completion AND live appends have been on for the whole
-        # window, an unlinked event is an expected cutover artifact, not evidence of forgery.
-        # Reporting those as critical would train operators to ignore the finding — exactly
-        # the failure mode that made the pre-#304 control worthless.
-        # Scope is deliberately tied to the same flag as severity. Once the operator asserts
-        # every event is chained, the sweep must be GLOBAL: windowing it by timestamp keyed
-        # detection to a field the attacker writes, so a forged INSERT backdated outside the
-        # scheduled period (the job runs 24h; the runbook suggests 7d) was permanently
-        # invisible. Before that assertion, unlinked events are an expected cutover artifact
-        # and the window keeps the informational noise proportionate.
-        chain_required = getattr(settings, "AUDIT_CHAIN_REQUIRE", False)
-        missing_severity = "critical" if chain_required else "info"
-        unlinked = AuditEvent.objects.filter(chain_links__isnull=True)
-        if not chain_required:
+    @classmethod
+    def _unlinked_event_findings(
+        cls, period_start: datetime, period_end: datetime, grace: tuple[datetime, datetime]
+    ) -> list[dict[str, Any]]:
+        """Events with no live (non-tombstone) chain link: a forged INSERT, or a failed or pending append.
+
+        Only a non-tombstone link counts: a tombstone never carries an event, and a forged row hung on
+        a tombstone's FK must not read as linked.
+
+        Once the operator asserts every event is chained (AUDIT_CHAIN_REQUIRE), any unlinked event is
+        critical, globally. Before that, an unlinked event is usually a cutover leftover, so a genuine one
+        stays informational and only inside the window. But the window is keyed to timestamp, which the
+        attacker writes: a forged row backdated outside it was invisible to every check. So while the
+        chain is on, every unlinked event is swept, and one whose keyed MAC does not verify is critical
+        wherever it sits in time. A database attacker cannot produce a valid MAC; a leftover has one.
+        """
+        from apps.audit.models import AuditChainLink  # noqa: PLC0415  # avoid app-load cycle
+
+        chain_required = bool(getattr(settings, "AUDIT_CHAIN_REQUIRE", False))
+        chain_enabled = bool(getattr(settings, "AUDIT_CHAIN_ENABLED", False))
+        live_link = AuditChainLink.objects.filter(event=OuterRef("pk"), is_tombstone=False)
+        unlinked = AuditEvent.objects.filter(~Exists(live_link))
+        if not chain_required and not chain_enabled:
             unlinked = unlinked.filter(timestamp__gte=period_start, timestamp__lt=period_end)
-        findings.extend(
-            {
-                "type": "chain_link_missing_for_event",
-                "severity": missing_severity,
-                "description": f"Audit event {event.id} has no chain link (forged insert or failed append)",
-            }
-            for event in unlinked.iterator()
-            if event.pk not in recent_pending_ids
-        )
+
+        findings: list[dict[str, Any]] = []
+        for event in unlinked.order_by("pk").iterator():
+            if cls._within_pending_grace(event, grace):
+                continue
+            if chain_required or (chain_enabled and not cls._is_authentic(event)):
+                severity = "critical"
+            elif period_start <= event.timestamp < period_end:
+                severity = "info"
+            else:
+                continue
+            findings.append(
+                {
+                    "type": "chain_link_missing_for_event",
+                    "severity": severity,
+                    "description": f"Audit event {event.id} has no chain link (forged insert or failed append)",
+                }
+            )
+        return findings
+
+    @classmethod
+    def _reappeared_event_findings(cls) -> list[dict[str, Any]]:
+        """A live event whose id the ledger recorded as removed: a deleted event re-inserted.
+
+        Its MAC is genuine (it is the old row), so only the tombstone tells it apart. Ids are read in
+        chunks; a malformed tombstone id is reported rather than allowed to abort the whole check.
+        """
+        from apps.audit.models import AuditChainLink  # noqa: PLC0415  # avoid app-load cycle
+
+        findings: list[dict[str, Any]] = []
+        tombstoned = AuditChainLink.objects.filter(is_tombstone=True).order_by("sequence")
+        for chunk in itertools.batched(
+            tombstoned.values_list("sequence", "event_id_str").iterator(), 1000, strict=False
+        ):
+            ids: list[uuid.UUID] = []
+            for sequence, event_id_str in chunk:
+                try:
+                    ids.append(uuid.UUID(event_id_str))
+                except (TypeError, ValueError):
+                    findings.append(
+                        {
+                            "type": "chain_tombstone_malformed_id",
+                            "severity": "critical",
+                            "description": f"Chain tombstone {sequence} records a malformed event id",
+                        }
+                    )
+            findings.extend(
+                {
+                    "type": "chain_tombstoned_event_reappeared",
+                    "severity": "critical",
+                    "description": (
+                        f"Audit event {event_id} is live, but the ledger recorded its removal - a deleted "
+                        f"event was re-inserted"
+                    ),
+                }
+                for event_id in AuditEvent.objects.filter(id__in=ids).values_list("id", flat=True)
+            )
         return findings
 
     @classmethod
@@ -4784,7 +5046,8 @@ class AuditIntegrityService:
         stored_hash = metadata.get("integrity_hash")
         version = metadata.get("integrity_hash_version")
 
-        if version == cls.HASH_VERSION:
+        # The current version always verifies; an older keyed version only in the upgrade window.
+        if version == cls.HASH_VERSION or (version in cls.KEYED_HASH_VERSIONS and not require_v2):
             if stored_hash is None:
                 # The stamp handler's failure fallback lands the version marker alone so
                 # a write-time stamping failure surfaces here as critical, not as legacy.
@@ -4801,7 +5064,7 @@ class AuditIntegrityService:
             key_id = metadata.get("integrity_key_id")
             candidates = [keys_by_id[key_id]] if key_id in keys_by_id else [key for _, key in keys]
             for key in candidates:
-                if hmac.compare_digest(cls._compute_event_mac(event, key), stored_hash):
+                if hmac.compare_digest(cls._compute_event_mac(event, key, version), stored_hash):
                     return None
             return {
                 "type": "hash_mismatch",
@@ -4814,15 +5077,15 @@ class AuditIntegrityService:
                 "stored_hash": stored_hash,
             }
 
-        # Non-v2 marker (missing, v1, or unknown version)
+        # Not the current version (missing, v1, an older keyed version, or unknown)
         if require_v2:
             return {
                 "type": "integrity_marker_downgrade",
                 "severity": "critical",
                 "event_id": str(event.id),
                 "timestamp": event.timestamp.isoformat(),
-                "description": f"Event carries a non-v2 integrity marker (version={version!r}) "
-                "after the v2 cutover - possible downgrade attack or unrestamped row",
+                "description": f"Event carries integrity marker version={version!r}, not the current "
+                f"{cls.HASH_VERSION} - possible downgrade attack or unrestamped row",
                 "expected_hash": None,
                 "stored_hash": stored_hash,
             }
@@ -4903,8 +5166,11 @@ class AuditIntegrityService:
         issues = []
 
         for event in events:
-            # An identity-removed row lacks the person and their network by design.
-            if isinstance(event.metadata, dict) and event.metadata.get("identity_removed_at"):
+            # An identity-removed row lacks the person and their network by design, and a deleted user's
+            # rows lack the user.
+            if isinstance(event.metadata, dict) and (
+                event.metadata.get("identity_removed_at") or event.metadata.get("actor_deleted_at")
+            ):
                 continue
             # Check required fields for GDPR events
             if event.category in ["privacy", "data_protection"]:
@@ -4998,7 +5264,7 @@ class AuditRetentionService:
     - financial evidence survives at least the Romanian legal minimum regardless of
       what a policy says: it is held until `financial_retention_cutoff()` passes it;
     - anonymization is a full identity scrub with an explicit post-state, re-stamped
-      with a fresh v2 MAC, idempotent across runs.
+      with a fresh MAC when the row verified, idempotent across runs.
     """
 
     # Legea contabilității 82/1991 art. 25 (as amended by Legea 36/2023, in force 2023-01-15):
@@ -5195,6 +5461,7 @@ class AuditRetentionService:
 
     # Metadata keys that survive anonymization. An ALLOWLIST by design: a blocklist
     # scrub silently retains any identifying key nobody thought to enumerate.
+    INTEGRITY_MARKER_KEYS: ClassVar[tuple[str, ...]] = ("integrity_hash", "integrity_hash_version", "integrity_key_id")
     ANONYMIZE_METADATA_ALLOWLIST: ClassVar[frozenset[str]] = frozenset(
         {"category", "severity", "source_app", "is_sensitive", "requires_review"}
     )
@@ -5327,13 +5594,16 @@ class AuditRetentionService:
             # ledger off, which falsified "deploying changes nothing".
             deletable_id_set = set(deletable_ids)
             deletable = [event for event in events if event.id in deletable_id_set]
-            try:
-                AuditIntegrityService.append_tombstone_links(deletable)
-            except Exception as e:
-                logger.error(f"🔥 [Audit Chain] Failed to append retention tombstones: {e}")
-
-            with audit_mutation_allowed("retention_delete"):
-                deleted_count = AuditEvent.objects.filter(id__in=deletable_ids).delete()[0]
+            cutoff = (now or timezone.now()) - timedelta(days=policy.retention_days)
+            scope = Q(timestamp__lt=cutoff, category=policy.category)
+            if policy.severity:
+                scope &= Q(severity=policy.severity)
+            deleted_count = AuditIntegrityService.delete_with_tombstones(
+                deletable,
+                "retention_delete",
+                scope=scope,
+                still_deletable=lambda event: not cls.is_retained(event, now, claims_cutoff=claims_cutoff),
+            )
 
         return deleted_count
 
@@ -5343,6 +5613,8 @@ class AuditRetentionService:
         metadata = event.metadata if isinstance(event.metadata, dict) else {}
         if cls._in_anonymized_post_state(event):
             return False
+        # Judged before the scrub: a row tampered with first is still anonymized, but never re-signed.
+        authentic = AuditIntegrityService._is_authentic(event)
         event.user = None
         event.ip_address = None
         event.user_agent = ""
@@ -5362,9 +5634,15 @@ class AuditRetentionService:
             "anonymized": True,
             "anonymized_at": anonymized_at,
         }
-        # Fresh v2 stamp over the anonymized content - without it the scrub
-        # itself would read as tampering on the next verification sweep.
-        event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
+        # A fresh stamp over the anonymized content - without it the scrub itself would read as
+        # tampering on the next verification sweep. A row that did not verify keeps its old stamp and
+        # stays a finding: re-signing it would launder whatever was changed.
+        if authentic:
+            event.metadata.update(AuditIntegrityService.integrity_stamp_marker(event))
+        else:
+            # The old stamp travels with it, so the row still reads as the mismatch it is.
+            event.metadata.update({k: metadata[k] for k in cls.INTEGRITY_MARKER_KEYS if k in metadata})
+            logger.error(f"🔥 [Audit Integrity] Event {event.pk} does not verify; anonymized without a re-stamp")
         event.save(update_fields=list(AuditIntegrityService.EVIDENCE_FIELDS))
         return True
 
@@ -5375,8 +5653,8 @@ class AuditRetentionService:
         Post-anonymization invariant: user cleared, request/session identifiers
         cleared, network identity cleared, person-bearing object references replaced
         with a sentinel, free-text evidence stubbed, metadata reduced to the
-        allowlist. The row is then re-stamped with a fresh v2 MAC (metadata is
-        MAC-covered, so the re-stamp is what keeps the row verifiable).
+        allowlist. A row that verified is then re-stamped with a fresh MAC (metadata is
+        MAC-covered, so the re-stamp is what keeps the row verifiable); a tampered row is not.
         """
         anonymized_count = 0
         anonymized_at = timezone.now().isoformat()

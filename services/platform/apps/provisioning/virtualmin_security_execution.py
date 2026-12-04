@@ -158,7 +158,7 @@ def claim_hardening(
     deployment = getattr(server, "node_deployment", None)
     if deployment is not None and deployment.status != "completed":
         raise ValidationError(_("Resolve the managed deployment operation before hardening."))
-    if evidence["versions"] != {"webmin": "2.670", "virtualmin": "8.3.0"}:
+    if evidence["versions"] != {"webmin": "2.680", "virtualmin": "8.3.0"}:
         raise ValidationError(_("Qualify the installed native versions before applying this policy."))
     from .virtualmin_drain_service import server_has_active_migration  # noqa: PLC0415 -- avoids app cycle
 

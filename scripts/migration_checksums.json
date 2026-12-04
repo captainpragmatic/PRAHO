@@ -26,6 +26,7 @@
     "services/platform/apps/audit/migrations/0023_alter_auditevent_action.py": "f21b3d792dcf76692bd8e9db8c222340395b34d80b7fae8b0a3f3d2a3fd5aa13",
     "services/platform/apps/audit/migrations/0024_alter_auditevent_action.py": "669d929b24f4834120a97fd6c990fbe4daed41d582d7e92ec28ecbdb9873fb06",
     "services/platform/apps/audit/migrations/0025_alter_auditevent_action.py": "8c1b3653203a02e5f682c16a80f828ea62bcfb6114ef7c73e8dc9cc5fe9e2aed",
+    "services/platform/apps/audit/migrations/0026_audit_event_user_detached_by_receiver.py": "edfaaa1ab7b4a71f789fb527be9d699e85a80de67d20fbdb89b211215dc667b8",
     "services/platform/apps/billing/migrations/0001_initial.py": "8407779156bb0295475690a2c80e9a420f83d95abd30b64c855f8e261406ff29",
     "services/platform/apps/billing/migrations/0002_initial.py": "2a80143877f926a7c0e6df8635e319cfc3cb37905319fa4e222954adbc6d9278",
     "services/platform/apps/billing/migrations/0003_postgres_event_storage_indexes.py": "4f8d67e96f6b4898764ccb27b73c4d0ec4a3c62fde4e61de20836f82f5ba2677",
