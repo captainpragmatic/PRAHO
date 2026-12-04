@@ -122,7 +122,7 @@ def source_operation_refusal(  # noqa: PLR0911 -- distinct fail-closed authority
     try:
         expected = source_operation_variables(migration, token, action)
         manifest = ComponentManifest.parse(review.manifest)
-        manifest.assert_ready()
+        manifest.assert_ready(approved=True)
     except (ValidationError, ValueError):
         return "The approved component source evidence is incomplete or unqualified"
     if (

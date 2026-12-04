@@ -162,3 +162,14 @@ class ComponentManifestTests(SimpleTestCase):
         facts["source"]["virtualmin"] = "99.0.0"
         with self.assertRaises(ValidationError):
             ComponentManifest.parse(facts).assert_ready()
+
+    def test_earlier_qualified_webmin_only_finishes_an_approved_contract(self):
+        facts = component_manifest()
+        facts["source"]["webmin"] = "2.670"
+        with self.assertRaises(ValidationError):
+            ComponentManifest.parse(facts).assert_ready()
+        ComponentManifest.parse(facts).assert_ready(approved=True)
+        for webmin, virtualmin in (("2.660", "8.3.0"), ("2.670", "8.4.0"), ("2.690", "8.3.0")):
+            facts["source"].update(webmin=webmin, virtualmin=virtualmin)
+            with self.subTest(webmin=webmin, virtualmin=virtualmin), self.assertRaises(ValidationError):
+                ComponentManifest.parse(facts).assert_ready(approved=True)

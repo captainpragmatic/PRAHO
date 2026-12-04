@@ -23,6 +23,10 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,79}\Z")
 _DOMAIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
 _DATABASE = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
 _RESERVED = frozenset({"mail", "maildir", "homes", "domains", "logs", "etc", "tmp", "cgi-bin"})
+QUALIFIED_NATIVE_VERSION = ("2.680", "8.3.0")
+# An approved contract keeps the version it was inspected under. Contracts approved under an earlier reviewed
+# version may still complete or compensate; new previews and approvals need the current one.
+APPROVED_NATIVE_VERSIONS = frozenset({("2.670", "8.3.0"), QUALIFIED_NATIVE_VERSION})
 
 
 def _refuse() -> None:
@@ -207,9 +211,11 @@ class ComponentManifest:
     def selected_databases(self) -> tuple[str, ...]:
         return tuple(item["name"] for item in self.as_json()["databases"])
 
-    def assert_ready(self) -> None:
+    def assert_ready(self, *, approved: bool = False) -> None:
+        """Admit a new preview at the current qualified version; ``approved`` also honours earlier approvals."""
         data = self.as_json()
-        if (data["source"]["webmin"], data["source"]["virtualmin"]) != ("2.680", "8.3.0"):
+        versions = (data["source"]["webmin"], data["source"]["virtualmin"])
+        if versions != QUALIFIED_NATIVE_VERSION and not (approved and versions in APPROVED_NATIVE_VERSIONS):
             raise ValidationError(
                 _("Qualify the installed native backup and restore callbacks before migrating components.")
             )

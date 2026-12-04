@@ -39,6 +39,9 @@ QUALIFIED_CALLBACKS = {
     "feature-ssl.pl": "4dd253f9bbec29b7a0fd7c78b8c542429d6bc211edb50b346482a261d8546fb0",
     "feature-logrotate.pl": "ab55bd1526ab0ff97f5c831dbe32c1b897e1490918dab37601fafbf300df5189",
 }
+# Both run the same hashed callbacks. 2.670 stays accepted so a contract approved before the upgrade can finish on a
+# node not yet upgraded; Platform admits new previews only at 2.680 (component_migration_manifest.py).
+QUALIFIED_VERSIONS = ({"webmin": "2.680", "virtualmin": "8.3.0"}, {"webmin": "2.670", "virtualmin": "8.3.0"})
 DOMAIN_FIELDS = (
     "id",
     "dom",
@@ -306,7 +309,7 @@ def _callbacks() -> tuple[dict[str, str], list[str]]:
         for name in QUALIFIED_CALLBACKS
     }
     preparation = []
-    if versions != {"webmin": "2.680", "virtualmin": "8.3.0"} or hashes != QUALIFIED_CALLBACKS:
+    if versions not in QUALIFIED_VERSIONS or hashes != QUALIFIED_CALLBACKS:
         preparation.append(
             "Qualify the installed native backup and restore callbacks before migrating website components."
         )

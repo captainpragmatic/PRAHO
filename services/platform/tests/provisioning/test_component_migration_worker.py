@@ -449,3 +449,128 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             self.worker()._verify(self.migration, self.token)
         bridge.assert_not_called()
         commit.assert_not_called()
+
+
+class ComponentContractApprovedUnderEarlierWebminTests(ComponentAdmissionTestBase):
+    """An approval stored before a Webmin requalification keeps its recorded version and must still finish."""
+
+    def setUp(self):
+        super().setUp()
+        self.facts["source"]["webmin"] = "2.670"
+        # The deployment that approved this contract qualified 2.670.
+        with patch("apps.provisioning.component_migration_manifest.QUALIFIED_NATIVE_VERSION", ("2.670", "8.3.0")):
+            self.migration = self.start(self.approve(self.review()))
+        self.token = uuid4()
+        self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
+        self.events.clear()
+
+    def phase(self, status, **fields):
+        # fsm-bypass: establish the persisted checkpoint left by an independent prior worker.
+        VirtualminMigration.objects.filter(pk=self.migration.pk).update(status=status, **fields)
+        self.migration.refresh_from_db()
+
+    def worker(self):
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        return ComponentMigrationWorker()
+
+    def test_held_source_rolls_back_through_native_release(self):
+        self.phase(
+            "compensating",
+            restore_issued=True,
+            archive_sha256="a" * 64,
+            barrier_state={"component_source_hold_issued": True, "target_domain_id": "987654321"},
+        )
+        from apps.provisioning.component_migration_transport import (  # noqa: PLC0415
+            source_operation_refusal,
+            source_operation_variables,
+        )
+        from apps.provisioning.component_target_transport import (  # noqa: PLC0415
+            target_operation_refusal,
+            target_operation_variables,
+        )
+
+        self.assertIsNone(
+            source_operation_refusal(
+                self.server, source_operation_variables(self.migration, self.token, "source_release")
+            )
+        )
+        self.assertIsNone(
+            target_operation_refusal(
+                self.target, target_operation_variables(self.migration, self.token, "target_remove")
+            )
+        )
+        actions = []
+        with (
+            patch(
+                "apps.provisioning.component_migration_worker.run_target_operation",
+                side_effect=lambda _m, _t, action: actions.append(action),
+            ),
+            patch(
+                "apps.provisioning.component_migration_worker.run_source_operation",
+                side_effect=lambda _m, _t, action: actions.append(action),
+            ),
+        ):
+            result = self.worker().execute(self.migration, self.token)
+        self.assertTrue(result.is_ok(), result)
+        self.assertEqual(actions, ["target_remove", "source_release"])
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "rolled_back")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.server_id, self.server.pk)
+
+    def test_held_source_resolves_manually_to_compensation(self):
+        self.phase(
+            "needs_review",
+            parked_phase="restoring",
+            barrier_state={"component_source_hold_issued": True},
+            lease_token=None,
+            worker_lease_expires_at=None,
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            result = resolve_migration(self.migration, resolved_by=self.staff, note="Keep the original source")
+        self.assertTrue(result.is_ok(), result)
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "compensating")
+
+    def test_committed_contract_completes(self):
+        self.phase(
+            "activating",
+            archive_sha256="a" * 64,
+            cutover_committed_at=timezone.now(),
+            barrier_state={
+                "target_domain_id": "987654321",
+                "component_target_receipt_sha256": "b" * 64,
+                "component_source_hold_issued": True,
+                "component_source_seal_intent": True,
+                "component_source_sealed": True,
+                "component_target_sealed": True,
+                "component_bridge_origin_certificate": "public certificate fixture at native transport boundary",
+            },
+        )
+        self.account.server = self.target
+        self.account.save(update_fields=["server"])
+        MigrationBridge.objects.create(
+            migration=self.migration,
+            source_server=self.server,
+            target_server=self.target,
+            domain=self.account.domain,
+            evidence={"component_source_retained": True},
+        )
+        route = {"operation_id": str(self.migration.pk), "action": "source_route", "phase": "routed"}
+        frontend = {self.account.domain: {"agreed": True, "ttl": 0}}
+        with (
+            patch(
+                "apps.provisioning.component_migration_worker.run_target_operation",
+                return_value={"target_domain_id": "987654321", "phase": "active"},
+            ),
+            patch("apps.provisioning.component_migration_worker.run_bridge_operation"),
+            patch("apps.provisioning.component_migration_worker.run_source_operation", return_value=route),
+            patch("apps.provisioning.component_migration_worker.observe_frontends", return_value=(frontend, [])),
+            patch("apps.provisioning.migration_bridge_cleanup.schedule_bridge_cleanup"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            result = self.worker().execute(self.migration, self.token)
+        self.assertTrue(result.is_ok(), result)
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "completed")
