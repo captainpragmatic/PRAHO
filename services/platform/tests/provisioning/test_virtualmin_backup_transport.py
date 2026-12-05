@@ -156,6 +156,9 @@ class BackupTransportTests(BackupNodeFixture):
         self.addCleanup(capture.stop)
 
     def _fake_fetch(self, deployment: Any, playbook: str, variables: dict[str, Any], **kwargs: Any) -> Any:
+        if playbook == "virtualmin_remote_cleanup.yml":
+            # A failed standalone backup removes its staged archive (#428).
+            return Ok(SimpleNamespace(success=True, stdout="", return_code=0))
         self.assertEqual(playbook, "virtualmin_backup_fetch.yml")
         self.assertEqual(deployment.pk, self.server.pk)
         archive = Path(variables["spool_dir"]) / variables["archive_name"]

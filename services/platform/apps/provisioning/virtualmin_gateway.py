@@ -495,7 +495,7 @@ class VirtualminAPIError(Exception):
 
     default_retriability = Retriability.NOT_RETRIABLE
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # Keyword-only outcome markers beside the positional context
         self,
         message: str,
         server: str = "",
@@ -503,12 +503,15 @@ class VirtualminAPIError(Exception):
         http_status: int = 0,
         *,
         retriability: Retriability | None = None,
+        dispatched: bool = True,
     ):
         super().__init__(message)
         self.server = server
         self.program = program
         self.http_status = http_status
         self.retriability = retriability if retriability is not None else self.default_retriability
+        # False only where call() returns before any request is made: the program cannot be running.
+        self.dispatched = dispatched
 
 
 class VirtualminAuthError(VirtualminAPIError):
@@ -835,6 +838,9 @@ class VirtualminGateway:
         self.config = config
         self.server = config.server
         self._credential_vault: CredentialVault | None = None
+        # Whether an attempt of the current call() reached safe_request (#428): until then a refusal
+        # proves the request was never sent.
+        self._reached_network = False
 
     def _get_credential_vault(self) -> CredentialVault:
         """Lazy load credential vault"""
@@ -945,9 +951,12 @@ class VirtualminGateway:
             Result containing VirtualminResponse or error
         """
         start_time = time.time()
+        # Every refusal before the request loop carries dispatched=False: nothing reached the node.
         if deadline is not None and time.perf_counter() >= deadline:
             return Err(
-                VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, program),
+                VirtualminAPIError(
+                    _("Virtualmin call deadline exceeded"), self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -960,7 +969,7 @@ class VirtualminGateway:
 
         except ValidationError as e:
             return Err(
-                VirtualminAPIError(f"Validation error: {e}", self.server.hostname, program),
+                VirtualminAPIError(f"Validation error: {e}", self.server.hostname, program, dispatched=False),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -972,13 +981,15 @@ class VirtualminGateway:
             and VirtualminServer.objects.filter(pk=self.server.pk, security_operation__isnull=False).exists()
         ):
             return Err(
-                VirtualminAPIError("Node hardening is unresolved; mutation is fenced", self.server.hostname, program),
+                VirtualminAPIError(
+                    "Node hardening is unresolved; mutation is fenced", self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
         health_result = self._validate_server_health(program)
         if health_result.is_err():
             return Err(
-                VirtualminAPIError(health_result.unwrap_err(), self.server.hostname, program),
+                VirtualminAPIError(health_result.unwrap_err(), self.server.hostname, program, dispatched=False),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -986,7 +997,9 @@ class VirtualminGateway:
         rate_limit_outcome = self._check_rate_limit(program)
         if rate_limit_outcome is RateLimitOutcome.EXHAUSTED:
             return Err(
-                VirtualminRateLimitedError(f"Rate limit exceeded for {program}", self.server.hostname, program),
+                VirtualminRateLimitedError(
+                    f"Rate limit exceeded for {program}", self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.RETRIABLE,
             )
         if rate_limit_outcome is RateLimitOutcome.BACKEND_ERROR:
@@ -998,6 +1011,7 @@ class VirtualminGateway:
                     f"Rate-limit backend unavailable for {program} — refusing to proceed unmetered",
                     self.server.hostname,
                     program,
+                    dispatched=False,
                 )
             )
 
@@ -1026,12 +1040,14 @@ class VirtualminGateway:
                     f"No usable Virtualmin credential for {self.server.hostname}: {auth_result.unwrap_err()}",
                     self.server.hostname,
                     program,
+                    dispatched=False,
                 ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
         call_auth = auth_result.unwrap()
 
-        # Make API request with retries
+        # Make API request with retries. Set by _execute_http_request when an attempt reaches the network.
+        self._reached_network = False
         last_error: VirtualminAPIError | None = None
         is_read_only = is_virtualmin_read_only_program(program)
         max_retries = _integer_config_or_default(
@@ -1079,6 +1095,9 @@ class VirtualminGateway:
 
                 return Ok(virtualmin_response)
             except VirtualminAPIError as e:
+                if self._reached_network:
+                    # An attempt of this call reached the network: a later refusal proves nothing.
+                    e.dispatched = True
                 last_error = e
                 logger.warning(f"⚠️ [Virtualmin] Attempt {attempt + 1}/{max_retries} failed: {e}")
 
@@ -1101,7 +1120,12 @@ class VirtualminGateway:
         if deadline is not None and time.perf_counter() >= deadline:
             logger.warning("⚠️ [Virtualmin] %s stopped at the call deadline", program)
             return Err(
-                VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, program),
+                VirtualminAPIError(
+                    _("Virtualmin call deadline exceeded"),
+                    self.server.hostname,
+                    program,
+                    dispatched=self._reached_network,
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -1201,12 +1225,15 @@ class VirtualminGateway:
         caller/test), it is resolved inline vault-first — fail-closed: an unresolvable credential
         raises before the request rather than authenticating with an empty password (ADR-0033).
         """
+        # Every refusal below, up to safe_request, is raised before this attempt sends anything:
+        # dispatched=False (call() keeps it only on the first attempt).
         if not self.server.use_ssl or not self.server.api_url.lower().startswith("https://"):
-            raise VirtualminAPIError("Virtualmin API requires HTTPS", self.server.hostname)
+            raise VirtualminAPIError("Virtualmin API requires HTTPS", self.server.hostname, dispatched=False)
         if not self.config.verify_ssl and not self.config.cert_fingerprint:
             raise VirtualminAPIError(
                 "Disabling CA verification requires a pinned SHA-256 certificate fingerprint",
                 self.server.hostname,
+                dispatched=False,
             )
 
         if auth is None:
@@ -1215,17 +1242,22 @@ class VirtualminGateway:
                 raise VirtualminAuthError(
                     f"No usable Virtualmin credential for {self.server.hostname}: {creds.unwrap_err()}",
                     self.server.hostname,
+                    dispatched=False,
                 )
             auth = creds.unwrap()
 
         if deadline is not None and time.perf_counter() >= deadline:
-            raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname)
+            raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, dispatched=False)
 
         qps_outcome = self._check_qps_limit()
         if qps_outcome is RateLimitOutcome.EXHAUSTED:
-            raise VirtualminRateLimitedError(_("Virtualmin requests per second limit exceeded"), self.server.hostname)
+            raise VirtualminRateLimitedError(
+                _("Virtualmin requests per second limit exceeded"), self.server.hostname, dispatched=False
+            )
         if qps_outcome is RateLimitOutcome.BACKEND_ERROR:
-            raise VirtualminAPIError(_("Virtualmin rate-limit backend unavailable"), self.server.hostname)
+            raise VirtualminAPIError(
+                _("Virtualmin rate-limit backend unavailable"), self.server.hostname, dispatched=False
+            )
 
         # Get current timeout configuration (supports hot-reloading).
         # The policy below is constructed per request; shared config is never mutated.
@@ -1238,7 +1270,7 @@ class VirtualminGateway:
         if deadline is not None:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
-                raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname)
+                raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, dispatched=False)
             request_timeout = min(request_timeout, remaining)
 
         # Build per-server policy — Virtualmin uses self-signed certs on some nodes
@@ -1256,6 +1288,7 @@ class VirtualminGateway:
             retry_connection_errors=False,
         )
 
+        self._reached_network = True
         return safe_request(
             "GET",
             self.server.api_url,

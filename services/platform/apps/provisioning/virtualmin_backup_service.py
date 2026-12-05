@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tarfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -31,7 +32,7 @@ from typing import Any, cast
 from botocore.client import BaseClient
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
+from django.db import DatabaseError, models, transaction
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.utils.translation import gettext as _
@@ -55,6 +56,7 @@ from .virtualmin_chain import (
 from .virtualmin_gateway import (
     VirtualminConfig,
     VirtualminGateway,
+    VirtualminUnreachableError,
     explicit_rejection,
     has_explicit_success,
     listing_attribute,
@@ -442,6 +444,15 @@ REMOTE_ARCHIVE_DIR = "/var/lib/praho-transfer"
 # before it is ever joined into a spool path or a remote /tmp path — a
 # tampered "../../etc/x" would otherwise traverse.
 _ARCHIVE_NAME_RE = re.compile(r"^virtualmin_backup_[0-9a-f]{32}\.tar\.gz$")
+# Printed by virtualmin_remote_cleanup.yml when its writer probe refuses the removal.
+ARCHIVE_BUSY_MARKER = "PRAHO_ARCHIVE_BUSY"
+# Staged archive lifecycle (#428): the margin past the backup and transfer budgets before an armed
+# record is due, how soon an uncertain dispatch is looked at, and how soon a failed removal retries.
+STAGED_ARCHIVE_MARGIN = timedelta(minutes=15)
+STAGED_ARCHIVE_UNCERTAIN_DELAY = timedelta(minutes=5)
+STAGED_ARCHIVE_RETRY_DELAY = timedelta(minutes=15)
+# A push the local playbook timeout ended: the node-side copy may still finish later (#428 v2.2 W4).
+PUSH_TIMED_OUT = "the push timed out; a late copy may still land on the target"
 
 # Cache keys for backup status
 BACKUP_STATUS_CACHE_PREFIX = "virtualmin_backup_status_"
@@ -462,27 +473,208 @@ class VirtualminBackupService:
         self._s3_client = None
         self._backup_bucket = None
         self._chain_step_state: str | None = None
+        # The standalone archive this backup has a StagedArchiveCleanup record for (#428).
+        self._armed_archive: str | None = None
+        self._transfer_budget: int | None = None
 
     def _call_checked(
-        self, gateway: VirtualminGateway, program: str, params: dict[str, Any], timeout_seconds: int
+        self,
+        gateway: VirtualminGateway,
+        program: str,
+        params: dict[str, Any],
+        timeout_seconds: int,
+        *,
+        deadline: float | None = None,
     ) -> Result[dict[str, Any], str]:
         """Gateway call with the explicit-success discipline (no dead ok-branches)."""
-        result = gateway.call(program, params, timeout_seconds=timeout_seconds)
+        return self._call_settled(gateway, program, params, timeout_seconds, deadline=deadline)[0]
+
+    def _call_settled(
+        self,
+        gateway: VirtualminGateway,
+        program: str,
+        params: dict[str, Any],
+        timeout_seconds: int,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[Result[dict[str, Any], str], bool]:
+        """``_call_checked`` plus whether a failure proves the program is not running on the node.
+
+        Only two failures prove that: the program's own parsed rejection, and a request that never
+        reached the panel (the gateway's own refusals before sending carry ``dispatched=False``).
+        NOT_RETRIABLE alone does not: a TLS error can arrive during the long wait for the response
+        while the program keeps running (#428 v2.1 C1).
+        """
+        if deadline is None:
+            result = gateway.call(program, params, timeout_seconds=timeout_seconds)
+        else:
+            result = gateway.call(program, params, timeout_seconds=timeout_seconds, deadline=deadline)
         if result.is_err():
-            return Err(f"{program} failed: {result.unwrap_err()}", retriability=retriability_of(result))
+            error = result.unwrap_err()
+            never_sent = (
+                getattr(error, "dispatched", True) is False
+                or isinstance(error, VirtualminUnreachableError)
+                or retriability_of(result) is Retriability.RETRIABLE
+            )
+            retriability = retriability_of(result)
+            if never_sent and retriability is Retriability.UNKNOWN:
+                # Settled: nothing reached the panel, so it is provably not applied. A refusal that
+                # already says NOT_RETRIABLE (the hardening fence, a missing credential) keeps it.
+                retriability = Retriability.RETRIABLE
+            return Err(f"{program} failed: {error}", retriability=retriability), never_sent
         response = result.unwrap()
         if not response.success:
             rejection = explicit_rejection(response.raw_response)
             if rejection is None:
                 # Uncertainty about a possibly-executed command — never definite.
-                return Err(f"{program} ambiguous: response could not be interpreted", retriability=Retriability.UNKNOWN)
-            return Err(f"{program} rejected: {rejection}", retriability=Retriability.NOT_RETRIABLE)
+                return Err(
+                    f"{program} ambiguous: response could not be interpreted", retriability=Retriability.UNKNOWN
+                ), False
+            return Err(f"{program} rejected: {rejection}", retriability=Retriability.NOT_RETRIABLE), True
         if not has_explicit_success(response):
-            return Err(f"{program} lacked an explicit synchronous success response", retriability=Retriability.UNKNOWN)
-        return Ok(response.data)
+            return Err(
+                f"{program} lacked an explicit synchronous success response", retriability=Retriability.UNKNOWN
+            ), False
+        return Ok(response.data), False
 
     def _backup_command_timeout(self) -> int:
         return SettingsService.get_integer_setting("provisioning.migration_backup_timeout_seconds", 1800)
+
+    def _transfer_timeout(self) -> int:
+        """The transfer budget, read once per backup: the record's due time, the spool reservation and
+        the fetch playbook all use the same value, so a setting changed mid-backup cannot split them."""
+        budget = getattr(self, "_transfer_budget", None)
+        if budget is None:
+            budget = SettingsService.get_integer_setting("provisioning.migration_transfer_timeout_seconds", 3600)
+            self._transfer_budget = budget
+        return budget
+
+    # ---- staged archive lifecycle (#428; docs/domain/virtualmin-incremental-contract.md) ----------
+    # A standalone archive is armed (recorded) before backup-domain is sent and disarmed before it
+    # is verified or published. A certain failure removes it at once; an uncertain one leaves the
+    # record for staged_archive_cleanup, which removes it once the node proves no writer holds it.
+
+    def _dispatch_standalone_backup(
+        self, gateway: VirtualminGateway, params: dict[str, Any], archive_name: str
+    ) -> Result[dict[str, Any], str]:
+        """Arm the archive's record, then send backup-domain under the deadline the record allows for."""
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        timeout = self._backup_command_timeout()
+        # The gateway refuses to send once this deadline has passed, so a dispatcher stalled past
+        # it never starts a writer the sweep could race; the record is due only after it.
+        deadline = time.perf_counter() + timeout
+        due_at = timezone.now() + timedelta(seconds=timeout + self._transfer_timeout()) + STAGED_ARCHIVE_MARGIN
+        try:
+            StagedArchiveCleanup.objects.update_or_create(
+                server=self.server, archive_name=archive_name, defaults={"due_at": due_at, "last_error": ""}
+            )
+        except DatabaseError as error:
+            logger.exception("🔥 [Backup] Staged archive record not written for %s; nothing sent", archive_name)
+            return Err(
+                f"The staged archive could not be recorded; backup not dispatched ({error})",
+                retriability=Retriability.NOT_RETRIABLE,
+            )
+        self._armed_archive = archive_name
+        result, settled = self._call_settled(gateway, "backup-domain", params, timeout, deadline=deadline)
+        if result.is_err():
+            if settled:
+                self._discard_staged(archive_name)
+            else:
+                self._defer_staged(archive_name, STAGED_ARCHIVE_UNCERTAIN_DELAY, str(result.unwrap_err()))
+        return result
+
+    def _defer_staged(self, archive_name: str, delay: timedelta, reason: str) -> None:
+        """Leave the archive to the sweep, due after ``delay``; a claimed record is the sweep's already."""
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        fields = {"due_at": timezone.now() + delay, "last_error": reason[:2000]}
+        try:
+            with transaction.atomic():
+                rows = StagedArchiveCleanup.objects.filter(
+                    server=self.server, archive_name=archive_name, claim_token__isnull=True
+                ).update(**fields, updated_at=timezone.now())
+                if rows == 0:
+                    StagedArchiveCleanup.objects.get_or_create(
+                        server=self.server, archive_name=archive_name, defaults=fields
+                    )
+        except DatabaseError:
+            logger.exception("🔥 [Backup] Staged archive %s could not be left to the sweep", archive_name)
+            return
+        logger.warning("⚠️ [Backup] Staged archive %s left for cleanup: %s", archive_name, reason)
+
+    def _discard_staged(self, archive_name: str) -> str:
+        """Remove a staged archive whose writer has finished; returns a warning when it may remain.
+
+        An armed (standalone) archive keeps its record when the removal fails, and every removal
+        of an armed name asks the node to refuse while a writer runs, so a misread outcome only
+        defers. A chain archive has no record: its failure is reported to the operator instead.
+        """
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        armed = getattr(self, "_armed_archive", None) == archive_name
+        try:
+            removed = self.remove_staged_archive(archive_name, refuse_while_writing=armed)
+        except Exception as error:
+            removed = Err(f"cleanup raised: {error}", retriability=Retriability.UNKNOWN)
+        if removed.is_ok():
+            if armed:
+                try:
+                    StagedArchiveCleanup.objects.filter(server=self.server, archive_name=archive_name).delete()
+                except DatabaseError:
+                    # The archive is gone; a record left behind only costs the sweep one idle removal.
+                    logger.exception("🔥 [Backup] Record of removed archive %s not dropped", archive_name)
+            return ""
+        if armed:
+            self._defer_staged(archive_name, STAGED_ARCHIVE_RETRY_DELAY, str(removed.unwrap_err()))
+            return ""
+        warning = f"staged archive cleanup failed for {archive_name}: {removed.unwrap_err()}"
+        logger.warning("⚠️ [Backup] %s on %s", warning, self.server.hostname)
+        return warning
+
+    def _disarm_staged(self, archive_name: str) -> bool:
+        """Drop the record before publication; False means the name must not be published.
+
+        Exactly one never-claimed row must go. No row means a cleanup finished; a claim (even a
+        released one) means a cleanup may have removed the archive: either way the node copy is
+        not what was fetched any more, so the backup fails rather than publish (#428 v2.2 C1).
+        """
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        try:
+            with transaction.atomic():
+                row = (
+                    StagedArchiveCleanup.objects.select_for_update()
+                    .filter(server=self.server, archive_name=archive_name)
+                    .first()
+                )
+                if row is None or row.claim_token is not None or row.claimed_at is not None:
+                    return False
+                deleted, _ = StagedArchiveCleanup.objects.filter(
+                    pk=row.pk, claim_token__isnull=True, claimed_at__isnull=True
+                ).delete()
+                return deleted == 1
+        except DatabaseError:
+            logger.exception("🔥 [Backup] Staged archive record for %s could not be dropped", archive_name)
+            return False
+        finally:
+            self._armed_archive = None
+
+    def _extend_staged_due(self, archive_name: str, transfer_timeout: int) -> bool:
+        """Push the due time past the fetch's own budget; False when a cleanup has claimed the name."""
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        due_at = timezone.now() + timedelta(seconds=transfer_timeout + 300) + STAGED_ARCHIVE_MARGIN
+        try:
+            return (
+                StagedArchiveCleanup.objects.filter(
+                    server=self.server, archive_name=archive_name, claim_token__isnull=True, claimed_at__isnull=True
+                ).update(due_at=due_at, updated_at=timezone.now())
+                == 1
+            )
+        except DatabaseError:
+            logger.exception("🔥 [Backup] Staged archive record for %s could not be extended", archive_name)
+            return False
 
     def _execute_backup_by_type(
         self, config: BackupConfig, account: VirtualminAccount, backup_id: str, backup_metadata: dict[str, Any]
@@ -505,7 +697,7 @@ class VirtualminBackupService:
             # incremental contract exists.
             return Err(f"Unsupported backup type: {backup_type}")
 
-    def _backup_workflow_chain(  # noqa: PLR0911  # Complexity: cohesive workflow
+    def _backup_workflow_chain(  # noqa: C901, PLR0911, PLR0912  # Complexity: cohesive workflow
         self,
         account: VirtualminAccount,
         backup_id: str,
@@ -554,7 +746,7 @@ class VirtualminBackupService:
         fetch_result = self._fetch_archive_to_spool(backup_metadata)
         if fetch_result.is_err():
             self._update_backup_progress(backup_id, "failed", 100)
-            return Err(fetch_result.unwrap_err())
+            return Err(fetch_result.unwrap_err(), retriability=retriability_of(fetch_result))
 
         # A chain archive is only evidence for the snapshot fingerprint the node step read
         # while making it; what the fetch delivered must be exactly that archive.
@@ -568,6 +760,16 @@ class VirtualminBackupService:
             )
 
         try:
+            # The record goes before verification or publication: a published name never has one,
+            # and a name a cleanup has claimed is never published (#428).
+            armed = getattr(self, "_armed_archive", None)
+            if armed is not None and armed == str(backup_metadata["archive_name"]) and not self._disarm_staged(armed):
+                self._update_backup_progress(backup_id, "failed", 100)
+                return Err(
+                    "The staged archive's cleanup claimed it during the fetch; archive not published",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
+
             # Verify backup integrity (local spool file vs the remote checksum).
             self._update_backup_progress(backup_id, "verifying", 85)
             verification_result = self._verify_backup_integrity(backup_id, backup_metadata)
@@ -634,6 +836,7 @@ class VirtualminBackupService:
             backup_id = self._generate_backup_id(account)
             self._progress_key: str | None = progress_key or backup_id
             self._ownership = ownership
+            self._transfer_budget = None
             backup_metadata = self._initialize_backup_metadata(account, config.backup_type, backup_id, config)
             self._update_backup_progress(backup_id, "initializing", 0)
 
@@ -652,6 +855,8 @@ class VirtualminBackupService:
             self._progress_key = None
             self._ownership = None
             self._chain_step_state = None
+            self._armed_archive = None
+            self._transfer_budget = None
 
     def _settle_chain_error(self, failure: Result[dict[str, Any], str]) -> Result[dict[str, Any], str]:
         """Keep UNKNOWN only for an error that leaves the node step itself uncertain.
@@ -747,6 +952,7 @@ class VirtualminBackupService:
         spool_path, metadata = download.unwrap()
         archive_name = str(metadata["archive_name"])
         remote_pushed = False
+        push_timed_out = False
         # C3 fail-safe: an EXCEPTION after the push must NOT delete the pushed
         # archive — it is the operator's reconciliation artifact.
         determinate = False
@@ -820,13 +1026,20 @@ class VirtualminBackupService:
                     retriability=Retriability.NOT_RETRIABLE,
                 )
 
-            # Push the archive to the target node.
+            # Push the archive to the target node. An attempted push, failed or raised, may still
+            # have left a copy there (#428): it is removed with the other determinate outcomes.
             self._update_restore_progress(restore_id, "pushing", 55)
-            push = self._push_archive_to_target(target_server, archive_name, str(metadata["checksum_sha256"]))
+            if not self._forget_staged_record(target_server, archive_name):
+                return Err(
+                    "A cleanup record for the archive name could not be dropped; nothing pushed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
+            remote_pushed = True
+            push = self._attempt_push(target_server, archive_name, str(metadata["checksum_sha256"]))
             if push.is_err():
                 determinate = True  # nothing destructive was issued
+                push_timed_out = PUSH_TIMED_OUT in str(push.unwrap_err())
                 return Err(push.unwrap_err(), retriability=retriability_of(push))
-            remote_pushed = True
 
             # Staleness re-check immediately before the destructive call.
             regate = self._target_domain_gate(target_server, account, force=config.force_restore)
@@ -872,17 +1085,19 @@ class VirtualminBackupService:
                     retriability=Retriability.NOT_RETRIABLE,
                 )
             gateway = VirtualminGateway(VirtualminConfig(server=target_server))
-            restore_result = self._call_checked(
+            restore_result, settled = self._call_settled(
                 gateway,
                 "restore-domain",
                 params,
                 self._backup_command_timeout(),
             )
             if restore_result.is_err():
-                determinate = retriability_of(restore_result) is not Retriability.UNKNOWN
+                # Only a parsed rejection or a request never sent proves restore-domain did not run;
+                # anything else (a TLS error during the wait included) is uncertain (#428 v2.2 W3).
+                determinate = settled
                 return Err(
                     f"Restore failed: {restore_result.unwrap_err()}",
-                    retriability=retriability_of(restore_result),
+                    retriability=retriability_of(restore_result) if settled else Retriability.UNKNOWN,
                 )
 
             # Post-restore verification (uncertainty here is NOT a definite failure).
@@ -925,7 +1140,17 @@ class VirtualminBackupService:
             # The pushed remote archive is removed only on DETERMINATE outcomes;
             # an uncertain restore keeps it for operator reconciliation.
             if remote_pushed and determinate:
-                self._cleanup_remote_archive(target_server, archive_name)
+                # A runner that lost the job never removes a pushed name: the new owner pushes the
+                # same published name and may already have done so (#428).
+                if not self._owns_execution():
+                    self._note_staged_left(note_sink, [archive_name])
+                else:
+                    removed = self._cleanup_remote_archive(target_server, archive_name)
+                    if not removed or push_timed_out:
+                        self._note_staged_left(note_sink, [archive_name])
+            elif remote_pushed and self._owns_execution():
+                # Kept on purpose for reconciliation: the job says exactly what is on the target.
+                self._note_staged_left(note_sink, [archive_name])
 
     def _target_domain_gate(
         self, target_server: VirtualminServer, account: VirtualminAccount, *, force: bool
@@ -973,9 +1198,44 @@ class VirtualminBackupService:
             target_server, "virtualmin_backup_push.yml", variables, timeout_seconds=transfer_timeout
         )
         if result.is_err() or not result.unwrap().success:
-            detail = result.unwrap_err() if result.is_err() else "playbook reported failure or timed out"
+            if result.is_ok() and getattr(result.unwrap(), "return_code", None) == -1:
+                detail = PUSH_TIMED_OUT
+            else:
+                detail = result.unwrap_err() if result.is_err() else "playbook reported failure or timed out"
             return Err(f"Backup archive push failed: {detail}", retriability=Retriability.NOT_RETRIABLE)
         return Ok(None)
+
+    def _attempt_push(
+        self, target_server: VirtualminServer, archive_name: str, expected_sha256: str
+    ) -> Result[None, str]:
+        """The push, with a raised exception read as a failed push: the caller still cleans up."""
+        try:
+            return self._push_archive_to_target(target_server, archive_name, expected_sha256)
+        except Exception as error:
+            logger.exception("🔥 [Restore] Push of %s to %s raised", archive_name, target_server.hostname)
+            return Err(f"Backup archive push failed: {error}", retriability=Retriability.NOT_RETRIABLE)
+
+    def _forget_staged_record(self, target_server: VirtualminServer, archive_name: str) -> bool:
+        """Drop any cleanup record of a name before it is pushed, so no sweep touches a pushed copy."""
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        try:
+            StagedArchiveCleanup.objects.filter(server=target_server, archive_name=archive_name).delete()
+        except DatabaseError:
+            logger.exception("🔥 [Restore] Cleanup record of %s not dropped; not pushing it", archive_name)
+            return False
+        return True
+
+    @staticmethod
+    def _note_staged_left(note_sink: Callable[[dict[str, Any]], int] | None, names: list[str]) -> None:
+        """Record on the job what may remain on the target; published names are never deferred."""
+        logger.error("🔥 [Restore] Pushed archive(s) may remain on the target: %s", ", ".join(names))
+        if note_sink is None:
+            return
+        try:
+            note_sink({"staged_archive_left": names})
+        except Exception:
+            logger.exception("🔥 [Restore] Could not record the archive(s) left on the target")
 
     def _mark_restore_limits_issued(self) -> bool:
         from .hosting_parent_limits import mark_parent_limits_issued  # noqa: PLC0415 -- Shared create/restore witness.
@@ -1004,30 +1264,51 @@ class VirtualminBackupService:
             return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
         return Ok(None)
 
-    def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> None:
-        from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
+    def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:
+        """Checked removal of a pushed archive from the target; True only when it is confirmed gone.
 
+        Never raises, so a cleanup failure can never replace the restore's own outcome.
+        """
         try:
-            result = AnsibleService().run_server_playbook(
-                target_server, "virtualmin_remote_cleanup.yml", {"archive_name": archive_name}, timeout_seconds=300
-            )
-            if result.is_err() or not result.unwrap().success:
-                logger.warning("⚠️ [Restore] Remote archive cleanup failed for %s", archive_name)
+            removed = VirtualminBackupService(target_server).remove_staged_archive(archive_name)
         except Exception:
-            logger.warning("⚠️ [Restore] Remote archive cleanup failed for %s", archive_name)
+            logger.exception("🔥 [Restore] Remote archive cleanup raised for %s", archive_name)
+            return False
+        if removed.is_err():
+            logger.error(
+                "🔥 [Restore] Remote archive cleanup failed for %s on %s: %s",
+                archive_name,
+                target_server.hostname,
+                removed.unwrap_err(),
+            )
+            return False
+        return True
 
-    def remove_staged_archive(self, archive_name: str) -> Result[None, str]:
-        """Remove one staged archive and its sidecars from this server's private staging directory."""
+    def remove_staged_archive(self, archive_name: str, *, refuse_while_writing: bool = False) -> Result[None, str]:
+        """Remove one staged archive and its sidecars from this server's private staging directory.
+
+        ``refuse_while_writing`` makes the node keep the files while any backup writer may still
+        hold them (#428); that refusal is RETRIABLE, since nothing was removed.
+        """
         from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
 
         if not _ARCHIVE_NAME_RE.match(archive_name):
             return Err("Not a PRAHO archive name; nothing removed", retriability=Retriability.NOT_RETRIABLE)
+        variables: dict[str, Any] = {"archive_name": archive_name}
+        if refuse_while_writing:
+            variables["refuse_while_writing"] = True
         result = AnsibleService().run_server_playbook(
-            self.server, "virtualmin_remote_cleanup.yml", {"archive_name": archive_name}, timeout_seconds=300
+            self.server, "virtualmin_remote_cleanup.yml", variables, timeout_seconds=300
         )
         if result.is_err():
             return Err(str(result.unwrap_err()), retriability=retriability_of(result))
-        if not result.unwrap().success:
+        run = result.unwrap()
+        if not run.success:
+            if refuse_while_writing and ARCHIVE_BUSY_MARKER in str(getattr(run, "stdout", "")):
+                return Err(
+                    "The staged archive is still in use by a backup writer; nothing removed",
+                    retriability=Retriability.RETRIABLE,
+                )
             return Err("The cleanup playbook failed on the node", retriability=Retriability.UNKNOWN)
         return Ok(None)
 
@@ -1410,10 +1691,38 @@ class VirtualminBackupService:
             str(SettingsService.get_setting("provisioning.migration_spool_dir", "/var/lib/praho/migration-spool"))
         )
 
-    def _fetch_archive_to_spool(  # noqa: PLR0911  # Distinct transport refusals preserve definite/unknown outcomes.
-        self, metadata: dict[str, Any]
+    def _fetch_archive_to_spool(self, metadata: dict[str, Any]) -> Result[None, str]:
+        """Pull the remote archive into the controller spool and delete the remote copy.
+
+        The writer has finished by now, so any failure of the whole fetch stage (spool setup, the
+        reservation, the transfer, its checksum evidence, an exception) removes the node copy at
+        once, keeping the original error and its retriability (#428 W8).
+        """
+        archive_name = str(metadata.get("archive_name") or "")
+        transfer_timeout = self._transfer_timeout()
+        if getattr(self, "_armed_archive", None) == archive_name and not self._extend_staged_due(
+            archive_name, transfer_timeout
+        ):
+            # A cleanup owns the name now; it may already be removing the archive.
+            return Err(
+                "The staged archive was claimed by its cleanup; it is not fetched or published",
+                retriability=Retriability.NOT_RETRIABLE,
+            )
+        try:
+            fetched = self._fetch_staged_archive(metadata, transfer_timeout)
+        except Exception as error:
+            fetched = Err(f"Backup archive fetch failed: {error}")
+        if fetched.is_ok() or not archive_name:
+            return fetched
+        warning = self._discard_staged(archive_name)
+        if warning:
+            return Err(f"{fetched.unwrap_err()} ({warning})", retriability=retriability_of(fetched))
+        return fetched
+
+    def _fetch_staged_archive(  # noqa: PLR0911  # Distinct transport refusals preserve definite/unknown outcomes.
+        self, metadata: dict[str, Any], transfer_timeout: int
     ) -> Result[None, str]:
-        """Pull the remote archive into the controller spool and delete the remote copy."""
+        """The fetch itself; the caller removes the node copy whenever this does not succeed."""
         from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
         from apps.infrastructure.imported_backup_transport import server_transport_ready  # noqa: PLC0415
 
@@ -1431,12 +1740,11 @@ class VirtualminBackupService:
         spool.mkdir(mode=0o700, parents=True, exist_ok=True)
         if spool.is_symlink() or spool.stat().st_mode & 0o077:
             return Err("Transfer spool must be a private directory", retriability=Retriability.NOT_RETRIABLE)
-        transfer_timeout = SettingsService.get_integer_setting("provisioning.migration_transfer_timeout_seconds", 3600)
         expected = estimated_transfer_bytes(int(metadata.get("disk_usage_mb") or 0))
         owner = f"job:{self._progress_key}" if getattr(self, "_progress_key", None) else f"backup:{archive_name}"
         reservation = acquire_spool_reservation(spool, archive_name, expected, owner, transfer_timeout + 300)
         if reservation.is_err():
-            return Err(reservation.unwrap_err())
+            return Err(reservation.unwrap_err(), retriability=retriability_of(reservation))
         try:
             variables: dict[str, Any] = {
                 "archive_name": archive_name,
@@ -1448,9 +1756,7 @@ class VirtualminBackupService:
             )
             if result.is_err() or not result.unwrap().success:
                 detail = result.unwrap_err() if result.is_err() else "playbook reported failure or timed out"
-                # The fetch may have died before its own remote-delete task ran;
-                # never strand a multi-GB temp archive on the node.
-                self._cleanup_remote_archive(self.server, archive_name)
+                # The fetch may have died before its own remote-delete task ran: the caller removes it.
                 return Err(f"Backup archive fetch failed: {detail}")
             checksums = set(re.findall(r"BACKUP_SHA256=([0-9a-f]{64})(?![0-9a-f])", result.unwrap().stdout))
             if len(checksums) != 1:
@@ -1591,9 +1897,9 @@ class VirtualminBackupService:
 
             # Execute backup
             self._update_backup_progress(backup_id, "backing_up", 30)
-            backup_result = self._call_checked(gateway, "backup-domain", backup_params, self._backup_command_timeout())
+            backup_result = self._dispatch_standalone_backup(gateway, backup_params, str(metadata["archive_name"]))
             if backup_result.is_err():
-                return Err(backup_result.unwrap_err())
+                return Err(backup_result.unwrap_err(), retriability=retriability_of(backup_result))
 
             return Ok(dest)
 
@@ -1819,9 +2125,9 @@ class VirtualminBackupService:
             backup_params = config_backup_params(domain=account.domain, dest=dest, chain_role=config.chain_role)
 
             self._update_backup_progress(backup_id, "backing_up_config", 50)
-            backup_result = self._call_checked(gateway, "backup-domain", backup_params, self._backup_command_timeout())
+            backup_result = self._dispatch_standalone_backup(gateway, backup_params, str(metadata["archive_name"]))
             if backup_result.is_err():
-                return Err(backup_result.unwrap_err())
+                return Err(backup_result.unwrap_err(), retriability=retriability_of(backup_result))
 
             return Ok(dest)
 

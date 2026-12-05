@@ -16,14 +16,21 @@ Every test provisions its own account, so a fault cannot spoil the next one.
 from __future__ import annotations
 
 import secrets
+import time
 from collections.abc import Callable
+from datetime import timedelta
 from time import perf_counter
 from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from django.utils import timezone
 
+from apps.provisioning import staged_archive_cleanup
 from apps.provisioning.models import Service
-from apps.provisioning.virtualmin_backup_service import BackupConfig, RestoreConfig
+from apps.provisioning.virtualmin_backup_service import REMOTE_ARCHIVE_DIR, BackupConfig, RestoreConfig
+from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
@@ -98,6 +105,32 @@ def _assert_restore_parked(
     assert management.create_backup_job(account, BackupConfig(backup_type="config_only")).is_ok()
 
 
+def _sweep(record: StagedArchiveCleanup) -> dict[str, Any]:
+    """One pass of the deferred cleanup for this record, made due now, run inline instead of queued."""
+    StagedArchiveCleanup.objects.filter(pk=record.pk).update(due_at=timezone.now() - timedelta(seconds=1))
+    with patch.object(staged_archive_cleanup, "async_task") as queue:
+        staged_archive_cleanup.reclaim_staged_archives()
+    [delivery] = [args for args in (c.args for c in queue.call_args_list) if args[1] == str(record.pk)]
+    return staged_archive_cleanup.cleanup_staged_archive(delivery[1], delivery[2])
+
+
+def _assert_the_sweep_removes_what_the_fault_left(
+    bench: Bench, chaos: Chaos, account: VirtualminAccount, since: Any
+) -> None:
+    """#428: the unanswered backup's archive is recorded, kept while a writer runs, and removed once none does."""
+    records = list(StagedArchiveCleanup.objects.filter(server=account.server, created_at__gte=since))
+    assert len(records) == 1, "an unanswered backup leaves exactly one durable record of its archive"
+    [record] = records
+    if chaos.running("vm-a", "backup-domain")():
+        left = bench.staged_strict(account)
+        assert _sweep(record) == {"action": "retrying"}, "a running backup writer keeps the archive"
+        assert set(left) <= set(bench.staged_strict(account)), "nothing is removed while a writer may hold it"
+    chaos.settle("vm-a")
+    assert _sweep(record) == {"action": "cleaned"}
+    assert not StagedArchiveCleanup.objects.filter(pk=record.pk).exists()
+    assert bench.staged_strict(account) == [], "no archive or sidecar is left on the node"
+
+
 def _backup_under_fault(bench: Bench, chaos: Chaos, domain: str, fault: Callable[[], None]) -> None:
     with chaos.hosted(domain) as account:
         lab = bench.lab_of(account)
@@ -105,12 +138,13 @@ def _backup_under_fault(bench: Bench, chaos: Chaos, domain: str, fault: Callable
         data.seed(secrets.token_hex(6))
         data.add_blob(BLOB_MB)
         before_data, before_objects = data.snapshot(), backup_objects(account.server)
+        since = timezone.now()
         with count_attempts() as attempts, chaos.during(chaos.staging_has_archive("vm-a"), fault, delay=1.0):
             job = bench.backup(account)
         chaos.mend()
         _assert_backup_failed_once_and_published_nothing(bench, account, job, attempts, before_objects)
         assert data.snapshot() == before_data, "a backup never changes the domain"
-        chaos.remove_staged("vm-a")
+        _assert_the_sweep_removes_what_the_fault_left(bench, chaos, account, since)
 
 
 def _restore_under_fault(bench: Bench, chaos: Chaos, domain: str, fault: Callable[[], None]) -> None:
@@ -173,3 +207,49 @@ def test_network_cut_preserves_the_node_endpoint_and_recovers_the_api(bench: Ben
         chaos.connect("vm-a")
         chaos.wait_api("vm-a")
     assert docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", container) == before
+
+
+def test_the_cleanup_waits_for_a_writer_holding_the_archive(bench: Bench, chaos: Chaos) -> None:
+    """#428 W9: a process holding the staged archive open keeps it, and its sidecars, until it lets go."""
+    chaos.settle("vm-a")
+    container = bench.node("vm-a").container
+    name = f"virtualmin_backup_{uuid4().hex}.tar.gz"
+    archive = f"{REMOTE_ARCHIVE_DIR}/{name}"
+    release = f"{REMOTE_ARCHIVE_DIR}/.release-{uuid4().hex}"
+    files = [archive, f"{archive}.dom", f"{archive}.info"]
+
+    def present() -> list[str]:
+        listing = docker("exec", container, "sh", "-c", 'ls -1A -- "$1"', "sh", REMOTE_ARCHIVE_DIR)
+        return sorted(f"{REMOTE_ARCHIVE_DIR}/{entry}" for entry in listing.split() if entry.startswith(name))
+
+    def holding() -> bool:
+        probe = 'for fd in /proc/[0-9]*/fd/*; do if [ "$(readlink "$fd" 2>/dev/null)" = "$1" ]; then echo held; fi; done'
+        return "held" in docker("exec", container, "sh", "-c", probe, "sh", archive, check=False).split()
+
+    docker("exec", container, "sh", "-c", 'umask 077; for f in "$@"; do printf x >"$f"; done', "sh", *files)
+    docker(
+        "exec", "-d", container, "sh", "-c",
+        'exec 3<"$1"; while [ ! -e "$2" ]; do sleep 0.2; done', "sh", archive, release,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not holding():
+            assert time.monotonic() < deadline, "the controlled writer never opened the archive"
+            time.sleep(0.5)
+        record = StagedArchiveCleanup.objects.create(
+            server=bench.server("vm-a"), archive_name=name, due_at=timezone.now()
+        )
+        assert _sweep(record) == {"action": "retrying"}
+        record.refresh_from_db()
+        assert "still in use" in record.last_error, record.last_error
+        assert present() == sorted(files), "the archive and its sidecars stay while a writer holds them"
+    finally:
+        docker("exec", container, "sh", "-c", 'touch -- "$1"', "sh", release)
+    deadline = time.monotonic() + 30
+    while holding():
+        assert time.monotonic() < deadline, "the controlled writer never let go"
+        time.sleep(0.5)
+    docker("exec", container, "rm", "-f", "--", release)
+    assert _sweep(record) == {"action": "cleaned"}
+    assert present() == []
+    assert not StagedArchiveCleanup.objects.filter(pk=record.pk).exists()

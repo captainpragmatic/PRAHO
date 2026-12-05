@@ -392,6 +392,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
     )
     from .virtualmin_backup_service import (  # noqa: PLC0415  # Circular
         CHAIN_ROLE_STANDALONE,
+        PUSH_TIMED_OUT,
         REMOTE_ARCHIVE_DIR,
         BackupConfig,
         VirtualminBackupService,
@@ -415,6 +416,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
 
     held: list[tuple[str, str]] = []  # (spool path, archive name)
     pushed: list[str] = []
+    push_timed_out = False
     determinate = False
     succeeded = False
     prior_status = ""
@@ -517,20 +519,27 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
         # ---- push both archives; the leases of what is still held are renewed at every stage -----
         for label in labels:
             if not service._owns_execution():
-                # Nothing destructive was issued: what an earlier push left on the node goes with this runner.
-                determinate = True
+                # Superseded: a takeover or re-run pushes these same published names, so what an earlier
+                # push left stays for the new owner (#428), as in the single restore. Not determinate.
                 return _superseded()
             for _path, name in held:
                 renew_spool_reservation(name, lease)
             service._update_restore_progress(restore_id, f"pushing_{label}", 55 if label == "base" else 62)
             manifest = manifests[label]
-            push = service._push_archive_to_target(
-                target_server, str(manifest["archive_name"]), str(manifest["checksum_sha256"])
-            )
+            name = str(manifest["archive_name"])
+            if not service._forget_staged_record(target_server, name):
+                determinate = True
+                return Err(
+                    "A cleanup record for the archive name could not be dropped; nothing pushed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
+            # Noted before the push: a failed or raised push may still leave a partial copy (#428).
+            pushed.append(name)
+            push = service._attempt_push(target_server, name, str(manifest["checksum_sha256"]))
             if push.is_err():
                 determinate = True  # nothing destructive was issued
+                push_timed_out = PUSH_TIMED_OUT in str(push.unwrap_err())
                 return Err(push.unwrap_err(), retriability=retriability_of(push))
-            pushed.append(str(manifest["archive_name"]))
 
         # ---- last gates before anything destructive ------------------------------------------------
         try:
@@ -546,8 +555,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 retriability=Retriability.NOT_RETRIABLE,
             )
         if not service._owns_execution():
-            determinate = True
-            return _superseded()
+            return _superseded()  # The pushed names stay for the new owner (see the push loop).
         readiness = server_transport_ready(target_server)
         if readiness.is_err():
             determinate = True
@@ -563,8 +571,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             )
             == 0
         ):
-            determinate = True
-            return _superseded()
+            return _superseded()  # The pushed names stay for the new owner (see the push loop).
 
         if not service._mark_restore_limits_issued():
             determinate = True
@@ -679,8 +686,20 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 logger.warning("⚠️ [PairRestore] Spool cleanup failed for %s", path)
             release_spool_reservation(name)
         if determinate:
-            for name in pushed:
-                service._cleanup_remote_archive(target_server, name)
+            # A runner that lost the job never removes a pushed name: the new owner pushes the same
+            # published names and may already have done so (#428). Ownership is re-checked before
+            # each removal; at the first loss the rest are kept.
+            left = []
+            for index, name in enumerate(pushed):
+                if not service._owns_execution():
+                    left.extend(pushed[index:])
+                    break
+                if not service._cleanup_remote_archive(target_server, name):
+                    left.append(name)
+            if push_timed_out:
+                left = list(pushed)
+            if left:
+                service._note_staged_left(note_sink, left)
             # The node is as it was (a refusal, or a refusal before the barrier): hand the account
             # back as it was. After a verified success it stays suspended for reconcile to enable.
             if status_changed and prior_status and not succeeded:
@@ -689,6 +708,9 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 ).update(  # fsm-bypass: CharField account status
                     status=prior_status, status_message="", updated_at=timezone.now()
                 )
+        elif pushed and service._owns_execution():
+            # Kept on purpose for reconciliation: the job says exactly what is on the target.
+            service._note_staged_left(note_sink, list(pushed))
 
 
 def release_pair_on_node(job: VirtualminProvisioningJob) -> Result[None, str]:
