@@ -450,3 +450,38 @@ class SpoolReservation(models.Model):
     expires_at = models.DateTimeField(db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class StagedArchiveCleanup(models.Model):
+    """A standalone backup archive that may still sit in a node's staging directory (#428).
+
+    Armed before ``backup-domain`` is sent and disarmed before the archive is verified or
+    published, so a published name never has a row. A row whose removal is uncertain is left for
+    the sweep (``staged_archive_cleanup``), which removes the exact name only once the node proves
+    no backup writer is running. ``claimed_at`` is never cleared once set: a name a cleanup has
+    ever claimed is never published.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    server = models.ForeignKey(
+        "provisioning.VirtualminServer", on_delete=models.CASCADE, related_name="staged_archive_cleanups"
+    )
+    archive_name = models.CharField(max_length=120)
+    due_at = models.DateTimeField(db_index=True)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    claim_token = models.UUIDField(null=True, blank=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "provisioning_staged_archive_cleanup"
+        db_table_comment = "Unpublished backup archive names still to be removed from a node's staging directory."
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(fields=("server", "archive_name"), name="staged_archive_cleanup_unique_name"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.archive_name} on {self.server_id}"

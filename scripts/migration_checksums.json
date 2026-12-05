@@ -164,6 +164,7 @@
     "services/platform/apps/provisioning/migrations/0044_database_overage_notice.py": "eac294d5543d2b6bb929ca37906f9c95e76b0fcc70497e7fef5508e01d553883",
     "services/platform/apps/provisioning/migrations/0045_database_overage_hold_tracking.py": "4cd7a0dd80feb281a47f2fcc83864e28eebc58e3328719969e0d13e8c69a3ec5",
     "services/platform/apps/provisioning/migrations/0046_database_overage_hold_follows_migration.py": "cf269e05c279962a17f617363b05a285770d804a8aad2ea61f197274b8d01ece",
+    "services/platform/apps/provisioning/migrations/0047_staged_archive_cleanup.py": "dbf5253206dc048e68b537b799654f08ee7bc5b68e60fc9fb96c9d7a1efb799d",
     "services/platform/apps/security/migrations/0001_initial.py": "9ac8ff6a7df2ad1fc63a6347f38bae4bb6ad67fead62219f0c6e975ec2ec200a",
     "services/platform/apps/security/migrations/0002_actions.py": "3f864099e603c43882f95a69401af9890e0745d8c50add9c0a846f530e00f6f9",
     "services/platform/apps/security/migrations/0002_customer_ip_observations.py": "3b8d89961adadb9a8e49cb2ad266c1cbfa60d8d46522ef49e3dd42023f4b4344",
