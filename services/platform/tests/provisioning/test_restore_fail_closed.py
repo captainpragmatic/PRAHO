@@ -14,13 +14,19 @@ import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 from django.test import TestCase
 from django.utils import timezone
 
 from apps.common.types import Err, Ok, Retriability, retriability_of
 from apps.provisioning.virtualmin_backup_service import RestoreConfig, VirtualminBackupService
-from apps.provisioning.virtualmin_gateway import VirtualminAPIError, VirtualminResponse
+from apps.provisioning.virtualmin_gateway import (
+    VirtualminAPIError,
+    VirtualminConfig,
+    VirtualminGateway,
+    VirtualminResponse,
+)
 from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminServer
 
@@ -349,3 +355,36 @@ class RestoreFailClosedTests(TestCase):
         self.push.assert_called_once()
         self.assertIs(retriability_of(result), Retriability.UNKNOWN)
         self.remote_cleanup.assert_not_called()
+
+    # ---- a gateway refusal before sending is a definite failure -----------------------------
+    def _refusal(self, **state: Any) -> Any:
+        """The Err a real gateway returns for restore-domain on a node it refuses before sending."""
+        node = VirtualminServer.objects.create(
+            hostname=f"refusing-{uuid4().hex[:8]}.example.com",
+            api_username="praho-api",
+            legacy_security_admission=True,
+            **state,
+        )
+        refused = VirtualminGateway(VirtualminConfig(server=node)).call("restore-domain", {"domain": "example.com"})
+        self.assertTrue(refused.is_err())
+        return refused
+
+    def test_a_hardening_fence_refusal_is_a_definite_restore_failure(self) -> None:
+        refused = self._refusal(security_operation=uuid4())
+        self.assertIn("fenced", str(refused.unwrap_err()))
+        self.gateway.call.return_value = refused
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_a_health_refusal_is_a_definite_restore_failure(self) -> None:
+        refused = self._refusal(status="disabled")
+        self.assertIn("not active", str(refused.unwrap_err()))
+        self.gateway.call.return_value = refused
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])

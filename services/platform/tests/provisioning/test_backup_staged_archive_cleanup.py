@@ -31,6 +31,7 @@ from apps.provisioning.virtualmin_gateway import (
     VirtualminUnreachableError,
 )
 from apps.provisioning.virtualmin_migration_models import SpoolReservation, StagedArchiveCleanup
+from apps.provisioning.virtualmin_models import VirtualminServer
 from tests.provisioning.test_virtualmin_backup_transport import ARCHIVE_BYTES, BackupNodeFixture, _response
 
 ARCHIVE = "virtualmin_backup_" + "b" * 32 + ".tar.gz"
@@ -198,6 +199,18 @@ class StagedArchiveLifecycleTests(BackupNodeFixture):
     def test_a_request_never_sent_removes_the_archive_at_once(self) -> None:
         refused = VirtualminUnreachableError("Connection error to vm1: refused", "vm1.example.com")
         self.backup_reply = Err(refused, retriability=refused.retriability)
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_gateway_refusal_before_sending_removes_the_archive_at_once(self) -> None:
+        fenced = VirtualminServer.objects.create(
+            hostname="fenced.example.com", api_username="praho-api", legacy_security_admission=True,
+            security_operation=uuid4(),
+        )
+        refused = VirtualminGateway(VirtualminConfig(server=fenced)).call("backup-domain", {"domain": "x.example.com"})
+        self.assertIn("fenced", str(refused.unwrap_err()))
+        self.backup_reply = refused
         result = self._backup()
         self.assertTrue(result.is_err())
         self._assert_removed_at_once(self._dispatched())

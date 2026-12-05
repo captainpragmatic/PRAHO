@@ -29,7 +29,7 @@ node copy. This note describes how an archive that never got that far is removed
 
 | Outcome | What happens |
 |---|---|
-| Parsed rejection from `backup-domain`, or a request that never reached the panel | Removed at once. If the removal fails, the record stays, due in 15 minutes. |
+| Parsed rejection from `backup-domain`, a request that never reached the panel, or a gateway refusal before sending (hardening fence, validation, health, missing credential, rate limit, an expired deadline) | Removed at once. If the removal fails, the record stays, due in 15 minutes. |
 | Any other failure of the call (no answer, an ambiguous answer, a TLS error) | The record stays, due in 5 minutes. The program may still be running. |
 | Any failure of the fetch stage (spool, reservation, transfer, checksum evidence, an exception) | Removed at once; the original error and its retriability are kept. |
 | Success | The record is dropped before verification; the fetch already removed the node copy. |
@@ -74,6 +74,8 @@ published name is never claimed. `claimed_at` is never cleared once set.
 A restore's pushed archive is a published name and is never deferred.
 
 - A push that failed, raised or timed out leads to the checked removal of every name it pushed.
+- `restore-domain` is a definite failure only after a parsed rejection, a request that never reached the panel, or
+  a gateway refusal before sending; any other failure keeps the archive and parks the job for attention.
 - A failed removal is logged and recorded on the job as `staged_archive_left`.
 - An uncertain restore keeps its archive on purpose, for the operator.
 

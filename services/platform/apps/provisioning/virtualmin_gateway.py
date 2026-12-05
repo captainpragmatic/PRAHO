@@ -495,7 +495,7 @@ class VirtualminAPIError(Exception):
 
     default_retriability = Retriability.NOT_RETRIABLE
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # Keyword-only outcome markers beside the positional context
         self,
         message: str,
         server: str = "",
@@ -503,12 +503,15 @@ class VirtualminAPIError(Exception):
         http_status: int = 0,
         *,
         retriability: Retriability | None = None,
+        dispatched: bool = True,
     ):
         super().__init__(message)
         self.server = server
         self.program = program
         self.http_status = http_status
         self.retriability = retriability if retriability is not None else self.default_retriability
+        # False only where call() returns before any request is made: the program cannot be running.
+        self.dispatched = dispatched
 
 
 class VirtualminAuthError(VirtualminAPIError):
@@ -945,9 +948,12 @@ class VirtualminGateway:
             Result containing VirtualminResponse or error
         """
         start_time = time.time()
+        # Every refusal before the request loop carries dispatched=False: nothing reached the node.
         if deadline is not None and time.perf_counter() >= deadline:
             return Err(
-                VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, program),
+                VirtualminAPIError(
+                    _("Virtualmin call deadline exceeded"), self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -960,7 +966,7 @@ class VirtualminGateway:
 
         except ValidationError as e:
             return Err(
-                VirtualminAPIError(f"Validation error: {e}", self.server.hostname, program),
+                VirtualminAPIError(f"Validation error: {e}", self.server.hostname, program, dispatched=False),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -972,13 +978,15 @@ class VirtualminGateway:
             and VirtualminServer.objects.filter(pk=self.server.pk, security_operation__isnull=False).exists()
         ):
             return Err(
-                VirtualminAPIError("Node hardening is unresolved; mutation is fenced", self.server.hostname, program),
+                VirtualminAPIError(
+                    "Node hardening is unresolved; mutation is fenced", self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
         health_result = self._validate_server_health(program)
         if health_result.is_err():
             return Err(
-                VirtualminAPIError(health_result.unwrap_err(), self.server.hostname, program),
+                VirtualminAPIError(health_result.unwrap_err(), self.server.hostname, program, dispatched=False),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -986,7 +994,9 @@ class VirtualminGateway:
         rate_limit_outcome = self._check_rate_limit(program)
         if rate_limit_outcome is RateLimitOutcome.EXHAUSTED:
             return Err(
-                VirtualminRateLimitedError(f"Rate limit exceeded for {program}", self.server.hostname, program),
+                VirtualminRateLimitedError(
+                    f"Rate limit exceeded for {program}", self.server.hostname, program, dispatched=False
+                ),
                 retriability=Retriability.RETRIABLE,
             )
         if rate_limit_outcome is RateLimitOutcome.BACKEND_ERROR:
@@ -998,6 +1008,7 @@ class VirtualminGateway:
                     f"Rate-limit backend unavailable for {program} — refusing to proceed unmetered",
                     self.server.hostname,
                     program,
+                    dispatched=False,
                 )
             )
 
@@ -1026,6 +1037,7 @@ class VirtualminGateway:
                     f"No usable Virtualmin credential for {self.server.hostname}: {auth_result.unwrap_err()}",
                     self.server.hostname,
                     program,
+                    dispatched=False,
                 ),
                 retriability=Retriability.NOT_RETRIABLE,
             )

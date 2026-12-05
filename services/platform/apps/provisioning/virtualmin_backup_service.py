@@ -500,8 +500,9 @@ class VirtualminBackupService:
         """``_call_checked`` plus whether a failure proves the program is not running on the node.
 
         Only two failures prove that: the program's own parsed rejection, and a request that never
-        reached the panel. NOT_RETRIABLE alone does not: a TLS error can arrive during the long
-        wait for the response while the program keeps running (#428 v2.1 C1).
+        reached the panel (the gateway's own refusals before sending carry ``dispatched=False``).
+        NOT_RETRIABLE alone does not: a TLS error can arrive during the long wait for the response
+        while the program keeps running (#428 v2.1 C1).
         """
         if deadline is None:
             result = gateway.call(program, params, timeout_seconds=timeout_seconds)
@@ -509,8 +510,10 @@ class VirtualminBackupService:
             result = gateway.call(program, params, timeout_seconds=timeout_seconds, deadline=deadline)
         if result.is_err():
             error = result.unwrap_err()
-            never_sent = isinstance(error, VirtualminUnreachableError) or (
-                retriability_of(result) is Retriability.RETRIABLE
+            never_sent = (
+                getattr(error, "dispatched", True) is False
+                or isinstance(error, VirtualminUnreachableError)
+                or retriability_of(result) is Retriability.RETRIABLE
             )
             return Err(f"{program} failed: {error}", retriability=retriability_of(result)), never_sent
         response = result.unwrap()
