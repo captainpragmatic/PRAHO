@@ -687,11 +687,15 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             release_spool_reservation(name)
         if determinate:
             # A runner that lost the job never removes a pushed name: the new owner pushes the same
-            # published names and may already have done so (#428).
-            if not service._owns_execution():
-                left = list(pushed)
-            else:
-                left = [name for name in pushed if not service._cleanup_remote_archive(target_server, name)]
+            # published names and may already have done so (#428). Ownership is re-checked before
+            # each removal; at the first loss the rest are kept.
+            left = []
+            for index, name in enumerate(pushed):
+                if not service._owns_execution():
+                    left.extend(pushed[index:])
+                    break
+                if not service._cleanup_remote_archive(target_server, name):
+                    left.append(name)
             if push_timed_out:
                 left = list(pushed)
             if left:

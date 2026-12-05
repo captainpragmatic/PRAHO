@@ -432,6 +432,25 @@ class PairWorkflowTests(PairRestoreCase):
         self.assertEqual(self.cleaned, [], "a runner that lost the job never removes a pushed name")
         self.assertNotIn("node step", self.events)
 
+    def test_a_takeover_during_the_first_removal_keeps_the_second_archive(self) -> None:
+        """Ownership is re-checked before each removal, not once for the batch (#428 review)."""
+        job = self.admit().unwrap()
+
+        def fail_the_second_push(count: int) -> None:
+            if count == 2:
+                self.push_result = Err("copy failed", retriability=Retriability.NOT_RETRIABLE)
+
+        def remove_then_lose_the_job(server: Any, name: str) -> bool:
+            self.cleaned.append(name)
+            VirtualminProvisioningJob.take_over_execution(job.pk, "attention", "Worker interrupted")
+            return True
+
+        self.after_push = fail_the_second_push
+        with patch.object(VirtualminBackupService, "_cleanup_remote_archive", side_effect=remove_then_lose_the_job):
+            self.execute(job)
+        self.assertEqual(self.pushed, [BASE_ARCHIVE, DIFF_ARCHIVE])
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE], "the second archive stays once the job changed owner")
+
     def test_a_push_that_raises_still_removes_both_archives_and_records_what_remains(self) -> None:
         pushes = iter([Ok(None), RuntimeError("ssh died mid-copy")])
 

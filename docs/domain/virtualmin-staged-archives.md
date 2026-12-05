@@ -88,5 +88,9 @@ A restore's pushed archive is a published name and is never deferred.
 - **A timed-out push.** The push timeout bounds only the local Ansible process. A delayed copy can rename the archive
   into place after the removal found nothing, so every timed-out push is recorded as `staged_archive_left`. To
   reconcile, list the node's staging directory and remove that exact name and its sidecars once no restore runs.
+- **A takeover during one cleanup call.** Ownership is checked immediately before each removal of a pushed name,
+  but a takeover that lands while one removal call is running can still race a replacement restore that pushes the
+  same name. Reaching it needs an operator to start a new restore of the same backup within that one cleanup call.
+  Closing it would need staging names specific to each execution.
 - **A worker killed mid-push.** Pushed names are recorded on the job only after the push returns, so a worker killed
   during a push leaves a published archive with no record.
