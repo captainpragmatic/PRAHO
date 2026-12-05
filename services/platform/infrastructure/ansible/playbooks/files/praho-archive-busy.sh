@@ -47,7 +47,11 @@ for process in "${processes[@]}"; do
     busy "unreadable_descriptors $pid"
   fi
   for descriptor in "$descriptors"/*; do
-    target=$(readlink -- "$descriptor" 2>/dev/null) || continue # closed between the glob and the read
+    if ! target=$(readlink -- "$descriptor" 2>/dev/null); then
+      # Only a descriptor that closed between the glob and the read is benign; any other failure is unknown.
+      [[ -e $descriptor || -L $descriptor ]] || continue
+      busy "unreadable_descriptor $pid"
+    fi
     case $target in
       "$ARCHIVE" | "$ARCHIVE.dom" | "$ARCHIVE.info") busy "archive_open $pid" ;;
     esac

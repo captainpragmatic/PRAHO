@@ -104,3 +104,9 @@ class ArchiveBusyProbeTests(SimpleTestCase):
 
     def test_a_malformed_archive_path_is_busy(self) -> None:
         self.assert_busy("invalid_path", archive_path=f"{self.archive} ; rm -rf /")
+
+    def test_a_descriptor_that_cannot_be_read_as_a_link_is_busy(self) -> None:
+        """Only a descriptor that closed meanwhile is benign; any other readlink failure fails closed."""
+        directory = self.process("906", "/usr/bin/perl")
+        (directory / "fd" / "7").write_bytes(b"")  # present, but readlink fails on it
+        self.assert_busy("unreadable_descriptor")
