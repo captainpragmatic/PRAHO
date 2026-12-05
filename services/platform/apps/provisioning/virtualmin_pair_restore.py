@@ -519,8 +519,8 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
         # ---- push both archives; the leases of what is still held are renewed at every stage -----
         for label in labels:
             if not service._owns_execution():
-                # Nothing destructive was issued: what an earlier push left on the node goes with this runner.
-                determinate = True
+                # Superseded: a takeover or re-run pushes these same published names, so what an earlier
+                # push left stays for the new owner (#428), as in the single restore. Not determinate.
                 return _superseded()
             for _path, name in held:
                 renew_spool_reservation(name, lease)
@@ -555,8 +555,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 retriability=Retriability.NOT_RETRIABLE,
             )
         if not service._owns_execution():
-            determinate = True
-            return _superseded()
+            return _superseded()  # The pushed names stay for the new owner (see the push loop).
         readiness = server_transport_ready(target_server)
         if readiness.is_err():
             determinate = True
@@ -572,8 +571,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             )
             == 0
         ):
-            determinate = True
-            return _superseded()
+            return _superseded()  # The pushed names stay for the new owner (see the push loop).
 
         if not service._mark_restore_limits_issued():
             determinate = True

@@ -388,7 +388,8 @@ class PairWorkflowTests(PairRestoreCase):
             "the lease is the transfer lease plus the safety backup's own budget",
         )
 
-    def test_a_runner_superseded_at_the_second_push_cleans_the_first_archive(self) -> None:
+    def test_a_runner_superseded_at_the_second_push_keeps_what_a_new_owner_may_push(self) -> None:
+        """A takeover or re-run pushes the same published names: the old runner never removes them (#428)."""
         job = self.admit().unwrap()
 
         def take_over_after_the_first_push(count: int) -> None:
@@ -398,7 +399,7 @@ class PairWorkflowTests(PairRestoreCase):
         self.after_push = take_over_after_the_first_push
         job = self.execute(job)
         self.assertEqual(self.pushed, [BASE_ARCHIVE], "the second archive was never pushed")
-        self.assertEqual(self.cleaned, [BASE_ARCHIVE], "the first archive does not stay behind on the node")
+        self.assertEqual(self.cleaned, [], "a superseded runner leaves the pushed names to the new owner")
         self.assertNotIn("node step", self.events)
 
     def test_a_push_failure_is_definite_and_removes_what_was_pushed(self) -> None:
