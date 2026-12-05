@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed or timed-out Virtualmin backup no longer leaves its staged archive, and the `.dom` sidecar with the domain's database passwords, on the node (#428). A standalone backup records the archive name before dispatch. A certain failure removes the archive at once; an uncertain one leaves it to a sweep that runs with the stalled-operation reclaim and removes it only after the node shows no backup writer can still hold it. A name a cleanup has claimed is never published. A failed restore push now removes what reached the target, and records any copy it could not remove on the job. Backups dispatched before this release are not swept: remove their leftovers by hand. See [the staged archive lifecycle](docs/domain/virtualmin-staged-archives.md).
+
 - A component migration's source cleanup no longer parks for manual review when only the services check after a finished step failed, such as one DNS query timing out (#880). A retry re-runs that check against the recorded baseline when the step's own work still verifies; a real change in a retained service, or a step that can't be proven complete, still refuses. DNS reads in that check retry up to three times, and a failure now records the step, the error and which retained parts changed, and logs the node's redacted reason.
 
 - `make i18n-check` and `make i18n-extract` no longer read coverage HTML (`htmlcov/`) under a service tree as translation source (#881).
