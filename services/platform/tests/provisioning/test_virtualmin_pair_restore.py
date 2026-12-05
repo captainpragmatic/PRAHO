@@ -324,6 +324,15 @@ class PairWorkflowTests(PairRestoreCase):
         self.assertTrue(account_has_active_operation(self.account), "the exclusion holds until an operator resolves it")
         self.assertEqual(self.cleaned, [], "the operator's resolution removes the staged archives")
 
+    def test_an_uncertain_pair_restore_records_the_archives_it_keeps(self) -> None:
+        self.node_outcome = node_result(
+            "failed", "barrier_undo_incomplete", checkpoints=(checkpoint("barrier_up", odd_hosts="301"),)
+        )
+        job = self.execute(self.admit().unwrap())
+        self.assertEqual(job.status, "attention", job.status_message)
+        self.assertEqual(self.cleaned, [])
+        self.assertEqual(job.parameters.get("staged_archive_left"), [BASE_ARCHIVE, DIFF_ARCHIVE])
+
     def test_any_failure_after_the_barrier_parks_the_job_with_its_checkpoints(self) -> None:
         stopped = (checkpoint("barrier_up"), checkpoint("after_base"))
         cases = {

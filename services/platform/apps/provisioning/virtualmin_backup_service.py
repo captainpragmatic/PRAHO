@@ -1148,6 +1148,9 @@ class VirtualminBackupService:
                     removed = self._cleanup_remote_archive(target_server, archive_name)
                     if not removed or push_timed_out:
                         self._note_staged_left(note_sink, [archive_name])
+            elif remote_pushed and self._owns_execution():
+                # Kept on purpose for reconciliation: the job says exactly what is on the target.
+                self._note_staged_left(note_sink, [archive_name])
 
     def _target_domain_gate(
         self, target_server: VirtualminServer, account: VirtualminAccount, *, force: bool

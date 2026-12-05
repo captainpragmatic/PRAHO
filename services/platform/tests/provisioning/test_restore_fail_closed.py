@@ -487,3 +487,22 @@ class RestoreFailClosedTests(TestCase):
         self.push.assert_called_once()
         self.assertIs(retriability_of(result), Retriability.RETRIABLE)
         self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_an_uncertain_restore_records_the_archive_it_keeps(self) -> None:
+        error = VirtualminAPIError("SSL error connecting to vm: EOF", "vm.example.com", retriability=Retriability.NOT_RETRIABLE)
+        cases = {
+            "tls error after sending": {"call": Err(error, retriability=Retriability.NOT_RETRIABLE)},
+            "verification failed": {"call": _restore_response(success=True, raw=json.dumps({"status": "success"}))},
+        }
+        for label, case in cases.items():
+            with self.subTest(label):
+                self.remote_cleanup.reset_mock()
+                self.gateway.call.return_value = case["call"]
+                notes, sink = self._sink()
+                with patch.object(
+                    VirtualminBackupService, "_verify_restored_domain", return_value=Err("listing failed")
+                ):
+                    result = self.service.restore_domain(account=self.account, config=self.config, note_sink=sink)
+                self.assertIs(retriability_of(result), Retriability.UNKNOWN)
+                self.remote_cleanup.assert_not_called()
+                self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)

@@ -77,7 +77,8 @@ A restore's pushed archive is a published name and is never deferred.
 - `restore-domain` is a definite failure only after a parsed rejection, a request that never reached the panel, or
   a gateway refusal before sending; any other failure keeps the archive and parks the job for attention.
 - A failed removal is logged and recorded on the job as `staged_archive_left`.
-- An uncertain restore keeps its archive on purpose, for the operator.
+- An uncertain restore keeps its archive on purpose, for the operator, and records it on the job as
+  `staged_archive_left` while the runner still owns the job.
 
 ## Upgrade boundary and accepted residuals
 

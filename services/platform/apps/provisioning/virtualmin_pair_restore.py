@@ -708,6 +708,9 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 ).update(  # fsm-bypass: CharField account status
                     status=prior_status, status_message="", updated_at=timezone.now()
                 )
+        elif pushed and service._owns_execution():
+            # Kept on purpose for reconciliation: the job says exactly what is on the target.
+            service._note_staged_left(note_sink, list(pushed))
 
 
 def release_pair_on_node(job: VirtualminProvisioningJob) -> Result[None, str]:
