@@ -23,7 +23,11 @@ from django.test import SimpleTestCase
 from django.utils import timezone
 
 from apps.common.types import Err, Ok, Result, Retriability, retriability_of
-from apps.provisioning.virtualmin_backup_service import BackupConfig, VirtualminBackupService
+from apps.provisioning.virtualmin_backup_service import (
+    STAGED_ARCHIVE_MARGIN,
+    BackupConfig,
+    VirtualminBackupService,
+)
 from apps.provisioning.virtualmin_gateway import (
     VirtualminAPIError,
     VirtualminConfig,
@@ -340,28 +344,53 @@ class StagedArchiveLifecycleTests(BackupNodeFixture):
         self.assertEqual([playbook for playbook, _ in self.played], [])
         self.assertTrue(StagedArchiveCleanup.objects.exists(), "the claimed record stays with the sweep")
 
-    def test_the_fetch_pushes_the_due_time_past_its_own_budget(self) -> None:
-        """A transfer timeout raised after dispatch cannot let the due time pass mid-fetch."""
-        transfer = {"seconds": 60}
-        due_at_fetch: list[Any] = []
+    def test_one_transfer_budget_bounds_the_whole_backup(self) -> None:
+        """Successive reads of the setting differ; the record, the reservation and the fetch use one value."""
+        reads = iter(range(1000, 100000, 1000))
+        seen: dict[str, Any] = {}
 
-        def raised_after_dispatch() -> Any:
-            transfer["seconds"] = 7200
+        def integer_setting(key: str, default: Any = None) -> Any:
+            return next(reads) if key == "provisioning.migration_transfer_timeout_seconds" else default
+
+        def dispatched() -> Any:
+            row = StagedArchiveCleanup.objects.get()
+            seen["armed_budget"] = row.due_at - timezone.now()
             return _response("backup-domain")
 
         def watched_fetch(variables: dict[str, Any]) -> Any:
-            due_at_fetch.append(StagedArchiveCleanup.objects.get().due_at)
+            seen["due_at_fetch"] = StagedArchiveCleanup.objects.get().due_at
+            seen["fetch_started"] = timezone.now()
             return self._good_fetch(variables)
 
-        def integer_setting(key: str, default: Any = None) -> Any:
-            return transfer["seconds"] if key == "provisioning.migration_transfer_timeout_seconds" else default
+        original_fake = self._fake_fetch
 
-        self.backup_reply = raised_after_dispatch
+        def runner(deployment: Any, playbook: str, variables: dict[str, Any], **kwargs: Any) -> Any:
+            if playbook == FETCH:
+                seen["fetch_timeout"] = kwargs["timeout_seconds"]
+            return original_fake(deployment, playbook, variables, **kwargs)
+
+        from apps.provisioning import spool  # noqa: PLC0415
+
+        reserve = spool.acquire_spool_reservation
+
+        def reservation(*args: Any) -> Any:
+            seen["reservation_ttl"] = args[4]
+            return reserve(*args)
+
+        self.backup_reply = dispatched
         self.fetch = watched_fetch
-        with patch("apps.settings.services.SettingsService.get_integer_setting", side_effect=integer_setting):
-            started = timezone.now()
+        self.ansible.run_playbook.side_effect = runner
+        with (
+            patch("apps.settings.services.SettingsService.get_integer_setting", side_effect=integer_setting),
+            patch("apps.provisioning.spool.acquire_spool_reservation", side_effect=reservation),
+        ):
             self.assertTrue(self._backup().is_ok())
-        self.assertGreater(due_at_fetch[0], started + timedelta(seconds=7200))
+        budget = seen["fetch_timeout"]
+        backup_timeout = 1800
+        armed = seen["armed_budget"].total_seconds() - backup_timeout - STAGED_ARCHIVE_MARGIN.total_seconds()
+        self.assertAlmostEqual(armed, budget, delta=5)
+        self.assertEqual(seen["reservation_ttl"], budget + 300)
+        self.assertGreater(seen["due_at_fetch"], seen["fetch_started"] + timedelta(seconds=budget))
 
 
 class TransferTimeoutEffectTests(BackupNodeFixture):

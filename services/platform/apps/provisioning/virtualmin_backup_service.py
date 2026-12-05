@@ -475,6 +475,7 @@ class VirtualminBackupService:
         self._chain_step_state: str | None = None
         # The standalone archive this backup has a StagedArchiveCleanup record for (#428).
         self._armed_archive: str | None = None
+        self._transfer_budget: int | None = None
 
     def _call_checked(
         self,
@@ -534,9 +535,14 @@ class VirtualminBackupService:
     def _backup_command_timeout(self) -> int:
         return SettingsService.get_integer_setting("provisioning.migration_backup_timeout_seconds", 1800)
 
-    @staticmethod
-    def _transfer_timeout() -> int:
-        return SettingsService.get_integer_setting("provisioning.migration_transfer_timeout_seconds", 3600)
+    def _transfer_timeout(self) -> int:
+        """The transfer budget, read once per backup: the record's due time, the spool reservation and
+        the fetch playbook all use the same value, so a setting changed mid-backup cannot split them."""
+        budget = getattr(self, "_transfer_budget", None)
+        if budget is None:
+            budget = SettingsService.get_integer_setting("provisioning.migration_transfer_timeout_seconds", 3600)
+            self._transfer_budget = budget
+        return budget
 
     # ---- staged archive lifecycle (#428; docs/domain/virtualmin-incremental-contract.md) ----------
     # A standalone archive is armed (recorded) before backup-domain is sent and disarmed before it
@@ -649,11 +655,11 @@ class VirtualminBackupService:
         finally:
             self._armed_archive = None
 
-    def _extend_staged_due(self, archive_name: str) -> bool:
+    def _extend_staged_due(self, archive_name: str, transfer_timeout: int) -> bool:
         """Push the due time past the fetch's own budget; False when a cleanup has claimed the name."""
         from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
 
-        due_at = timezone.now() + timedelta(seconds=self._transfer_timeout() + 300) + STAGED_ARCHIVE_MARGIN
+        due_at = timezone.now() + timedelta(seconds=transfer_timeout + 300) + STAGED_ARCHIVE_MARGIN
         try:
             return (
                 StagedArchiveCleanup.objects.filter(
@@ -825,6 +831,7 @@ class VirtualminBackupService:
             backup_id = self._generate_backup_id(account)
             self._progress_key: str | None = progress_key or backup_id
             self._ownership = ownership
+            self._transfer_budget = None
             backup_metadata = self._initialize_backup_metadata(account, config.backup_type, backup_id, config)
             self._update_backup_progress(backup_id, "initializing", 0)
 
@@ -844,6 +851,7 @@ class VirtualminBackupService:
             self._ownership = None
             self._chain_step_state = None
             self._armed_archive = None
+            self._transfer_budget = None
 
     def _settle_chain_error(self, failure: Result[dict[str, Any], str]) -> Result[dict[str, Any], str]:
         """Keep UNKNOWN only for an error that leaves the node step itself uncertain.
@@ -1683,14 +1691,17 @@ class VirtualminBackupService:
         once, keeping the original error and its retriability (#428 W8).
         """
         archive_name = str(metadata.get("archive_name") or "")
-        if getattr(self, "_armed_archive", None) == archive_name and not self._extend_staged_due(archive_name):
+        transfer_timeout = self._transfer_timeout()
+        if getattr(self, "_armed_archive", None) == archive_name and not self._extend_staged_due(
+            archive_name, transfer_timeout
+        ):
             # A cleanup owns the name now; it may already be removing the archive.
             return Err(
                 "The staged archive was claimed by its cleanup; it is not fetched or published",
                 retriability=Retriability.NOT_RETRIABLE,
             )
         try:
-            fetched = self._fetch_staged_archive(metadata)
+            fetched = self._fetch_staged_archive(metadata, transfer_timeout)
         except Exception as error:
             fetched = Err(f"Backup archive fetch failed: {error}")
         if fetched.is_ok() or not archive_name:
@@ -1701,7 +1712,7 @@ class VirtualminBackupService:
         return fetched
 
     def _fetch_staged_archive(  # noqa: PLR0911  # Distinct transport refusals preserve definite/unknown outcomes.
-        self, metadata: dict[str, Any]
+        self, metadata: dict[str, Any], transfer_timeout: int
     ) -> Result[None, str]:
         """The fetch itself; the caller removes the node copy whenever this does not succeed."""
         from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
@@ -1721,7 +1732,6 @@ class VirtualminBackupService:
         spool.mkdir(mode=0o700, parents=True, exist_ok=True)
         if spool.is_symlink() or spool.stat().st_mode & 0o077:
             return Err("Transfer spool must be a private directory", retriability=Retriability.NOT_RETRIABLE)
-        transfer_timeout = SettingsService.get_integer_setting("provisioning.migration_transfer_timeout_seconds", 3600)
         expected = estimated_transfer_bytes(int(metadata.get("disk_usage_mb") or 0))
         owner = f"job:{self._progress_key}" if getattr(self, "_progress_key", None) else f"backup:{archive_name}"
         reservation = acquire_spool_reservation(spool, archive_name, expected, owner, transfer_timeout + 300)
