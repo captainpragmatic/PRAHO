@@ -447,15 +447,33 @@ class RestoreFailClosedTests(TestCase):
         self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
         self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
 
-    def test_a_pre_send_refusal_after_an_earlier_attempt_stays_uncertain(self) -> None:
+    def test_a_refusal_after_an_attempt_that_reached_the_network_stays_uncertain(self) -> None:
         gateway = self._reachable_gateway()
         unreachable = VirtualminUnreachableError("Connection timeout", "inloop", retriability=Retriability.RETRIABLE)
         with (
             patch.object(gateway, "_check_qps_limit", side_effect=[RateLimitOutcome.ALLOWED, RateLimitOutcome.BACKEND_ERROR]),
-            patch.object(gateway, "_make_request", wraps=gateway._make_request) as attempts,
-            patch("apps.provisioning.virtualmin_gateway.safe_request", side_effect=[unreachable]),
+            patch("apps.provisioning.virtualmin_gateway.safe_request", side_effect=[unreachable]) as sent,
             patch("apps.provisioning.virtualmin_gateway.time.sleep"),
         ):
             refused = gateway.call("restore-domain", {"domain": "example.com"})
-        self.assertEqual(attempts.call_count, 2)
+        self.assertEqual(sent.call_count, 1, "the first attempt reached the network")
+        self.assertIn("rate-limit backend", str(refused.unwrap_err()))
         self.assertIs(getattr(refused.unwrap_err(), "dispatched", True), True)
+
+    def test_two_local_refusals_in_a_row_stay_not_sent(self) -> None:
+        gateway = self._reachable_gateway()
+        with (
+            patch.object(
+                gateway, "_check_qps_limit", side_effect=[RateLimitOutcome.EXHAUSTED, RateLimitOutcome.BACKEND_ERROR]
+            ),
+            patch("apps.provisioning.virtualmin_gateway.safe_request") as sent,
+            patch("apps.provisioning.virtualmin_gateway.time.sleep"),
+        ):
+            refused = gateway.call("restore-domain", {"domain": "example.com"})
+        sent.assert_not_called()
+        self.assertIn("rate-limit backend", str(refused.unwrap_err()))
+        self.assertIs(getattr(refused.unwrap_err(), "dispatched", True), False)
+        self.gateway.call.return_value = refused
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])

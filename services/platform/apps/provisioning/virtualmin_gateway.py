@@ -838,6 +838,9 @@ class VirtualminGateway:
         self.config = config
         self.server = config.server
         self._credential_vault: CredentialVault | None = None
+        # Whether an attempt of the current call() reached safe_request (#428): until then a refusal
+        # proves the request was never sent.
+        self._reached_network = False
 
     def _get_credential_vault(self) -> CredentialVault:
         """Lazy load credential vault"""
@@ -1043,7 +1046,8 @@ class VirtualminGateway:
             )
         call_auth = auth_result.unwrap()
 
-        # Make API request with retries
+        # Make API request with retries. Set by _execute_http_request when an attempt reaches the network.
+        self._reached_network = False
         last_error: VirtualminAPIError | None = None
         is_read_only = is_virtualmin_read_only_program(program)
         max_retries = _integer_config_or_default(
@@ -1091,8 +1095,8 @@ class VirtualminGateway:
 
                 return Ok(virtualmin_response)
             except VirtualminAPIError as e:
-                if attempt > 0:
-                    # An earlier attempt of this call may have been sent: a refusal now proves nothing.
+                if self._reached_network:
+                    # An attempt of this call reached the network: a later refusal proves nothing.
                     e.dispatched = True
                 last_error = e
                 logger.warning(f"⚠️ [Virtualmin] Attempt {attempt + 1}/{max_retries} failed: {e}")
@@ -1116,7 +1120,12 @@ class VirtualminGateway:
         if deadline is not None and time.perf_counter() >= deadline:
             logger.warning("⚠️ [Virtualmin] %s stopped at the call deadline", program)
             return Err(
-                VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, program),
+                VirtualminAPIError(
+                    _("Virtualmin call deadline exceeded"),
+                    self.server.hostname,
+                    program,
+                    dispatched=self._reached_network,
+                ),
                 retriability=Retriability.NOT_RETRIABLE,
             )
 
@@ -1279,6 +1288,7 @@ class VirtualminGateway:
             retry_connection_errors=False,
         )
 
+        self._reached_network = True
         return safe_request(
             "GET",
             self.server.api_url,
