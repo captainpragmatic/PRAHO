@@ -398,3 +398,21 @@ class RestoreFailClosedTests(TestCase):
         self.push.assert_called_once()
         self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
         self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_a_takeover_during_a_failed_push_never_removes_the_pushed_archive(self) -> None:
+        """The failed push is definite, but the name is shared with the new owner's push (#428 review P1)."""
+        owned = {"now": True}
+
+        def push_then_lose_the_job(*args: Any, **kwargs: Any) -> Any:
+            owned["now"] = False
+            return Err("Backup archive push failed: copy died", retriability=Retriability.NOT_RETRIABLE)
+
+        self.push.side_effect = push_then_lose_the_job
+        notes, sink = self._sink()
+        result = self.service.restore_domain(
+            account=self.account, config=self.config, ownership=lambda: owned["now"], note_sink=sink
+        )
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.remote_cleanup.assert_not_called()
+        self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)

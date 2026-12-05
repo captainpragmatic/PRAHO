@@ -417,6 +417,21 @@ class PairWorkflowTests(PairRestoreCase):
         # The failed differential push may have left a partial copy too (#428).
         self.assertEqual(self.cleaned, [BASE_ARCHIVE, DIFF_ARCHIVE])
 
+    def test_a_takeover_during_a_failed_push_never_removes_the_pushed_archives(self) -> None:
+        """The failed push is definite, but the names are shared with the new owner's push (#428 review P1)."""
+        job = self.admit().unwrap()
+
+        def take_over_then_fail(count: int) -> None:
+            if count == 2:
+                VirtualminProvisioningJob.take_over_execution(job.pk, "attention", "Worker interrupted")
+                self.push_result = Err("copy failed", retriability=Retriability.NOT_RETRIABLE)
+
+        self.after_push = take_over_then_fail
+        self.execute(job)
+        self.assertEqual(self.pushed, [BASE_ARCHIVE, DIFF_ARCHIVE], "both pushes were attempted")
+        self.assertEqual(self.cleaned, [], "a runner that lost the job never removes a pushed name")
+        self.assertNotIn("node step", self.events)
+
     def test_a_push_that_raises_still_removes_both_archives_and_records_what_remains(self) -> None:
         pushes = iter([Ok(None), RuntimeError("ssh died mid-copy")])
 

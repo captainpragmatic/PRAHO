@@ -1127,9 +1127,14 @@ class VirtualminBackupService:
             # The pushed remote archive is removed only on DETERMINATE outcomes;
             # an uncertain restore keeps it for operator reconciliation.
             if remote_pushed and determinate:
-                removed = self._cleanup_remote_archive(target_server, archive_name)
-                if not removed or push_timed_out:
+                # A runner that lost the job never removes a pushed name: the new owner pushes the
+                # same published name and may already have done so (#428).
+                if not self._owns_execution():
                     self._note_staged_left(note_sink, [archive_name])
+                else:
+                    removed = self._cleanup_remote_archive(target_server, archive_name)
+                    if not removed or push_timed_out:
+                        self._note_staged_left(note_sink, [archive_name])
 
     def _target_domain_gate(
         self, target_server: VirtualminServer, account: VirtualminAccount, *, force: bool
