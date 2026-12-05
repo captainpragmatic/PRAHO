@@ -1091,6 +1091,9 @@ class VirtualminGateway:
 
                 return Ok(virtualmin_response)
             except VirtualminAPIError as e:
+                if attempt > 0:
+                    # An earlier attempt of this call may have been sent: a refusal now proves nothing.
+                    e.dispatched = True
                 last_error = e
                 logger.warning(f"⚠️ [Virtualmin] Attempt {attempt + 1}/{max_retries} failed: {e}")
 
@@ -1213,12 +1216,15 @@ class VirtualminGateway:
         caller/test), it is resolved inline vault-first — fail-closed: an unresolvable credential
         raises before the request rather than authenticating with an empty password (ADR-0033).
         """
+        # Every refusal below, up to safe_request, is raised before this attempt sends anything:
+        # dispatched=False (call() keeps it only on the first attempt).
         if not self.server.use_ssl or not self.server.api_url.lower().startswith("https://"):
-            raise VirtualminAPIError("Virtualmin API requires HTTPS", self.server.hostname)
+            raise VirtualminAPIError("Virtualmin API requires HTTPS", self.server.hostname, dispatched=False)
         if not self.config.verify_ssl and not self.config.cert_fingerprint:
             raise VirtualminAPIError(
                 "Disabling CA verification requires a pinned SHA-256 certificate fingerprint",
                 self.server.hostname,
+                dispatched=False,
             )
 
         if auth is None:
@@ -1227,17 +1233,22 @@ class VirtualminGateway:
                 raise VirtualminAuthError(
                     f"No usable Virtualmin credential for {self.server.hostname}: {creds.unwrap_err()}",
                     self.server.hostname,
+                    dispatched=False,
                 )
             auth = creds.unwrap()
 
         if deadline is not None and time.perf_counter() >= deadline:
-            raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname)
+            raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, dispatched=False)
 
         qps_outcome = self._check_qps_limit()
         if qps_outcome is RateLimitOutcome.EXHAUSTED:
-            raise VirtualminRateLimitedError(_("Virtualmin requests per second limit exceeded"), self.server.hostname)
+            raise VirtualminRateLimitedError(
+                _("Virtualmin requests per second limit exceeded"), self.server.hostname, dispatched=False
+            )
         if qps_outcome is RateLimitOutcome.BACKEND_ERROR:
-            raise VirtualminAPIError(_("Virtualmin rate-limit backend unavailable"), self.server.hostname)
+            raise VirtualminAPIError(
+                _("Virtualmin rate-limit backend unavailable"), self.server.hostname, dispatched=False
+            )
 
         # Get current timeout configuration (supports hot-reloading).
         # The policy below is constructed per request; shared config is never mutated.
@@ -1250,7 +1261,7 @@ class VirtualminGateway:
         if deadline is not None:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
-                raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname)
+                raise VirtualminAPIError(_("Virtualmin call deadline exceeded"), self.server.hostname, dispatched=False)
             request_timeout = min(request_timeout, remaining)
 
         # Build per-server policy — Virtualmin uses self-signed certs on some nodes

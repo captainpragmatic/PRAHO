@@ -22,10 +22,12 @@ from django.utils import timezone
 from apps.common.types import Err, Ok, Retriability, retriability_of
 from apps.provisioning.virtualmin_backup_service import RestoreConfig, VirtualminBackupService
 from apps.provisioning.virtualmin_gateway import (
+    RateLimitOutcome,
     VirtualminAPIError,
     VirtualminConfig,
     VirtualminGateway,
     VirtualminResponse,
+    VirtualminUnreachableError,
 )
 from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminServer
@@ -416,3 +418,44 @@ class RestoreFailClosedTests(TestCase):
         self.push.assert_called_once()
         self.remote_cleanup.assert_not_called()
         self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)
+
+    # ---- in-loop refusals before the request is sent (#428 review P2) ---------------------------
+    def _reachable_gateway(self) -> VirtualminGateway:
+        node = VirtualminServer.objects.create(
+            hostname=f"inloop-{uuid4().hex[:8]}.example.com",
+            api_username="praho-api",
+            legacy_security_admission=True,
+            status="active",
+        )
+        node.set_api_password("test_password")
+        node.save()
+        return VirtualminGateway(VirtualminConfig(server=node))
+
+    def test_a_first_attempt_rate_backend_refusal_is_a_definite_restore_failure(self) -> None:
+        gateway = self._reachable_gateway()
+        with (
+            patch.object(gateway, "_check_qps_limit", return_value=RateLimitOutcome.BACKEND_ERROR),
+            patch("apps.provisioning.virtualmin_gateway.safe_request") as sent,
+        ):
+            refused = gateway.call("restore-domain", {"domain": "example.com"})
+        sent.assert_not_called()
+        self.assertIn("rate-limit backend", str(refused.unwrap_err()))
+        self.gateway.call.return_value = refused
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_a_pre_send_refusal_after_an_earlier_attempt_stays_uncertain(self) -> None:
+        gateway = self._reachable_gateway()
+        unreachable = VirtualminUnreachableError("Connection timeout", "inloop", retriability=Retriability.RETRIABLE)
+        with (
+            patch.object(gateway, "_check_qps_limit", side_effect=[RateLimitOutcome.ALLOWED, RateLimitOutcome.BACKEND_ERROR]),
+            patch.object(gateway, "_make_request", wraps=gateway._make_request) as attempts,
+            patch("apps.provisioning.virtualmin_gateway.safe_request", side_effect=[unreachable]),
+            patch("apps.provisioning.virtualmin_gateway.time.sleep"),
+        ):
+            refused = gateway.call("restore-domain", {"domain": "example.com"})
+        self.assertEqual(attempts.call_count, 2)
+        self.assertIs(getattr(refused.unwrap_err(), "dispatched", True), True)
