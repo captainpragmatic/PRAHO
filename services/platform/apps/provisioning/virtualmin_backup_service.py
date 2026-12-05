@@ -516,7 +516,12 @@ class VirtualminBackupService:
                 or isinstance(error, VirtualminUnreachableError)
                 or retriability_of(result) is Retriability.RETRIABLE
             )
-            return Err(f"{program} failed: {error}", retriability=retriability_of(result)), never_sent
+            retriability = retriability_of(result)
+            if never_sent and retriability is Retriability.UNKNOWN:
+                # Settled: nothing reached the panel, so it is provably not applied. A refusal that
+                # already says NOT_RETRIABLE (the hardening fence, a missing credential) keeps it.
+                retriability = Retriability.RETRIABLE
+            return Err(f"{program} failed: {error}", retriability=retriability), never_sent
         response = result.unwrap()
         if not response.success:
             rejection = explicit_rejection(response.raw_response)

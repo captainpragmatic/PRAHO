@@ -477,3 +477,13 @@ class RestoreFailClosedTests(TestCase):
         result = self.service.restore_domain(account=self.account, config=self.config)
         self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
         self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_an_unreachable_node_before_sending_is_a_definite_retriable_failure(self) -> None:
+        """Never sent is settled: the archive is removed and the job must not park for attention."""
+        unreachable = VirtualminUnreachableError("Connection error to vm: refused", "vm.example.com")
+        self.gateway.call.return_value = Err(unreachable, retriability=unreachable.retriability)
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.RETRIABLE)
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])

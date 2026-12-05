@@ -205,6 +205,7 @@ class StagedArchiveLifecycleTests(BackupNodeFixture):
         self.backup_reply = Err(refused, retriability=refused.retriability)
         result = self._backup()
         self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.RETRIABLE, "never sent is a settled outcome")
         self._assert_removed_at_once(self._dispatched())
 
     def test_a_gateway_refusal_before_sending_removes_the_archive_at_once(self) -> None:
