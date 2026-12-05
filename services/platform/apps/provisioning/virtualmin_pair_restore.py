@@ -392,6 +392,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
     )
     from .virtualmin_backup_service import (  # noqa: PLC0415  # Circular
         CHAIN_ROLE_STANDALONE,
+        PUSH_TIMED_OUT,
         REMOTE_ARCHIVE_DIR,
         BackupConfig,
         VirtualminBackupService,
@@ -415,6 +416,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
 
     held: list[tuple[str, str]] = []  # (spool path, archive name)
     pushed: list[str] = []
+    push_timed_out = False
     determinate = False
     succeeded = False
     prior_status = ""
@@ -524,13 +526,20 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 renew_spool_reservation(name, lease)
             service._update_restore_progress(restore_id, f"pushing_{label}", 55 if label == "base" else 62)
             manifest = manifests[label]
-            push = service._push_archive_to_target(
-                target_server, str(manifest["archive_name"]), str(manifest["checksum_sha256"])
-            )
+            name = str(manifest["archive_name"])
+            if not service._forget_staged_record(target_server, name):
+                determinate = True
+                return Err(
+                    "A cleanup record for the archive name could not be dropped; nothing pushed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
+            # Noted before the push: a failed or raised push may still leave a partial copy (#428).
+            pushed.append(name)
+            push = service._attempt_push(target_server, name, str(manifest["checksum_sha256"]))
             if push.is_err():
                 determinate = True  # nothing destructive was issued
+                push_timed_out = PUSH_TIMED_OUT in str(push.unwrap_err())
                 return Err(push.unwrap_err(), retriability=retriability_of(push))
-            pushed.append(str(manifest["archive_name"]))
 
         # ---- last gates before anything destructive ------------------------------------------------
         try:
@@ -679,8 +688,11 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 logger.warning("⚠️ [PairRestore] Spool cleanup failed for %s", path)
             release_spool_reservation(name)
         if determinate:
-            for name in pushed:
-                service._cleanup_remote_archive(target_server, name)
+            left = [name for name in pushed if not service._cleanup_remote_archive(target_server, name)]
+            if push_timed_out:
+                left = list(pushed)
+            if left:
+                service._note_staged_left(note_sink, left)
             # The node is as it was (a refusal, or a refusal before the barrier): hand the account
             # back as it was. After a verified success it stays suspended for reconcile to enable.
             if status_changed and prior_status and not succeeded:

@@ -451,6 +451,8 @@ ARCHIVE_BUSY_MARKER = "PRAHO_ARCHIVE_BUSY"
 STAGED_ARCHIVE_MARGIN = timedelta(minutes=15)
 STAGED_ARCHIVE_UNCERTAIN_DELAY = timedelta(minutes=5)
 STAGED_ARCHIVE_RETRY_DELAY = timedelta(minutes=15)
+# A push the local playbook timeout ended: the node-side copy may still finish later (#428 v2.2 W4).
+PUSH_TIMED_OUT = "the push timed out; a late copy may still land on the target"
 
 # Cache keys for backup status
 BACKUP_STATUS_CACHE_PREFIX = "virtualmin_backup_status_"
@@ -934,6 +936,7 @@ class VirtualminBackupService:
         spool_path, metadata = download.unwrap()
         archive_name = str(metadata["archive_name"])
         remote_pushed = False
+        push_timed_out = False
         # C3 fail-safe: an EXCEPTION after the push must NOT delete the pushed
         # archive — it is the operator's reconciliation artifact.
         determinate = False
@@ -1007,13 +1010,20 @@ class VirtualminBackupService:
                     retriability=Retriability.NOT_RETRIABLE,
                 )
 
-            # Push the archive to the target node.
+            # Push the archive to the target node. An attempted push, failed or raised, may still
+            # have left a copy there (#428): it is removed with the other determinate outcomes.
             self._update_restore_progress(restore_id, "pushing", 55)
-            push = self._push_archive_to_target(target_server, archive_name, str(metadata["checksum_sha256"]))
+            if not self._forget_staged_record(target_server, archive_name):
+                return Err(
+                    "A cleanup record for the archive name could not be dropped; nothing pushed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
+            remote_pushed = True
+            push = self._attempt_push(target_server, archive_name, str(metadata["checksum_sha256"]))
             if push.is_err():
                 determinate = True  # nothing destructive was issued
+                push_timed_out = PUSH_TIMED_OUT in str(push.unwrap_err())
                 return Err(push.unwrap_err(), retriability=retriability_of(push))
-            remote_pushed = True
 
             # Staleness re-check immediately before the destructive call.
             regate = self._target_domain_gate(target_server, account, force=config.force_restore)
@@ -1059,17 +1069,19 @@ class VirtualminBackupService:
                     retriability=Retriability.NOT_RETRIABLE,
                 )
             gateway = VirtualminGateway(VirtualminConfig(server=target_server))
-            restore_result = self._call_checked(
+            restore_result, settled = self._call_settled(
                 gateway,
                 "restore-domain",
                 params,
                 self._backup_command_timeout(),
             )
             if restore_result.is_err():
-                determinate = retriability_of(restore_result) is not Retriability.UNKNOWN
+                # Only a parsed rejection or a request never sent proves restore-domain did not run;
+                # anything else (a TLS error during the wait included) is uncertain (#428 v2.2 W3).
+                determinate = settled
                 return Err(
                     f"Restore failed: {restore_result.unwrap_err()}",
-                    retriability=retriability_of(restore_result),
+                    retriability=retriability_of(restore_result) if settled else Retriability.UNKNOWN,
                 )
 
             # Post-restore verification (uncertainty here is NOT a definite failure).
@@ -1112,7 +1124,9 @@ class VirtualminBackupService:
             # The pushed remote archive is removed only on DETERMINATE outcomes;
             # an uncertain restore keeps it for operator reconciliation.
             if remote_pushed and determinate:
-                self._cleanup_remote_archive(target_server, archive_name)
+                removed = self._cleanup_remote_archive(target_server, archive_name)
+                if not removed or push_timed_out:
+                    self._note_staged_left(note_sink, [archive_name])
 
     def _target_domain_gate(
         self, target_server: VirtualminServer, account: VirtualminAccount, *, force: bool
@@ -1160,9 +1174,44 @@ class VirtualminBackupService:
             target_server, "virtualmin_backup_push.yml", variables, timeout_seconds=transfer_timeout
         )
         if result.is_err() or not result.unwrap().success:
-            detail = result.unwrap_err() if result.is_err() else "playbook reported failure or timed out"
+            if result.is_ok() and getattr(result.unwrap(), "return_code", None) == -1:
+                detail = PUSH_TIMED_OUT
+            else:
+                detail = result.unwrap_err() if result.is_err() else "playbook reported failure or timed out"
             return Err(f"Backup archive push failed: {detail}", retriability=Retriability.NOT_RETRIABLE)
         return Ok(None)
+
+    def _attempt_push(
+        self, target_server: VirtualminServer, archive_name: str, expected_sha256: str
+    ) -> Result[None, str]:
+        """The push, with a raised exception read as a failed push: the caller still cleans up."""
+        try:
+            return self._push_archive_to_target(target_server, archive_name, expected_sha256)
+        except Exception as error:
+            logger.exception("🔥 [Restore] Push of %s to %s raised", archive_name, target_server.hostname)
+            return Err(f"Backup archive push failed: {error}", retriability=Retriability.NOT_RETRIABLE)
+
+    def _forget_staged_record(self, target_server: VirtualminServer, archive_name: str) -> bool:
+        """Drop any cleanup record of a name before it is pushed, so no sweep touches a pushed copy."""
+        from .virtualmin_migration_models import StagedArchiveCleanup  # noqa: PLC0415  # Circular
+
+        try:
+            StagedArchiveCleanup.objects.filter(server=target_server, archive_name=archive_name).delete()
+        except DatabaseError:
+            logger.exception("🔥 [Restore] Cleanup record of %s not dropped; not pushing it", archive_name)
+            return False
+        return True
+
+    @staticmethod
+    def _note_staged_left(note_sink: Callable[[dict[str, Any]], int] | None, names: list[str]) -> None:
+        """Record on the job what may remain on the target; published names are never deferred."""
+        logger.error("🔥 [Restore] Pushed archive(s) may remain on the target: %s", ", ".join(names))
+        if note_sink is None:
+            return
+        try:
+            note_sink({"staged_archive_left": names})
+        except Exception:
+            logger.exception("🔥 [Restore] Could not record the archive(s) left on the target")
 
     def _mark_restore_limits_issued(self) -> bool:
         from .hosting_parent_limits import mark_parent_limits_issued  # noqa: PLC0415 -- Shared create/restore witness.
@@ -1191,17 +1240,25 @@ class VirtualminBackupService:
             return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
         return Ok(None)
 
-    def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> None:
-        from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
+    def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:
+        """Checked removal of a pushed archive from the target; True only when it is confirmed gone.
 
+        Never raises, so a cleanup failure can never replace the restore's own outcome.
+        """
         try:
-            result = AnsibleService().run_server_playbook(
-                target_server, "virtualmin_remote_cleanup.yml", {"archive_name": archive_name}, timeout_seconds=300
-            )
-            if result.is_err() or not result.unwrap().success:
-                logger.warning("⚠️ [Restore] Remote archive cleanup failed for %s", archive_name)
+            removed = VirtualminBackupService(target_server).remove_staged_archive(archive_name)
         except Exception:
-            logger.warning("⚠️ [Restore] Remote archive cleanup failed for %s", archive_name)
+            logger.exception("🔥 [Restore] Remote archive cleanup raised for %s", archive_name)
+            return False
+        if removed.is_err():
+            logger.error(
+                "🔥 [Restore] Remote archive cleanup failed for %s on %s: %s",
+                archive_name,
+                target_server.hostname,
+                removed.unwrap_err(),
+            )
+            return False
+        return True
 
     def remove_staged_archive(self, archive_name: str, *, refuse_while_writing: bool = False) -> Result[None, str]:
         """Remove one staged archive and its sidecars from this server's private staging directory.

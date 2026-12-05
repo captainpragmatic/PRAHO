@@ -139,9 +139,9 @@ class BackupCommandLineContractTests(VirtualminTaskTestBase):
     def test_restore_parses_without_unknown_parameters(self) -> None:
         sent: list[dict[str, object]] = []
 
-        def capture(gateway: object, program: str, params: dict[str, object], timeout: int) -> object:
+        def capture(gateway: object, program: str, params: dict[str, object], timeout: int, **kwargs: object) -> object:
             sent.append(params)
-            return Err("stop after capture")
+            return Err("stop after capture"), True
 
         spool_path = "/nonexistent/spool/virtualmin_backup_" + "a" * 32 + ".tar.gz"
         metadata = {
@@ -155,7 +155,7 @@ class BackupCommandLineContractTests(VirtualminTaskTestBase):
             patch.object(self.backups, "_target_domain_gate", return_value=Ok(False)),
             patch.object(self.backups, "_push_archive_to_target", return_value=Ok(None)),
             patch.object(self.backups, "_cleanup_remote_archive"),
-            patch.object(self.backups, "_call_checked", side_effect=capture),
+            patch.object(self.backups, "_call_settled", side_effect=capture),
         ):
             self.backups.restore_domain(self.account, RestoreConfig(backup_id="cli-restore"))
 

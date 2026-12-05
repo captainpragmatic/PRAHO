@@ -194,7 +194,7 @@ class PairRestoreCase(ChainFixtures, ExclusionCase):
             patch.object(
                 VirtualminBackupService,
                 "_cleanup_remote_archive",
-                side_effect=lambda server, name: self.cleaned.append(name),
+                side_effect=lambda server, name: self.cleaned.append(name) or True,
             ),
             patch.object(pair, "run_pair_step", side_effect=node),
             patch.object(
@@ -413,7 +413,29 @@ class PairWorkflowTests(PairRestoreCase):
             job = self.execute(self.admit().unwrap())
         self.assertEqual(job.status, "failed")
         self.assertNotIn("node step", self.events)
-        self.assertEqual(self.cleaned, [BASE_ARCHIVE])
+        # The failed differential push may have left a partial copy too (#428).
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE, DIFF_ARCHIVE])
+
+    def test_a_push_that_raises_still_removes_both_archives_and_records_what_remains(self) -> None:
+        pushes = iter([Ok(None), RuntimeError("ssh died mid-copy")])
+
+        def push(server: Any, name: str, sha: str) -> Any:
+            outcome = next(pushes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        cleanup = patch.object(
+            VirtualminBackupService,
+            "_cleanup_remote_archive",
+            side_effect=lambda server, name: self.cleaned.append(name) or name == BASE_ARCHIVE,
+        )
+        with patch.object(VirtualminBackupService, "_push_archive_to_target", side_effect=push), cleanup:
+            job = self.execute(self.admit().unwrap())
+        self.assertEqual(job.status, "failed")
+        self.assertIn("ssh died mid-copy", job.status_message)
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE, DIFF_ARCHIVE])
+        self.assertEqual(job.parameters.get("staged_archive_left"), [DIFF_ARCHIVE])
 
     def test_the_domain_must_exist_for_a_pair_restore(self) -> None:
         with patch.object(VirtualminBackupService, "_target_domain_gate", return_value=Ok(False)):

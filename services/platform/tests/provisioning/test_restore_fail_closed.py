@@ -11,14 +11,17 @@ job layer) with the pushed archive retained for reconciliation.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
+from django.utils import timezone
 
 from apps.common.types import Err, Ok, Retriability, retriability_of
 from apps.provisioning.virtualmin_backup_service import RestoreConfig, VirtualminBackupService
-from apps.provisioning.virtualmin_gateway import VirtualminResponse
+from apps.provisioning.virtualmin_gateway import VirtualminAPIError, VirtualminResponse
+from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminServer
 
 
@@ -256,3 +259,93 @@ class RestoreFailClosedTests(TestCase):
         result = self.service.restore_domain(account=self.account, config=self.config)
         self.assertTrue(result.is_err())
         self.assertIn("all components", result.unwrap_err())
+
+    # ---- #428: what a push left on the target -------------------------------------------------
+    def _sink(self) -> tuple[list[dict[str, Any]], Any]:
+        notes: list[dict[str, Any]] = []
+
+        def sink(note: dict[str, Any]) -> int:
+            notes.append(note)
+            return 1
+
+        return notes, sink
+
+    def _real_cleanup(self) -> None:
+        self.remote_cleanup.side_effect = lambda server, name: VirtualminBackupService._cleanup_remote_archive(
+            self.service, server, name
+        )
+
+    def test_a_failed_push_removes_what_reached_the_target(self) -> None:
+        self.push.return_value = Err("Backup archive push failed: copy died", retriability=Retriability.NOT_RETRIABLE)
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.assertIn("copy died", result.unwrap_err())
+        self.push.assert_called_once()
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_a_push_that_raises_still_removes_what_reached_the_target(self) -> None:
+        self.push.side_effect = RuntimeError("ssh died mid-copy")
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.assertIn("ssh died mid-copy", result.unwrap_err())
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE)
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_the_removal_is_checked_on_the_target_and_a_failure_is_recorded_on_the_job(self) -> None:
+        self._real_cleanup()
+        self.push.return_value = Err("Backup archive push failed: copy died", retriability=Retriability.NOT_RETRIABLE)
+        notes, sink = self._sink()
+        with patch.object(
+            VirtualminBackupService, "remove_staged_archive", autospec=True, return_value=Err("node unreachable")
+        ) as remove:
+            result = self.service.restore_domain(account=self.account, config=self.config, note_sink=sink)
+        self.assertIn("copy died", result.unwrap_err())
+        removal_service, name = remove.call_args.args
+        self.assertEqual((removal_service.server, name), (self.server, self.metadata["archive_name"]))
+        self.assertEqual(remove.call_args.kwargs, {}, "a published name is never deferred or writer-checked")
+        self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)
+
+    def test_a_cleanup_exception_never_replaces_the_restore_outcome(self) -> None:
+        self._real_cleanup()
+        raw = json.dumps({"status": "error", "error": "disk full"})
+        self.gateway.call.return_value = _restore_response(success=False, raw=raw)
+        notes, sink = self._sink()
+        with patch.object(VirtualminBackupService, "remove_staged_archive", side_effect=RuntimeError("boom")):
+            result = self.service.restore_domain(account=self.account, config=self.config, note_sink=sink)
+        self.assertIn("disk full", result.unwrap_err())
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE)
+        self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)
+
+    def test_a_timed_out_push_is_recorded_even_when_the_removal_found_nothing(self) -> None:
+        """A delayed copy can rename the archive into place after the removal (#428 v2.2 W4)."""
+        self.push.side_effect = lambda *args, **kwargs: VirtualminBackupService._push_archive_to_target(
+            self.service, *args, **kwargs
+        )
+        timed_out = Ok(SimpleNamespace(success=False, stdout="", stderr="Playbook timed out after 1s", return_code=-1))
+        self.remote_cleanup.return_value = True
+        notes, sink = self._sink()
+        with patch("apps.infrastructure.ansible_service.AnsibleService") as ansible:
+            ansible.return_value.run_server_playbook.return_value = timed_out
+            result = self.service.restore_domain(account=self.account, config=self.config, note_sink=sink)
+        self.assertIn("timed out", result.unwrap_err())
+        self.remote_cleanup.assert_called_once()
+        self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)
+
+    def test_any_cleanup_record_of_the_pushed_name_is_dropped_before_the_push(self) -> None:
+        StagedArchiveCleanup.objects.create(
+            server=self.server, archive_name=self.metadata["archive_name"], due_at=timezone.now()
+        )
+        rows_at_push: list[int] = []
+        self.push.side_effect = lambda *args, **kwargs: rows_at_push.append(StagedArchiveCleanup.objects.count()) or Ok(None)
+        self.service.restore_domain(account=self.account, config=self.config)
+        self.assertEqual(rows_at_push, [0])
+
+    def test_a_tls_error_after_restore_domain_was_sent_keeps_the_archive_as_uncertain(self) -> None:
+        """NOT_RETRIABLE from the gateway does not prove restore-domain never ran (#428 v2.2 W3)."""
+        error = VirtualminAPIError("SSL error connecting to vm: EOF", "vm.example.com", retriability=Retriability.NOT_RETRIABLE)
+        self.gateway.call.return_value = Err(error, retriability=Retriability.NOT_RETRIABLE)
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.UNKNOWN)
+        self.remote_cleanup.assert_not_called()
