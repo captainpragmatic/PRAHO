@@ -111,9 +111,11 @@ def cleanup_staged_archive(record_id: str, token: str) -> dict[str, Any]:  # noq
     from .virtualmin_chain import deployment_destroyed  # noqa: PLC0415  # Circular
 
     now = timezone.now()
-    started = StagedArchiveCleanup.objects.filter(pk=record_id, claim_token=token, started_at__isnull=True).update(
-        started_at=now, attempts=F("attempts") + 1, updated_at=now
-    )
+    # One delivery per claim, and only within its lease; starting renews the lease, so a reclaim
+    # cannot rotate the token while this delivery runs (the task budget is shorter than the lease).
+    started = StagedArchiveCleanup.objects.filter(
+        pk=record_id, claim_token=token, started_at__isnull=True, claimed_at__gt=now - LEASE_TTL
+    ).update(started_at=now, claimed_at=now, attempts=F("attempts") + 1, updated_at=now)
     if started != 1:
         return {"action": "stale"}
     row = StagedArchiveCleanup.objects.select_related("server").filter(pk=record_id, claim_token=token).first()

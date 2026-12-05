@@ -190,6 +190,34 @@ class CleanupTaskTests(SweepFixture):
             self.assertEqual(sweep.cleanup_staged_archive(str(row.pk), token), {"action": "cleaned"})
         remove.assert_called_once_with(row.archive_name, refuse_while_writing=True)
 
+    def test_a_delivery_that_starts_after_its_lease_expired_does_nothing(self) -> None:
+        row = self.row()
+        token = self.claimed(row)
+        StagedArchiveCleanup.objects.filter(pk=row.pk).update(
+            claimed_at=timezone.now() - sweep.LEASE_TTL - timedelta(minutes=1)
+        )
+        self.assertEqual(sweep.cleanup_staged_archive(str(row.pk), token), {"action": "stale"})
+        self.assertEqual(self.cleanups, [])
+        row.refresh_from_db()
+        self.assertEqual((row.attempts, row.started_at), (0, None))
+
+    def test_a_delivery_that_starts_in_time_renews_its_lease(self) -> None:
+        row = self.row()
+        token = self.claimed(row)
+        StagedArchiveCleanup.objects.filter(pk=row.pk).update(
+            claimed_at=timezone.now() - sweep.LEASE_TTL + timedelta(minutes=1)
+        )
+        later = timezone.now() + timedelta(minutes=5)
+        rotated: list[int] = []
+
+        def reclaim_mid_run() -> None:
+            with patch("django.utils.timezone.now", return_value=later):
+                rotated.append(sweep.reclaim_staged_archives())
+
+        self.during_cleanup = reclaim_mid_run
+        self.assertEqual(sweep.cleanup_staged_archive(str(row.pk), token), {"action": "cleaned"})
+        self.assertEqual(rotated, [0], "a running delivery's lease was renewed when it started")
+
     def test_a_duplicate_delivery_does_nothing(self) -> None:
         row = self.row()
         token = self.claimed(row)

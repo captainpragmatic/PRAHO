@@ -53,8 +53,8 @@ probe reports busy, and the files stay, if any of these is true:
 guarded so that a sweep failure never blocks it. It claims up to five due records, oldest first.
 
 - A claim is a conditional UPDATE with a fresh token, committed before the task is queued.
-- The task proceeds only if its first UPDATE sets `started_at` while the token is still the row's, so each claim
-  gets one delivery.
+- The task proceeds only if its first UPDATE sets `started_at` while the token is still the row's and its lease
+  has not expired, so each claim gets one delivery. That UPDATE also renews the lease.
 - The task budget is 15 minutes and the lease is 30 minutes, so a lease never expires under a running delivery.
 - Every later write is conditional on the token, so the sweep never re-creates a row.
 
