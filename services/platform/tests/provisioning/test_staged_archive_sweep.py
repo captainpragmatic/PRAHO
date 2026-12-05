@@ -118,6 +118,25 @@ class ReclaimTests(SweepFixture):
         self.async_task.assert_not_called()
 
 
+    def test_rows_on_blocked_nodes_cannot_starve_an_eligible_row(self) -> None:
+        blocked = VirtualminServer.objects.create(
+            name="vm-blocked", hostname="blocked.example.com", api_username="praho-acl", api_port=10000, status="active"
+        )
+        for minutes in range(5):
+            StagedArchiveCleanup.objects.create(
+                server=blocked, archive_name=_name(), due_at=timezone.now() - timedelta(hours=1, minutes=minutes)
+            )
+        eligible = self.row(due_in=-timedelta(minutes=1))
+        with patch(
+            "apps.infrastructure.node_maintenance_gate.maintenance_refusal",
+            side_effect=lambda node_id, **kwargs: "maintenance" if node_id == blocked.pk else None,
+        ):
+            self.assertEqual(sweep.reclaim_staged_archives(), 1)
+        eligible.refresh_from_db()
+        self.assertIsNotNone(eligible.claim_token)
+        self.assertFalse(StagedArchiveCleanup.objects.filter(server=blocked, claim_token__isnull=False).exists())
+
+
 class CleanupTaskTests(SweepFixture):
     def test_the_node_is_asked_to_refuse_while_writing_and_success_drops_the_row(self) -> None:
         row = self.row()

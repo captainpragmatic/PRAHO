@@ -58,17 +58,19 @@ def reclaim_staged_archives() -> int:
     from apps.infrastructure.node_maintenance_gate import maintenance_refusal  # noqa: PLC0415  # Shared node admission
 
     now = timezone.now()
-    candidates = list(
-        StagedArchiveCleanup.objects.filter(
-            Q(claim_token__isnull=True, due_at__lte=now) | Q(claim_token__isnull=False, claimed_at__lte=now - LEASE_TTL)
-        )
-        .order_by("due_at")
-        .values_list("pk", "claim_token", "server_id")[:BATCH]
+    due = StagedArchiveCleanup.objects.filter(
+        Q(claim_token__isnull=True, due_at__lte=now) | Q(claim_token__isnull=False, claimed_at__lte=now - LEASE_TTL)
     )
+    # Nodes under maintenance are left out BEFORE the batch limit: otherwise their oldest rows would
+    # fill every batch and archives on healthy nodes would never be reached.
+    blocked = {
+        server_id
+        for server_id in due.order_by().values_list("server_id", flat=True).distinct()
+        if maintenance_refusal(server_id)
+    }
+    candidates = list(due.exclude(server_id__in=blocked).order_by("due_at").values_list("pk", "claim_token")[:BATCH])
     queued = 0
-    for record_id, previous, server_id in candidates:
-        if maintenance_refusal(server_id):
-            continue
+    for record_id, previous in candidates:
         token = _claim(record_id, previous)
         if token is None:
             continue
