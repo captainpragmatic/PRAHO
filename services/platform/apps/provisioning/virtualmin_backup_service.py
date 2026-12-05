@@ -442,6 +442,8 @@ REMOTE_ARCHIVE_DIR = "/var/lib/praho-transfer"
 # before it is ever joined into a spool path or a remote /tmp path — a
 # tampered "../../etc/x" would otherwise traverse.
 _ARCHIVE_NAME_RE = re.compile(r"^virtualmin_backup_[0-9a-f]{32}\.tar\.gz$")
+# Printed by virtualmin_remote_cleanup.yml when its writer probe refuses the removal.
+ARCHIVE_BUSY_MARKER = "PRAHO_ARCHIVE_BUSY"
 
 # Cache keys for backup status
 BACKUP_STATUS_CACHE_PREFIX = "virtualmin_backup_status_"
@@ -1016,18 +1018,31 @@ class VirtualminBackupService:
         except Exception:
             logger.warning("⚠️ [Restore] Remote archive cleanup failed for %s", archive_name)
 
-    def remove_staged_archive(self, archive_name: str) -> Result[None, str]:
-        """Remove one staged archive and its sidecars from this server's private staging directory."""
+    def remove_staged_archive(self, archive_name: str, *, refuse_while_writing: bool = False) -> Result[None, str]:
+        """Remove one staged archive and its sidecars from this server's private staging directory.
+
+        ``refuse_while_writing`` makes the node keep the files while any backup writer may still
+        hold them (#428); that refusal is RETRIABLE, since nothing was removed.
+        """
         from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415  # Circular
 
         if not _ARCHIVE_NAME_RE.match(archive_name):
             return Err("Not a PRAHO archive name; nothing removed", retriability=Retriability.NOT_RETRIABLE)
+        variables: dict[str, Any] = {"archive_name": archive_name}
+        if refuse_while_writing:
+            variables["refuse_while_writing"] = True
         result = AnsibleService().run_server_playbook(
-            self.server, "virtualmin_remote_cleanup.yml", {"archive_name": archive_name}, timeout_seconds=300
+            self.server, "virtualmin_remote_cleanup.yml", variables, timeout_seconds=300
         )
         if result.is_err():
             return Err(str(result.unwrap_err()), retriability=retriability_of(result))
-        if not result.unwrap().success:
+        run = result.unwrap()
+        if not run.success:
+            if refuse_while_writing and ARCHIVE_BUSY_MARKER in str(getattr(run, "stdout", "")):
+                return Err(
+                    "The staged archive is still in use by a backup writer; nothing removed",
+                    retriability=Retriability.RETRIABLE,
+                )
             return Err("The cleanup playbook failed on the node", retriability=Retriability.UNKNOWN)
         return Ok(None)
 
