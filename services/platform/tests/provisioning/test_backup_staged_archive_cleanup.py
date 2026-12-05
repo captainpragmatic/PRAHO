@@ -349,3 +349,36 @@ class StagedArchiveLifecycleTests(BackupNodeFixture):
             started = timezone.now()
             self.assertTrue(self._backup().is_ok())
         self.assertGreater(due_at_fetch[0], started + timedelta(seconds=7200))
+
+
+class TransferTimeoutEffectTests(BackupNodeFixture):
+    """provisioning.migration_transfer_timeout_seconds bounds the fetch and the armed record's due time."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.backups = VirtualminBackupService(self.server)
+        self.settings = {"provisioning.migration_transfer_timeout_seconds": 4321}
+        integer = patch(
+            "apps.settings.services.SettingsService.get_integer_setting",
+            side_effect=lambda key, default=None: self.settings.get(key, default),
+        )
+        integer.start()
+        self.addCleanup(integer.stop)
+        self.fetch_timeouts: list[int] = []
+
+    def _fake_fetch(self, deployment: Any, playbook: str, variables: dict[str, Any], **kwargs: Any) -> Any:
+        self.assertEqual(playbook, FETCH)
+        self.fetch_timeouts.append(kwargs["timeout_seconds"])
+        Path(variables["spool_dir"], variables["archive_name"]).write_bytes(ARCHIVE_BYTES)
+        sha = hashlib.sha256(ARCHIVE_BYTES).hexdigest()
+        return Ok(SimpleNamespace(success=True, stdout=f"BACKUP_SHA256={sha}\n", return_code=0))
+
+    def test_the_setting_bounds_the_fetch_and_pushes_the_armed_due_time_past_it(self) -> None:
+        name = f"virtualmin_backup_{uuid4().hex}.tar.gz"
+        StagedArchiveCleanup.objects.create(server=self.server, archive_name=name, due_at=timezone.now())
+        self.backups._armed_archive = name
+        started = timezone.now()
+        fetched = self.backups._fetch_archive_to_spool({"archive_name": name, "disk_usage_mb": 1})
+        self.assertTrue(fetched.is_ok(), fetched)
+        self.assertEqual(self.fetch_timeouts, [4321])
+        self.assertGreater(StagedArchiveCleanup.objects.get().due_at, started + timedelta(seconds=4321))
