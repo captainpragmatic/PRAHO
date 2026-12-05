@@ -202,6 +202,13 @@ class Bench:
         listing = self.lab_of(account).exec("sh", "-c", 'ls -1A "$1" 2>/dev/null || true', "sh", REMOTE_ARCHIVE_DIR)
         return [name for name in listing.split() if name.startswith(("virtualmin_backup_", "migration_"))]
 
+    def staged_strict(self, account: VirtualminAccount) -> list[str]:
+        """``staged``, but a listing that fails is a failed test: an empty answer must mean an empty directory."""
+        listing = self.lab_of(account).exec(
+            "sh", "-c", 'if [ -e "$1" ]; then ls -1A -- "$1"; fi', "sh", REMOTE_ARCHIVE_DIR
+        )
+        return [name for name in listing.split() if name.startswith(("virtualmin_backup_", "migration_"))]
+
     def run_one(self, task: str) -> TaskRun:
         """Run the one task the admission queued, and no other."""
         assert self.queued() == [task], self.queued()
