@@ -388,3 +388,13 @@ class RestoreFailClosedTests(TestCase):
         self.push.assert_called_once()
         self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
         self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
+
+    def test_a_credential_resolution_failure_after_the_push_is_a_definite_restore_failure(self) -> None:
+        refused = self._refusal(status="active")  # no API password stored: credential resolution fails
+        self.assertIn("No usable Virtualmin credential", str(refused.unwrap_err()))
+        self.gateway.call.return_value = refused
+        result = self.service.restore_domain(account=self.account, config=self.config)
+        self.assertTrue(result.is_err())
+        self.push.assert_called_once()
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE, "never parked for attention")
+        self.remote_cleanup.assert_called_once_with(self.server, self.metadata["archive_name"])
