@@ -8,14 +8,30 @@ record waits for the sweep, which removes it only once the node proves no writer
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
+from django.db import DatabaseError
 from django.test import SimpleTestCase
+from django.utils import timezone
 
-from apps.common.types import Err, Ok, Retriability, retriability_of
-from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
+from apps.common.types import Err, Ok, Result, Retriability, retriability_of
+from apps.provisioning.virtualmin_backup_service import BackupConfig, VirtualminBackupService
+from apps.provisioning.virtualmin_gateway import (
+    VirtualminAPIError,
+    VirtualminConfig,
+    VirtualminGateway,
+    VirtualminUnreachableError,
+)
+from apps.provisioning.virtualmin_migration_models import SpoolReservation, StagedArchiveCleanup
+from tests.provisioning.test_virtualmin_backup_transport import ARCHIVE_BYTES, BackupNodeFixture, _response
 
 ARCHIVE = "virtualmin_backup_" + "b" * 32 + ".tar.gz"
 
@@ -61,3 +77,275 @@ class RemoveStagedArchiveTests(SimpleTestCase):
         self.ansible.run_server_playbook.return_value = Err("no route", retriability=Retriability.RETRIABLE)
         removed = self.service.remove_staged_archive(ARCHIVE, refuse_while_writing=True)
         self.assertIs(retriability_of(removed), Retriability.RETRIABLE)
+
+
+CLEANUP = "virtualmin_remote_cleanup.yml"
+FETCH = "virtualmin_backup_fetch.yml"
+CLEANED = Ok(SimpleNamespace(success=True, stdout="", return_code=0))
+
+
+class StagedArchiveLifecycleTests(BackupNodeFixture):
+    """A standalone backup's archive is recorded before dispatch and never stranded after it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # As in BackupTransportTests: transport is isolated after native source capture.
+        capture = patch.object(self.svc, "_capture_owner_shadow", return_value=Ok(None))
+        capture.start()
+        self.addCleanup(capture.stop)
+        self.played: list[tuple[str, dict[str, Any]]] = []
+        self.cleanup_result: Any = CLEANED
+        self.fetch: Any = self._good_fetch
+        self.backup_reply: Any = _response("backup-domain")
+        self.rows_at_dispatch: list[str] | None = None
+        self.gateway.call.side_effect = self._gateway_call
+
+    # ---- fakes ----------------------------------------------------------------------------------
+    def _gateway_call(self, program: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        if program != "backup-domain":
+            return _response(program)
+        self.rows_at_dispatch = list(StagedArchiveCleanup.objects.values_list("archive_name", flat=True))
+        reply = self.backup_reply
+        return reply() if callable(reply) else reply
+
+    def _fake_fetch(self, deployment: Any, playbook: str, variables: dict[str, Any], **kwargs: Any) -> Any:
+        self.played.append((playbook, dict(variables)))
+        if playbook == CLEANUP:
+            return self.cleanup_result
+        self.assertEqual(playbook, FETCH)
+        return self.fetch(variables)
+
+    def _good_fetch(self, variables: dict[str, Any]) -> Any:
+        archive = Path(variables["spool_dir"]) / variables["archive_name"]
+        archive.write_bytes(ARCHIVE_BYTES)
+        sha = hashlib.sha256(ARCHIVE_BYTES).hexdigest()
+        return Ok(SimpleNamespace(success=True, stdout=f"BACKUP_SHA256={sha}\n", return_code=0))
+
+    # ---- helpers --------------------------------------------------------------------------------
+    def _dispatched(self) -> str:
+        """The archive name backup-domain was sent; fails unless dispatch was actually reached."""
+        sent = [call for call in self.gateway.call.call_args_list if call.args[0] == "backup-domain"]
+        self.assertEqual(len(sent), 1, "backup-domain was never dispatched")
+        return Path(sent[0].args[1]["dest"]).name
+
+    def _cleanup_calls(self) -> list[dict[str, Any]]:
+        return [variables for playbook, variables in self.played if playbook == CLEANUP]
+
+    def _backup(self, config: BackupConfig | None = None) -> Result[dict[str, Any], str]:
+        return self.svc.backup_domain(account=self.account, config=config or BackupConfig())
+
+    def _assert_removed_at_once(self, name: str) -> None:
+        self.assertEqual(self._cleanup_calls(), [{"archive_name": name, "refuse_while_writing": True}])
+        self.assertFalse(StagedArchiveCleanup.objects.exists())
+
+    def _assert_deferred(self, name: str, *, within: timedelta) -> StagedArchiveCleanup:
+        row = StagedArchiveCleanup.objects.get()
+        self.assertEqual((row.server_id, row.archive_name), (self.server.pk, name))
+        self.assertLessEqual(row.due_at, timezone.now() + within)
+        self.assertGreater(row.due_at, timezone.now() + within - timedelta(minutes=2))
+        return row
+
+    # ---- arm and disarm -------------------------------------------------------------------------
+    def test_the_name_is_recorded_before_dispatch_and_dropped_before_publication(self) -> None:
+        published_rows: list[int] = []
+        self.s3.put_object.side_effect = lambda **kwargs: published_rows.append(StagedArchiveCleanup.objects.count())
+        result = self._backup()
+        self.assertTrue(result.is_ok(), result)
+        name = self._dispatched()
+        self.assertEqual(self.rows_at_dispatch, [name])
+        self.assertEqual(published_rows, [0, 0])
+        self.assertEqual(self._cleanup_calls(), [])
+
+    def test_a_record_that_cannot_be_written_sends_nothing(self) -> None:
+        with patch.object(StagedArchiveCleanup.objects, "update_or_create", side_effect=DatabaseError("down")):
+            result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertEqual([c for c in self.gateway.call.call_args_list if c.args[0] == "backup-domain"], [])
+        self.s3.put_object.assert_not_called()
+
+    def test_the_backup_call_carries_the_deadline_the_record_was_armed_with(self) -> None:
+        with patch("time.perf_counter", return_value=1000.0):
+            result = self._backup()
+        self.assertTrue(result.is_ok(), result)
+        self._dispatched()
+        sent = next(c for c in self.gateway.call.call_args_list if c.args[0] == "backup-domain")
+        self.assertEqual(sent.kwargs["deadline"], 1000.0 + sent.kwargs["timeout_seconds"])
+
+    def test_a_dispatcher_stalled_past_its_deadline_sends_nothing(self) -> None:
+        gateway = VirtualminGateway(VirtualminConfig(server=self.server))
+        with patch.object(gateway, "_make_request") as request:
+            result = gateway.call("backup-domain", {"domain": self.account.domain}, deadline=time.perf_counter() - 1)
+        self.assertTrue(result.is_err())
+        request.assert_not_called()
+
+    # ---- certain outcomes: removed at once ------------------------------------------------------
+    def test_an_explicit_rejection_removes_the_archive_at_once(self) -> None:
+        raw = json.dumps({"status": "error", "error": "disk full"})
+        self.backup_reply = _response("backup-domain", success=False, raw=raw)
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIn("disk full", result.unwrap_err())
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE)
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_config_backup_rejection_removes_the_archive_too(self) -> None:
+        raw = json.dumps({"status": "error", "error": "disk full"})
+        self.backup_reply = _response("backup-domain", success=False, raw=raw)
+        result = self._backup(BackupConfig(backup_type="config_only"))
+        self.assertTrue(result.is_err())
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_request_never_sent_removes_the_archive_at_once(self) -> None:
+        refused = VirtualminUnreachableError("Connection error to vm1: refused", "vm1.example.com")
+        self.backup_reply = Err(refused, retriability=refused.retriability)
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_rejection_whose_removal_fails_keeps_a_durable_record(self) -> None:
+        raw = json.dumps({"status": "error", "error": "disk full"})
+        self.backup_reply = _response("backup-domain", success=False, raw=raw)
+        self.cleanup_result = Ok(SimpleNamespace(success=False, stdout="PRAHO_ARCHIVE_BUSY backup_running 9", return_code=2))
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        name = self._dispatched()
+        self.assertEqual(len(self._cleanup_calls()), 1)
+        row = self._assert_deferred(name, within=timedelta(minutes=15))
+        self.assertIn("still in use", row.last_error)
+
+    # ---- uncertain outcomes: deferred to the sweep ----------------------------------------------
+    def test_an_unanswered_backup_defers_removal_and_stays_unknown(self) -> None:
+        self.backup_reply = _response("backup-domain", success=False, raw="")
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.UNKNOWN)
+        name = self._dispatched()
+        self.assertEqual(self._cleanup_calls(), [])
+        self._assert_deferred(name, within=timedelta(minutes=5))
+
+    def test_a_tls_error_during_the_backup_call_defers_removal(self) -> None:
+        """NOT_RETRIABLE from the gateway does not prove the writer finished (v2.1 C1)."""
+        error = VirtualminAPIError("SSL error connecting to vm1: EOF", "vm1.example.com", retriability=Retriability.NOT_RETRIABLE)
+        self.backup_reply = Err(error, retriability=Retriability.NOT_RETRIABLE)
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        name = self._dispatched()
+        self.assertEqual(self._cleanup_calls(), [])
+        self._assert_deferred(name, within=timedelta(minutes=5))
+
+    # ---- fetch stage: the writer has finished, so the archive goes at once ----------------------
+    def test_a_spool_that_is_not_private_removes_the_node_archive(self) -> None:
+        Path(self.spool.name).chmod(0o755)
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIn("private", result.unwrap_err())
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_full_spool_removes_the_node_archive_and_stays_retriable(self) -> None:
+        refused = Err("Transfer spool capacity is reserved; retry later", retriability=Retriability.RETRIABLE)
+        with patch("apps.provisioning.spool.acquire_spool_reservation", return_value=refused):
+            result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.RETRIABLE)
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_fetch_that_raises_removes_the_node_archive(self) -> None:
+        def explode(variables: dict[str, Any]) -> Any:
+            raise RuntimeError("ssh died")
+
+        self.fetch = explode
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self._assert_removed_at_once(self._dispatched())
+        self.assertFalse(SpoolReservation.objects.exists())
+
+    def test_a_fetch_without_checksum_evidence_removes_the_node_archive(self) -> None:
+        self.fetch = lambda variables: Ok(SimpleNamespace(success=True, stdout="no evidence", return_code=0))
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self._assert_removed_at_once(self._dispatched())
+
+    def test_a_failed_fetch_whose_cleanup_also_fails_is_recorded(self) -> None:
+        self.fetch = lambda variables: Ok(SimpleNamespace(success=False, stdout="", return_code=-1))
+        self.cleanup_result = Ok(SimpleNamespace(success=False, stdout="fatal: unreachable", return_code=4))
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIn("fetch failed", result.unwrap_err())
+        name = self._dispatched()
+        self.assertEqual(len(self._cleanup_calls()), 1)
+        self._assert_deferred(name, within=timedelta(minutes=15))
+        self.s3.put_object.assert_not_called()
+
+    # ---- publication fence ----------------------------------------------------------------------
+    def test_a_name_claimed_by_the_cleanup_during_the_fetch_is_never_published(self) -> None:
+        def claimed_fetch(variables: dict[str, Any]) -> Any:
+            StagedArchiveCleanup.objects.filter(archive_name=variables["archive_name"]).update(
+                claim_token=uuid4(), claimed_at=timezone.now()
+            )
+            return self._good_fetch(variables)
+
+        self.fetch = claimed_fetch
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.NOT_RETRIABLE)
+        self._dispatched()
+        self.s3.put_object.assert_not_called()
+
+    def test_a_name_once_claimed_is_never_published_even_after_the_claim_was_released(self) -> None:
+        def released_fetch(variables: dict[str, Any]) -> Any:
+            StagedArchiveCleanup.objects.filter(archive_name=variables["archive_name"]).update(
+                claim_token=None, claimed_at=timezone.now()
+            )
+            return self._good_fetch(variables)
+
+        self.fetch = released_fetch
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.s3.put_object.assert_not_called()
+
+    def test_a_name_whose_record_vanished_is_never_published(self) -> None:
+        """A finished cleanup deletes the row: zero rows disarmed means the archive may be gone."""
+
+        def cleaned_fetch(variables: dict[str, Any]) -> Any:
+            StagedArchiveCleanup.objects.filter(archive_name=variables["archive_name"]).delete()
+            return self._good_fetch(variables)
+
+        self.fetch = cleaned_fetch
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self.s3.put_object.assert_not_called()
+
+    def test_a_name_claimed_before_the_fetch_is_not_fetched(self) -> None:
+        def claimed_reply() -> Any:
+            StagedArchiveCleanup.objects.update(claim_token=uuid4(), claimed_at=timezone.now())
+            return _response("backup-domain")
+
+        self.backup_reply = claimed_reply
+        result = self._backup()
+        self.assertTrue(result.is_err())
+        self._dispatched()
+        self.assertEqual([playbook for playbook, _ in self.played], [])
+        self.assertTrue(StagedArchiveCleanup.objects.exists(), "the claimed record stays with the sweep")
+
+    def test_the_fetch_pushes_the_due_time_past_its_own_budget(self) -> None:
+        """A transfer timeout raised after dispatch cannot let the due time pass mid-fetch."""
+        transfer = {"seconds": 60}
+        due_at_fetch: list[Any] = []
+
+        def raised_after_dispatch() -> Any:
+            transfer["seconds"] = 7200
+            return _response("backup-domain")
+
+        def watched_fetch(variables: dict[str, Any]) -> Any:
+            due_at_fetch.append(StagedArchiveCleanup.objects.get().due_at)
+            return self._good_fetch(variables)
+
+        def integer_setting(key: str, default: Any = None) -> Any:
+            return transfer["seconds"] if key == "provisioning.migration_transfer_timeout_seconds" else default
+
+        self.backup_reply = raised_after_dispatch
+        self.fetch = watched_fetch
+        with patch("apps.settings.services.SettingsService.get_integer_setting", side_effect=integer_setting):
+            started = timezone.now()
+            self.assertTrue(self._backup().is_ok())
+        self.assertGreater(due_at_fetch[0], started + timedelta(seconds=7200))

@@ -19,7 +19,8 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
         self.service._read_domain_id = Mock(return_value=Ok("123"))
         self.service._update_backup_progress = Mock()
         self.service._backup_command_timeout = Mock(return_value=60)
-        self.service._call_checked = Mock(return_value=Ok({}))
+        # Standalone dispatch arms the staged archive record first (#428); this seam sends backup-domain.
+        self.service._dispatch_standalone_backup = Mock(return_value=Ok({}))
         self.account = SimpleNamespace(domain="customer.example", virtualmin_username="customer")
         self.metadata = {"archive_name": f"virtualmin_backup_{uuid4().hex}.tar.gz"}
         self.config = SimpleNamespace(
@@ -30,7 +31,9 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
         for method in ("_execute_full_backup", "_execute_config_backup"):
             self.metadata.pop("virtualmin_domain_id", None)
             events = []
-            self.service._call_checked.side_effect = lambda *a, events=events: events.append("backup") or Ok({})
+            self.service._dispatch_standalone_backup.side_effect = (
+                lambda *a, events=events: events.append("backup") or Ok({})
+            )
             with (
                 patch(
                     "apps.provisioning.migration_target_hold.capture_backup_owner_shadow",
@@ -56,7 +59,7 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
         ):
             result = self.service._execute_full_backup(self.account, "backup-id", self.metadata, self.config)
         self.assertTrue(result.is_err())
-        self.service._call_checked.assert_not_called()
+        self.service._dispatch_standalone_backup.assert_not_called()
         self.assertNotIn("virtualmin_domain_id", self.metadata)
         self.service._owns_execution.side_effect = [True, True, False]
         with (
@@ -65,7 +68,7 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
         ):
             result = self.service._execute_full_backup(self.account, "backup-id", self.metadata, self.config)
         self.assertTrue(result.is_err())
-        self.service._call_checked.assert_not_called()
+        self.service._dispatch_standalone_backup.assert_not_called()
 
     def test_api_only_server_is_refused_actionably_before_any_native_or_api_dispatch(self):
         self.service.server.node_deployment = None
@@ -74,7 +77,7 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
         self.assertTrue(result.is_err())
         self.assertIn("enroll the API-only server", result.unwrap_err())
         self.service._read_domain_id.assert_not_called()
-        self.service._call_checked.assert_not_called()
+        self.service._dispatch_standalone_backup.assert_not_called()
         capture.assert_not_called()
 
     def test_source_identity_read_cannot_dispatch_capture_after_ownership_expires(self):
@@ -83,7 +86,7 @@ class OwnerShadowBackupDispatchTests(SimpleTestCase):
             result = self.service._execute_full_backup(self.account, "backup-id", self.metadata, self.config)
         self.assertTrue(result.is_err())
         capture.assert_not_called()
-        self.service._call_checked.assert_not_called()
+        self.service._dispatch_standalone_backup.assert_not_called()
 
     def test_unsupported_reserved_shadow_flag_is_an_actionable_capture_refusal(self):
         with patch("apps.infrastructure.ansible_service.AnsibleService") as service:
