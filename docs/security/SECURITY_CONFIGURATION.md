@@ -254,19 +254,11 @@ Source: `apps/common/middleware.py` — `SecurityHeadersMiddleware`
 
 ### Content Security Policy (CSP)
 
-```
-default-src 'self';
-style-src 'self' 'unsafe-inline' fonts.googleapis.com cdn.tailwindcss.com;
-font-src 'self' fonts.gstatic.com;
-script-src 'self' 'unsafe-inline' 'unsafe-eval' unpkg.com cdn.tailwindcss.com;
-img-src 'self' data: https:;
-connect-src 'self';
-object-src 'none';
-base-uri 'self';
-form-action 'self';
-```
-
-**Trade-off**: `'unsafe-inline'` and `'unsafe-eval'` are required for Tailwind CSS CDN and Alpine.js/HTMX inline scripts. Replacing with nonces is tracked as a production hardening gap (see [Security Compliance Assessment](SECURITY_COMPLIANCE_ASSESSMENT.md) gap analysis).
+Both services send a nonce-only policy: `script-src` and `style-src` carry the request's nonce,
+`script-src-attr` and `style-src-attr` are `'none'`, and neither `'unsafe-inline'` nor `'unsafe-eval'`
+appears (#284, #206). A request without a nonce fails closed. The exact policies, the Portal's
+`CSP_PROFILE` / `CSP_REPORT_ONLY` settings and the verification procedure are in
+[Template and CSP Security](../development/TEMPLATE-AND-CSP-SECURITY.md#content-security-policy-csp).
 
 ### Edge Headers (Caddy)
 

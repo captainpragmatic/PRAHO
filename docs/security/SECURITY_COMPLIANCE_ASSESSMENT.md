@@ -92,15 +92,17 @@ See also: [ADR-0030](../ADRs/ADR-0030-rate-limiting-architecture.md)
 
 ```
 default-src 'self'
-script-src 'self' 'unsafe-inline' 'unsafe-eval' unpkg.com cdn.tailwindcss.com
-style-src 'self' 'unsafe-inline' fonts.googleapis.com cdn.tailwindcss.com
-font-src 'self' fonts.gstatic.com
+script-src 'self' 'nonce-<request nonce>'; script-src-attr 'none'
+style-src 'self' 'nonce-<request nonce>'; style-src-attr 'none'
+font-src 'self'
 img-src 'self' data:
 object-src 'none'
 form-action 'self'
 ```
 
-**Gap:** `'unsafe-inline'` and `'unsafe-eval'` should be replaced with nonces for production hardening.
+**Closed (#284, #206):** `'unsafe-inline'` and `'unsafe-eval'` are gone from both services; inline
+scripts and styles need the per-request nonce and inline handlers and style attributes are refused.
+See [Template and CSP Security](../development/TEMPLATE-AND-CSP-SECURITY.md#content-security-policy-csp).
 
 ### 2.2 Security Headers
 
