@@ -252,10 +252,8 @@
           {% if bank_details.iban %}
           <div>
             <label class="block text-xs text-amber-300 uppercase tracking-wider mb-1">{% trans "IBAN" %}</label>
-            <div x-data="copyToClipboard('{{ bank_details.iban|escapejs }}', '{% trans "Copied!" %}', '{% trans "Copy IBAN to clipboard" %}')" class="flex items-center gap-2">
-              <p class="flex-1 text-white font-mono text-sm bg-slate-700/50 px-3 py-2 rounded select-all">{{ bank_details.iban }}</p>
-              {% include "components/clipboard_button.html" %}
-            </div>
+            {% trans "Copy IBAN to clipboard" as copy_iban_label %}
+            {% include "orders/partials/copy_value.html" with value=bank_details.iban copy_label=copy_iban_label %}
           </div>
           {% endif %}
           {% if bank_details.bank_name %}
@@ -272,10 +270,8 @@
         <div class="space-y-4">
           <div>
             <label class="block text-xs text-amber-300 uppercase tracking-wider mb-1">{% trans "Payment Reference" %}</label>
-            <div x-data="copyToClipboard('{{ order.order_number|escapejs }}', '{% trans "Copied!" %}', '{% trans "Copy reference to clipboard" %}')" class="flex items-center gap-2">
-              <p class="flex-1 text-white font-mono text-sm bg-slate-700/50 px-3 py-2 rounded select-all">{{ order.order_number }}</p>
-              {% include "components/clipboard_button.html" %}
-            </div>
+            {% trans "Copy reference to clipboard" as copy_reference_label %}
+            {% include "orders/partials/copy_value.html" with value=order.order_number copy_label=copy_reference_label %}
           </div>
           <div>
             <label class="block text-xs text-amber-300 uppercase tracking-wider mb-1">{% trans "Amount to Transfer" %}</label>

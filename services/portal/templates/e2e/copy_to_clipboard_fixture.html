@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% load i18n %}
+{% comment %}
+E2E-only (#206): the order confirmation's copy widgets, through the same partial, around values that
+carry a dash, quotes, a backslash, an ampersand and Romanian diacritics.
+{% endcomment %}
+{% block content %}
+<div class="max-w-xl mx-auto p-6 space-y-4">
+  {% trans "Copy IBAN to clipboard" as copy_iban_label %}
+  <div id="copy-iban">
+    {% include "orders/partials/copy_value.html" with value=values.iban copy_label=copy_iban_label %}
+  </div>
+  {% trans "Copy reference to clipboard" as copy_reference_label %}
+  <div id="copy-reference">
+    {% include "orders/partials/copy_value.html" with value=values.reference copy_label=copy_reference_label %}
+  </div>
+</div>
+{% endblock %}

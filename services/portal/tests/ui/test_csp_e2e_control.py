@@ -17,7 +17,7 @@ from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, override_settings
 from django.urls import Resolver404, resolve
 
-from apps.common.e2e_views import csp_violation_positive_control
+from apps.common.e2e_views import copy_to_clipboard_fixture, csp_violation_positive_control
 from apps.users.middleware import PortalAuthenticationMiddleware
 
 CONTROL_PATH = "/__e2e__/csp-violation/"
@@ -66,3 +66,22 @@ class CSPE2EPositiveControlSafetyTests(SimpleTestCase):
             'onclick="window.__cspPositiveControlExecuted = true"',
             html,
         )
+
+
+class CopyToClipboardFixtureSafetyTests(SimpleTestCase):
+    """The #206 copy-widget fixture is as unreachable outside E2E as the CSP positive control."""
+
+    PATH = "/__e2e__/copy-to-clipboard/"
+
+    def test_fixture_route_is_absent_from_standard_urlconf(self) -> None:
+        with self.assertRaises(Resolver404):
+            resolve(self.PATH, urlconf="config.urls")
+
+    def test_fixture_route_is_present_only_in_e2e_urlconf(self) -> None:
+        match = resolve(self.PATH, urlconf="config.e2e_urls")
+        self.assertEqual(match.view_name, "e2e_copy_to_clipboard_fixture")
+
+    @override_settings(E2E_TEST_ROUTES_ENABLED=False)
+    def test_fixture_view_fails_closed_when_flag_is_disabled(self) -> None:
+        with self.assertRaises(Http404):
+            copy_to_clipboard_fixture(RequestFactory().get(self.PATH))

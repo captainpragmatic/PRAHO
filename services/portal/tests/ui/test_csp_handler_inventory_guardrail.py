@@ -53,6 +53,39 @@ JS_INLINE_HANDLER_RES = (
     re.compile(r"""\.setAttribute\(\s*['"]on[a-z]+['"]""", re.IGNORECASE),
 )
 
+# A Django tag or variable, so its inner quotes can be neutralised before attributes are split.
+TEMPLATE_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+# An Alpine directive attribute (x-data, x-init, x-show, x-on:..., @event, :binding, x-bind:...) and
+# its quoted value. data-* attributes are deliberately not matched: the browser decodes those exactly.
+ALPINE_DIRECTIVE_ATTR_RE = re.compile(
+    r"""(?<![\w:-])(x-[\w:.-]+|@[\w:.-]+|:[\w.-]+)\s*=\s*("[^"]*"|'[^']*')"""
+)
+
+
+def _alpine_escapejs_offenders(text: str) -> list[str]:
+    """Alpine directive attributes whose value runs through escapejs.
+
+    The @alpinejs/csp expression parser decodes only a few string escapes, so escapejs output such as
+    `\\u002D` reaches the component as literal text (#206: the copied order reference read
+    `ORDu002D...`). Values belong in data-* attributes, read by the registered component.
+    """
+    neutral = TEMPLATE_TAG_RE.sub(lambda match: match.group(0).replace('"', "").replace("'", ""), text)
+    return [
+        f"{match.group(1)} (line {neutral.count(chr(10), 0, match.start()) + 1})"
+        for match in ALPINE_DIRECTIVE_ATTR_RE.finditer(neutral)
+        if "escapejs" in match.group(2)
+    ]
+
+
+def _find_alpine_escapejs(*roots: Path) -> list[str]:
+    return [
+        f"{path.relative_to(REPO_ROOT).as_posix()}: {offender}"
+        for root in roots
+        for path in sorted(root.rglob("*.html"))
+        for offender in _alpine_escapejs_offenders(path.read_text(encoding="utf-8"))
+    ]
+
+
 # --- Pinned baseline (lower DELIBERATELY as handlers are refactored away) ---
 # UNIT 2a migrations to the data-action delegated registry (was 35):
 #   -6 row-navigation ("navigate"), -2 error-notification dismiss ("dismiss").
@@ -297,3 +330,32 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
         ]
         for src in negatives:
             self.assertFalse(_scan_js_text(src), f"scanner FALSE-POSITIVED: {src!r}")
+
+    def test_no_escapejs_inside_alpine_directive_attributes(self) -> None:
+        hits = _find_alpine_escapejs(PORTAL_TEMPLATES, SHARED_TEMPLATES)
+        self.assertEqual(
+            hits,
+            [],
+            "escapejs inside an Alpine directive: the CSP build's parser does not decode its \\uXXXX "
+            f"escapes. Pass the value in a data-* attribute and read it in the component instead: {hits}",
+        )
+
+    def test_alpine_escapejs_scanner_catches_directives_and_spares_data_attributes(self) -> None:
+        positives = [
+            """<div x-data="copy('{{ v|escapejs }}')">""",
+            """<div x-init="go('{{ v|escapejs }}')">""",
+            """<b @click="pick('{{ v|escapejs }}')">""",
+            """<b x-on:click="pick('{% filter escapejs %}{% trans "a" %}{% endfilter %}')">""",
+            """<b :title="'{{ v|escapejs }}'">""",
+            """<b x-show='ok("{{ v|escapejs }}")'>""",
+            """<div x-data="c('{% trans "x" %}', '{{ v|escapejs }}')">""",
+        ]
+        for src in positives:
+            self.assertTrue(_alpine_escapejs_offenders(src), f"scanner MISSED escapejs in a directive: {src!r}")
+        negatives = [
+            """<input data-default='"{{ v|escapejs }}"' x-init="initField($el)">""",
+            """<div x-data="copyToClipboard" data-copy-value="{{ v }}">""",
+            """<script nonce="n">const a = '{{ v|escapejs }}';</script>""",
+        ]
+        for src in negatives:
+            self.assertFalse(_alpine_escapejs_offenders(src), f"scanner FALSE-POSITIVED: {src!r}")
