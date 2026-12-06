@@ -175,6 +175,9 @@
         // config level too — templates use data-htmx-after / data-htmx-error-toast
         // handled by the delegated listeners in csp-actions.js instead.
         htmx.config.allowEval = false;
+        // #206: htmx's indicator rules ship in tailwind.min.css; its injected un-nonced
+        // <style> would be refused by the CSP (style-src carries only the nonce).
+        htmx.config.includeIndicatorStyles = false;
 
         document.body.addEventListener('htmx:afterRequest', function(evt) {
             const indicators = document.querySelectorAll('.htmx-indicator');

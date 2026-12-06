@@ -30,7 +30,8 @@
   <script nonce="{{ csp_nonce }}">
     // #284: htmx must not eval hx-on / js: bodies once 'unsafe-eval' is dropped. Every hx-on has been migrated
     // to delegated listeners, so the eval path is off on every page, not only pages showing flash messages.
-    if (window.htmx) { htmx.config.allowEval = false; }
+    // #206: htmx's indicator rules ship in tailwind.min.css; its injected un-nonced <style> would be refused by the CSP.
+    if (window.htmx) { htmx.config.allowEval = false; htmx.config.includeIndicatorStyles = false; }
   </script>
   <script defer src="{% static 'js/alpine-shared-components.js' %}"></script>
   <script defer src="{% static 'js/alpine-components.js' %}"></script>
