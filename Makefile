@@ -324,6 +324,17 @@ dev-e2e-csp-bg: check-venv-platform build-css
 dev-e2e-csp-candidate-bg: check-venv-platform build-css
 	@CSP_PROFILE=phase3-target CSP_REPORT_ONLY=false CSP_CANDIDATE_REPORT_ONLY=1 $(PYTHON_SHARED) scripts/e2e_stack.py start
 
+# Stripe test mode (#206, opt-in): the stack takes the Stripe TEST keys exported in this shell
+# (STRIPE_PUBLISHABLE_KEY=pk_test_..., STRIPE_SECRET_KEY=sk_test_..., optional STRIPE_WEBHOOK_SECRET),
+# never from a file; live keys are refused. The enforced phase3-target policy, as shipped.
+.PHONY: dev-e2e-stripe-bg test-e2e-stripe
+dev-e2e-stripe-bg: check-venv-platform build-css
+	@PRAHO_E2E_STRIPE=1 CSP_PROFILE=phase3-target CSP_REPORT_ONLY=false $(PYTHON_SHARED) scripts/e2e_stack.py start
+
+test-e2e-stripe:
+	@EXPECTED_CSP_PROFILE=phase3-target $(PYTHON_SHARED) scripts/e2e_stack.py csp-check
+	@PRAHO_E2E_STRIPE=1 EXPECTED_CSP_PROFILE=phase3-target $(PYTHON_SHARED) scripts/e2e_stack.py test tests/e2e/portal/stripe_payment_element_gate.py
+
 .PHONY: stop-e2e check-e2e
 stop-e2e:
 	@$(PYTHON_SHARED) scripts/e2e_stack.py stop

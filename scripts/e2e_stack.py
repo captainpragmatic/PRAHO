@@ -48,6 +48,7 @@ def environment(service: str = "platform") -> dict[str, str]:
         "EXPECTED_CSP_PROFILE",
     )
     env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env.update(stripe_test_environment(service))
     env.update(
         DJANGO_SETTINGS_MODULE="config.settings.e2e",
         TESTING="1",
@@ -59,6 +60,36 @@ def environment(service: str = "platform") -> dict[str, str]:
         E2E_STRICT="1",
         PYTHONPATH=str(ROOT / "services/platform") if service == "platform" else "",
     )
+    return env
+
+
+STRIPE_KEY_PREFIXES = {
+    "STRIPE_PUBLISHABLE_KEY": ("pk_test_",),
+    "STRIPE_SECRET_KEY": ("sk_test_", "rk_test_"),
+    "STRIPE_WEBHOOK_SECRET": ("whsec_",),
+}
+
+
+def stripe_test_environment(service: str) -> dict[str, str]:
+    """Opt-in Stripe test mode (PRAHO_E2E_STRIPE=1, #206): the keys the operator exported in this shell.
+
+    Never read from a file. Only the Platform server receives the keys; live keys are refused. Off by
+    default, so the ordinary stack keeps carrying no provider credentials.
+    """
+    if os.environ.get("PRAHO_E2E_STRIPE") != "1":
+        return {}
+    env = {"PRAHO_E2E_STRIPE": "1"}
+    for name, prefixes in STRIPE_KEY_PREFIXES.items():
+        value = os.environ.get(name, "")
+        if name == "STRIPE_WEBHOOK_SECRET" and not value:
+            continue  # optional: the Payment Element check needs no webhook
+        if not value.startswith(prefixes):
+            raise RuntimeError(
+                f"PRAHO_E2E_STRIPE=1 needs Stripe TEST keys exported in this shell: {name} must start with "
+                f"{' or '.join(prefixes)}."
+            )
+        if service == "platform":
+            env[name] = value
     return env
 
 
