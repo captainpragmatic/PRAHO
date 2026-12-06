@@ -336,6 +336,8 @@ class CustomerResendInviteTests(TestCase):
         self.assertIn('method="post"', warning_html)
         self.assertIn("csrfmiddlewaretoken", warning_html)
         self.assertNotRegex(warning_html, r'<a\s+href=[^>]*resend-invite')
+        # #206: the CSP refuses inline style attributes; the form is styled by classes.
+        self.assertNotIn("style=", warning_html)
 
     @patch("apps.users.services.SecureCustomerUserService._send_welcome_email_secure")
     def test_clicking_resend_form_actually_resends(self, mock_send):

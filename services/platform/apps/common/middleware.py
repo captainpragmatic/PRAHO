@@ -119,6 +119,23 @@ def _extra_form_action(response: HttpResponse) -> str:
     return ""
 
 
+# The hand-built 503 pages' look. A style element carrying the request's nonce, because the CSP
+# refuses style attributes (#206) and these pages must not depend on templates or static files.
+_UNAVAILABLE_PAGE_CSS = (
+    "body{font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;"
+    "justify-content:center;height:100vh;margin:0}main{text-align:center}"
+)
+
+
+def standalone_unavailable_page(request: HttpRequest, heading: str, message: str) -> str:
+    """A self-contained 503 page; `heading` and `message` are trusted translated strings."""
+    nonce = getattr(request, "csp_nonce", "")
+    return (
+        f'<!doctype html><html><head><title>503</title><style nonce="{nonce}">{_UNAVAILABLE_PAGE_CSS}</style>'
+        f"</head><body><main><h1>{heading}</h1><p>{message}</p></main></body></html>"
+    )
+
+
 class SecurityHeadersMiddleware:
     """Add security headers for Romanian hosting compliance"""
 
@@ -1007,13 +1024,11 @@ class StoreUnavailableMiddleware:
         # Inline, like MaintenanceModeMiddleware: rendering base.html while the database is
         # degraded could turn this 503 into a 500.
         response = HttpResponse(
-            '<!doctype html><html><head><title>503</title></head><body style="font-family:system-ui;'
-            "background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;"
-            'height:100vh;margin:0"><div style="text-align:center"><h1>'
-            + str(_("Temporarily unavailable"))
-            + "</h1><p>"
-            + str(_("Your code could not be checked just now. Nothing was counted against you. Please try again."))
-            + "</p></div></body></html>",
+            standalone_unavailable_page(
+                request,
+                str(_("Temporarily unavailable")),
+                str(_("Your code could not be checked just now. Nothing was counted against you. Please try again.")),
+            ),
             status=503,
             content_type="text/html",
         )
@@ -1079,7 +1094,7 @@ class MaintenanceModeMiddleware:
 
     @classmethod
     def _maintenance_response(cls, request: HttpRequest) -> HttpResponse:
-        response = cls._json_response() if cls._wants_json(request) else cls._html_response()
+        response = cls._json_response() if cls._wants_json(request) else cls._html_response(request)
         response["Retry-After"] = "600"
         return response
 
@@ -1102,19 +1117,17 @@ class MaintenanceModeMiddleware:
         )
 
     @staticmethod
-    def _html_response() -> HttpResponse:
+    def _html_response(request: HttpRequest) -> HttpResponse:
         # Inline for the same reason: `templates/503.html` exists but is deliberately left unwired,
         # because it extends `base.html` and would drag context processors and queries into the one
         # response that has to work when those are degraded. A render failure here would turn a
         # clean 503 into a 500.
         return HttpResponse(
-            '<!doctype html><html><head><title>503</title></head><body style="font-family:system-ui;'
-            "background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;"
-            'height:100vh;margin:0"><div style="text-align:center"><h1>🚧 '
-            + str(_("Scheduled maintenance"))
-            + "</h1><p>"
-            + str(_("The platform is temporarily unavailable. Please try again in a few minutes."))
-            + "</p></div></body></html>",
+            standalone_unavailable_page(
+                request,
+                "🚧 " + str(_("Scheduled maintenance")),
+                str(_("The platform is temporarily unavailable. Please try again in a few minutes.")),
+            ),
             status=503,
             content_type="text/html",
         )
