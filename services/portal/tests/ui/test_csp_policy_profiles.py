@@ -266,6 +266,35 @@ class CSPPolicyProfileTests(SimpleTestCase):
         self.assertEqual(self._directive(csp, "style-src-attr"), "style-src-attr 'none'")
         self.assertNotIn("'unsafe-inline'", csp)
 
+    @override_settings(CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False, DEBUG=True)
+    def test_candidate_report_only_sends_the_strict_policy_beside_the_old_style_allowance(self) -> None:
+        """#206 staging aid (development and E2E only): the strict candidate goes Report-Only, the
+        enforced policy keeps the old style allowance, scripts stay strict in both."""
+        with override_settings(CSP_CANDIDATE_REPORT_ONLY=False):
+            request, strict_response = self._request_with_nonce()
+        strict = strict_response["Content-Security-Policy"].replace(request.csp_nonce, "NONCE")
+        with override_settings(CSP_CANDIDATE_REPORT_ONLY=True):
+            request, response = self._request_with_nonce()
+        candidate = response["Content-Security-Policy-Report-Only"].replace(request.csp_nonce, "NONCE")
+        enforced = response["Content-Security-Policy"]
+
+        self.assertEqual(candidate, strict)
+        self.assertEqual(self._directive(enforced, "style-src"), "style-src 'self' 'unsafe-inline'")
+        self.assertNotIn("style-src-attr", enforced)
+        self.assertEqual(
+            self._directive(enforced, "script-src"),
+            f"script-src 'self' 'nonce-{request.csp_nonce}' https://js.stripe.com",
+        )
+
+    @override_settings(CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False, DEBUG=False, CSP_CANDIDATE_REPORT_ONLY=True)
+    def test_candidate_switch_is_ignored_outside_debug(self) -> None:
+        request, response = self._request_with_nonce()
+        self.assertNotIn("Content-Security-Policy-Report-Only", response)
+        self.assertEqual(
+            self._directive(response["Content-Security-Policy"], "style-src"),
+            f"style-src 'self' 'nonce-{request.csp_nonce}'",
+        )
+
     def test_nonce_middleware_precedes_security_headers_middleware(self) -> None:
         """The fail-safe (no nonce -> emit 'current') means the qualification
         gate would SILENTLY degrade to the current policy if CSPNonceMiddleware

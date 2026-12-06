@@ -89,6 +89,9 @@ MIDDLEWARE: list[str] = [
 ROOT_URLCONF = "config.urls"
 # Test-only URL surface (the CSP violation positive control). Only the E2E settings turn it on.
 E2E_TEST_ROUTES_ENABLED = False
+# Development/E2E staging aid for the CSP (#206): send the strict policy Report-Only beside an
+# enforced policy that keeps the old style allowance. The middleware ignores it unless DEBUG.
+CSP_CANDIDATE_REPORT_ONLY = False
 
 TEMPLATES = [
     {

@@ -44,6 +44,7 @@ def environment(service: str = "platform") -> dict[str, str]:
         "VIRTUAL_ENV",
         "CSP_PROFILE",
         "CSP_REPORT_ONLY",
+        "CSP_CANDIDATE_REPORT_ONLY",
         "EXPECTED_CSP_PROFILE",
     )
     env = {key: os.environ[key] for key in allowed if key in os.environ}

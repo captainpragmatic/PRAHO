@@ -41,6 +41,7 @@ help:
 	@echo "  make dev-e2e         - Run all services with rate limiting disabled (foreground)"
 	@echo "  make dev-e2e-bg      - Same as dev-e2e but backgrounded (waits until ready, returns)"
 	@echo "  make dev-e2e-csp     - Run E2E services with an enforced strict portal CSP (CSP_PROFILE=phase3-target default, or phase2-target)"
+	@echo "  make dev-e2e-csp-candidate-bg - Background E2E stack reporting (not enforcing) the strict style CSP"
 	@echo "  make dev-e2e-csp-bg  - Same as dev-e2e-csp but backgrounded (for make test-e2e-csp)"
 	@echo "  make dev-platform    - Run platform service only (:8700)"
 	@echo "  make dev-portal      - Run portal service only (:8701)"
@@ -314,6 +315,14 @@ dev-e2e-csp-bg: CSP_PROFILE ?= phase3-target
 dev-e2e-csp-bg: check-venv-platform build-css
 	@[ "$(CSP_PROFILE)" = "phase2-target" ] || [ "$(CSP_PROFILE)" = "phase3-target" ] || { echo "Invalid CSP_PROFILE"; exit 2; }
 	@CSP_PROFILE="$(CSP_PROFILE)" CSP_REPORT_ONLY=false $(PYTHON_SHARED) scripts/e2e_stack.py start
+
+# Candidate launch (#206): the strict phase3-target policy goes Report-Only beside an enforced policy
+# that keeps the old style allowance, so `make test-e2e` lists every inline style the strict policy
+# would refuse without breaking the pages. It only finds stragglers; blocking is proven by the
+# enforced run (dev-e2e-csp-bg + test-e2e-csp), which refuses this stack.
+.PHONY: dev-e2e-csp-candidate-bg
+dev-e2e-csp-candidate-bg: check-venv-platform build-css
+	@CSP_PROFILE=phase3-target CSP_REPORT_ONLY=false CSP_CANDIDATE_REPORT_ONLY=1 $(PYTHON_SHARED) scripts/e2e_stack.py start
 
 .PHONY: stop-e2e check-e2e
 stop-e2e:

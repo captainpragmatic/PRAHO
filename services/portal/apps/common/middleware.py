@@ -292,13 +292,24 @@ class SecurityHeadersMiddleware:
         # unsafe-inline (phase3 also unsafe-eval); "current" is the legacy policy,
         # served only when named. CSP_REPORT_ONLY switches the header name without
         # changing the policy content (the deploy check warns when it is set).
-        csp = "; ".join(self._build_csp_parts(request))
-        csp_header = (
-            "Content-Security-Policy-Report-Only"
-            if bool(getattr(settings, "CSP_REPORT_ONLY", False))
-            else "Content-Security-Policy"
-        )
-        response[csp_header] = csp
+        parts = self._build_csp_parts(request)
+        report_only = bool(getattr(settings, "CSP_REPORT_ONLY", False))
+        if (
+            settings.DEBUG
+            and getattr(settings, "CSP_CANDIDATE_REPORT_ONLY", False)
+            and not report_only
+            and parts is not self._CURRENT_CSP_PARTS
+        ):
+            # Development/E2E staging aid (#206): report what the strict profile would refuse
+            # while the enforced policy keeps the old style allowance. Never honoured without DEBUG.
+            response["Content-Security-Policy-Report-Only"] = "; ".join(parts)
+            parts = tuple(
+                "style-src 'self' 'unsafe-inline'" if part.startswith("style-src ") else part
+                for part in parts
+                if not part.startswith("style-src-attr ")
+            )
+        csp_header = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
+        response[csp_header] = "; ".join(parts)
 
         # 🔒 SECURITY: Permissions Policy (formerly Feature Policy)
         permissions_policy_parts = [

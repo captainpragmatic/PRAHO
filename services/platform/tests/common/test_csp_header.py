@@ -14,7 +14,7 @@ neither 'unsafe-inline' nor 'unsafe-eval', so inline scripts are refused.
 from unittest.mock import patch
 
 from django.http import HttpRequest, HttpResponse
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 from apps.common.localisation import LocalisationDefaults
 from apps.common.middleware import CSPNonceMiddleware, SecurityHeadersMiddleware
@@ -97,6 +97,41 @@ class CSPScriptSrcContractTests(SimpleTestCase):
         csp = _served_csp()
         self.assertNotIn("fonts.googleapis.com", csp)
         self.assertNotIn("fonts.gstatic.com", csp)
+
+
+class CSPCandidateReportOnlyTests(SimpleTestCase):
+    """#206 staging aid: with CSP_CANDIDATE_REPORT_ONLY (development and E2E only), the enforced policy
+    keeps the old style allowance and the strict candidate is sent Report-Only beside it, so a browser
+    run lists every inline style the candidate would refuse without breaking the page."""
+
+    def _headers(self) -> dict[str, str]:
+        mw = SecurityHeadersMiddleware(lambda r: HttpResponse("ok"))
+        request = HttpRequest()
+        request.method = "GET"
+        request.path = "/"
+        request.csp_nonce = "testnonce1234567890"
+        response = mw(request)
+        return {name: response.get(name, "") for name in ("Content-Security-Policy", "Content-Security-Policy-Report-Only")}
+
+    @override_settings(CSP_CANDIDATE_REPORT_ONLY=True, DEBUG=True)
+    def test_candidate_is_reported_beside_the_enforced_policy(self) -> None:
+        headers = self._headers()
+        self.assertEqual(headers["Content-Security-Policy-Report-Only"], _served_csp_strict())
+        self.assertIn("style-src 'self' 'unsafe-inline';", headers["Content-Security-Policy"])
+        self.assertNotIn("style-src-attr", headers["Content-Security-Policy"])
+        # Scripts stay enforced strictly; only the style allowance is relaxed.
+        self.assertIn("script-src 'self' 'nonce-testnonce1234567890'; script-src-attr 'none'", headers["Content-Security-Policy"])
+
+    @override_settings(CSP_CANDIDATE_REPORT_ONLY=True, DEBUG=False)
+    def test_candidate_switch_is_ignored_outside_debug(self) -> None:
+        headers = self._headers()
+        self.assertEqual(headers["Content-Security-Policy-Report-Only"], "")
+        self.assertEqual(headers["Content-Security-Policy"], _served_csp_strict())
+
+
+def _served_csp_strict() -> str:
+    with override_settings(CSP_CANDIDATE_REPORT_ONLY=False):
+        return _served_csp()
 
 
 class CSPMiddlewareActiveInTestsTests(SimpleTestCase):

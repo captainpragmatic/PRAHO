@@ -683,6 +683,7 @@ class ComprehensivePageMonitor:
 
         return [
             f"CSP {v['disposition']}: {v['violatedDirective']} blocked {v['blockedURI']}"
+            f" at {v['sourceFile']}:{v['lineNumber']}"
             for v in read_csp_violations(self.page)[self._csp_seen:]
         ]
 

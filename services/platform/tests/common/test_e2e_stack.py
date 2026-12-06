@@ -50,6 +50,12 @@ class E2EStackContractTests(TestCase):
         for name in ("STRIPE_SECRET_KEY", "DATABASE_URL", "PLATFORM_API_SECRET"):
             self.assertNotIn(name, environment)
 
+    def test_environment_passes_the_candidate_csp_switch(self):
+        """#206: the candidate Report-Only launch reaches both services through the allowlist."""
+        with patch.dict(stack.os.environ, {"CSP_CANDIDATE_REPORT_ONLY": "1"}):
+            for service in ("platform", "portal"):
+                self.assertEqual(stack.environment(service)["CSP_CANDIDATE_REPORT_ONLY"], "1")
+
     def test_stale_pid_is_never_signalled(self):
         self.state.write_text(json.dumps({"pid": 12345, "instance": "owned-nonce"}))
         with (
@@ -593,6 +599,17 @@ class CSPCheckTests(TestCase):
     def test_csp_check_refuses_report_only(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Report-Only"):
             self._check({"Content-Security-Policy-Report-Only": _csp("phase2-target")})
+
+    def test_csp_check_refuses_a_candidate_report_only_header_beside_the_enforced_one(self) -> None:
+        """A candidate launch (CSP_CANDIDATE_REPORT_ONLY) only reports; it can never pass the strict gate."""
+        with self.assertRaisesRegex(RuntimeError, "Report-Only"):
+            self._check(
+                {
+                    "Content-Security-Policy": _csp("phase3-target"),
+                    "Content-Security-Policy-Report-Only": _csp("phase3-target"),
+                },
+                expected="phase3-target",
+            )
 
     def test_csp_check_refuses_a_response_without_an_enforced_policy(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no enforced Content-Security-Policy"):

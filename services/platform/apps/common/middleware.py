@@ -136,6 +136,24 @@ def standalone_unavailable_page(request: HttpRequest, heading: str, message: str
     )
 
 
+def _platform_csp(script_directives: str, style_directives: str, extra_form_action: str) -> str:
+    return (
+        "default-src 'self'; "
+        # Google Fonts hosts were allowlisted but never used — base.html loads only
+        # self-hosted assets — so they are dropped (#284).
+        f"{style_directives}"
+        "font-src 'self'; "
+        f"{script_directives}"
+        # Platform loads only local + base64 (QR) images — no external image hosts —
+        # so the historical `https:` wildcard was dead surface (#284 finding #11).
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        f"form-action 'self'{extra_form_action};"
+    )
+
+
 class SecurityHeadersMiddleware:
     """Add security headers for Romanian hosting compliance"""
 
@@ -163,21 +181,13 @@ class SecurityHeadersMiddleware:
             nonce_source = f" 'nonce-{nonce}'" if nonce else ""
             script_directives = f"script-src 'self'{nonce_source}; script-src-attr 'none'; "
             style_directives = f"style-src 'self'{nonce_source}; style-src-attr 'none'; "
-            csp = (
-                "default-src 'self'; "
-                # Google Fonts hosts were allowlisted but never used — base.html loads only
-                # self-hosted assets — so they are dropped (#284).
-                f"{style_directives}"
-                "font-src 'self'; "
-                f"{script_directives}"
-                # Platform loads only local + base64 (QR) images — no external image hosts —
-                # so the historical `https:` wildcard was dead surface (#284 finding #11).
-                "img-src 'self' data:; "
-                "connect-src 'self'; "
-                "object-src 'none'; "
-                "base-uri 'self'; "
-                f"form-action 'self'{_extra_form_action(response)};"
-            )
+            extra_form_action = _extra_form_action(response)
+            csp = _platform_csp(script_directives, style_directives, extra_form_action)
+            if settings.DEBUG and getattr(settings, "CSP_CANDIDATE_REPORT_ONLY", False):
+                # Development/E2E staging aid (#206): report what the strict policy would refuse
+                # while the enforced one keeps the old style allowance. Never honoured without DEBUG.
+                response["Content-Security-Policy-Report-Only"] = csp
+                csp = _platform_csp(script_directives, "style-src 'self' 'unsafe-inline'; ", extra_form_action)
             response["Content-Security-Policy"] = csp
 
         # Other security headers
