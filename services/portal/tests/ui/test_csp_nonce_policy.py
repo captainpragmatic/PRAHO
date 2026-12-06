@@ -93,31 +93,28 @@ class CSPNoncePlumbingTests(SimpleTestCase):
 
 
 class CSPFailSafeHeaderTests(SimpleTestCase):
-    """The nonce-missing fail-safe. A request that reaches SecurityHeadersMiddleware
-    WITHOUT CSPNonceMiddleware having set ``request.csp_nonce`` must emit the
-    byte-exact ``current`` policy — never a half-enforced phase2 header carrying a
-    missing/empty nonce (which would silently break every inline script).
-
-    Under the now-enforced phase2-target default this fail-safe is the ONLY path
-    that still ships ``current``, so it is pinned explicitly. (Production requests
-    DO carry a nonce — CSPNonceMiddleware runs ahead of SecurityHeadersMiddleware in
-    the real stack — and emit phase2-target; that default is guarded in
-    test_csp_policy_profiles.py.)
+    """The nonce-missing path. A request that reaches SecurityHeadersMiddleware
+    WITHOUT CSPNonceMiddleware having set ``request.csp_nonce`` fails closed (#206):
+    it gets the selected strict profile with no nonce and no inline allowance, so
+    inline scripts are refused. It once fell back to ``current`` ('unsafe-inline'
+    'unsafe-eval'), which let every injected script run. (Production requests DO
+    carry a nonce: CSPNonceMiddleware runs ahead of SecurityHeadersMiddleware, which
+    test_csp_policy_profiles.py pins.)
     """
 
     def _csp_header(self) -> str:
-        # No CSPNonceMiddleware wrapper -> request.csp_nonce is unset -> fail-safe.
+        # No CSPNonceMiddleware wrapper -> request.csp_nonce is unset -> fail closed.
         request = RequestFactory().get("/")
         response = SecurityHeadersMiddleware(_noop_view)(request)
         return response["Content-Security-Policy"]
 
-    def test_failsafe_emits_unsafe_inline_current_policy(self) -> None:
+    def test_failsafe_refuses_inline_and_eval(self) -> None:
         csp = self._csp_header()
-        self.assertIn("'unsafe-inline'", csp)
-        # Prove this is the legacy 'current' policy, not a phase2 HYBRID that
-        # merely also kept 'unsafe-inline': the phase2-only discriminator
-        # `script-src-attr 'none'` must be absent from the fail-safe header.
-        self.assertNotIn("script-src-attr", csp)
+        script_src = next(part for part in csp.split("; ") if part.startswith("script-src "))
+        self.assertNotIn("'unsafe-inline'", script_src)
+        self.assertNotIn("'unsafe-eval'", script_src)
+        # Still the strict profile, not the legacy policy: inline handlers stay refused.
+        self.assertIn("script-src-attr 'none'", csp.split("; "))
 
     def test_failsafe_has_no_nonce_source(self) -> None:
         csp = self._csp_header()

@@ -3,6 +3,7 @@ Common middleware for PRAHO Portal Service
 Enhanced with security features for session protection and attack prevention.
 """
 
+import functools
 import hashlib
 import logging
 import threading
@@ -191,6 +192,12 @@ class SessionSecurityMiddleware(MiddlewareMixin):
         return get_safe_client_ip(request)
 
 
+@functools.cache
+def _log_unknown_csp_profile(profile: str) -> None:
+    """Once per process and value: a mistyped CSP_PROFILE is a deploy error, not a per-request event."""
+    logger.error(f"🔥 [CSP] Unknown CSP_PROFILE {profile!r}; serving phase3-target instead")
+
+
 class CSPNonceMiddleware:
     """Generate a per-request CSP nonce for inline scripts/styles.
 
@@ -239,20 +246,24 @@ class SecurityHeadersMiddleware:
 
     @classmethod
     def _build_csp_parts(cls, request: HttpRequest) -> tuple[str, ...]:
-        """Build the server-selected CSP, falling back to current when unsafe."""
+        """Build the server-selected CSP. Fails closed (#206): an unknown profile serves
+        phase3-target and a missing nonce serves the profile with no inline allowance;
+        only an explicit "current" serves the legacy policy."""
         profile = str(getattr(settings, "CSP_PROFILE", "current"))
 
-        if profile == "current" or profile not in cls._TARGET_CSP_PROFILES:
+        if profile == "current":
             return cls._CURRENT_CSP_PARTS
+        if profile not in cls._TARGET_CSP_PROFILES:
+            _log_unknown_csp_profile(profile)
+            profile = "phase3-target"
 
         nonce = getattr(request, "csp_nonce", None)
-        if not isinstance(nonce, str) or not nonce:
-            return cls._CURRENT_CSP_PARTS
+        nonce_source = f" 'nonce-{nonce}'" if isinstance(nonce, str) and nonce else ""
 
         if profile == "phase2-target":
-            script_src = f"script-src 'self' 'nonce-{nonce}' 'unsafe-eval' https://js.stripe.com"
+            script_src = f"script-src 'self'{nonce_source} 'unsafe-eval' https://js.stripe.com"
         else:
-            script_src = f"script-src 'self' 'nonce-{nonce}' https://js.stripe.com"
+            script_src = f"script-src 'self'{nonce_source} https://js.stripe.com"
 
         target_parts = list(cls._CURRENT_CSP_PARTS)
         target_parts[1] = script_src
@@ -273,10 +284,10 @@ class SecurityHeadersMiddleware:
         # those settings dead (staging's one-hour policy included).
 
         # CSP rollout profiles (#104 [M7]) separate policy qualification from
-        # disposition. "current" preserves unsafe-inline until nonce migration
-        # is qualified; target profiles inject the per-request nonce and
-        # progressively remove unsafe-inline and unsafe-eval. CSP_REPORT_ONLY
-        # switches the header name without changing the policy content.
+        # disposition. Target profiles inject the per-request nonce and drop
+        # unsafe-inline (phase3 also unsafe-eval); "current" is the legacy policy,
+        # served only when named. CSP_REPORT_ONLY switches the header name without
+        # changing the policy content (the deploy check warns when it is set).
         csp = "; ".join(self._build_csp_parts(request))
         csp_header = (
             "Content-Security-Policy-Report-Only"

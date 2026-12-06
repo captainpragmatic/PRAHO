@@ -4,18 +4,22 @@ The CSP-hardening rollout selects a policy PROFILE (content) and a DISPOSITION
 (enforced vs Report-Only) purely from server settings — never from request data.
 The enforced default is now ``phase3-target`` (nonce-based, no 'unsafe-inline',
 no 'unsafe-eval', ``script-src-attr 'none'``); ``current`` remains the byte-exact
-legacy policy the middleware also falls back to when no request nonce is available.
+legacy policy, served only when named explicitly. An unknown profile or a missing
+request nonce fails closed (#206): it never falls back to ``current``.
 """
 
 from __future__ import annotations
 
 from django.conf import settings
+from django.core.checks import Tags, run_checks
+from django.core.checks import Warning as CheckWarning
 from django.http import HttpRequest, HttpResponse
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
 from apps.common.middleware import (
     CSPNonceMiddleware,
     SecurityHeadersMiddleware,
+    _log_unknown_csp_profile,
 )
 
 CURRENT_CSP = (
@@ -200,31 +204,46 @@ class CSPPolicyProfileTests(SimpleTestCase):
         CSP_PROFILE="phase3-target",
         CSP_REPORT_ONLY=False,
     )
-    def test_target_profile_without_nonce_falls_back_to_current(
+    def test_target_profile_without_nonce_fails_closed(
         self,
     ) -> None:
+        """#206: a missing nonce once served ``current`` ('unsafe-inline'
+        'unsafe-eval'). It now serves the profile with no inline allowance at
+        all, so inline scripts are refused rather than all allowed."""
         request = self.factory.get("/")
         response = SecurityHeadersMiddleware(_noop_view)(request)
 
+        csp = response["Content-Security-Policy"]
+        self.assertNotIn("Content-Security-Policy-Report-Only", response)
         self.assertEqual(
-            response["Content-Security-Policy"],
-            CURRENT_CSP,
+            self._directive(csp, "script-src"),
+            "script-src 'self' https://js.stripe.com",
         )
-        self.assertNotIn(
-            "Content-Security-Policy-Report-Only",
-            response,
-        )
+        self.assertIn("script-src-attr 'none'", csp.split("; "))
+        self.assertNotIn("'unsafe-eval'", csp)
+        self.assertNotIn("'nonce-", csp)
 
     @override_settings(
         CSP_PROFILE="unknown-profile",
         CSP_REPORT_ONLY=False,
     )
-    def test_unknown_profile_falls_back_to_current(self) -> None:
-        _request, response = self._request_with_nonce()
+    def test_unknown_profile_serves_phase3_target_and_logs(self) -> None:
+        """#206: a mistyped profile once served ``current``. It now serves the
+        shipped phase3-target policy and says so in the log."""
+        _log_unknown_csp_profile.cache_clear()
+        with self.assertLogs("apps.common.middleware", level="ERROR") as logs:
+            request, response = self._request_with_nonce()
 
+        csp = response["Content-Security-Policy"]
         self.assertEqual(
-            response["Content-Security-Policy"],
-            CURRENT_CSP,
+            self._directive(csp, "script-src"),
+            f"script-src 'self' 'nonce-{request.csp_nonce}' https://js.stripe.com",
+        )
+        self.assertIn("script-src-attr 'none'", csp.split("; "))
+        self.assertNotIn("'unsafe-eval'", csp)
+        self.assertTrue(
+            any("unknown-profile" in line and "🔥" in line for line in logs.output),
+            logs.output,
         )
 
     def test_nonce_middleware_precedes_security_headers_middleware(self) -> None:
@@ -245,3 +264,30 @@ class CSPPolicyProfileTests(SimpleTestCase):
             "CSPNonceMiddleware must run before SecurityHeadersMiddleware so "
             "request.csp_nonce is set when a target CSP profile is selected.",
         )
+
+
+class CSPDeployCheckTests(SimpleTestCase):
+    """The deploy check (run before every Portal start) names a policy that does not protect."""
+
+    def _csp_issues(self) -> list[CheckWarning]:
+        issues = run_checks(tags=[Tags.security], include_deployment_checks=True)
+        return [issue for issue in issues if issue.id in {"portal.W002", "portal.W003"}]
+
+    @override_settings(DEBUG=False, CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=True)
+    def test_report_only_outside_debug_warns(self) -> None:
+        issues = self._csp_issues()
+        self.assertEqual(len(issues), 1, issues)
+        self.assertIsInstance(issues[0], CheckWarning)
+        self.assertEqual(issues[0].id, "portal.W002")
+        self.assertIn("CSP_REPORT_ONLY", issues[0].msg)
+
+    @override_settings(DEBUG=False, CSP_PROFILE="phase3-tagret", CSP_REPORT_ONLY=False)
+    def test_unknown_profile_outside_debug_warns(self) -> None:
+        issues = self._csp_issues()
+        self.assertEqual(len(issues), 1, issues)
+        self.assertEqual(issues[0].id, "portal.W003")
+        self.assertIn("phase3-tagret", issues[0].msg)
+
+    @override_settings(DEBUG=False, CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False)
+    def test_enforced_known_profile_is_quiet(self) -> None:
+        self.assertEqual(self._csp_issues(), [])

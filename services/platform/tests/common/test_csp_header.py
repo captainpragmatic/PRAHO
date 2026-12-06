@@ -8,8 +8,8 @@ script-src-attr 'none' with NEITHER 'unsafe-inline' NOR 'unsafe-eval':
     expressions are parsed, not new Function()) and htmx allowEval=false, with every
     hx-on migrated. (Historically 'unsafe-eval' was load-bearing for standard Alpine —
     the CSP-build migration is what let it go.)
-The middleware falls back to 'unsafe-inline' (never 'unsafe-eval') only when the
-request has no nonce (nonce middleware disabled) — a fail-safe, not the norm.
+A request with no nonce (nonce middleware disabled) fails closed (#206): it gets
+neither 'unsafe-inline' nor 'unsafe-eval', so inline scripts are refused.
 """
 from unittest.mock import patch
 
@@ -57,14 +57,15 @@ class CSPScriptSrcContractTests(SimpleTestCase):
         self.assertNotIn("'unsafe-eval'", script_src)
         self.assertIn("script-src-attr 'none'", csp)
 
-    def test_missing_nonce_falls_back_to_unsafe_inline(self) -> None:
-        """Fail-safe: no request nonce (nonce middleware disabled) keeps 'unsafe-inline'
-        rather than emitting an empty nonce that blocks every inline script — but still
-        never re-adds 'unsafe-eval' (the CSP Alpine build never needs it)."""
-        script_src = _script_src(_served_csp(nonce=""))
-        self.assertIn("'unsafe-inline'", script_src)
-        self.assertNotIn("'unsafe-eval'", script_src)
-        self.assertNotIn("'nonce-", script_src)
+    def test_missing_nonce_fails_closed(self) -> None:
+        """#206: no request nonce (nonce middleware disabled) once served script
+        'unsafe-inline'. It now serves no inline allowance at all: inline scripts are
+        refused rather than every injected one allowed."""
+        csp = _served_csp(nonce="")
+        self.assertEqual(_script_src(csp), "script-src 'self'")
+        self.assertIn("script-src-attr 'none'", csp)
+        self.assertNotIn("'unsafe-eval'", csp)
+        self.assertNotIn("'nonce-", csp)
 
     def test_csp_still_contains_self(self) -> None:
         """Sanity check: CSP should still have 'self' directive."""

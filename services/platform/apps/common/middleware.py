@@ -9,7 +9,6 @@ import hmac
 import json
 import logging
 import math
-import os
 import secrets
 import time
 import traceback
@@ -136,19 +135,12 @@ class SecurityHeadersMiddleware:
         #   - 'unsafe-eval': the platform runs the @alpinejs/csp build (parsed, not
         #     new Function()) and htmx allowEval=false with every hx-on migrated, so no
         #     eval path remains.
-        # style 'unsafe-inline' stays (Tailwind/utility styles, out of #284 scope).
-        # Gated so the flip can be enabled per-environment (and run report-only first);
-        # the no-nonce fallback keeps 'unsafe-inline' rather than emit an empty nonce.
+        # A request without a nonce (nonce middleware missing) fails closed (#206): it gets
+        # no inline allowance at all, so inline scripts are refused, never all allowed.
         if not response.get("Content-Security-Policy"):
             nonce = getattr(request, "csp_nonce", "")
-            enforce_nonce = bool(nonce) and (
-                getattr(settings, "CSP_SCRIPT_NONCE_ENFORCED", False)
-                or os.environ.get("PLATFORM_CSP_ENFORCE_NONCE") == "1"
-            )
-            if enforce_nonce:
-                script_directives = f"script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; "
-            else:
-                script_directives = "script-src 'self' 'unsafe-inline'; "
+            nonce_source = f" 'nonce-{nonce}'" if nonce else ""
+            script_directives = f"script-src 'self'{nonce_source}; script-src-attr 'none'; "
             csp = (
                 "default-src 'self'; "
                 # Google Fonts hosts were allowlisted but never used — base.html loads only
