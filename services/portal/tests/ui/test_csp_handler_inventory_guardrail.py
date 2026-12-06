@@ -137,13 +137,16 @@ EXPECTED_PORTAL_HANDLERS = 1
 #   (desktop+mobile tab buttons x (onclick switch-tab + onkeydown roving-focus)),
 #   all migrated to the shared ui-actions.js registry -> shared surface now zero.
 EXPECTED_SHARED_HANDLERS = 0
-EXPECTED_PY_HANDLERS = 1
+# #206 removed the last one: the registration form's dead onchange (register-toggle.js binds the
+#   customer-type select with addEventListener).
+EXPECTED_PY_HANDLERS = 0
 # UNIT 3c exit gate reached: all 9 hx-on eval features were eliminated and
 #   replaced by the two delegated htmx listeners in csp-actions.js.
 EXPECTED_HX_ON = 0
 
-# Canary: the Python-generated onchange a template-only scan would miss.
-CANARY_PY_HANDLER_FILE = "services/portal/apps/users/forms.py"
+# Canary: a Python-generated handler of the shape a template-only scan would miss. The scan must
+# still see it now that the real inventory is zero.
+CANARY_PY_HANDLER_SOURCE = """widget=forms.Select(attrs={"class": "w-full", "onchange": "toggle(this.value)"})"""
 
 HTMX_DELEGATION_TEMPLATE_FILES = (
     "tickets/partials/status_and_comments.html",
@@ -228,8 +231,8 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
             f"Python-generated on*= widget-attr handler count is {count}, "
             f"baseline {EXPECTED_PY_HANDLERS}; found in {files}.",
         )
-        # A template-only regex would miss this; assert the scan still finds it.
-        self.assertIn(CANARY_PY_HANDLER_FILE, files)
+        # A template-only regex would miss this; assert the scanner still finds it.
+        self.assertEqual(len(PY_HANDLER_RE.findall(CANARY_PY_HANDLER_SOURCE)), 1)
 
     def test_button_attrs_onclick_is_stripped_not_escaped(self) -> None:
         """The button tag must STRIP an on*= handler smuggled via attrs, not just
@@ -412,3 +415,45 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
         for src in negatives:
             text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", src)
             self.assertFalse(STYLE_ATTR_RE.search(text), f"scanner FALSE-POSITIVED: {src!r}")
+
+
+# Alpine component registrations and named x-data usages (#206: ported from the platform guardrail).
+ALPINE_REGISTER_RE = re.compile(r"""Alpine\.data\(\s*['"]([\w$]+)['"]""")
+XDATA_RE = re.compile(r"""x-data\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+XDATA_NAME_RE = re.compile(r"""^\s*([A-Za-z_$][\w$]*)""")
+PORTAL_ALPINE_JS = (
+    PORTAL_STATIC_JS / "alpine-components.js",
+    SHARED_STATIC_JS / "alpine-shared-components.js",
+)
+
+
+class PortalAlpineComponentRegistrationTests(SimpleTestCase):
+    """Under the @alpinejs/csp build a NAMED x-data with no Alpine.data() registration silently
+    never initialises: no CSP violation, no exception. Inline object literals ("{ open: false }")
+    are evaluated by the CSP build's parser and need no registration."""
+
+    def _registered(self) -> set[str]:
+        names: set[str] = set()
+        for js in PORTAL_ALPINE_JS:
+            names.update(ALPINE_REGISTER_RE.findall(js.read_text(encoding="utf-8")))
+        return names
+
+    def _used(self) -> dict[str, set[str]]:
+        used: dict[str, set[str]] = {}
+        for root in (PORTAL_TEMPLATES, SHARED_TEMPLATES):
+            for path in root.rglob("*.html"):
+                for double, single in XDATA_RE.findall(path.read_text(encoding="utf-8")):
+                    value = double or single
+                    if value.lstrip().startswith("{"):
+                        continue
+                    if match := XDATA_NAME_RE.match(value):
+                        used.setdefault(match.group(1), set()).add(path.relative_to(REPO_ROOT).as_posix())
+        return used
+
+    def test_every_named_xdata_component_is_registered(self) -> None:
+        registered = self._registered()
+        used = self._used()
+        self.assertTrue(registered, "found no Alpine.data() registrations; the JS paths are wrong")
+        self.assertGreaterEqual(len(used), 5, f"scan found too few named x-data components: {sorted(used)}")
+        missing = {name: sorted(paths) for name, paths in used.items() if name not in registered}
+        self.assertEqual(missing, {}, f"Named x-data components with no Alpine.data() registration: {missing}")

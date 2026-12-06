@@ -6,10 +6,9 @@ Three layers of protection for the CSP hardening rollout:
 1. Plumbing: CSPNonceMiddleware populates a fresh per-request nonce and the
    csp_nonce context processor exposes it to templates, so every
    nonce="{{ csp_nonce }}" attribute renders a non-empty value.
-2. Header state: the portal CSP header still carries 'unsafe-inline' and no
-   nonce-source, so the nonce attributes are inert by spec (browsers ignore
-   nonces until a nonce-source appears in the policy). When [M7] step 3
-   injects the nonce into the header, update these assertions deliberately.
+2. Header state: the strict profiles carry the request nonce in script-src
+   and style-src and no 'unsafe-inline' (#206); a request without a nonce fails
+   closed instead of falling back to the legacy policy.
 3. Completeness: every inline <script>/<style> tag in every template the
    portal can render (service templates + shared UI components) carries a
    nonce attribute. Once 'unsafe-inline' is dropped ([M7] step 4), any

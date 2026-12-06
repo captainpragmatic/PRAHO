@@ -258,6 +258,14 @@ class CSPPolicyProfileTests(SimpleTestCase):
                 self.assertEqual(self._directive(csp, "style-src-attr"), "style-src-attr 'none'")
                 self.assertNotIn("'unsafe-inline'", csp)
 
+    def test_strict_profiles_name_their_image_hosts(self) -> None:
+        """#206: no `https:` wildcard. An injected <img> could otherwise beacon to any host."""
+        for profile in ("phase2-target", "phase3-target"):
+            with self.subTest(profile=profile), override_settings(CSP_PROFILE=profile, CSP_REPORT_ONLY=False):
+                _request, response = self._request_with_nonce()
+                csp = response["Content-Security-Policy"]
+                self.assertEqual(self._directive(csp, "img-src"), "img-src 'self' data: https://*.stripe.com")
+
     @override_settings(CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False)
     def test_missing_nonce_refuses_inline_styles_too(self) -> None:
         response = SecurityHeadersMiddleware(_noop_view)(self.factory.get("/"))

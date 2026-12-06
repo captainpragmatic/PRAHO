@@ -164,7 +164,6 @@ class CustomerRegistrationForm(AltchaFormMixin, CountryDefaultsMixin, forms.Form
         widget=forms.Select(
             attrs={
                 "class": "w-full px-4 py-3 border border-slate-600 bg-slate-800 text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500",
-                "onchange": "toggleIndividualFields(this.value)",
             }
         ),
     )

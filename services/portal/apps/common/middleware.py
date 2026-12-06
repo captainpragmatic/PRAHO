@@ -270,6 +270,9 @@ class SecurityHeadersMiddleware:
         target_parts = list(cls._CURRENT_CSP_PARTS)
         target_parts[1] = script_src
         target_parts[2] = f"style-src 'self'{nonce_source}"
+        # Images: our own and data: URIs (QR codes); Stripe's only for Stripe.js. The `https:`
+        # wildcard of the legacy policy let an injected <img> beacon anywhere (#206).
+        target_parts[3] = "img-src 'self' data: https://*.stripe.com"
         target_parts.insert(2, "script-src-attr 'none'")
         target_parts.insert(4, "style-src-attr 'none'")
         return tuple(target_parts)

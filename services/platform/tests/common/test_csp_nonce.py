@@ -1,18 +1,12 @@
-"""#104 [M7] step 1: CSP nonce plumbing — attributes render, header stays inert.
+"""CSP nonce plumbing: every inline <script>/<style> carries the request nonce.
 
-Step 1 adds nonce="{{ csp_nonce }}" to every inline <script>/<style> tag while
-the CSP header still allows 'unsafe-inline' and carries no 'nonce-...' source,
-so the attributes are deliberately inert (zero behavioral change). These tests
-lock in both halves: rendered nonces must be real and non-empty (so a later
-step can safely flip the header), and the header must not gain a nonce source
-as a side effect of this step.
+Since #284 (scripts) and #206 (styles) the header is nonce-only, so a missing or
+empty nonce attribute means the element does not run or apply. These tests lock in
+that rendered nonces are real, unique per request, and the ones the header names.
 
-NOTE: config/settings/test.py replaces MIDDLEWARE with a trimmed list that
-omits CSPNonceMiddleware and SecurityHeadersMiddleware, so ordinary test
-renders produce nonce="" and no CSP header. These tests prepend the two
-middleware (production order: nonce before headers) to exercise the real
-stack. Before a later [M7] step removes 'unsafe-inline', the test settings
-must gain both middleware globally or CI will not catch missing nonces.
+NOTE: these tests prepend CSPNonceMiddleware and SecurityHeadersMiddleware
+(production order: nonce before headers) so they exercise the real stack even if
+config/settings/test.py's trimmed MIDDLEWARE list changes.
 """
 
 from __future__ import annotations
