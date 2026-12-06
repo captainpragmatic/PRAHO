@@ -8,8 +8,8 @@
 # browser-e2e and browser-csp are required checks on master (.github/rulesets/master.json). They are in
 # the queue tier (ADR-0036): a pull request skips them (a skipped job reports success) and the merge
 # queue runs them. browser-e2e keeps always() so that it judges a failed checkout run instead of skipping. The
-# strict-CSP gates get a stack of their own: they assert the enforced phase2 profile, which the
-# default stack does not serve.
+# strict-CSP gates get a stack of their own: they assert the enforced phase3 profile (the default stack serves the same policy, but
+# the gate must not depend on an inherited CSP_PROFILE).
 
 name: Browser CI
 
@@ -189,10 +189,10 @@ jobs:
 
     # test-e2e-csp refuses to run unless the live stack serves this profile enforced.
     - name: Start the strict-CSP stack
-      run: make dev-e2e-csp-bg CSP_PROFILE=phase2-target
+      run: make dev-e2e-csp-bg CSP_PROFILE=phase3-target
 
     - name: Strict-CSP gates
-      run: make test-e2e-csp CSP_PROFILE=phase2-target
+      run: make test-e2e-csp CSP_PROFILE=phase3-target
 
     - name: Stop the strict-CSP stack
       if: always()

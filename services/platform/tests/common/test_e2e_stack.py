@@ -643,6 +643,25 @@ class CSPCheckTests(TestCase):
         self.assertIn('EXPECTED_CSP_PROFILE="phase3-target"', dry_run[check])
 
 
+    def test_strict_csp_targets_default_to_the_shipped_profile(self) -> None:
+        """#206: the strict gate and its stack default to phase3-target, the policy the portal ships."""
+        env = {k: v for k, v in os.environ.items() if k not in {"MAKELEVEL", "MAKEFLAGS", "CSP_PROFILE"}}
+        for target, expected in (
+            ("test-e2e-csp", 'EXPECTED_CSP_PROFILE="phase3-target"'),
+            ("dev-e2e-csp-bg", 'CSP_PROFILE="phase3-target" CSP_REPORT_ONLY=false'),
+        ):
+            with self.subTest(target=target):
+                dry_run = subprocess.run(  # noqa: S603 -- a fixed make target printed, not executed
+                    [shutil.which("make") or "make", "-n", target],
+                    cwd=ROOT,
+                    env=env | {"PWD": str(ROOT)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                self.assertIn(expected, dry_run)
+
+
 def requests_headers(headers: dict[str, str]) -> object:
     """Headers with the case-insensitive lookup a real `requests` response has."""
     return stack.requests.structures.CaseInsensitiveDict(headers)

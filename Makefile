@@ -40,7 +40,7 @@ help:
 	@echo "  make dev             - Run all services (platform + portal)"
 	@echo "  make dev-e2e         - Run all services with rate limiting disabled (foreground)"
 	@echo "  make dev-e2e-bg      - Same as dev-e2e but backgrounded (waits until ready, returns)"
-	@echo "  make dev-e2e-csp     - Run E2E services with an enforced strict portal CSP (CSP_PROFILE=phase2-target|phase3-target)"
+	@echo "  make dev-e2e-csp     - Run E2E services with an enforced strict portal CSP (CSP_PROFILE=phase3-target default, or phase2-target)"
 	@echo "  make dev-e2e-csp-bg  - Same as dev-e2e-csp but backgrounded (for make test-e2e-csp)"
 	@echo "  make dev-platform    - Run platform service only (:8700)"
 	@echo "  make dev-portal      - Run portal service only (:8701)"
@@ -299,7 +299,7 @@ endif
 dev-e2e: check-venv-platform build-css
 	@$(PYTHON_SHARED) scripts/e2e_stack.py serve
 
-dev-e2e-csp: CSP_PROFILE ?= phase2-target
+dev-e2e-csp: CSP_PROFILE ?= phase3-target
 dev-e2e-csp: check-venv-platform build-css
 	@[ "$(CSP_PROFILE)" = "phase2-target" ] || [ "$(CSP_PROFILE)" = "phase3-target" ] || { echo "Invalid CSP_PROFILE"; exit 2; }
 	@CSP_PROFILE="$(CSP_PROFILE)" CSP_REPORT_ONLY=false $(PYTHON_SHARED) scripts/e2e_stack.py serve
@@ -310,7 +310,7 @@ dev-e2e-bg: check-venv-platform build-css
 	@$(PYTHON_SHARED) scripts/e2e_stack.py start
 
 # The background twin of dev-e2e-csp: the profile make test-e2e-csp expects, enforced.
-dev-e2e-csp-bg: CSP_PROFILE ?= phase2-target
+dev-e2e-csp-bg: CSP_PROFILE ?= phase3-target
 dev-e2e-csp-bg: check-venv-platform build-css
 	@[ "$(CSP_PROFILE)" = "phase2-target" ] || [ "$(CSP_PROFILE)" = "phase3-target" ] || { echo "Invalid CSP_PROFILE"; exit 2; }
 	@CSP_PROFILE="$(CSP_PROFILE)" CSP_REPORT_ONLY=false $(PYTHON_SHARED) scripts/e2e_stack.py start
@@ -728,7 +728,7 @@ ifndef FILE
 endif
 	@$(PYTHON_SHARED) scripts/e2e_stack.py test $(FILE)
 
-test-e2e-csp: CSP_PROFILE ?= phase2-target
+test-e2e-csp: CSP_PROFILE ?= phase3-target
 test-e2e-csp:
 	@[ "$(CSP_PROFILE)" = "phase2-target" ] || [ "$(CSP_PROFILE)" = "phase3-target" ] || { echo "❌ CSP_PROFILE must be phase2-target or phase3-target; got '$(CSP_PROFILE)'"; exit 2; }
 	@echo "🔒 [CSP E2E] Verifying the $(CSP_PROFILE) browser violation oracle..."
@@ -1390,12 +1390,16 @@ build-css: check-css-tooling
 	@command -v npm >/dev/null 2>&1 || exit 0; \
 	echo "🎨 Building Tailwind CSS assets for all services..."; \
 	echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; \
-	echo "🏗️  Building Portal CSS..."; \
-	npx --no-install @tailwindcss/cli -i assets/css/portal.css -o services/portal/static/css/tailwind.min.css --minify 2>&1 | grep -v -E 'warning|all.*vars|Unexpected token|ring-inset|[│┆]|^$$' && \
-	echo "🏗️  Building Platform CSS..." && \
-	npx --no-install @tailwindcss/cli -i assets/css/platform.css -o services/platform/static/css/tailwind.min.css --minify 2>&1 | grep -v -E 'warning|all.*vars|Unexpected token|ring-inset|[│┆]|^$$' && \
-	echo "" >> services/portal/static/css/tailwind.min.css && \
-	echo "" >> services/platform/static/css/tailwind.min.css && \
+	log=$$(mktemp) || exit 1; \
+	trap 'rm -f "$$log"' EXIT; \
+	for service in portal platform; do \
+		echo "🏗️  Building $$service CSS..."; \
+		npx --no-install @tailwindcss/cli -i assets/css/$$service.css -o services/$$service/static/css/tailwind.min.css --minify > "$$log" 2>&1; \
+		rc=$$?; \
+		grep -v -E 'warning|all.*vars|Unexpected token|ring-inset|[│┆]|^$$' "$$log" || true; \
+		if [ "$$rc" -ne 0 ]; then echo "❌ $$service CSS build failed (exit $$rc)"; exit "$$rc"; fi; \
+		echo "" >> services/$$service/static/css/tailwind.min.css; \
+	done; \
 	echo "✅ CSS build complete!"
 
 watch-css: check-css-tooling
