@@ -118,4 +118,6 @@ class ModalHiddenStateTests(SimpleTestCase):
 
     def test_modal_hidden_by_default(self) -> None:
         result = _render('{% modal "m" title="T" %}')
-        self.assertIn("display: none", result)
+        # #206: hidden by class, not an inline style the CSP would refuse.
+        self.assertIn('class="fixed inset-0 z-50 overflow-y-auto hidden"', result)
+        self.assertNotIn("style=", result)

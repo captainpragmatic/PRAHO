@@ -103,7 +103,7 @@
                             </div>
                             <div class="w-full bg-slate-700 rounded-full h-2">
                                 {% widthratio cost mtd_summary.total_eur 100 as percentage %}
-                                <div class="bg-cyan-500 h-2 rounded-full" style="width: {{ percentage|default:0 }}%"></div>
+                                <div class="bg-cyan-500 h-2 rounded-full w-0" data-width-pct="{{ percentage|default:0 }}"></div>
                             </div>
                         </div>
                         {% endfor %}

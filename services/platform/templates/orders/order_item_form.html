@@ -89,7 +89,7 @@
     </div>
 
     <!-- Domain Configuration (for hosting products) -->
-    <div class="mb-6" id="domain-section" style="display: none;">
+    <div class="mb-6 hidden" id="domain-section">
       {% input_field "domain_name" label="Domain Name" html_id="id_domain_name" placeholder="example.com" value=form.domain_name.value help_text="Domain name for this service (if applicable)" error=form.domain_name.errors.0 %}
     </div>
 
@@ -192,10 +192,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const requiresDomain = selectedOption && selectedOption.dataset.requires_domain === 'true';
 
             if (requiresDomain) {
-                domainSection.style.display = 'block';
+                domainSection.classList.remove('hidden');
                 document.getElementById('id_domain_name').required = true;
             } else {
-                domainSection.style.display = 'none';
+                domainSection.classList.add('hidden');
                 document.getElementById('id_domain_name').required = false;
             }
         }

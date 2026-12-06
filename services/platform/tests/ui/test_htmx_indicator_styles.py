@@ -23,6 +23,7 @@ _BUNDLES = (
     _REPO_ROOT / "services/portal/static/css/tailwind.min.css",
 )
 _CONFIG_RE = re.compile(r"htmx\.config\.includeIndicatorStyles\s*=\s*false")
+_SETTLE_RE = re.compile(r"htmx\.config\.attributesToSettle\s*=\s*\[([^\]]*)\]")
 
 
 def _top_level_rules(css: str) -> list[tuple[str, str]]:
@@ -75,3 +76,16 @@ class HtmxIndicatorStyleTests(SimpleTestCase):
                     self.assertIn("opacity:1", shown, shown_selector)
                     self.assertIn("visibility:visible", shown, shown_selector)
                     self.assertIn("transition:opacity", shown, shown_selector)
+
+    def test_both_base_templates_keep_style_out_of_the_settle_copy(self) -> None:
+        """htmx's settle copies an old element's `style` attribute onto its same-id replacement with
+        setAttribute, which `style-src-attr 'none'` refuses: every swap of an element whose style the
+        CSSOM set (data-width bars, Alpine x-show, modal.js) would raise a violation. Settle keeps
+        class, width and height only."""
+        for template in _BASE_TEMPLATES:
+            with self.subTest(service=template.parts[-3]):
+                match = _SETTLE_RE.search(template.read_text(encoding="utf-8"))
+                self.assertIsNotNone(match, f"{template} must set htmx.config.attributesToSettle")
+                assert match is not None
+                attributes = {item.strip().strip("'\"") for item in match.group(1).split(",")}
+                self.assertEqual(attributes, {"class", "width", "height"})

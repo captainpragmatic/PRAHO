@@ -138,13 +138,13 @@ Accessibility features (from order_breadcrumbs):
     {# Labels row below circles #}
     <div class="flex items-start justify-center mt-2 overflow-x-auto">
       {% for step in steps %}
-      <div class="flex-shrink-0 px-2 text-center" style="min-width: 4rem;">
+      <div class="flex-shrink-0 px-2 text-center min-w-16">
         <div class="text-xs {% if forloop.counter == current_step %}{% if color_scheme == 'purple' %}text-purple-400{% elif color_scheme == 'red' %}text-red-400{% else %}text-blue-400{% endif %} font-medium{% elif forloop.counter < current_step %}text-slate-300{% else %}text-slate-500{% endif %}">
           {% if step.icon %}{% icon step.icon size="sm" css_class="mr-1" %}{% endif %}{{ step.label }}
         </div>
       </div>
       {% if not forloop.last %}
-      <div class="flex-shrink-0" style="min-width: 2rem; visibility: hidden;" aria-hidden="true">&nbsp;</div>
+      <div class="flex-shrink-0 min-w-8 invisible" aria-hidden="true">&nbsp;</div>
       {% endif %}
       {% endfor %}
     </div>

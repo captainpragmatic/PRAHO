@@ -177,6 +177,22 @@
 }
 
 /* ===============================================================================
+   PLATFORM FLASH TOAST
+   ===============================================================================
+   Start state of a server-rendered flash toast (platform base.html), once an
+   inline style attribute, which the CSP refuses (#206). The page script slides
+   the toast in by writing style.transform / style.opacity through the CSSOM,
+   which outranks this rule. A plain transform, not Tailwind's translate-*
+   utilities: those set the separate `translate` property, which the script's
+   transform write would not undo.
+   =============================================================================== */
+
+.toast-enter {
+  transform: translateY(-100%);
+  opacity: 0;
+}
+
+/* ===============================================================================
    BUTTON HTMX LOADING STATES
    ===============================================================================
    Extracted from components/button.html inline <style>.

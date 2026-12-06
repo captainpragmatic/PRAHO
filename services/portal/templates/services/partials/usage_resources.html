@@ -7,7 +7,7 @@
       {% if disk_limit %}<div class="text-xs text-slate-400">{% trans "of" %} {{ disk_limit|compact_number }} GB {% trans "used" %}</div>{% endif %}
       {% if disk_limit and current.disk_usage_percentage is not None %}
         <div class="w-full bg-slate-600 rounded-full h-2 mt-2">
-          <div class="bg-blue-500 h-2 rounded-full" style="width: {{ current.disk_usage_percentage|floatformat:'-1u' }}%"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
+          <div class="bg-blue-500 h-2 rounded-full w-0" data-width-pct="{{ current.disk_usage_percentage|floatformat:'-1u' }}"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
         </div>
         <p class="mt-1 text-xs text-slate-400">{{ current.disk_usage_percentage|floatformat:1 }}% {% trans "used" %}</p>
       {% endif %}
@@ -31,7 +31,7 @@
       {% if bandwidth_limit %}<div class="text-xs text-slate-400">{% trans "of" %} {{ bandwidth_limit|compact_number }} GB {% trans "used" %}</div>{% endif %}
       {% if bandwidth_limit and current.bandwidth_usage_percentage is not None %}
         <div class="w-full bg-slate-600 rounded-full h-2 mt-2">
-          <div class="bg-green-500 h-2 rounded-full" style="width: {{ current.bandwidth_usage_percentage|floatformat:'-1u' }}%"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
+          <div class="bg-green-500 h-2 rounded-full w-0" data-width-pct="{{ current.bandwidth_usage_percentage|floatformat:'-1u' }}"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
         </div>
         <p class="mt-1 text-xs text-slate-400">{{ current.bandwidth_usage_percentage|floatformat:1 }}% {% trans "used" %}</p>
       {% endif %}
@@ -48,7 +48,7 @@
       {% if email_limit %}
         <div class="text-xs text-slate-400">{% trans "of" %} {{ email_limit }} {% trans "emails" %}</div>
         <div class="w-full bg-slate-600 rounded-full h-2 mt-2">
-          <div class="bg-purple-500 h-2 rounded-full" style="width: {% widthratio current.email_accounts_used email_limit 100 %}%"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
+          <div class="bg-purple-500 h-2 rounded-full w-0" data-width-pct="{% widthratio current.email_accounts_used email_limit 100 %}"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
         </div>
       {% endif %}
     {% else %}
@@ -63,7 +63,7 @@
       {% if databases_limit %}
         <div class="text-xs text-slate-400">{% trans "of" %} {{ databases_limit }} {% trans "databases" %}</div>
         <div class="w-full bg-slate-600 rounded-full h-2 mt-2">
-          <div class="bg-yellow-500 h-2 rounded-full" style="width: {% widthratio current.databases_used databases_limit 100 %}%"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
+          <div class="bg-yellow-500 h-2 rounded-full w-0" data-width-pct="{% widthratio current.databases_used databases_limit 100 %}"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
         </div>
       {% endif %}
     {% else %}

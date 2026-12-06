@@ -86,6 +86,30 @@ def _find_alpine_escapejs(*roots: Path) -> list[str]:
     ]
 
 
+# An inline style attribute, including Alpine's string binding (`:style` / `x-bind:style`), which
+# reaches the DOM through setAttribute and is refused by `style-src-attr 'none'` exactly like a
+# literal `style=` (#206). Template tags and comments are removed first, so `{% icon style="…" %}`
+# arguments do not count.
+STYLE_ATTR_RE = re.compile(r"""(?<![\w-])(?:x-bind:|:)?style\s*=\s*["'\\]""", re.IGNORECASE)
+TEMPLATE_TAG_OR_COMMENT_RE = re.compile(r"\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+# Deliberate violations the strict-CSP browser oracle expects to see blocked.
+STYLE_ATTR_FIXTURES = frozenset({"services/portal/templates/e2e/csp_violation_positive_control.html"})
+
+
+def _find_style_attrs(*roots: Path) -> dict[str, int]:
+    """{template: inline style attribute count}, skipping e-mail templates (never served under the CSP)."""
+    counts: dict[str, int] = {}
+    for root in roots:
+        for path in sorted(root.rglob("*.html")):
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            if "emails" in path.parts or relative in STYLE_ATTR_FIXTURES:
+                continue
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
+            if found := len(STYLE_ATTR_RE.findall(text)):
+                counts[relative] = found
+    return counts
+
+
 # --- Pinned baseline (lower DELIBERATELY as handlers are refactored away) ---
 # UNIT 2a migrations to the data-action delegated registry (was 35):
 #   -6 row-navigation ("navigate"), -2 error-notification dismiss ("dismiss").
@@ -359,3 +383,32 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
         ]
         for src in negatives:
             self.assertFalse(_alpine_escapejs_offenders(src), f"scanner FALSE-POSITIVED: {src!r}")
+
+    def test_no_inline_style_attributes_in_served_templates(self) -> None:
+        """#206: `style-src-attr 'none'` refuses every inline style attribute, so a served template
+        carries none. Static styling is a class (Tailwind or assets/css/input.css); a value computed
+        on the server goes in a data-* attribute applied through the CSSOM (data-width.js)."""
+        counts = _find_style_attrs(PORTAL_TEMPLATES, SHARED_TEMPLATES)
+        self.assertEqual(counts, {}, f"Inline style attributes in served templates: {counts}")
+
+    def test_style_attribute_scanner_catches_real_forms(self) -> None:
+        positives = [
+            """<div style="width: 3%">""",
+            """<div class="a" STYLE='display:none'>""",
+            """<div style="{% if x %}display: none;{% endif %}">""",
+            """<div :style="'width: ' + w">""",
+            """<div x-bind:style="s">""",
+            """el.innerHTML = '<b style=\\"color:red\\">';""",
+        ]
+        for src in positives:
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", src)
+            self.assertTrue(STYLE_ATTR_RE.search(text), f"scanner MISSED an inline style: {src!r}")
+        negatives = [
+            """{% icon "check" style="filled" %}""",
+            """<div data-style="x" class="border-style-dashed">""",
+            """{# style="x" #}""",
+            """el.style.width = '3%';""",
+        ]
+        for src in negatives:
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", src)
+            self.assertFalse(STYLE_ATTR_RE.search(text), f"scanner FALSE-POSITIVED: {src!r}")
