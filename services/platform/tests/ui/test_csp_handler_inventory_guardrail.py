@@ -108,6 +108,8 @@ class PlatformInlineHandlerFreezeTests(SimpleTestCase):
     def _scan(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for path in _TEMPLATES.rglob("*.html"):
+            if str(path.relative_to(_PLATFORM_ROOT)) in _STYLE_ATTR_FIXTURES:
+                continue  # the strict-CSP oracle's positive control: its inline handler must stay
             n = len(_ON_HANDLER_RE.findall(path.read_text(encoding="utf-8")))
             if n:
                 counts[str(path.relative_to(_PLATFORM_ROOT))] = n

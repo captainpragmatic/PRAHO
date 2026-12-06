@@ -246,6 +246,26 @@ class CSPPolicyProfileTests(SimpleTestCase):
             logs.output,
         )
 
+    def test_strict_profiles_refuse_inline_styles(self) -> None:
+        """#206: both hardened profiles carry the request nonce in style-src and refuse
+        style attributes; 'unsafe-inline' appears nowhere in them (only the explicit
+        legacy ``current`` profile keeps it)."""
+        for profile in ("phase2-target", "phase3-target"):
+            with self.subTest(profile=profile), override_settings(CSP_PROFILE=profile, CSP_REPORT_ONLY=False):
+                request, response = self._request_with_nonce()
+                csp = response["Content-Security-Policy"]
+                self.assertEqual(self._directive(csp, "style-src"), f"style-src 'self' 'nonce-{request.csp_nonce}'")
+                self.assertEqual(self._directive(csp, "style-src-attr"), "style-src-attr 'none'")
+                self.assertNotIn("'unsafe-inline'", csp)
+
+    @override_settings(CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False)
+    def test_missing_nonce_refuses_inline_styles_too(self) -> None:
+        response = SecurityHeadersMiddleware(_noop_view)(self.factory.get("/"))
+        csp = response["Content-Security-Policy"]
+        self.assertEqual(self._directive(csp, "style-src"), "style-src 'self'")
+        self.assertEqual(self._directive(csp, "style-src-attr"), "style-src-attr 'none'")
+        self.assertNotIn("'unsafe-inline'", csp)
+
     def test_nonce_middleware_precedes_security_headers_middleware(self) -> None:
         """The fail-safe (no nonce -> emit 'current') means the qualification
         gate would SILENTLY degrade to the current policy if CSPNonceMiddleware

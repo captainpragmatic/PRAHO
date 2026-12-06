@@ -15,6 +15,7 @@ urlpatterns = [
     # ===============================================================================
     path("admin/templates/", views.EmailTemplateListView.as_view(), name="template_list"),
     path("admin/templates/<uuid:pk>/", views.EmailTemplateDetailView.as_view(), name="template_detail"),
+    path("admin/templates/<uuid:pk>/preview/", views.EmailTemplatePreviewView.as_view(), name="template_preview"),
     # ===============================================================================
     # STAFF EMAIL LOG MONITORING
     # ===============================================================================

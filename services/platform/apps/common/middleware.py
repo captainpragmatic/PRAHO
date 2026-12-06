@@ -152,17 +152,22 @@ class SecurityHeadersMiddleware:
         #   - 'unsafe-eval': the platform runs the @alpinejs/csp build (parsed, not
         #     new Function()) and htmx allowEval=false with every hx-on migrated, so no
         #     eval path remains.
+        # Styles follow the same rule (#206): an inline <style> needs the nonce and style
+        # attributes are refused (style-src-attr 'none'). Tailwind ships as the external
+        # tailwind.min.css ('self'); runtime CSSOM writes (el.style.x, Alpine x-show) are not
+        # governed by style-src, so server-computed widths travel as data-width-pct.
         # A request without a nonce (nonce middleware missing) fails closed (#206): it gets
-        # no inline allowance at all, so inline scripts are refused, never all allowed.
+        # no inline allowance at all, so inline scripts and styles are refused, never all allowed.
         if not response.get("Content-Security-Policy"):
             nonce = getattr(request, "csp_nonce", "")
             nonce_source = f" 'nonce-{nonce}'" if nonce else ""
             script_directives = f"script-src 'self'{nonce_source}; script-src-attr 'none'; "
+            style_directives = f"style-src 'self'{nonce_source}; style-src-attr 'none'; "
             csp = (
                 "default-src 'self'; "
                 # Google Fonts hosts were allowlisted but never used — base.html loads only
                 # self-hosted assets — so they are dropped (#284).
-                "style-src 'self' 'unsafe-inline'; "
+                f"{style_directives}"
                 "font-src 'self'; "
                 f"{script_directives}"
                 # Platform loads only local + base64 (QR) images — no external image hosts —

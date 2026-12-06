@@ -61,8 +61,9 @@ class CSPNonceRenderingTests(TestCase):
 @PRODUCTION_CSP_MIDDLEWARE
 class CSPHeaderEnforcementTests(TestCase):
     """#284 fully landed: with a per-request nonce, script-src is nonce-ONLY (no
-    'unsafe-inline', no 'unsafe-eval') + script-src-attr 'none'. style-src keeps
-    'unsafe-inline' (out of #284 scope); the platform runs the @alpinejs/csp build.
+    'unsafe-inline', no 'unsafe-eval') + script-src-attr 'none'; the platform runs the
+    @alpinejs/csp build. #206 did the same for styles: style-src is nonce-only and
+    style-src-attr 'none' refuses style attributes.
     """
 
     def test_script_src_is_nonce_only_no_unsafe(self) -> None:
@@ -72,8 +73,10 @@ class CSPHeaderEnforcementTests(TestCase):
         self.assertIn(f"script-src 'self' 'nonce-{nonce}';", csp)
         self.assertNotIn("'unsafe-eval'", csp)
         self.assertIn("script-src-attr 'none'", csp)
-        # style-src is deliberately unchanged.
-        self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+        # #206: style-src carries the same nonce and style attributes are refused.
+        self.assertIn(f"style-src 'self' 'nonce-{nonce}';", csp)
+        self.assertIn("style-src-attr 'none'", csp)
+        self.assertNotIn("'unsafe-inline'", csp)
 
     def test_header_carries_a_nonce_source(self) -> None:
         response = self.client.get(LOGIN_URL)

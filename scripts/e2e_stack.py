@@ -88,6 +88,42 @@ def expected_script_sources(profile: str, nonce_source: str) -> list[str]:
     return sources
 
 
+def style_policy_problem(directives: dict[str, list[str]], nonce_source: str, header: str) -> str | None:
+    """Why a policy's style directives allow inline styles, or None when they refuse them (#206).
+
+    style-src must be exactly 'self' plus the request nonce (no 'unsafe-inline'; a missing style-src
+    would hand styles to default-src without saying so), style-src-attr must be 'none', and a
+    style-src-elem, which overrides style-src for elements, may only repeat style-src.
+    """
+    expected = ["'self'", nonce_source]
+    if directives.get("style-src") != expected:
+        return f"Expected style-src sources {expected!r}; received {directives.get('style-src')!r} in {header!r}"
+    if directives.get("style-src-attr") != ["'none'"]:
+        return f"Expected \"style-src-attr 'none'\"; received {header!r}"
+    if "style-src-elem" in directives and directives["style-src-elem"] != expected:
+        return f"style-src-elem {directives['style-src-elem']!r} reopens what style-src refuses in {header!r}"
+    return None
+
+
+def _single_nonce(sources: list[str]) -> str | None:
+    nonces = [source for source in sources if source.startswith("'nonce-") and source.endswith("'")]
+    return nonces[0] if len(nonces) == 1 else None
+
+
+def platform_policy_problem(header: str) -> str | None:
+    """Why the Platform's enforced policy is not the strict one, or None when it is."""
+    try:
+        directives = parse_csp(header)
+    except ValueError as exc:
+        return str(exc)
+    if directives.get("script-src-attr") != ["'none'"]:
+        return f"Expected \"script-src-attr 'none'\"; received {header!r}"
+    nonce = _single_nonce(directives.get("script-src", []))
+    if nonce is None or directives["script-src"] != ["'self'", nonce]:
+        return f"Expected script-src 'self' plus one request nonce; received {header!r}"
+    return style_policy_problem(directives, nonce, header)
+
+
 def strict_profile_problem(header: str, profile: str) -> str | None:
     """Why an enforced policy is not the given strict profile, or None when it is.
 
@@ -109,7 +145,7 @@ def strict_profile_problem(header: str, profile: str) -> str | None:
     expected = expected_script_sources(profile, nonces[0])
     if sources != expected:
         return f"Expected script-src sources {expected!r}; received {sources!r}"
-    return None
+    return style_policy_problem(directives, nonces[0], header)
 
 
 def csp_check(expected_profile: str) -> str:

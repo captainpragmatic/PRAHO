@@ -67,6 +67,20 @@ class CSPScriptSrcContractTests(SimpleTestCase):
         self.assertNotIn("'unsafe-eval'", csp)
         self.assertNotIn("'nonce-", csp)
 
+    def test_style_src_is_nonce_based_and_style_attributes_are_refused(self) -> None:
+        """#206: no 'unsafe-inline' anywhere. Inline <style> needs the request nonce, and
+        style="" attributes are refused outright (CSSOM writes are not governed)."""
+        csp = _served_csp()
+        directives = [part.strip() for part in csp.split(";")]
+        self.assertIn("style-src 'self' 'nonce-testnonce1234567890'", directives)
+        self.assertIn("style-src-attr 'none'", directives)
+        self.assertNotIn("'unsafe-inline'", csp)
+
+    def test_missing_nonce_refuses_inline_styles_too(self) -> None:
+        directives = [part.strip() for part in _served_csp(nonce="").split(";")]
+        self.assertIn("style-src 'self'", directives)
+        self.assertIn("style-src-attr 'none'", directives)
+
     def test_csp_still_contains_self(self) -> None:
         """Sanity check: CSP should still have 'self' directive."""
         self.assertIn("'self'", _served_csp())

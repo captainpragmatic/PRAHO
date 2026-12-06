@@ -3,6 +3,10 @@
   <head>
     <meta charset="utf-8">
     <title>{% trans "CSP violation positive control" %}</title>
+    {# Deliberate violation: an inline style element without the nonce. style-src must refuse it. #}
+    <style>#csp-unnonced-style-control { color: rgb(255, 0, 0); }</style>
+    {# Control for the control: the same kind of element with the request nonce must apply. #}
+    <style nonce="{{ csp_nonce }}">#csp-nonced-style-control { color: rgb(0, 128, 0); }</style>
   </head>
   <body>
     <h1>{% trans "CSP violation positive control" %}</h1>
@@ -13,5 +17,9 @@
       onclick="window.__cspPositiveControlExecuted = true">
       {% trans "Trigger blocked inline handler" %}
     </button>
+    {# dm-allow DM004: CSP positive control - a deliberate style attribute that style-src-attr 'none' must refuse #}
+    <p id="csp-style-attr-control" style="color: rgb(255, 0, 0)">{% trans "Style attribute control" %}</p>
+    <p id="csp-unnonced-style-control">{% trans "Un-nonced style element control" %}</p>
+    <p id="csp-nonced-style-control">{% trans "Nonced style element control" %}</p>
   </body>
 </html>

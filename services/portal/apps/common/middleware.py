@@ -265,9 +265,13 @@ class SecurityHeadersMiddleware:
         else:
             script_src = f"script-src 'self'{nonce_source} https://js.stripe.com"
 
+        # #206: no inline style allowance either. An inline <style> needs the nonce and style
+        # attributes are refused; CSSOM writes (el.style.x, Alpine x-show) are not governed.
         target_parts = list(cls._CURRENT_CSP_PARTS)
         target_parts[1] = script_src
+        target_parts[2] = f"style-src 'self'{nonce_source}"
         target_parts.insert(2, "script-src-attr 'none'")
+        target_parts.insert(4, "style-src-attr 'none'")
         return tuple(target_parts)
 
     def __call__(self, request: HttpRequest) -> HttpResponse:

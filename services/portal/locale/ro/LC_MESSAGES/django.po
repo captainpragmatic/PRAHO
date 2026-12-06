@@ -8867,3 +8867,15 @@ msgstr ""
 "Limita strictă se aplică fișierelor dumneavoastră. Bazele de date sunt "
 "măsurate din oră în oră, se contorizează în spațiul alocat și îl pot depăși "
 "între două citiri."
+
+#: templates/e2e/csp_violation_positive_control.html:21
+msgid "Style attribute control"
+msgstr "Control pentru atributul style"
+
+#: templates/e2e/csp_violation_positive_control.html:22
+msgid "Un-nonced style element control"
+msgstr "Control pentru elementul style fără nonce"
+
+#: templates/e2e/csp_violation_positive_control.html:23
+msgid "Nonced style element control"
+msgstr "Control pentru elementul style cu nonce"

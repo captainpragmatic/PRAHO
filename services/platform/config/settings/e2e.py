@@ -63,6 +63,11 @@ CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"
 configure_rate_limiting(globals(), enabled=False)
 REST_FRAMEWORK = {**REST_FRAMEWORK, "DEFAULT_THROTTLE_CLASSES": []}
 
+# The strict-CSP browser oracle's positive control (#206). base.py keeps the flag off, so the route
+# 404s even if this URLconf is loaded elsewhere.
+E2E_TEST_ROUTES_ENABLED = True
+ROOT_URLCONF = "config.e2e_urls"
+
 # ADR-0017 section 5: run the browser suite as staging runs, so a portal path that forgets its
 # session id fails here rather than there.
 PORTAL_SESSION_REQUIRED = True

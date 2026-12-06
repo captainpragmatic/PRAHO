@@ -45,6 +45,8 @@ SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>", re.IGNORECASE | re.DOTALL)
 STYLE_TAG_RE = re.compile(r"<style\b[^>]*>", re.IGNORECASE | re.DOTALL)
 SRC_ATTR_RE = re.compile(r"\bsrc\s*=", re.IGNORECASE)
 NONCE_ATTR_RE = re.compile(r'\bnonce="\{\{ csp_nonce \}\}"')
+# The strict-CSP browser oracle's positive control plants one un-nonced <style> on purpose (#206).
+DELIBERATE_VIOLATION_TEMPLATES = frozenset({"services/portal/templates/e2e/csp_violation_positive_control.html"})
 
 
 def _noop_view(_request: HttpRequest) -> HttpResponse:
@@ -132,6 +134,8 @@ class InlineNonceCompletenessTests(SimpleTestCase):
         missing: list[str] = []
         for root in TEMPLATE_ROOTS:
             for template in sorted(root.rglob("*.html")):
+                if template.relative_to(REPO_ROOT).as_posix() in DELIBERATE_VIOLATION_TEMPLATES:
+                    continue
                 text = template.read_text(encoding="utf-8")
                 for match in tag_re.finditer(text):
                     tag = match.group(0)

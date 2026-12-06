@@ -87,6 +87,8 @@ MIDDLEWARE: list[str] = [
 ]
 
 ROOT_URLCONF = "config.urls"
+# Test-only URL surface (the CSP violation positive control). Only the E2E settings turn it on.
+E2E_TEST_ROUTES_ENABLED = False
 
 TEMPLATES = [
     {

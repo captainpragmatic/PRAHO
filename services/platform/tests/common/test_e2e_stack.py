@@ -556,14 +556,18 @@ class SupervisorOutputIsUnbufferedTests(TestCase):
         self.assertEqual(command[:2], [sys.executable, "-u"])
 
 
-def _csp(profile: str, *, nonces: int = 1, extra: str = "") -> str:
+_STRICT_STYLE = "style-src 'self' 'nonce-n0'; style-src-attr 'none'"
+
+
+def _csp(profile: str, *, nonces: int = 1, extra: str = "", style: str = _STRICT_STYLE) -> str:
     sources = ["'self'", *(f"'nonce-n{i}'" for i in range(nonces))]
     if profile == "phase2-target":
         sources.append("'unsafe-eval'")
     sources.append("https://js.stripe.com")
     if extra:
         sources.append(extra)
-    return f"default-src 'self'; script-src {' '.join(sources)}; script-src-attr 'none'"
+    policy = f"default-src 'self'; script-src {' '.join(sources)}; script-src-attr 'none'"
+    return f"{policy}; {style}" if style else policy
 
 
 class CSPCheckTests(TestCase):
@@ -607,6 +611,43 @@ class CSPCheckTests(TestCase):
         ):
             with self.subTest(header=header), self.assertRaisesRegex(RuntimeError, "expected phase2-target"):
                 self._check({"Content-Security-Policy": header})
+
+    def test_strict_profiles_refuse_every_inline_style_allowance(self) -> None:
+        """#206: the strict profiles refuse inline styles. A policy that names no style directive
+        (default-src then governs styles, silently), allows 'unsafe-inline' through style-src or
+        style-src-attr, or reopens elements through a permissive style-src-elem is not strict."""
+        weak_styles = {
+            "no style directives": "",
+            "style-src unsafe-inline": "style-src 'self' 'unsafe-inline'; style-src-attr 'none'",
+            "style-src unsafe-inline beside the nonce": "style-src 'self' 'nonce-n0' 'unsafe-inline'; style-src-attr 'none'",
+            "no style-src-attr": "style-src 'self' 'nonce-n0'",
+            "style-src-attr unsafe-inline": "style-src 'self' 'nonce-n0'; style-src-attr 'unsafe-inline'",
+            "permissive style-src-elem": "style-src 'self' 'nonce-n0'; style-src-attr 'none'; style-src-elem 'self' 'unsafe-inline'",
+            "style-src-elem with an extra host": "style-src 'self' 'nonce-n0'; style-src-attr 'none'; style-src-elem 'self' 'nonce-n0' https://cdn.example",
+            "style nonce differs from the script nonce": "style-src 'self' 'nonce-other'; style-src-attr 'none'",
+            "style-src without its nonce": "style-src 'self'; style-src-attr 'none'",
+        }
+        for profile in ("phase2-target", "phase3-target"):
+            for label, style in weak_styles.items():
+                with self.subTest(profile=profile, case=label):
+                    self.assertIsNotNone(stack.strict_profile_problem(_csp(profile, style=style), profile))
+            with self.subTest(profile=profile, case="strict"):
+                self.assertIsNone(stack.strict_profile_problem(_csp(profile), profile))
+
+    def test_platform_policy_check_accepts_only_the_strict_platform_policy(self) -> None:
+        strict = (
+            "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; font-src 'self'; "
+            "script-src 'self' 'nonce-n0'; script-src-attr 'none'; img-src 'self' data:"
+        )
+        self.assertIsNone(stack.platform_policy_problem(strict))
+        for weak in (
+            strict.replace("style-src 'self' 'nonce-n0'", "style-src 'self' 'unsafe-inline'"),
+            strict.replace("; style-src-attr 'none'", ""),
+            strict.replace("script-src 'self' 'nonce-n0'", "script-src 'self' 'nonce-n0' 'unsafe-eval'"),
+            strict.replace("script-src-attr 'none'", "script-src-attr 'unsafe-inline'"),
+        ):
+            with self.subTest(policy=weak):
+                self.assertIsNotNone(stack.platform_policy_problem(weak))
 
     def test_csp_check_refuses_a_non_200_control_page(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "HTTP 404"):

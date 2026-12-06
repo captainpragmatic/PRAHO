@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
 from django.contrib.auth.views import redirect_to_login
@@ -52,6 +54,23 @@ class EmailTemplateListView(LoginRequiredMixin, AdminRequiredMixin, ListView):
 class EmailTemplateDetailView(LoginRequiredMixin, AdminRequiredMixin, DetailView):
     model = EmailTemplate
     template_name = "notifications/template_detail.html"  # not used in tests
+
+
+# The preview is its own document so a stored template keeps its inline styles: a srcdoc iframe would
+# inherit the page's nonce-only policy (#206). No scripts, no connections, framed only by our pages.
+TEMPLATE_PREVIEW_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'self'; sandbox"
+)
+
+
+class EmailTemplatePreviewView(LoginRequiredMixin, AdminRequiredMixin, DetailView):
+    model = EmailTemplate
+
+    def render_to_response(self, context: dict[str, Any], **response_kwargs: Any) -> HttpResponse:
+        response = HttpResponse(self.object.body_html, content_type="text/html; charset=utf-8")
+        # SecurityHeadersMiddleware keeps a policy the view already set.
+        response["Content-Security-Policy"] = TEMPLATE_PREVIEW_CSP
+        return response
 
 
 class EmailLogListView(LoginRequiredMixin, StaffRequiredMixin, ListView):
