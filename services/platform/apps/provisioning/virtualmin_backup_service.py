@@ -32,7 +32,7 @@ from typing import Any, cast
 from botocore.client import BaseClient
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import DatabaseError, models, transaction
+from django.db import DatabaseError, InterfaceError, models, transaction
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.utils.translation import gettext as _
@@ -569,7 +569,7 @@ class VirtualminBackupService:
             StagedArchiveCleanup.objects.update_or_create(
                 server=self.server, archive_name=archive_name, defaults={"due_at": due_at, "last_error": ""}
             )
-        except DatabaseError as error:
+        except (DatabaseError, InterfaceError) as error:
             logger.exception("🔥 [Backup] Staged archive record not written for %s; nothing sent", archive_name)
             return Err(
                 f"The staged archive could not be recorded; backup not dispatched ({error})",
@@ -598,7 +598,7 @@ class VirtualminBackupService:
                     StagedArchiveCleanup.objects.get_or_create(
                         server=self.server, archive_name=archive_name, defaults=fields
                     )
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             logger.exception("🔥 [Backup] Staged archive %s could not be left to the sweep", archive_name)
             return
         logger.warning("⚠️ [Backup] Staged archive %s left for cleanup: %s", archive_name, reason)
@@ -621,7 +621,7 @@ class VirtualminBackupService:
             if armed:
                 try:
                     StagedArchiveCleanup.objects.filter(server=self.server, archive_name=archive_name).delete()
-                except DatabaseError:
+                except (DatabaseError, InterfaceError):
                     # The archive is gone; a record left behind only costs the sweep one idle removal.
                     logger.exception("🔥 [Backup] Record of removed archive %s not dropped", archive_name)
             return ""
@@ -654,7 +654,7 @@ class VirtualminBackupService:
                     pk=row.pk, claim_token__isnull=True, claimed_at__isnull=True
                 ).delete()
                 return deleted == 1
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             logger.exception("🔥 [Backup] Staged archive record for %s could not be dropped", archive_name)
             return False
         finally:
@@ -672,7 +672,7 @@ class VirtualminBackupService:
                 ).update(due_at=due_at, updated_at=timezone.now())
                 == 1
             )
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             logger.exception("🔥 [Backup] Staged archive record for %s could not be extended", archive_name)
             return False
 
@@ -1221,7 +1221,7 @@ class VirtualminBackupService:
 
         try:
             StagedArchiveCleanup.objects.filter(server=target_server, archive_name=archive_name).delete()
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             logger.exception("🔥 [Restore] Cleanup record of %s not dropped; not pushing it", archive_name)
             return False
         return True

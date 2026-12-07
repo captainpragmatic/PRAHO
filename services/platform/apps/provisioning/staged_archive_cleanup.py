@@ -18,7 +18,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, InterfaceError, transaction
 from django.db.models import F, Q
 from django.utils import timezone
 from django_q.tasks import async_task
@@ -140,7 +140,7 @@ def cleanup_staged_archive(record_id: str, token: str) -> dict[str, Any]:  # noq
             logger.info("✅ [StagedArchive] Removed %s from %s", row.archive_name, server.hostname)
             return {"action": "cleaned"}
         _release(record_id, token, str(removed.unwrap_err()), row.attempts)
-    except DatabaseError:
+    except (DatabaseError, InterfaceError):
         # The claim stays; the lease expiry hands the row to a later pass.
         logger.exception("🔥 [StagedArchive] Outcome of %s not recorded", record_id)
         return {"action": "retrying"}
