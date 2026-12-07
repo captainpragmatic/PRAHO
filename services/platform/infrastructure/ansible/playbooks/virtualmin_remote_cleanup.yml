@@ -6,12 +6,34 @@
   vars:
     # Must match REMOTE_ARCHIVE_DIR in apps/provisioning/virtualmin_backup_service.py.
     remote_archive_dir: /var/lib/praho-transfer
+    # Set by the deferred cleanup of an unpublished backup archive (#428): a backup-domain call
+    # PRAHO stopped waiting for keeps running on the node, so nothing is removed while a backup
+    # writer may still hold the archive. Existing callers leave it off.
+    refuse_while_writing: false
   tasks:
     - name: Validate single-host cleanup inputs
       ansible.builtin.assert:
         that:
           - ansible_play_hosts_all | length == 1
           - archive_name is match('^(virtualmin_backup_[0-9a-f]{32}|migration_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.tar\.gz$')
+
+    - name: Probe for a backup writer still holding the archive
+      ansible.builtin.script:
+        cmd: files/praho-archive-busy.sh
+      environment:
+        PRAHO_ARCHIVE_PATH: "{{ remote_archive_dir }}/{{ archive_name }}"
+      register: archive_probe
+      changed_when: false
+      failed_when: false
+      when: refuse_while_writing | bool
+
+    # Anything but a clean idle answer, the probe's own failure included, keeps the files.
+    - name: Refuse while a backup writer may hold the archive
+      ansible.builtin.fail:
+        msg: "PRAHO_ARCHIVE_BUSY {{ archive_probe.stdout | default('') | trim }}"
+      when:
+        - refuse_while_writing | bool
+        - (archive_probe.rc | default(1)) != 0 or (archive_probe.stdout | default('') | trim) != 'PRAHO_ARCHIVE_IDLE'
 
     # The .dom/.info sidecars Virtualmin writes beside a backup carry the
     # domain's database passwords: they go with the archive.

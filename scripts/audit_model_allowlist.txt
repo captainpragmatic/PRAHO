@@ -98,6 +98,7 @@ provisioning.AccountNameCertificateInstall # which node serves which issued cert
 provisioning.NodeDrain                  # lifecycle audited explicitly by NodeDrainService (node_drain_* events)
 provisioning.SpoolReservation           # transient capacity accounting rows; no business lifecycle
 provisioning.SpoolRoot                  # singleton serialization lock row; no business lifecycle
+provisioning.StagedArchiveCleanup       # bookkeeping of unpublished staged archive names awaiting node removal; no business lifecycle, the backup job and its warnings are audited
 provisioning.VirtualminDriftRecord      # internal drift detection
 provisioning.HostedDomainDnsStatus      # derived DNS observations and work leases; meaningful health transitions and rechecks audited explicitly by hosted_domain_dns_service
 provisioning.VirtualminMigration        # internal lease/reservation state; lifecycle audited by the migration orchestration

@@ -29,6 +29,7 @@ from apps.provisioning.virtualmin_backup_service import (
     differential_flags,
 )
 from apps.provisioning.virtualmin_gateway import VirtualminResponse
+from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 from tests.provisioning.test_virtualmin_backup_transport import ARCHIVE_BYTES, BackupNodeFixture
 from tests.provisioning.test_virtualmin_chain_playbook import SNAP_A, SNAP_B, result_line
@@ -306,3 +307,53 @@ class ChainBackupFlowTests(BackupNodeFixture):
         for role in (CHAIN_ROLE_BASE, CHAIN_ROLE_DIFFERENTIAL):
             with self.assertRaises(ValueError):
                 differential_flags(role)
+
+
+class ChainStagedArchiveTests(ChainBackupFlowTests):
+    """#428 W6: a chain archive is never armed; a fetch-stage failure removes it at once, checked."""
+
+    def _routed(self, fetch: Callable[[dict[str, Any]], Any], cleanup: Any) -> None:
+        chain_and_fetch = self._fake_fetch
+
+        def runner(deployment: Any, playbook: str, variables: dict[str, Any], **kwargs: Any) -> Any:
+            self.rows_seen.append(StagedArchiveCleanup.objects.count())
+            if playbook == "virtualmin_remote_cleanup.yml":
+                self.played.append((playbook, dict(variables)))
+                return cleanup
+            if playbook == "virtualmin_backup_fetch.yml":
+                self.played.append((playbook, dict(variables)))
+                return fetch(variables)
+            return chain_and_fetch(deployment, playbook, variables, **kwargs)
+
+        self.ansible.run_playbook.side_effect = runner
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.rows_seen: list[int] = []
+
+    def test_a_chain_archive_is_never_armed(self) -> None:
+        result = self._backup(self._config(CHAIN_ROLE_BASE))
+        self.assertTrue(result.is_ok(), result)
+        self.assertEqual(next(name for name, _ in self.played), "virtualmin_chain_backup.yml")
+        self.assertFalse(StagedArchiveCleanup.objects.exists())
+
+    def test_a_chain_fetch_failure_removes_the_archive_without_a_record(self) -> None:
+        no_evidence = Ok(SimpleNamespace(success=True, stdout="no evidence", return_code=0))
+        self._routed(lambda variables: no_evidence, Ok(SimpleNamespace(success=True, stdout="", return_code=0)))
+        result = self._backup(self._config(CHAIN_ROLE_BASE))
+        self.assertTrue(result.is_err())
+        archive = self.played[0][1]["chain_archive"]
+        cleanups = [variables for name, variables in self.played if name == "virtualmin_remote_cleanup.yml"]
+        self.assertEqual(cleanups, [{"archive_name": archive}])
+        self.assertEqual(set(self.rows_seen), {0})
+        self.assertFalse(StagedArchiveCleanup.objects.exists())
+        self.s3.put_object.assert_not_called()
+
+    def test_a_chain_fetch_failure_whose_removal_fails_tells_the_operator(self) -> None:
+        failed = Ok(SimpleNamespace(success=False, stdout="", return_code=-1))
+        self._routed(lambda variables: failed, Ok(SimpleNamespace(success=False, stdout="fatal", return_code=4)))
+        result = self._backup(self._config(CHAIN_ROLE_BASE))
+        self.assertTrue(result.is_err())
+        archive = self.played[0][1]["chain_archive"]
+        self.assertIn(f"staged archive cleanup failed for {archive}", result.unwrap_err())
+        self.assertFalse(StagedArchiveCleanup.objects.exists())

@@ -115,3 +115,29 @@ class TransferPlaybookTests(SimpleTestCase):
                 self.assertEqual(task["loop"], suffixes)
                 self.assertEqual(task["ansible.builtin.file"]["state"], "absent")
                 self.assertTrue(task["ansible.builtin.file"]["path"].endswith("{{ item }}"))
+
+    def test_cleanup_refuses_while_a_writer_may_hold_the_archive_only_when_asked(self) -> None:
+        """#428: a deferred removal runs the writer probe first; existing callers are unchanged."""
+        play = load("virtualmin_remote_cleanup.yml")[0]
+        self.assertIs(play["vars"]["refuse_while_writing"], False)
+        titles = [task.get("name") for task in tasks("virtualmin_remote_cleanup.yml")]
+        probe = task_named("virtualmin_remote_cleanup.yml", "Probe for a backup writer still holding the archive")
+        refuse = task_named("virtualmin_remote_cleanup.yml", "Refuse while a backup writer may hold the archive")
+        for task in (probe, refuse):
+            self.assertIn("refuse_while_writing | bool", str(task["when"]))
+        self.assertEqual(probe["ansible.builtin.script"]["cmd"], "files/praho-archive-busy.sh")
+        self.assertEqual(
+            probe["environment"]["PRAHO_ARCHIVE_PATH"], "{{ remote_archive_dir }}/{{ archive_name }}"
+        )
+        # The probe's own failure is judged by the next task, which fails closed on anything but idle.
+        self.assertIs(probe["failed_when"], False)
+        self.assertIn("PRAHO_ARCHIVE_BUSY", refuse["ansible.builtin.fail"]["msg"])
+        self.assertIn("PRAHO_ARCHIVE_IDLE", str(refuse["when"]))
+        self.assertIn("rc", str(refuse["when"]))
+        self.assertLess(
+            titles.index("Refuse while a backup writer may hold the archive"),
+            titles.index("Remove the remote temporary archive and its sidecars"),
+        )
+        script = (PLAYBOOKS / "files" / "praho-archive-busy.sh").read_text()
+        self.assertIn("virtual-server/(remote[.]cgi|backup-domain[.]pl)", script)
+        self.assertIn("/fd", script)

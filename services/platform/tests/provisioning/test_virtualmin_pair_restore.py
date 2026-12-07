@@ -194,7 +194,7 @@ class PairRestoreCase(ChainFixtures, ExclusionCase):
             patch.object(
                 VirtualminBackupService,
                 "_cleanup_remote_archive",
-                side_effect=lambda server, name: self.cleaned.append(name),
+                side_effect=lambda server, name: self.cleaned.append(name) or True,
             ),
             patch.object(pair, "run_pair_step", side_effect=node),
             patch.object(
@@ -324,6 +324,15 @@ class PairWorkflowTests(PairRestoreCase):
         self.assertTrue(account_has_active_operation(self.account), "the exclusion holds until an operator resolves it")
         self.assertEqual(self.cleaned, [], "the operator's resolution removes the staged archives")
 
+    def test_an_uncertain_pair_restore_records_the_archives_it_keeps(self) -> None:
+        self.node_outcome = node_result(
+            "failed", "barrier_undo_incomplete", checkpoints=(checkpoint("barrier_up", odd_hosts="301"),)
+        )
+        job = self.execute(self.admit().unwrap())
+        self.assertEqual(job.status, "attention", job.status_message)
+        self.assertEqual(self.cleaned, [])
+        self.assertEqual(job.parameters.get("staged_archive_left"), [BASE_ARCHIVE, DIFF_ARCHIVE])
+
     def test_any_failure_after_the_barrier_parks_the_job_with_its_checkpoints(self) -> None:
         stopped = (checkpoint("barrier_up"), checkpoint("after_base"))
         cases = {
@@ -388,7 +397,8 @@ class PairWorkflowTests(PairRestoreCase):
             "the lease is the transfer lease plus the safety backup's own budget",
         )
 
-    def test_a_runner_superseded_at_the_second_push_cleans_the_first_archive(self) -> None:
+    def test_a_runner_superseded_at_the_second_push_keeps_what_a_new_owner_may_push(self) -> None:
+        """A takeover or re-run pushes the same published names: the old runner never removes them (#428)."""
         job = self.admit().unwrap()
 
         def take_over_after_the_first_push(count: int) -> None:
@@ -398,7 +408,7 @@ class PairWorkflowTests(PairRestoreCase):
         self.after_push = take_over_after_the_first_push
         job = self.execute(job)
         self.assertEqual(self.pushed, [BASE_ARCHIVE], "the second archive was never pushed")
-        self.assertEqual(self.cleaned, [BASE_ARCHIVE], "the first archive does not stay behind on the node")
+        self.assertEqual(self.cleaned, [], "a superseded runner leaves the pushed names to the new owner")
         self.assertNotIn("node step", self.events)
 
     def test_a_push_failure_is_definite_and_removes_what_was_pushed(self) -> None:
@@ -413,7 +423,63 @@ class PairWorkflowTests(PairRestoreCase):
             job = self.execute(self.admit().unwrap())
         self.assertEqual(job.status, "failed")
         self.assertNotIn("node step", self.events)
-        self.assertEqual(self.cleaned, [BASE_ARCHIVE])
+        # The failed differential push may have left a partial copy too (#428).
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE, DIFF_ARCHIVE])
+
+    def test_a_takeover_during_a_failed_push_never_removes_the_pushed_archives(self) -> None:
+        """The failed push is definite, but the names are shared with the new owner's push (#428 review P1)."""
+        job = self.admit().unwrap()
+
+        def take_over_then_fail(count: int) -> None:
+            if count == 2:
+                VirtualminProvisioningJob.take_over_execution(job.pk, "attention", "Worker interrupted")
+                self.push_result = Err("copy failed", retriability=Retriability.NOT_RETRIABLE)
+
+        self.after_push = take_over_then_fail
+        self.execute(job)
+        self.assertEqual(self.pushed, [BASE_ARCHIVE, DIFF_ARCHIVE], "both pushes were attempted")
+        self.assertEqual(self.cleaned, [], "a runner that lost the job never removes a pushed name")
+        self.assertNotIn("node step", self.events)
+
+    def test_a_takeover_during_the_first_removal_keeps_the_second_archive(self) -> None:
+        """Ownership is re-checked before each removal, not once for the batch (#428 review)."""
+        job = self.admit().unwrap()
+
+        def fail_the_second_push(count: int) -> None:
+            if count == 2:
+                self.push_result = Err("copy failed", retriability=Retriability.NOT_RETRIABLE)
+
+        def remove_then_lose_the_job(server: Any, name: str) -> bool:
+            self.cleaned.append(name)
+            VirtualminProvisioningJob.take_over_execution(job.pk, "attention", "Worker interrupted")
+            return True
+
+        self.after_push = fail_the_second_push
+        with patch.object(VirtualminBackupService, "_cleanup_remote_archive", side_effect=remove_then_lose_the_job):
+            self.execute(job)
+        self.assertEqual(self.pushed, [BASE_ARCHIVE, DIFF_ARCHIVE])
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE], "the second archive stays once the job changed owner")
+
+    def test_a_push_that_raises_still_removes_both_archives_and_records_what_remains(self) -> None:
+        pushes = iter([Ok(None), RuntimeError("ssh died mid-copy")])
+
+        def push(server: Any, name: str, sha: str) -> Any:
+            outcome = next(pushes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        cleanup = patch.object(
+            VirtualminBackupService,
+            "_cleanup_remote_archive",
+            side_effect=lambda server, name: self.cleaned.append(name) or name == BASE_ARCHIVE,
+        )
+        with patch.object(VirtualminBackupService, "_push_archive_to_target", side_effect=push), cleanup:
+            job = self.execute(self.admit().unwrap())
+        self.assertEqual(job.status, "failed")
+        self.assertIn("ssh died mid-copy", job.status_message)
+        self.assertEqual(self.cleaned, [BASE_ARCHIVE, DIFF_ARCHIVE])
+        self.assertEqual(job.parameters.get("staged_archive_left"), [DIFF_ARCHIVE])
 
     def test_the_domain_must_exist_for_a_pair_restore(self) -> None:
         with patch.object(VirtualminBackupService, "_target_domain_gate", return_value=Ok(False)):

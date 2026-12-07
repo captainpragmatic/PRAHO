@@ -1343,6 +1343,13 @@ def reclaim_stalled_virtualmin_operations() -> dict[str, int]:
         finally:
             NodeDrain.objects.filter(pk=drain.pk, status__in=("pending", "running")).update(updated_at=timezone.now())
     _reclaim_backup_restore_jobs(counts)
+    # After the takeover, and guarded: a failing staged-archive sweep (#428) never blocks it.
+    try:
+        from .staged_archive_cleanup import reclaim_staged_archives  # noqa: PLC0415  # Circular
+
+        reclaim_staged_archives()
+    except Exception:
+        logger.exception("🔥 [VirtualminTask] Staged archive sweep failed")
     _sweep_spool_orphans(counts)
     return counts
 

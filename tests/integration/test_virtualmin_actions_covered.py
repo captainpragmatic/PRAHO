@@ -46,8 +46,9 @@ DYNAMIC_SITES: dict[tuple[str, str], frozenset[str]] = {
     # The authentication manager only ever probes with list-domains (health_check_all_methods).
     ("provisioning/virtualmin_auth_manager.py", "_execute_acl_auth"): frozenset({"list-domains"}),
     ("provisioning/virtualmin_auth_manager.py", "_execute_master_proxy"): frozenset({"list-domains"}),
-    # The two helpers below pass their caller's literal through; the callers are scanned as call sites.
+    # The helpers below pass their caller's literal through; the callers are scanned as call sites.
     ("provisioning/virtualmin_backup_service.py", "_call_checked"): frozenset(),
+    ("provisioning/virtualmin_backup_service.py", "_call_settled"): frozenset(),
     ("provisioning/virtualmin_migration_service.py", "_command"): frozenset(),
     # operations = {"suspend_domain": ("disable-domain", ...), "unsuspend_domain": ("enable-domain", ...), ...}
     ("provisioning/virtualmin_service.py", "_execute_lifecycle_operation"): frozenset(
@@ -92,7 +93,7 @@ def _callee_name(node: ast.Call) -> str | None:
 
 def _program_argument(node: ast.Call, name: str) -> ast.expr | None:
     """The expression that names the program in a call, for the styles PRAHO uses."""
-    positions = {"call": 0, "_call_checked": 1, "_command": 2}
+    positions = {"call": 0, "_call_checked": 1, "_call_settled": 1, "_command": 2}
     index = positions.get(name)
     if index is not None and len(node.args) > index:
         return node.args[index]
@@ -105,7 +106,7 @@ def _program_argument(node: ast.Call, name: str) -> ast.expr | None:
 def scan_call_sites(source: str, path: str) -> list[CallSite]:
     """Every place the source names a Virtualmin program.
 
-    Real styles accepted: `gateway.call("p", ...)` / `self.call("p")`, `self._call_checked(gw, "p", ...)`,
+    Real styles accepted: `gateway.call("p", ...)` / `self.call("p")`, `self._call_checked(gw, "p", ...)` / `self._call_settled(gw, "p", ...)`,
     `self._command(migration, server, "p", ...)`, and a `program="p"` keyword. A `program=` keyword counts
     only when its value is a literal shaped like a Virtualmin command (the promotions app has a loyalty
     `program=` of its own, always a variable).
@@ -126,7 +127,7 @@ def scan_call_sites(source: str, path: str) -> list[CallSite]:
         def visit_Call(self, node: ast.Call) -> None:  # ast visitor protocol
             name = _callee_name(node)
             argument = _program_argument(node, name) if name else None
-            styled = name in {"call", "_call_checked", "_command"}
+            styled = name in {"call", "_call_checked", "_call_settled", "_command"}
             if argument is not None:
                 function = self.functions[-1] if self.functions else "<module>"
                 if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
@@ -317,7 +318,8 @@ class TestScannerSeesTheRealCode:
             and site.program == "delete-domain"
             for site in sites
         )
-        assert len([site for site in sites if site.program]) == 53, (
+        # 52 since #428: the full and config backups share one backup-domain dispatch (_dispatch_standalone_backup).
+        assert len([site for site in sites if site.program]) == 52, (
             "call sites changed: review them, then update this count"
         )
 
