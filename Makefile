@@ -1416,8 +1416,8 @@ build-css: check-css-tooling
 		echo "🏗️  Building $$service CSS..."; \
 		npx --no-install @tailwindcss/cli -i assets/css/$$service.css -o services/$$service/static/css/tailwind.min.css --minify > "$$log" 2>&1; \
 		rc=$$?; \
+		if [ "$$rc" -ne 0 ]; then cat "$$log"; echo "❌ $$service CSS build failed (exit $$rc)"; exit "$$rc"; fi; \
 		grep -v -E 'warning|all.*vars|Unexpected token|ring-inset|[│┆]|^$$' "$$log" || true; \
-		if [ "$$rc" -ne 0 ]; then echo "❌ $$service CSS build failed (exit $$rc)"; exit "$$rc"; fi; \
 		echo "" >> services/$$service/static/css/tailwind.min.css; \
 	done; \
 	echo "✅ CSS build complete!"
