@@ -535,6 +535,12 @@ def deployment_detail(request: HttpRequest, pk: int) -> HttpResponse:
         "fqdn": f"{deployment.hostname}.{deployment.dns_zone}" if deployment.dns_zone else deployment.hostname,
     }
 
+    # The provider-cleanup section polls this view and selects itself: answer that poll with the section
+    # alone. A whole page re-parsed in the browser carries style elements nonce'd for another response,
+    # which the CSP reports on every poll (#206).
+    if request.headers.get("HX-Target") == "provider-cleanup":
+        return render(request, "infrastructure/partials/provider_cleanup.html", context)
+
     if deployment.virtualmin_server is not None:
         from .node_maintenance_views import node_maintenance_context  # noqa: PLC0415  # Read-only status card.
 

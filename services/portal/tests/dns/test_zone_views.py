@@ -399,6 +399,27 @@ class DnsZoneViewsTests(SimpleTestCase):
         response = self.client.get(self.path + "?page=2&poll=12")
         self.assertNotContains(response, 'hx-trigger="load delay:')
 
+    def test_the_pending_poll_gets_only_the_zone(self):
+        """#206: the poll selects #dns-zone out of the response. htmx parses a full-document response with
+        DOMParser, and that page's style elements carry another response's nonce, which the strict CSP
+        reports on every poll. The poll's request (HX-Target: dns-zone) gets only the zone."""
+        self.read.return_value = zone_payload(pending=True)
+        response = self.client.get(self.path + "?poll=1", HTTP_HX_REQUEST="true", HTTP_HX_TARGET="dns-zone")
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertEqual(html.count('id="dns-zone"'), 1)
+        self.assertNotIn("<html", html)
+        self.assertNotIn("<style", html)
+        self.assertContains(response, "keep mail unchanged")
+        # The refreshed zone keeps polling while the import is pending.
+        self.assertContains(response, 'hx-select="#dns-zone"')
+        self.assertContains(response, "poll=2")
+
+    def test_the_zone_page_itself_still_carries_the_zone(self):
+        response = self.client.get(self.path)
+        self.assertContains(response, 'id="dns-zone"', count=1)
+        self.assertContains(response, "<html")
+
     def test_foreign_and_revoked_errors_are_safe_and_do_not_render_zone(self):
         for code in (403, 404, 503):
             self.read.side_effect = PlatformAPIError("secret provider evidence", status_code=code)
