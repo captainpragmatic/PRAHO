@@ -35774,3 +35774,18 @@ msgstr "Control pentru elementul style fără nonce"
 #: templates/e2e/csp_violation_positive_control.html:23
 msgid "Nonced style element control"
 msgstr "Control pentru elementul style cu nonce"
+
+#: apps/common/e2e_fixtures.py:200
+#, python-format
+msgid "E2E Stripe accepts test keys only: %(name)s"
+msgstr "E2E Stripe acceptă doar chei de test: %(name)s"
+
+#: apps/common/e2e_fixtures.py:202
+#, python-format
+msgid "E2E Stripe needs %(name)s exported"
+msgstr "E2E Stripe are nevoie de %(name)s exportat"
+
+#: apps/common/e2e_fixtures.py:208
+#, python-format
+msgid "E2E Stripe setting %(key)s could not be seeded: %(error)s"
+msgstr "Setarea E2E Stripe %(key)s nu a putut fi configurată: %(error)s"
