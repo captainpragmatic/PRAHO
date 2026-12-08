@@ -67,7 +67,11 @@ class EmailTemplatePreviewView(LoginRequiredMixin, AdminRequiredMixin, DetailVie
     model = EmailTemplate
 
     def render_to_response(self, context: dict[str, Any], **response_kwargs: Any) -> HttpResponse:
-        response = HttpResponse(self.object.body_html, content_type="text/html; charset=utf-8")
+        # Admin-authored template HTML, shown as written; it runs under TEMPLATE_PREVIEW_CSP (sandbox,
+        # default-src 'none', no script), so markup in it cannot execute.
+        response = HttpResponse(  # nosemgrep: direct-use-of-httpresponse — sandboxed preview, no script allowed
+            self.object.body_html, content_type="text/html; charset=utf-8"
+        )
         # SecurityHeadersMiddleware keeps a policy the view already set.
         response["Content-Security-Policy"] = TEMPLATE_PREVIEW_CSP
         return response

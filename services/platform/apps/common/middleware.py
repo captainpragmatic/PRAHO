@@ -23,6 +23,7 @@ from django.db import DatabaseError, InterfaceError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
+from django.utils.html import escape
 from django.utils.translation import gettext as _
 
 from apps.common import counters, portal_hmac
@@ -128,11 +129,12 @@ _UNAVAILABLE_PAGE_CSS = (
 
 
 def standalone_unavailable_page(request: HttpRequest, heading: str, message: str) -> str:
-    """A self-contained 503 page; `heading` and `message` are trusted translated strings."""
-    nonce = getattr(request, "csp_nonce", "")
+    """A self-contained 503 page. Built outside the template engine, so it escapes what it interpolates:
+    the text is translated, never user input, but a translation holding `<` or `&` must stay text."""
+    nonce = escape(getattr(request, "csp_nonce", ""))
     return (
         f'<!doctype html><html><head><title>503</title><style nonce="{nonce}">{_UNAVAILABLE_PAGE_CSS}</style>'
-        f"</head><body><main><h1>{heading}</h1><p>{message}</p></main></body></html>"
+        f"</head><body><main><h1>{escape(heading)}</h1><p>{escape(message)}</p></main></body></html>"
     )
 
 
@@ -1038,7 +1040,7 @@ class StoreUnavailableMiddleware:
             return store_unavailable_response()
         # Inline, like MaintenanceModeMiddleware: rendering base.html while the database is
         # degraded could turn this 503 into a 500.
-        response = HttpResponse(
+        response = HttpResponse(  # nosemgrep: direct-use-of-httpresponse — standalone_unavailable_page escapes its text
             standalone_unavailable_page(
                 request,
                 str(_("Temporarily unavailable")),
@@ -1137,7 +1139,7 @@ class MaintenanceModeMiddleware:
         # because it extends `base.html` and would drag context processors and queries into the one
         # response that has to work when those are degraded. A render failure here would turn a
         # clean 503 into a 500.
-        return HttpResponse(
+        return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — standalone_unavailable_page escapes its text
             standalone_unavailable_page(
                 request,
                 "🚧 " + str(_("Scheduled maintenance")),

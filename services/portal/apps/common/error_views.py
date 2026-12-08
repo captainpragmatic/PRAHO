@@ -26,7 +26,9 @@ def server_error(request: HttpRequest) -> HttpResponse:
         # nonce comes from the request (CSPNonceMiddleware), or the page's inline scripts and styles
         # render with an empty nonce and the CSP refuses them (#206).
         context = {"company": company, "csp_nonce": getattr(request, "csp_nonce", "")}
-        return HttpResponseServerError(render_to_string("500.html", context))
+        return HttpResponseServerError(  # nosemgrep: direct-use-of-httpresponse — autoescaped template render
+            render_to_string("500.html", context)
+        )
     except Exception:
         logger.exception("🔥 [Portal] Server error template failed; returning the minimal support page")
 

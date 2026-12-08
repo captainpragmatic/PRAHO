@@ -37,6 +37,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
+from django.utils.html import escape
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
@@ -727,12 +728,13 @@ class MailgunWebhookView(View):
 def _unsubscribe_page(request: HttpRequest, title: str, heading: str, *paragraphs: str) -> str:
     """The plain page an unsubscribe link answers with. Styled by a style element carrying the request's
     nonce: the CSP refuses style attributes (#206)."""
-    nonce = getattr(request, "csp_nonce", "")
-    body = "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
+    nonce = escape(getattr(request, "csp_nonce", ""))
+    # Built outside the template engine, so every interpolated text is escaped here.
+    body = "".join(f"<p>{escape(paragraph)}</p>" for paragraph in paragraphs)
     return (
-        f'<!DOCTYPE html><html><head><title>{title}</title><style nonce="{nonce}">'
+        f'<!DOCTYPE html><html><head><title>{escape(title)}</title><style nonce="{nonce}">'
         "body{font-family:Arial,sans-serif;text-align:center;padding:50px}</style></head>"
-        f"<body><h1>{heading}</h1>{body}</body></html>"
+        f"<body><h1>{escape(heading)}</h1>{body}</body></html>"
     )
 
 
@@ -758,7 +760,7 @@ class UnsubscribeView(View):
 
         if success:
             # Return a simple success page
-            return HttpResponse(
+            return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — _unsubscribe_page escapes its text
                 _unsubscribe_page(
                     request,
                     "Unsubscribed",
@@ -769,7 +771,7 @@ class UnsubscribeView(View):
                 content_type="text/html",
             )
         else:
-            return HttpResponse(
+            return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — _unsubscribe_page escapes its text
                 _unsubscribe_page(
                     request,
                     "Unsubscribe Failed",
