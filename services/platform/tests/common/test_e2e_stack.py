@@ -670,6 +670,19 @@ class CSPCheckTests(TestCase):
         self.assertIsNotNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'unsafe-inline'"))
         self.assertIsNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'nonce-n0'"))
 
+    def test_directive_names_are_case_insensitive(self) -> None:
+        """Browsers match CSP directive names case-insensitively, so an upper-case override still applies."""
+        for profile in ("phase2-target", "phase3-target"):
+            strict = _csp(profile)
+            for weak in (
+                f"{strict}; SCRIPT-SRC-ELEM 'self' 'unsafe-inline'",
+                f"{strict}; Style-Src-Elem 'self' 'unsafe-inline'",
+            ):
+                with self.subTest(profile=profile, policy=weak):
+                    self.assertIsNotNone(stack.strict_profile_problem(weak, profile))
+        with self.assertRaisesRegex(ValueError, "Duplicate CSP directive"):
+            stack.parse_csp("script-src 'self'; SCRIPT-SRC 'unsafe-inline'")
+
     def test_platform_policy_check_accepts_only_the_strict_platform_policy(self) -> None:
         strict = (
             "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; font-src 'self'; "

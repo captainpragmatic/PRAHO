@@ -98,13 +98,18 @@ CSP_CONTROL_URL = f"http://localhost:{SERVICES['portal']}/__e2e__/csp-violation/
 
 
 def parse_csp(header: str) -> dict[str, list[str]]:
-    """A policy's directives and their sources; a directive named twice is refused."""
+    """A policy's directives and their sources; a directive named twice is refused.
+
+    Directive names are matched case-insensitively, as browsers match them: an upper-case override
+    must not slip past the checks below.
+    """
     directives: dict[str, list[str]] = {}
     for part in header.split(";"):
         tokens = part.strip().split()
         if not tokens:
             continue
         name, *sources = tokens
+        name = name.lower()
         if name in directives:
             raise ValueError(f"Duplicate CSP directive {name!r} in {header!r}")
         directives[name] = sources
