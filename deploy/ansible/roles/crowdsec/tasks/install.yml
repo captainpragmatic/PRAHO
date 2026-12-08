@@ -13,6 +13,10 @@
       - crowdsec_ssh_acquisition in ['journalctl', 'file']
       - crowdsec_protected_cidrs is sequence and crowdsec_protected_cidrs is not string
       - crowdsec_protected_cidrs | length > 0
+      - crowdsec_platform_cidrs is sequence and crowdsec_platform_cidrs is not string
+      - crowdsec_monitoring_cidrs is sequence and crowdsec_monitoring_cidrs is not string
+      # A Portal ban on Platform's addresses would cut API calls and webhooks in both directions.
+      - crowdsec_host_kind != 'portal' or crowdsec_platform_cidrs | length > 0
       - >-
         crowdsec_gateway_public_key | trim is match('^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+(?: [^\r\n]*)?$')
       - crowdsec_policy_preview or crowdsec_simulation or crowdsec_enforcement_qualified | bool
@@ -64,13 +68,17 @@
       - >-
         import ipaddress,json,sys;
         values=json.loads(sys.argv[1]);
-        assert all(isinstance(v,str) and '%' not in v for v in values);
+        platform=json.loads(sys.argv[2]);
+        assert all(isinstance(v,str) and '%' not in v for v in values+platform);
         networks=[ipaddress.ip_network(v,strict=True) for v in values];
         assert all(v.prefixlen>0 for v in networks);
+        required=[ipaddress.ip_network(v,strict=True) for v in platform];
+        assert all(any(r.version==n.version and r.subnet_of(n) for n in networks) for r in required), 'Platform addresses must be protected';
         result=sorted({str(v) for v in networks}|{'127.0.0.1/32','::1/128'});
         assert len(result)<=256;
         print(json.dumps(result))
       - "{{ crowdsec_protected_cidrs | to_json }}"
+      - "{{ crowdsec_platform_cidrs | to_json }}"
   delegate_to: localhost
   become: false
   changed_when: false

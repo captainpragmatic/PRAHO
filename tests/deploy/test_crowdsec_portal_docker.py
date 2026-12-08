@@ -36,6 +36,20 @@ for cls,host in ((http.server.ThreadingHTTPServer,'192.0.2.1'),(Web6,'fd00:767::
  threading.Thread(target=server.serve_forever,daemon=True).start()
 threading.Event().wait()
 """
+SSH_BANNER = """import socket,sys
+try:
+ with socket.create_connection((sys.argv[1],9876),timeout=.6,source_address=(sys.argv[2],0)) as connection:
+  banner=connection.recv(64)
+except OSError:
+ sys.exit(2)
+sys.exit(0 if banner.startswith(b'SSH-') else 3)
+"""
+
+
+def _ssh_banner(target: str, destination: str, source: str) -> int:
+    return docker(
+        "exec", target, "ip", "netns", "exec", "outside", "python3", "-I", "-c", SSH_BANNER, destination, source, check=False
+    ).returncode
 
 
 def _emit(target: str, address: str, event: str, reason: str, count: int) -> None:
@@ -108,6 +122,7 @@ def test_portal_role_detects_throttles_locally_and_enforces_five_minute_bans(  #
         "crowdsec_simulation": True,
         "crowdsec_host_kind": "portal",
         "crowdsec_protected_cidrs": ["198.51.100.7/32", "fd00:767::7/128"],
+        "crowdsec_platform_cidrs": ["198.51.100.7/32", "fd00:767::7/128"],
         "crowdsec_gateway_public_key": public_key,
         "crowdsec_local_reader_user": "ssh-test-user",
         "crowdsec_staging_local_source": True,
@@ -194,6 +209,7 @@ def test_portal_role_detects_throttles_locally_and_enforces_five_minute_bans(  #
     assert json.loads(response.stdout)["result"]["configuration"]["qualified"] is True
 
     docker("exec", target, "ufw", "allow", "443/tcp")
+    docker("exec", target, "ufw", "allow", "9876/tcp")
     docker(
         "exec",
         "-i",
@@ -228,6 +244,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/portal-key.pem -out /roo
         ("fd00:767::1", "fd00:767::7"),
     ):
         assert_reachable(target, destination, source)
+        assert _ssh_banner(target, destination, source) == 0, (destination, source)
     for event, reason in (
         ("protection_degraded", "upstream_unavailable"),
         ("protection_degraded", "policy_refusal"),
@@ -257,6 +274,11 @@ with closing(sqlite3.connect('file:/var/lib/crowdsec/data/crowdsec.db?mode=ro',u
         assert time.monotonic() < deadline, "IPv4 Portal authentication ban did not reach the packet filter"
         time.sleep(0.1)
     assert fetch(target, "fd00:767::1", "fd00:767::8").returncode == 2
+    # The ban drops every port, so a banned address cannot reach SSH either.
+    assert _ssh_banner(target, "192.0.2.1", "198.51.100.8") == 2, "Banned IPv4 address still reached SSH"
+    assert _ssh_banner(target, "fd00:767::1", "fd00:767::8") == 2, "Banned IPv6 address still reached SSH"
+    for destination, source in (("192.0.2.1", "198.51.100.9"), ("fd00:767::1", "fd00:767::9")):
+        assert _ssh_banner(target, destination, source) == 0, (destination, source)
     assert_reachable(target, "192.0.2.1", "198.51.100.7")
     assert_reachable(target, "fd00:767::1", "fd00:767::7")
     assert_reachable(target, "192.0.2.1", "198.51.100.9")

@@ -5,7 +5,15 @@ crowdsec_simulation: true
 crowdsec_policy_preview: false
 crowdsec_host_kind: node
 crowdsec_enforcement_qualified: false
-crowdsec_protected_cidrs: "{{ node_admin_allowed_cidrs | default([]) }}"
+# Portal never-ban inputs. Platform's egress CIDRs are the values of the Portal's
+# PRAHO_PLATFORM_WEBHOOK_SOURCE_CIDRS, plus Platform's public ingress addresses that
+# answer the Portal's API calls. Monitoring is optional.
+crowdsec_platform_cidrs: []
+crowdsec_monitoring_cidrs: []
+# An explicitly set crowdsec_protected_cidrs replaces this derived list.
+crowdsec_protected_cidrs: >-
+  {{ ((ssh_allowed_cidrs | default([])) + crowdsec_platform_cidrs + crowdsec_monitoring_cidrs) | unique | list
+     if crowdsec_host_kind == 'portal' else node_admin_allowed_cidrs | default([]) }}
 crowdsec_gateway_public_key: ""
 crowdsec_expected_configuration_digest: ""
 crowdsec_local_reader_user: ""

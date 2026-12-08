@@ -37,6 +37,26 @@ separate from the administrative identity. Keep its private half outside the
 repository. Platform enrollment must contain the exact host keys and the separate
 gateway public key through `PRAHO_CROWDSEC_SSH_PUBLIC_KEY_PATH`.
 
+A Portal host (`crowdsec_host_kind: portal`) derives its never-ban list instead:
+the operator SSH sources (`ssh_allowed_cidrs`, already in the reviewed SSH
+variables), `crowdsec_platform_cidrs` and the optional `crowdsec_monitoring_cidrs`,
+deduplicated. Set `crowdsec_platform_cidrs` to the Portal environment's
+`PRAHO_PLATFORM_WEBHOOK_SOURCE_CIDRS` plus Platform's public ingress addresses
+(`PRAHO_PLATFORM_PUBLIC_IPV4`/`_IPV6`), because the Portal's API calls are answered
+from those. On a combined staging host include its own public addresses, since
+Platform's callbacks reach the Portal through them. Monitoring takes
+`PRAHO_MONITORING_CIDRS`. The role refuses a Portal policy without Platform
+addresses, and an explicit `crowdsec_protected_cidrs` still replaces the derived
+list but must contain every `crowdsec_platform_cidrs` entry.
+
+```yaml
+crowdsec_host_kind: portal
+crowdsec_platform_cidrs:
+  - 198.51.100.20/32  # Replace with Platform's egress and ingress addresses.
+  - 2001:db8:1::20/128
+crowdsec_monitoring_cidrs: []
+```
+
 ## Adopt simulation on one host
 
 Both targets require an explicit inventory, host limit and policy file. Paths are
@@ -233,6 +253,37 @@ revoking the recorded ban. Revoke before retiring a source when removal is neede
 retirement preserves independent host protection and history.
 
 ## Console recovery
+
+### Unban one address
+
+Use this when one address is banned and the host otherwise works: an operator,
+monitoring or customer IP, while the bouncer, the role and the other bans are
+fine. If Platform is reachable, revoke it on the Security page instead, so the
+action is audited. Without SSH (the operator's own address is banned), open the
+provider's web console and run:
+
+```sh
+cscli decisions list --ip 192.0.2.10
+cscli decisions delete --ip 192.0.2.10
+cscli decisions list --ip 192.0.2.10
+nft list set ip praho_crowdsec4 bans
+```
+
+Replace the documentation address with the banned one; for IPv6 check
+`nft list set ip6 praho_crowdsec6 bans`. The guarded `cscli` allows deletion in
+both simulation and enforcement. The bouncer removes the kernel entry on its next
+stream update, so wait a few seconds and confirm the address left the set before
+retrying SSH. The ban returns if the same scenario fires again. An operator,
+Platform or monitoring address that was banned means the never-ban list missed it:
+add it to `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` or
+`crowdsec_monitoring_cidrs` (or the explicit `crowdsec_protected_cidrs`) and
+converge the role.
+
+Use the full recovery below instead when many addresses are banned wrongly, when
+the bouncer or the role is misbehaving, or when you cannot tell which decision
+blocks you.
+
+### Recover enforcement
 
 For enforcement recovery, use the console to apply the reviewed simulation policy
 with `crowdsec_simulation: true` and `crowdsec_retire_fail2ban: false`. The existing

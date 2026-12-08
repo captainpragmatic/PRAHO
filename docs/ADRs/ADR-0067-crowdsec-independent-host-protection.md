@@ -187,3 +187,30 @@ use interval+timeout ban sets with the opt-in backend. Exact hashes and source
 provenance are locked. See [the trials](../security/crowdsec-bouncer-trials.md).
 This amends the candidate artifact choice; it does not waive host installation,
 configuration, kernel or rollout qualification.
+
+## Portal decisions recorded, 2026-12-08
+
+**Per-account brute force from many addresses is not CrowdSec's job.** CrowdSec
+stays IP-based, and the Portal parser deliberately leaves the account pseudonym
+out of event metadata ([contract](../security/crowdsec-contract.md), Portal
+acquisition and privacy). A slow attack on one account from many addresses never makes a single
+address worth banning, and banning one of them would not stop it. The per-account
+defence is Platform's lockout: `portal_login_api` refuses a locked account and
+charges each failed password through `User.increment_failed_login_attempts`
+(`ACCOUNT_LOCKOUT_THRESHOLD`, default 5, then progressive delays capped at four
+hours). Signed-in password checks use the same counter through
+`apps/users/credentials.py`. CrowdSec covers the other shape: many failures, or
+spraying across accounts, from one address.
+
+**Passive password-reset requests are not counted.** Only reset throttle refusals
+reach `praho-portal-auth-throttle`. A reset request is not evidence of an attack.
+Customers who forgot their password send several, and shared NAT puts many of
+them behind one address. Counting requests would ban the people trying to get
+back in. The reset throttles already bound a flood, and their refusals are what
+CrowdSec sees.
+
+**The Portal never-ban list derives from inventory.** For a Portal host the role
+composes `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` and optional
+`crowdsec_monitoring_cidrs`, and refuses a policy without Platform's addresses. An
+explicit `crowdsec_protected_cidrs` still wins but must include them. The
+split-host topology from #769 has merged.
