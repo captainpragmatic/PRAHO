@@ -10,7 +10,7 @@ import shutil
 import time
 import urllib.request
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import paramiko
@@ -215,7 +215,9 @@ def install_ssh(container: str, directory: Path) -> Endpoint:
     docker("cp", f"{container}:/root/gateway-client", str(key_path))
     key_path.chmod(0o600)
     host_key = " ".join(docker("exec", container, "cat", "/etc/ssh/ssh_host_ed25519_key.pub").stdout.split()[:2])
-    return Endpoint("127.0.0.1", port, host_key, str(key_path))
+    # The published fixture port is on loopback; the test grants that authority explicitly, as only
+    # the staging Portal's own-host enrolment does in Platform.
+    return Endpoint("127.0.0.1", port, host_key, str(key_path), loopback_allowed=True)
 
 
 def install_hub(container: str, directory: Path) -> None:
@@ -439,9 +441,10 @@ def test_native_slow_stdin_deadline(native_gateway: NativeGateway) -> None:
 def test_native_enrollment_and_schema_changes_refused(native_gateway: NativeGateway) -> None:
     wrong_key = paramiko.RSAKey.generate(2048)
     endpoint = native_gateway.endpoint
-    bad = Endpoint(endpoint.hostname, endpoint.port, f"ssh-rsa {wrong_key.get_base64()}", endpoint.private_key_path)
-    with pytest.raises(CrowdSecRPCError):
+    bad = replace(endpoint, host_keys=f"ssh-rsa {wrong_key.get_base64()}")
+    with pytest.raises(CrowdSecRPCError) as refused:
         remote_rpc(bad, request(native_gateway))
+    assert refused.value.category == "host_key"
     container = native_gateway.container
     docker(
         "exec",
@@ -451,8 +454,9 @@ def test_native_enrollment_and_schema_changes_refused(native_gateway: NativeGate
         "from pathlib import Path; import shutil; p=Path('/var/lib/crowdsec/data/crowdsec.db'); shutil.copyfile(p,str(p)+'.new'); p.rename(str(p)+'.original'); Path(str(p)+'.new').replace(p)",
     )
     try:
-        with pytest.raises(CrowdSecRPCError):
+        with pytest.raises(CrowdSecRPCError) as replaced:
             remote_rpc(endpoint, request(native_gateway))
+        assert replaced.value.category == "exit_status"  # the gateway itself refused the replaced database
     finally:
         docker(
             "exec",

@@ -217,7 +217,7 @@ class FailureCategoryLoggingTests(TestCase):
 
 
 class LocalTransportMigrationTests(TransactionTestCase):
-    """0005 refuses any local row, retired included, before narrowing the transport constraint."""
+    """0005 refuses an active local source, keeps retired history, and the database refuses new local rows."""
 
     before: ClassVar[list[tuple[str, str]]] = [("security", "0004_customer_ip_erasure_guard")]
     after: ClassVar[list[tuple[str, str]]] = [("security", "0005_ssh_only_transport")]
@@ -226,18 +226,18 @@ class LocalTransportMigrationTests(TransactionTestCase):
         SecuritySource.objects.filter(transport="local").delete()
         MigrationExecutor(connection).migrate(MigrationExecutor(connection).loader.graph.leaf_nodes())
 
-    def _old_source(self, **values: object) -> None:
+    def _old_source(self, **values: object) -> object:
         executor = MigrationExecutor(connection)
         executor.migrate(self.before)
         model = executor.loader.project_state(self.before).apps.get_model("security", "SecuritySource")
-        model.objects.create(
+        return model.objects.create(
             kind="portal",
             hostname="localhost",
             port=0,
             installation_id=uuid4(),
             configuration_digest="a" * 64,
             **values,
-        )
+        ).pk
 
     def test_an_empty_or_ssh_only_database_migrates(self) -> None:
         self._old_source(transport="ssh")
@@ -248,9 +248,23 @@ class LocalTransportMigrationTests(TransactionTestCase):
         with self.assertRaisesMessage(RuntimeError, "local transport"):
             MigrationExecutor(connection).migrate(self.after)
 
-    def test_a_retired_local_source_stops_the_migration(self) -> None:
-        from django.utils import timezone  # noqa: PLC0415 -- local to the one case that needs it
+    def test_a_retired_local_source_is_kept_as_history(self) -> None:
+        """Retired sources cannot be reconfigured, so their history migrates unchanged instead of blocking."""
+        from django.utils import timezone  # noqa: PLC0415 -- local to the cases that need it
 
-        self._old_source(transport="local", retired_at=timezone.now())
-        with self.assertRaisesMessage(RuntimeError, "local transport"):
-            MigrationExecutor(connection).migrate(self.after)
+        retired = self._old_source(transport="local", retired_at=timezone.now())
+        MigrationExecutor(connection).migrate(self.after)
+        self.assertEqual(SecuritySource.objects.get(pk=retired).transport, "local")
+
+    def test_the_database_refuses_an_active_local_source(self) -> None:
+        from django.db import IntegrityError, transaction  # noqa: PLC0415 -- local to the cases that need it
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            SecuritySource.objects.create(
+                kind="portal",
+                transport="local",
+                hostname="localhost",
+                port=0,
+                installation_id=uuid4(),
+                configuration_digest="a" * 64,
+            )

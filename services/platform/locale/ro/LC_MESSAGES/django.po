@@ -35232,6 +35232,10 @@ msgstr ""
 msgid "Source kind"
 msgstr "Tipul sursei"
 
+#: apps/security/models.py:39
+msgid "Local"
+msgstr "Local"
+
 #: apps/security/source_forms.py:33
 msgid "Enrolled hostname"
 msgstr "Numele de gazdă înregistrat"
@@ -35795,6 +35799,3 @@ msgstr "E2E Stripe are nevoie de %(name)s exportat"
 #, python-format
 msgid "E2E Stripe setting %(key)s could not be seeded: %(error)s"
 msgstr "Setarea E2E Stripe %(key)s nu a putut fi configurată: %(error)s"
-
-#~ msgid "Local"
-#~ msgstr "Local"

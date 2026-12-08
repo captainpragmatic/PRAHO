@@ -1,4 +1,4 @@
-"""The local transport is gone: every source, retired ones included, must already be SSH."""
+"""The local transport is gone: live sources must already be SSH; retired local sources stay as history."""
 
 from __future__ import annotations
 
@@ -13,12 +13,16 @@ if TYPE_CHECKING:
 
 def refuse_local_sources(apps: StateApps, schema_editor: BaseDatabaseSchemaEditor) -> None:
     source = apps.get_model("security", "SecuritySource")
-    remaining = source.objects.using(schema_editor.connection.alias).filter(transport="local").count()
+    remaining = (
+        source.objects.using(schema_editor.connection.alias)
+        .filter(transport="local", retired_at__isnull=True)
+        .count()
+    )
     if remaining:
         raise RuntimeError(
-            f"{remaining} CrowdSec source(s), retired ones included, still use the removed local transport. "
-            "Nothing was changed. Follow docs/security/crowdsec-operations.md (staging loopback) before "
-            "migrating; this migration never rewrites source history."
+            f"{remaining} live CrowdSec source(s) still use the removed local transport. Nothing was changed. "
+            "Retire them and enrol the staging host again as SSH 127.0.0.1 "
+            "(docs/security/crowdsec-operations.md); this migration never rewrites source history."
         )
 
 
@@ -28,13 +32,11 @@ class Migration(migrations.Migration):
     operations = [
         migrations.RunPython(refuse_local_sources, migrations.RunPython.noop),
         migrations.RemoveConstraint(model_name="securitysource", name="security_source_transport"),
-        migrations.AlterField(
-            model_name="securitysource",
-            name="transport",
-            field=models.CharField(choices=[("ssh", "SSH")], max_length=5),
-        ),
         migrations.AddConstraint(
             model_name="securitysource",
-            constraint=models.CheckConstraint(condition=models.Q(transport="ssh"), name="security_source_transport"),
+            constraint=models.CheckConstraint(
+                condition=models.Q(transport="ssh") | models.Q(transport="local", retired_at__isnull=False),
+                name="security_source_transport",
+            ),
         ),
     ]
