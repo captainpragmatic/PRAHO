@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import grp
 import os
 import pwd
@@ -118,3 +119,21 @@ def test_an_extended_acl_on_the_key_or_a_parent_is_refused(
     assert any("ACL" in problem for problem in found), found
     monkeypatch.setattr(module.os, "listxattr", lambda path, *, follow_symlinks=True: [], raising=False)
     assert module.problems(layout, GROUP, NOT_A_USER, owner_uid=OWNER, stop_at=tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [(errno.EACCES, True), (errno.EIO, True), (errno.E2BIG, True), (errno.ENOTSUP, False)],
+    ids=["EACCES", "EIO", "E2BIG", "ENOTSUP"],
+)
+def test_an_uninspectable_acl_is_refused_unless_attributes_are_unsupported(
+    layout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int, refused: bool
+) -> None:
+    module = _guard_module()
+
+    def failing(path: object, *, follow_symlinks: bool = True) -> list[str]:
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(module.os, "listxattr", failing, raising=False)
+    found = module.problems(layout, GROUP, NOT_A_USER, owner_uid=OWNER, stop_at=tmp_path)
+    assert bool(found) is refused, found

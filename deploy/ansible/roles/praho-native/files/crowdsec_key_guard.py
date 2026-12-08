@@ -10,6 +10,7 @@ the Platform group, which is the only boundary between the Portal and the key.
 from __future__ import annotations
 
 import argparse
+import errno
 import grp
 import os
 import pwd
@@ -22,12 +23,21 @@ KEY_MODE = 0o640
 ACL_ATTRIBUTES = frozenset({"system.posix_acl_access", "system.posix_acl_default"})
 
 
-def _has_extended_acl(path: Path) -> bool:
-    """A named ACL entry can grant the Portal read access while the mode bits still look right."""
+def _acl_problem(path: Path) -> str | None:
+    """A named ACL entry can grant the Portal read access while the mode bits still look right.
+
+    Only a platform or filesystem without extended attributes counts as "no ACL"; any other failure
+    to inspect them is a refusal, never an assumption.
+    """
     try:
-        return bool(ACL_ATTRIBUTES & set(os.listxattr(path, follow_symlinks=False)))
-    except (AttributeError, OSError):  # No xattr support (not Linux, or the filesystem has none): no ACLs.
-        return False
+        names = os.listxattr(path, follow_symlinks=False)
+    except AttributeError:  # Not Linux: no POSIX ACL attributes exist.
+        return None
+    except OSError as error:
+        if error.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+            return None
+        return f"{path}: its ACL cannot be inspected ({errno.errorcode.get(error.errno or 0, 'error')})"
+    return f"{path} carries an extended ACL" if ACL_ATTRIBUTES & set(names) else None
 
 
 def _parent_problems(key: Path, *, owner_uid: int, stop_at: Path) -> list[str]:
@@ -40,8 +50,8 @@ def _parent_problems(key: Path, *, owner_uid: int, stop_at: Path) -> list[str]:
             found.append(f"{parent} is not owned by root")
         elif parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             found.append(f"{parent} is writable by a group or others")
-        if _has_extended_acl(parent):
-            found.append(f"{parent} carries an extended ACL")
+        if problem := _acl_problem(parent):
+            found.append(problem)
         if parent == stop_at:
             break
     return found
@@ -63,8 +73,8 @@ def problems(key: Path, group: str, portal_user: str, *, owner_uid: int, stop_at
         found.append(f"{key} is not a regular file")
     elif info.st_uid != owner_uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != KEY_MODE:
         found.append(f"{key} must be owned by root, group {group}, mode 0640")
-    if _has_extended_acl(key):
-        found.append(f"{key} carries an extended ACL")
+    if problem := _acl_problem(key):
+        found.append(problem)
     found += _parent_problems(key, owner_uid=owner_uid, stop_at=stop_at)
     try:
         portal = pwd.getpwnam(portal_user)
