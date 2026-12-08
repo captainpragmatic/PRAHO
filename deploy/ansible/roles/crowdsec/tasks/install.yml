@@ -90,22 +90,12 @@
     crowdsec_inventory: "{{ crowdsec_inventory_result.stdout | from_json }}"
     crowdsec_hub_leaves: "{{ crowdsec_lock.hub.files | selectattr('host_kinds', 'contains', crowdsec_host_kind) | list }}"
 
-- name: Require the restricted SSH context before creating a login principal
-  ansible.builtin.command:
-    argv: [/usr/sbin/sshd, -T, -C, 'user=praho-crowdsec,host=localhost,addr=127.0.0.1']
-  changed_when: false
-  register: crowdsec_ssh_context
-
 - name: Refuse a gateway key before effective SSH restrictions exist
-  ansible.builtin.assert:
-    that:
-      - "'forcecommand sudo -n /usr/local/libexec/praho-crowdsec-gateway' in crowdsec_ssh_context.stdout_lines"
-      - "'disableforwarding yes' in crowdsec_ssh_context.stdout_lines"
-      - "'permittty no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowtcpforwarding no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowstreamlocalforwarding no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowagentforwarding no' in crowdsec_ssh_context.stdout_lines"
-    fail_msg: Apply and prove the SSH CrowdSec extension before adopting its working-shell principal.
+  ansible.builtin.include_role:
+    name: ssh-hardening
+    tasks_from: gateway_proof.yml
+  vars:
+    ssh_crowdsec_gateway_effective: true
 
 - name: Verify an explicitly configured staging reader exists and is nonroot
   ansible.builtin.command:

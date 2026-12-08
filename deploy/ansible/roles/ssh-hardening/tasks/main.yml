@@ -117,6 +117,9 @@
     that:
       - ssh_authorized_keys_files in [['.ssh/authorized_keys'], ['.ssh/authorized_keys', '.ssh/authorized_keys2']]
 
+- name: Decide the CrowdSec gateway restriction from the input and the host, before any change
+  ansible.builtin.include_tasks: gateway_state.yml
+
 - name: Validate access policy before mutation
   ansible.builtin.script:
     cmd: check_config.py /etc/ssh/sshd_config --check-service

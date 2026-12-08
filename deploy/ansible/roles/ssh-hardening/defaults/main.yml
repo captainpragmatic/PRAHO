@@ -5,4 +5,8 @@ ssh_allowed_cidrs: []
 ssh_probe_identity_file: "{{ ansible_ssh_private_key_file | default('', true) }}"
 ssh_probe_known_hosts_file: ""
 ssh_rollback_seconds: 180
-ssh_crowdsec_gateway_enabled: false
+# null: keep the CrowdSec gateway restriction exactly when this host has adopted it (every native deploy).
+# true: adopt it. false: this run's profile has no gateway; refused on a host that has adopted it.
+ssh_crowdsec_gateway_enabled: null
+# Explicit withdrawal, only with ssh_crowdsec_gateway_enabled false and no gateway key left in any key file.
+ssh_crowdsec_gateway_withdraw: false

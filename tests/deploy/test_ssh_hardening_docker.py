@@ -580,3 +580,88 @@ def test_swap_retry_counts_only_unallocated_bytes(ssh_target: str) -> None:
                 logical_mb * 1024**2
             )
             docker("exec", container, "rm", "/var/lib/praho-swap/pending")
+
+
+GATEWAY_COMMAND = "sudo -n /usr/local/libexec/praho-crowdsec-gateway"
+
+
+def gateway_forcecommand(container: str) -> list[str]:
+    context = docker(
+        "exec", container, "/usr/sbin/sshd", "-T", "-C", "user=praho-crowdsec,host=localhost,addr=127.0.0.1"
+    ).stdout
+    return [line for line in context.splitlines() if line.startswith("forcecommand ")]
+
+
+def adopt_gateway_principal(container: str, key_file: str) -> None:
+    """The account and key the CrowdSec role leaves behind, without the rest of the role."""
+    docker(
+        "exec", container, "useradd", "--system", "--no-create-home", "--home-dir", "/home/praho-crowdsec",
+        "--shell", "/bin/sh", "praho-crowdsec",
+    )  # fmt: skip
+    docker("exec", container, "mkdir", "-p", "/home/praho-crowdsec/.ssh")
+    public = docker("exec", container, "cat", "/root/operator.pub").stdout
+    line = f'restrict,command="{GATEWAY_COMMAND}" {public}'
+    docker("exec", "-i", container, "tee", f"/home/praho-crowdsec/{key_file}", input_text=line)
+    docker("exec", container, "chown", "-R", "root:root", "/home/praho-crowdsec")
+    docker("exec", container, "chmod", "755", "/home/praho-crowdsec", "/home/praho-crowdsec/.ssh")
+
+
+@pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)
+def test_deploys_keep_an_adopted_gateway_restriction_until_it_is_withdrawn(ssh_target: str) -> None:
+    container = ssh_target
+    # Both key files are effective and the live gateway key is only in the secondary one.
+    docker("exec", container, "rm", "/root/.ssh/authorized_keys2")
+    docker(
+        "exec", container, "sed", "-i",
+        "s|^AuthorizedKeysFile .ssh/authorized_keys$|AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2|",
+        "/etc/ssh/sshd_config",
+    )  # fmt: skip
+    docker("exec", container, "systemctl", "restart", "ssh.socket", "ssh.service")
+    adopt_gateway_principal(container, ".ssh/authorized_keys2")
+
+    # A native deploy passes no gateway variable at all.
+    deployed = harden(container)
+    assert deployed.returncode == 0, deployed.stdout[-7000:] + deployed.stderr[-1000:]
+    assert gateway_forcecommand(container) == ["forcecommand " + GATEWAY_COMMAND]
+
+    # Platform's base profile passes an explicit false: refused before anything changes.
+    before = docker("exec", container, "cat", "/etc/ssh/sshd_config").stdout
+    base = harden(container, 9876, extra={"ssh_crowdsec_gateway_enabled": False})
+    assert base.returncode != 0
+    assert "adopted on this host" in base.stdout, base.stdout[-6000:]
+    assert docker("exec", container, "cat", "/etc/ssh/sshd_config").stdout == before
+
+    # Withdrawal is refused while any effective key file still holds a key.
+    withdraw = {"ssh_crowdsec_gateway_enabled": False, "ssh_crowdsec_gateway_withdraw": True}
+    early = harden(container, 9876, extra=withdraw)
+    assert early.returncode != 0
+    assert docker("exec", container, "cat", "/etc/ssh/sshd_config").stdout == before
+
+    # A deleted account alone never withdraws it: the key file and the managed block remain evidence.
+    docker("exec", container, "userdel", "praho-crowdsec")
+    redeployed = harden(container, 9876)
+    assert redeployed.returncode == 0, redeployed.stdout[-7000:] + redeployed.stderr[-1000:]
+    assert gateway_forcecommand(container) == ["forcecommand " + GATEWAY_COMMAND]
+
+    docker("exec", container, "rm", "/home/praho-crowdsec/.ssh/authorized_keys2")
+    withdrawn = harden(container, 9876, extra=withdraw)
+    assert withdrawn.returncode == 0, withdrawn.stdout[-7000:] + withdrawn.stderr[-1000:]
+    assert gateway_forcecommand(container) == ["forcecommand none"]
+    assert ssh(container, 9876).stdout.strip() == "0"
+
+
+@pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)
+def test_a_failed_gateway_proof_rolls_the_phase_back_before_commit(ssh_target: str) -> None:
+    container = ssh_target
+    adopt_gateway_principal(container, ".ssh/authorized_keys")
+    proof = "/work/roles/ssh-hardening/tasks/gateway_proof.yml"
+    tampered = docker("exec", container, "cat", proof).stdout.replace("'permittty no'", "'permittty yes'")
+    docker("exec", "-i", container, "tee", proof, input_text=tampered)
+    original = docker("exec", container, "cat", "/etc/ssh/sshd_config").stdout
+    result = harden(container)
+    assert result.returncode != 0
+    assert "differs from the decided restriction" in result.stdout, result.stdout[-6000:]
+    assert docker("exec", container, "cat", "/etc/ssh/sshd_config").stdout == original
+    assert ssh(container, 22).stdout.strip() == "0"
+    states = docker("exec", container, "sh", "-c", "cat /var/lib/praho-ssh/rollback-*/state").stdout
+    assert "rolled-back" in states

@@ -121,7 +121,7 @@ def test_ssh_extension_has_exact_forced_command_and_preserves_base_digest(second
     variables = {"ssh_phase_ports": [9876], "ssh_authorized_keys_files": files, "ssh_webmin_tunnel_enabled": True}
     base = Environment(autoescape=True).from_string(source).render(**variables)
     assert inspector().canonical_ssh_digest(base) == SSH_CONFIG_DIGESTS[" ".join(files)]
-    enabled = Environment(autoescape=True).from_string(source).render(**variables, ssh_crowdsec_gateway_enabled=True)
+    enabled = Environment(autoescape=True).from_string(source).render(**variables, ssh_crowdsec_gateway_effective=True)
     assert "Match User praho-crowdsec\n" in enabled
     assert "    ForceCommand " + policy.GATEWAY_COMMAND + "\n" in enabled
     assert "    DisableForwarding yes\n" in enabled

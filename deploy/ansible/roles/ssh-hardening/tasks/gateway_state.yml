@@ -1,0 +1,49 @@
+---
+# Read-only evidence that this host has adopted the CrowdSec gateway. Any one piece keeps the Match
+# block: a deleted account alone never withdraws it. Runs identically under --check.
+- name: Look up the CrowdSec gateway account
+  ansible.builtin.command:
+    argv: [/usr/bin/getent, passwd, praho-crowdsec]
+  register: ssh_crowdsec_gateway_account
+  changed_when: false
+  check_mode: false
+  # getent exits 2 when the account is absent; anything else is a lookup failure, never "absent".
+  failed_when: ssh_crowdsec_gateway_account.rc not in [0, 2]
+
+- name: Name every home the gateway keys could live in
+  ansible.builtin.set_fact:
+    ssh_crowdsec_gateway_homes: >-
+      {{ (['/home/praho-crowdsec']
+      + ([ssh_crowdsec_gateway_account.stdout.split(':')[5]] if ssh_crowdsec_gateway_account.rc == 0 else []))
+      | unique }}
+
+- name: Inspect CrowdSec gateway key files without following links
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: "{{ ssh_crowdsec_gateway_homes | product(ssh_authorized_keys_files) | map('join', '/') | list }}"
+  register: ssh_crowdsec_gateway_key_files
+
+- name: Inspect the CrowdSec installation marker
+  ansible.builtin.stat:
+    path: /var/lib/praho-crowdsec/installation.json
+    follow: false
+  register: ssh_crowdsec_gateway_installation
+
+- name: Read the current daemon configuration for a managed gateway block
+  ansible.builtin.slurp:
+    src: /etc/ssh/sshd_config
+  register: ssh_crowdsec_gateway_current_config
+
+- name: Record the CrowdSec gateway adoption evidence
+  ansible.builtin.set_fact:
+    ssh_crowdsec_gateway_keys_present: >-
+      {{ ssh_crowdsec_gateway_key_files.results | selectattr('stat.exists') | list | length > 0 }}
+    ssh_crowdsec_gateway_adopted: >-
+      {{ ssh_crowdsec_gateway_account.rc == 0
+      or ssh_crowdsec_gateway_installation.stat.exists
+      or ssh_crowdsec_gateway_key_files.results | selectattr('stat.exists') | list | length > 0
+      or '# BEGIN PRAHO CROWDSEC GATEWAY' in (ssh_crowdsec_gateway_current_config.content | b64decode) }}
+
+- name: Decide the CrowdSec gateway restriction
+  ansible.builtin.include_tasks: gateway_decision.yml

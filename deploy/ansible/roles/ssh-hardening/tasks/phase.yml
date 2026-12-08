@@ -125,6 +125,9 @@
         ssh_phase_policy.stdout_lines | intersect(
         ['permitrootlogin without-password', 'permitrootlogin prohibit-password']) | length == 1
 
+- name: Prove the CrowdSec gateway context before committing this phase
+  ansible.builtin.include_tasks: gateway_proof.yml
+
 - name: Commit only if rollback has not won the phase lock
   ansible.builtin.command:
     argv: [/usr/bin/python3, "{{ ssh_snapshot.path }}/transaction.py", commit, "{{ ssh_snapshot.path }}"]

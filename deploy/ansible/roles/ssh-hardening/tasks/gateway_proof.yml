@@ -1,0 +1,23 @@
+---
+# The effective sshd policy for the gateway account. Shared by every SSH phase (before it commits)
+# and by CrowdSec adoption (before it installs a key), so both prove the same restriction.
+- name: Read the effective CrowdSec gateway SSH context
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -C, 'user=praho-crowdsec,host=localhost,addr=127.0.0.1']
+  register: ssh_crowdsec_gateway_context
+  changed_when: false
+  check_mode: false
+
+- name: Require the gateway restriction exactly when it is in effect
+  ansible.builtin.assert:
+    that:
+      - >-
+        not ssh_crowdsec_gateway_effective | bool or (
+        'forcecommand sudo -n /usr/local/libexec/praho-crowdsec-gateway' in ssh_crowdsec_gateway_context.stdout_lines
+        and 'disableforwarding yes' in ssh_crowdsec_gateway_context.stdout_lines
+        and 'permittty no' in ssh_crowdsec_gateway_context.stdout_lines
+        and 'allowtcpforwarding no' in ssh_crowdsec_gateway_context.stdout_lines
+        and 'allowstreamlocalforwarding no' in ssh_crowdsec_gateway_context.stdout_lines
+        and 'allowagentforwarding no' in ssh_crowdsec_gateway_context.stdout_lines)
+      - ssh_crowdsec_gateway_effective | bool or 'forcecommand none' in ssh_crowdsec_gateway_context.stdout_lines
+    fail_msg: The effective SSH policy for the CrowdSec gateway account differs from the decided restriction.
