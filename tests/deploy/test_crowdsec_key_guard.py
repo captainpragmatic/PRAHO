@@ -88,3 +88,33 @@ def test_platform_deploys_run_the_guard_whenever_a_key_path_is_configured() -> N
     assert task["ansible.builtin.script"]["cmd"].startswith("crowdsec_key_guard.py ")
     assert "PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH" in task["when"]
     assert index < names.index("Run database migrations")
+
+
+def _guard_module():
+    import importlib.util  # noqa: PLC0415 -- the in-process cases only
+
+    spec = importlib.util.spec_from_file_location("crowdsec_key_guard", GUARD)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("attribute", ["system.posix_acl_access", "system.posix_acl_default"])
+@pytest.mark.parametrize("on_key", [True, False], ids=["key", "keys-dir"])
+def test_an_extended_acl_on_the_key_or_a_parent_is_refused(
+    layout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attribute: str, on_key: bool
+) -> None:
+    """Mode bits can look right while a named ACL lets the Portal read the key."""
+    module = _guard_module()
+    carrier = layout if on_key else layout.parent
+    monkeypatch.setattr(
+        module.os,
+        "listxattr",
+        lambda path, *, follow_symlinks=True: [attribute] if Path(path) == carrier else [],
+        raising=False,
+    )
+    found = module.problems(layout, GROUP, NOT_A_USER, owner_uid=OWNER, stop_at=tmp_path)
+    assert any("ACL" in problem for problem in found), found
+    monkeypatch.setattr(module.os, "listxattr", lambda path, *, follow_symlinks=True: [], raising=False)
+    assert module.problems(layout, GROUP, NOT_A_USER, owner_uid=OWNER, stop_at=tmp_path) == []

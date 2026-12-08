@@ -183,7 +183,8 @@ install -o root -g praho -m 0644 crowdsec.pub /etc/praho/keys/crowdsec.pub
 
 Every parent is root-owned and writable by no one else, and the Portal user must
 not be in the `praho` group, which is the only boundary between the Portal and the
-key. Each Platform deploy checks this and refuses otherwise. The private key
+key. Each Platform deploy checks this, refuses any extended ACL on the key or its
+parents, and refuses otherwise. The private key
 carries the gateway's mutation authority whatever the feature flags say.
 
 Only the selected Django **staging** settings module, together with
@@ -310,12 +311,16 @@ The pinned key line and the tightened sudoers grant change every host's
 configuration digest once; a staging host that had the removed local reader also
 loses its sudoers block. For each host:
 
-1. Converge the role in simulation with `crowdsec_policy_preview: true` and record
-   the new digest.
-2. Qualify it with `crowdsec_enforcement_qualified` and
-   `crowdsec_expected_configuration_digest`.
-3. In Platform, reconfigure the source with the new digest (audited). For a node,
-   update its CrowdSec profile digest through the audited profile path.
+1. Run the role with `crowdsec_policy_preview: true` to print the new digest. Preview
+   stops before installing anything.
+2. Apply it: run the role again with `crowdsec_policy_preview: false`,
+   `crowdsec_enforcement_qualified: true` and
+   `crowdsec_expected_configuration_digest` set to that digest (or in simulation,
+   as the host currently runs), and confirm it finished and the gateway's health
+   reports the new digest as qualified.
+3. Only then, in Platform, reconfigure the source with the new digest (audited).
+   For a node, update its CrowdSec profile digest through the audited profile
+   path. Updating Platform first makes every read fail until the host matches.
 4. Approve coverage and scenario sharing again: a configuration change withdraws
    earlier authority.
 

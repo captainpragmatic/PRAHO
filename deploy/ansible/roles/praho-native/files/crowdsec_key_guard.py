@@ -18,6 +18,16 @@ import sys
 from pathlib import Path
 
 KEY_MODE = 0o640
+# Linux stores an extended POSIX ACL in these attributes; a plain mode has neither.
+ACL_ATTRIBUTES = frozenset({"system.posix_acl_access", "system.posix_acl_default"})
+
+
+def _has_extended_acl(path: Path) -> bool:
+    """A named ACL entry can grant the Portal read access while the mode bits still look right."""
+    try:
+        return bool(ACL_ATTRIBUTES & set(os.listxattr(path, follow_symlinks=False)))
+    except (AttributeError, OSError):  # No xattr support (not Linux, or the filesystem has none): no ACLs.
+        return False
 
 
 def _parent_problems(key: Path, *, owner_uid: int, stop_at: Path) -> list[str]:
@@ -30,6 +40,8 @@ def _parent_problems(key: Path, *, owner_uid: int, stop_at: Path) -> list[str]:
             found.append(f"{parent} is not owned by root")
         elif parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             found.append(f"{parent} is writable by a group or others")
+        if _has_extended_acl(parent):
+            found.append(f"{parent} carries an extended ACL")
         if parent == stop_at:
             break
     return found
@@ -51,6 +63,8 @@ def problems(key: Path, group: str, portal_user: str, *, owner_uid: int, stop_at
         found.append(f"{key} is not a regular file")
     elif info.st_uid != owner_uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != KEY_MODE:
         found.append(f"{key} must be owned by root, group {group}, mode 0640")
+    if _has_extended_acl(key):
+        found.append(f"{key} carries an extended ACL")
     found += _parent_problems(key, owner_uid=owner_uid, stop_at=stop_at)
     try:
         portal = pwd.getpwnam(portal_user)
