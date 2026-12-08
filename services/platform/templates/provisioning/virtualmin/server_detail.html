@@ -69,7 +69,7 @@
                         {{ capacity_stats.domains_used }}/{{ capacity_stats.domains_total }}
                     </p>
                     <div class="w-full bg-slate-700 rounded-full h-2 mt-2">
-                        <div class="bg-blue-600 h-2 rounded-full" style="width: {{ capacity_stats.domains_percentage }}%"></div>
+                        <div class="bg-blue-600 h-2 rounded-full w-0" data-width-pct="{{ capacity_stats.domains_percentage }}"></div>
                     </div>
                 </div>
             </div>

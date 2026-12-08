@@ -57,6 +57,9 @@ from apps.common.logging import with_sensitive_data_redaction  # noqa: E402  # L
 
 from .base import *  # noqa: E402, F403  # After django.setup()
 
+# make dev-e2e-csp-candidate-bg sets it: report what the strict CSP would refuse without enforcing it (#206).
+CSP_CANDIDATE_REPORT_ONLY = os.environ.get("CSP_CANDIDATE_REPORT_ONLY", "").lower() in ("1", "true", "yes")
+
 # Own copies of the inherited lists: the in-place edits below must never reach base, which other
 # settings modules (and tests that import several of them) share.
 MIDDLEWARE = list(MIDDLEWARE)

@@ -416,9 +416,9 @@ class CSPNonceMiddlewareTest(SimpleTestCase):
         self.assertIn("script-src-attr 'none'", csp)
         self.assertIn("default-src 'self'", csp)
 
-    def test_security_headers_fall_back_without_nonce(self) -> None:
-        """Fail-safe: without a request nonce, the middleware keeps 'unsafe-inline'
-        (an empty nonce would block every inline script) and emits no nonce source."""
+    def test_security_headers_fail_closed_without_nonce(self) -> None:
+        """#206: without a request nonce the middleware fails closed: no 'unsafe-inline',
+        no 'unsafe-eval' and no nonce source, so inline scripts are refused."""
         factory = RequestFactory()
         request = factory.get("/")
         # No csp_nonce attribute set
@@ -431,7 +431,7 @@ class CSPNonceMiddlewareTest(SimpleTestCase):
 
         csp = response.get("Content-Security-Policy", "")
         self.assertIn("default-src 'self'", csp)
-        self.assertIn("script-src 'self' 'unsafe-inline'", csp)
+        self.assertIn("script-src 'self'; script-src-attr 'none'", csp)
         self.assertNotIn("'unsafe-eval'", csp)
         self.assertNotIn("nonce-", csp)
 

@@ -233,16 +233,23 @@ document.addEventListener('alpine:init', function () {
     };
   });
 
-  // orders/order_confirmation.html — copy-to-clipboard widget (used by both the IBAN
-  // and payment-reference buttons). The clipboard text and the two title labels are
-  // Django-templated, so they are passed in as args (a static JS component can't hold
-  // server-rendered values inline).
-  Alpine.data('copyToClipboard', function (text, copiedLabel, copyLabel) {
+  // orders/partials/copy_value.html — copy-to-clipboard widget (the IBAN and payment-reference buttons
+  // on the order confirmation). The value and the two title labels arrive as data-* attributes on the
+  // x-data root, never as JS string literals in the expression: the CSP build's parser does not decode
+  // escapejs's \uXXXX escapes, so `-` reached the clipboard as `u002D` (#206).
+  Alpine.data('copyToClipboard', function () {
     return {
-      text: text,
-      copiedLabel: copiedLabel,
-      copyLabel: copyLabel,
+      text: '',
+      copiedLabel: '',
+      copyLabel: '',
       copied: false,
+      init() {
+        // $el is the x-data root here; in copy() and the title getter it is the clicked button.
+        var data = this.$el.dataset;
+        this.text = data.copyValue || '';
+        this.copiedLabel = data.copiedLabel || '';
+        this.copyLabel = data.copyLabel || '';
+      },
       copy() {
         var self = this;
         navigator.clipboard.writeText(this.text).then(function () {

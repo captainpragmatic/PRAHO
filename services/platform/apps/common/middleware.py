@@ -9,7 +9,6 @@ import hmac
 import json
 import logging
 import math
-import os
 import secrets
 import time
 import traceback
@@ -24,6 +23,7 @@ from django.db import DatabaseError, InterfaceError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
+from django.utils.html import escape
 from django.utils.translation import gettext as _
 
 from apps.common import counters, portal_hmac
@@ -120,6 +120,42 @@ def _extra_form_action(response: HttpResponse) -> str:
     return ""
 
 
+# The hand-built 503 pages' look. A style element carrying the request's nonce, because the CSP
+# refuses style attributes (#206) and these pages must not depend on templates or static files.
+_UNAVAILABLE_PAGE_CSS = (
+    "body{font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;"
+    "justify-content:center;height:100vh;margin:0}main{text-align:center}"
+)
+
+
+def standalone_unavailable_page(request: HttpRequest, heading: str, message: str) -> str:
+    """A self-contained 503 page. Built outside the template engine, so it escapes what it interpolates:
+    the text is translated, never user input, but a translation holding `<` or `&` must stay text."""
+    nonce = escape(getattr(request, "csp_nonce", ""))
+    return (
+        f'<!doctype html><html><head><title>503</title><style nonce="{nonce}">{_UNAVAILABLE_PAGE_CSS}</style>'
+        f"</head><body><main><h1>{escape(heading)}</h1><p>{escape(message)}</p></main></body></html>"
+    )
+
+
+def _platform_csp(script_directives: str, style_directives: str, extra_form_action: str) -> str:
+    return (
+        "default-src 'self'; "
+        # Google Fonts hosts were allowlisted but never used — base.html loads only
+        # self-hosted assets — so they are dropped (#284).
+        f"{style_directives}"
+        "font-src 'self'; "
+        f"{script_directives}"
+        # Platform loads only local + base64 (QR) images — no external image hosts —
+        # so the historical `https:` wildcard was dead surface (#284 finding #11).
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        f"form-action 'self'{extra_form_action};"
+    )
+
+
 class SecurityHeadersMiddleware:
     """Add security headers for Romanian hosting compliance"""
 
@@ -136,34 +172,24 @@ class SecurityHeadersMiddleware:
         #   - 'unsafe-eval': the platform runs the @alpinejs/csp build (parsed, not
         #     new Function()) and htmx allowEval=false with every hx-on migrated, so no
         #     eval path remains.
-        # style 'unsafe-inline' stays (Tailwind/utility styles, out of #284 scope).
-        # Gated so the flip can be enabled per-environment (and run report-only first);
-        # the no-nonce fallback keeps 'unsafe-inline' rather than emit an empty nonce.
+        # Styles follow the same rule (#206): an inline <style> needs the nonce and style
+        # attributes are refused (style-src-attr 'none'). Tailwind ships as the external
+        # tailwind.min.css ('self'); runtime CSSOM writes (el.style.x, Alpine x-show) are not
+        # governed by style-src, so server-computed widths travel as data-width-pct.
+        # A request without a nonce (nonce middleware missing) fails closed (#206): it gets
+        # no inline allowance at all, so inline scripts and styles are refused, never all allowed.
         if not response.get("Content-Security-Policy"):
             nonce = getattr(request, "csp_nonce", "")
-            enforce_nonce = bool(nonce) and (
-                getattr(settings, "CSP_SCRIPT_NONCE_ENFORCED", False)
-                or os.environ.get("PLATFORM_CSP_ENFORCE_NONCE") == "1"
-            )
-            if enforce_nonce:
-                script_directives = f"script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; "
-            else:
-                script_directives = "script-src 'self' 'unsafe-inline'; "
-            csp = (
-                "default-src 'self'; "
-                # Google Fonts hosts were allowlisted but never used — base.html loads only
-                # self-hosted assets — so they are dropped (#284).
-                "style-src 'self' 'unsafe-inline'; "
-                "font-src 'self'; "
-                f"{script_directives}"
-                # Platform loads only local + base64 (QR) images — no external image hosts —
-                # so the historical `https:` wildcard was dead surface (#284 finding #11).
-                "img-src 'self' data:; "
-                "connect-src 'self'; "
-                "object-src 'none'; "
-                "base-uri 'self'; "
-                f"form-action 'self'{_extra_form_action(response)};"
-            )
+            nonce_source = f" 'nonce-{nonce}'" if nonce else ""
+            script_directives = f"script-src 'self'{nonce_source}; script-src-attr 'none'; "
+            style_directives = f"style-src 'self'{nonce_source}; style-src-attr 'none'; "
+            extra_form_action = _extra_form_action(response)
+            csp = _platform_csp(script_directives, style_directives, extra_form_action)
+            if settings.DEBUG and getattr(settings, "CSP_CANDIDATE_REPORT_ONLY", False):
+                # Development/E2E staging aid (#206): report what the strict policy would refuse
+                # while the enforced one keeps the old style allowance. Never honoured without DEBUG.
+                response["Content-Security-Policy-Report-Only"] = csp
+                csp = _platform_csp(script_directives, "style-src 'self' 'unsafe-inline'; ", extra_form_action)
             response["Content-Security-Policy"] = csp
 
         # Other security headers
@@ -1014,14 +1040,12 @@ class StoreUnavailableMiddleware:
             return store_unavailable_response()
         # Inline, like MaintenanceModeMiddleware: rendering base.html while the database is
         # degraded could turn this 503 into a 500.
-        response = HttpResponse(
-            '<!doctype html><html><head><title>503</title></head><body style="font-family:system-ui;'
-            "background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;"
-            'height:100vh;margin:0"><div style="text-align:center"><h1>'
-            + str(_("Temporarily unavailable"))
-            + "</h1><p>"
-            + str(_("Your code could not be checked just now. Nothing was counted against you. Please try again."))
-            + "</p></div></body></html>",
+        response = HttpResponse(  # nosemgrep: direct-use-of-httpresponse — standalone_unavailable_page escapes its text
+            standalone_unavailable_page(
+                request,
+                str(_("Temporarily unavailable")),
+                str(_("Your code could not be checked just now. Nothing was counted against you. Please try again.")),
+            ),
             status=503,
             content_type="text/html",
         )
@@ -1087,7 +1111,7 @@ class MaintenanceModeMiddleware:
 
     @classmethod
     def _maintenance_response(cls, request: HttpRequest) -> HttpResponse:
-        response = cls._json_response() if cls._wants_json(request) else cls._html_response()
+        response = cls._json_response() if cls._wants_json(request) else cls._html_response(request)
         response["Retry-After"] = "600"
         return response
 
@@ -1110,19 +1134,17 @@ class MaintenanceModeMiddleware:
         )
 
     @staticmethod
-    def _html_response() -> HttpResponse:
+    def _html_response(request: HttpRequest) -> HttpResponse:
         # Inline for the same reason: `templates/503.html` exists but is deliberately left unwired,
         # because it extends `base.html` and would drag context processors and queries into the one
         # response that has to work when those are degraded. A render failure here would turn a
         # clean 503 into a 500.
-        return HttpResponse(
-            '<!doctype html><html><head><title>503</title></head><body style="font-family:system-ui;'
-            "background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;"
-            'height:100vh;margin:0"><div style="text-align:center"><h1>🚧 '
-            + str(_("Scheduled maintenance"))
-            + "</h1><p>"
-            + str(_("The platform is temporarily unavailable. Please try again in a few minutes."))
-            + "</p></div></body></html>",
+        return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — standalone_unavailable_page escapes its text
+            standalone_unavailable_page(
+                request,
+                "🚧 " + str(_("Scheduled maintenance")),
+                str(_("The platform is temporarily unavailable. Please try again in a few minutes.")),
+            ),
             status=503,
             content_type="text/html",
         )

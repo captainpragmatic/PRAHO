@@ -90,8 +90,8 @@
                         {% if account.disk_quota and account.disk_usage %}
                         <div class="w-full bg-slate-700 rounded-full h-1 mt-1">
                             {% widthratio account.disk_usage account.disk_quota 100 as usage_percent %}
-                            <div class="{% if usage_percent > 90 %}bg-red-600{% elif usage_percent > 75 %}bg-yellow-600{% else %}bg-green-600{% endif %} h-1 rounded-full"
-                                 style="width: {{ usage_percent }}%"></div>
+                            <div class="{% if usage_percent > 90 %}bg-red-600{% elif usage_percent > 75 %}bg-yellow-600{% else %}bg-green-600{% endif %} h-1 rounded-full w-0"
+                                 data-width-pct="{{ usage_percent }}"></div>
                         </div>
                         {% endif %}
                     </td>

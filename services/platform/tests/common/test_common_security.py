@@ -405,11 +405,13 @@ class SecurityMiddlewareTest(TestCase):
         self.assertNotIn('unpkg.com', csp_header)
         self.assertNotIn('cdn.tailwindcss.com', csp_header)
         # #284: script-src is nonce-ONLY (no 'unsafe-inline', no 'unsafe-eval');
-        # style-src keeps 'unsafe-inline' (out of scope).
+        # #206: so is style-src, and style attributes are refused.
         self.assertIn("script-src 'self' 'nonce-nonce-fixture-value';", csp_header)
         self.assertNotIn("'unsafe-eval'", csp_header)
         self.assertIn("script-src-attr 'none'", csp_header)
-        self.assertIn("style-src 'self' 'unsafe-inline'", csp_header)
+        self.assertIn("style-src 'self' 'nonce-nonce-fixture-value';", csp_header)
+        self.assertIn("style-src-attr 'none'", csp_header)
+        self.assertNotIn("'unsafe-inline'", csp_header)
         # Google Fonts were allowlisted but never used — base.html loads only self-hosted
         # assets — so they are removed too (#284).
         self.assertNotIn('fonts.googleapis.com', csp_header)

@@ -197,9 +197,12 @@ def zone_detail(request: HttpRequest, customer_id: int, user_id: int, zone_id: U
     zone = dns_api.zone_detail(customer_id, user_id, zone_id, page=_number(request.GET.get("page")))
     poll = _number(request.GET.get("poll"), default=0, maximum=MAX_POLLS)
     initial = {"expected_revision": zone["revision"], "manifest_digest": zone["manifest_digest"]}
+    # The pending poll selects #dns-zone: answer it with the zone alone. A whole page re-parsed in the
+    # browser carries style elements nonce'd for another response, which the CSP reports (#206).
+    polled = request.headers.get("HX-Target") == "dns-zone"
     return render(
         request,
-        "dns/zone_detail.html",
+        "dns/partials/zone.html" if polled else "dns/zone_detail.html",
         {
             "zone": zone,
             "status_label": _status_label(zone["status"]),

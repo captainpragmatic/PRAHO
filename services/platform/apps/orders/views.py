@@ -667,6 +667,10 @@ def order_detail(request: HttpRequest, pk: uuid.UUID) -> HttpResponse:
         "preflight_warnings": preflight_warnings,
     }
 
+    # orders-items.js refreshes the summary alone. A whole page re-parsed in the browser carries style
+    # elements nonce'd for another response, which the CSP reports on every refresh (#206).
+    if request.headers.get("HX-Target") == "financial-summary":
+        return render(request, "orders/partials/financial_summary.html", context)
     return render(request, "orders/order_detail.html", context)
 
 

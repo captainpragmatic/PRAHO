@@ -8,8 +8,19 @@ from tests.e2e.helpers import BASE_URL, ensure_fresh_session, login_user
 from tests.e2e.helpers.csp import install_csp_violation_capture, read_csp_violations
 
 
+def assert_payment_reference_copies_as_shown(page: Page) -> None:
+    """#206: the payment reference button copies exactly the reference shown (it once copied ORDu002D...)."""
+    reference = page.locator("label", has_text="Payment Reference").locator("xpath=..")
+    shown_reference = reference.locator("p").inner_text().strip()
+    assert "-" in shown_reference
+    reference.locator("button").click()
+    expect(reference.locator("button")).to_have_attribute("title", "Copied!")
+    assert page.evaluate("() => navigator.clipboard.readText()") == shown_reference
+
+
 def test_domain_checkout_and_transfer_code(page: Page, e2e_scenario: Callable[[str], dict[str, str | int]]) -> None:
     account = e2e_scenario("domain_checkout")
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=BASE_URL)
     install_csp_violation_capture(page)
     ensure_fresh_session(page)
     assert login_user(page, str(account["email"]), str(account["password"]))
@@ -51,6 +62,7 @@ def test_domain_checkout_and_transfer_code(page: Page, e2e_scenario: Callable[[s
     expect(page).to_have_url(re.compile(r"/order/confirmation/[^/]+/$"))
     expect(page.get_by_role("heading", name="Awaiting your bank transfer")).to_be_visible()
     expect(page.locator('[name="transfer_code"]')).to_be_visible()
+    assert_payment_reference_copies_as_shown(page)
     page.locator('[name="transfer_code"]').fill("Synthetic-Transfer!123")
     page.get_by_role("button", name="Save transfer code", exact=True).click()
     expect(page.locator('[name="transfer_code"]')).to_have_value("")

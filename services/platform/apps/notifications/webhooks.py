@@ -37,6 +37,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
+from django.utils.html import escape
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
@@ -724,6 +725,19 @@ class MailgunWebhookView(View):
             )
 
 
+def _unsubscribe_page(request: HttpRequest, title: str, heading: str, *paragraphs: str) -> str:
+    """The plain page an unsubscribe link answers with. Styled by a style element carrying the request's
+    nonce: the CSP refuses style attributes (#206)."""
+    nonce = escape(getattr(request, "csp_nonce", ""))
+    # Built outside the template engine, so every interpolated text is escaped here.
+    body = "".join(f"<p>{escape(paragraph)}</p>" for paragraph in paragraphs)
+    return (
+        f'<!DOCTYPE html><html><head><title>{escape(title)}</title><style nonce="{nonce}">'
+        "body{font-family:Arial,sans-serif;text-align:center;padding:50px}</style></head>"
+        f"<body><h1>{escape(heading)}</h1>{body}</body></html>"
+    )
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class UnsubscribeView(View):
     """
@@ -746,33 +760,25 @@ class UnsubscribeView(View):
 
         if success:
             # Return a simple success page
-            return HttpResponse(
-                """
-                <!DOCTYPE html>
-                <html>
-                <head><title>Unsubscribed</title></head>
-                <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                    <h1>Successfully Unsubscribed</h1>
-                    <p>You have been unsubscribed from marketing emails.</p>
-                    <p>You will still receive important transactional emails about your account.</p>
-                </body>
-                </html>
-                """,
+            return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — _unsubscribe_page escapes its text
+                _unsubscribe_page(
+                    request,
+                    "Unsubscribed",
+                    "Successfully Unsubscribed",
+                    "You have been unsubscribed from marketing emails.",
+                    "You will still receive important transactional emails about your account.",
+                ),
                 content_type="text/html",
             )
         else:
-            return HttpResponse(
-                """
-                <!DOCTYPE html>
-                <html>
-                <head><title>Unsubscribe Failed</title></head>
-                <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                    <h1>Unsubscribe Failed</h1>
-                    <p>The unsubscribe link is invalid or has expired.</p>
-                    <p>Please contact support if you need assistance.</p>
-                </body>
-                </html>
-                """,
+            return HttpResponse(  # nosemgrep: direct-use-of-httpresponse — _unsubscribe_page escapes its text
+                _unsubscribe_page(
+                    request,
+                    "Unsubscribe Failed",
+                    "Unsubscribe Failed",
+                    "The unsubscribe link is invalid or has expired.",
+                    "Please contact support if you need assistance.",
+                ),
                 content_type="text/html",
                 status=400,
             )

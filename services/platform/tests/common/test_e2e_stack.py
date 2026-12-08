@@ -50,6 +50,12 @@ class E2EStackContractTests(TestCase):
         for name in ("STRIPE_SECRET_KEY", "DATABASE_URL", "PLATFORM_API_SECRET"):
             self.assertNotIn(name, environment)
 
+    def test_environment_passes_the_candidate_csp_switch(self):
+        """#206: the candidate Report-Only launch reaches both services through the allowlist."""
+        with patch.dict(stack.os.environ, {"CSP_CANDIDATE_REPORT_ONLY": "1"}):
+            for service in ("platform", "portal"):
+                self.assertEqual(stack.environment(service)["CSP_CANDIDATE_REPORT_ONLY"], "1")
+
     def test_stale_pid_is_never_signalled(self):
         self.state.write_text(json.dumps({"pid": 12345, "instance": "owned-nonce"}))
         with (
@@ -556,14 +562,18 @@ class SupervisorOutputIsUnbufferedTests(TestCase):
         self.assertEqual(command[:2], [sys.executable, "-u"])
 
 
-def _csp(profile: str, *, nonces: int = 1, extra: str = "") -> str:
+_STRICT_STYLE = "style-src 'self' 'nonce-n0'; style-src-attr 'none'"
+
+
+def _csp(profile: str, *, nonces: int = 1, extra: str = "", style: str = _STRICT_STYLE) -> str:
     sources = ["'self'", *(f"'nonce-n{i}'" for i in range(nonces))]
     if profile == "phase2-target":
         sources.append("'unsafe-eval'")
     sources.append("https://js.stripe.com")
     if extra:
         sources.append(extra)
-    return f"default-src 'self'; script-src {' '.join(sources)}; script-src-attr 'none'"
+    policy = f"default-src 'self'; script-src {' '.join(sources)}; script-src-attr 'none'"
+    return f"{policy}; {style}" if style else policy
 
 
 class CSPCheckTests(TestCase):
@@ -590,6 +600,17 @@ class CSPCheckTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Report-Only"):
             self._check({"Content-Security-Policy-Report-Only": _csp("phase2-target")})
 
+    def test_csp_check_refuses_a_candidate_report_only_header_beside_the_enforced_one(self) -> None:
+        """A candidate launch (CSP_CANDIDATE_REPORT_ONLY) only reports; it can never pass the strict gate."""
+        with self.assertRaisesRegex(RuntimeError, "Report-Only"):
+            self._check(
+                {
+                    "Content-Security-Policy": _csp("phase3-target"),
+                    "Content-Security-Policy-Report-Only": _csp("phase3-target"),
+                },
+                expected="phase3-target",
+            )
+
     def test_csp_check_refuses_a_response_without_an_enforced_policy(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no enforced Content-Security-Policy"):
             self._check({})
@@ -607,6 +628,75 @@ class CSPCheckTests(TestCase):
         ):
             with self.subTest(header=header), self.assertRaisesRegex(RuntimeError, "expected phase2-target"):
                 self._check({"Content-Security-Policy": header})
+
+    def test_strict_profiles_refuse_every_inline_style_allowance(self) -> None:
+        """#206: the strict profiles refuse inline styles. A policy that names no style directive
+        (default-src then governs styles, silently), allows 'unsafe-inline' through style-src or
+        style-src-attr, or reopens elements through a permissive style-src-elem is not strict."""
+        weak_styles = {
+            "no style directives": "",
+            "style-src unsafe-inline": "style-src 'self' 'unsafe-inline'; style-src-attr 'none'",
+            "style-src unsafe-inline beside the nonce": "style-src 'self' 'nonce-n0' 'unsafe-inline'; style-src-attr 'none'",
+            "no style-src-attr": "style-src 'self' 'nonce-n0'",
+            "style-src-attr unsafe-inline": "style-src 'self' 'nonce-n0'; style-src-attr 'unsafe-inline'",
+            "permissive style-src-elem": "style-src 'self' 'nonce-n0'; style-src-attr 'none'; style-src-elem 'self' 'unsafe-inline'",
+            "style-src-elem with an extra host": "style-src 'self' 'nonce-n0'; style-src-attr 'none'; style-src-elem 'self' 'nonce-n0' https://cdn.example",
+            "style nonce differs from the script nonce": "style-src 'self' 'nonce-other'; style-src-attr 'none'",
+            "style-src without its nonce": "style-src 'self'; style-src-attr 'none'",
+        }
+        for profile in ("phase2-target", "phase3-target"):
+            for label, style in weak_styles.items():
+                with self.subTest(profile=profile, case=label):
+                    self.assertIsNotNone(stack.strict_profile_problem(_csp(profile, style=style), profile))
+            with self.subTest(profile=profile, case="strict"):
+                self.assertIsNone(stack.strict_profile_problem(_csp(profile), profile))
+
+    def test_strict_policies_refuse_a_script_src_elem_that_reopens_inline_scripts(self) -> None:
+        """script-src-elem overrides script-src for <script> elements, so a permissive one lets un-nonced
+        inline scripts run while script-src looks strict. The browser oracle's script control is an
+        attribute handler, so it would not notice: the validator must."""
+        for profile in ("phase2-target", "phase3-target"):
+            strict = _csp(profile)
+            script_src = " ".join(stack.parse_csp(strict)["script-src"])
+            with self.subTest(profile=profile, case="permissive script-src-elem"):
+                weak = f"{strict}; script-src-elem 'self' 'unsafe-inline'"
+                self.assertIsNotNone(stack.strict_profile_problem(weak, profile))
+            with self.subTest(profile=profile, case="script-src-elem repeating script-src"):
+                self.assertIsNone(stack.strict_profile_problem(f"{strict}; script-src-elem {script_src}", profile))
+        platform = (
+            "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; "
+            "script-src 'self' 'nonce-n0'; script-src-attr 'none'"
+        )
+        self.assertIsNotNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'unsafe-inline'"))
+        self.assertIsNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'nonce-n0'"))
+
+    def test_directive_names_are_case_insensitive(self) -> None:
+        """Browsers match CSP directive names case-insensitively, so an upper-case override still applies."""
+        for profile in ("phase2-target", "phase3-target"):
+            strict = _csp(profile)
+            for weak in (
+                f"{strict}; SCRIPT-SRC-ELEM 'self' 'unsafe-inline'",
+                f"{strict}; Style-Src-Elem 'self' 'unsafe-inline'",
+            ):
+                with self.subTest(profile=profile, policy=weak):
+                    self.assertIsNotNone(stack.strict_profile_problem(weak, profile))
+        with self.assertRaisesRegex(ValueError, "Duplicate CSP directive"):
+            stack.parse_csp("script-src 'self'; SCRIPT-SRC 'unsafe-inline'")
+
+    def test_platform_policy_check_accepts_only_the_strict_platform_policy(self) -> None:
+        strict = (
+            "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; font-src 'self'; "
+            "script-src 'self' 'nonce-n0'; script-src-attr 'none'; img-src 'self' data:"
+        )
+        self.assertIsNone(stack.platform_policy_problem(strict))
+        for weak in (
+            strict.replace("style-src 'self' 'nonce-n0'", "style-src 'self' 'unsafe-inline'"),
+            strict.replace("; style-src-attr 'none'", ""),
+            strict.replace("script-src 'self' 'nonce-n0'", "script-src 'self' 'nonce-n0' 'unsafe-eval'"),
+            strict.replace("script-src-attr 'none'", "script-src-attr 'unsafe-inline'"),
+        ):
+            with self.subTest(policy=weak):
+                self.assertIsNotNone(stack.platform_policy_problem(weak))
 
     def test_csp_check_refuses_a_non_200_control_page(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
@@ -641,6 +731,25 @@ class CSPCheckTests(TestCase):
         run = next(i for i, line in enumerate(dry_run) if "e2e_stack.py test" in line)
         self.assertLess(check, run)
         self.assertIn('EXPECTED_CSP_PROFILE="phase3-target"', dry_run[check])
+
+
+    def test_strict_csp_targets_default_to_the_shipped_profile(self) -> None:
+        """#206: the strict gate and its stack default to phase3-target, the policy the portal ships."""
+        env = {k: v for k, v in os.environ.items() if k not in {"MAKELEVEL", "MAKEFLAGS", "CSP_PROFILE"}}
+        for target, expected in (
+            ("test-e2e-csp", 'EXPECTED_CSP_PROFILE="phase3-target"'),
+            ("dev-e2e-csp-bg", 'CSP_PROFILE="phase3-target" CSP_REPORT_ONLY=false'),
+        ):
+            with self.subTest(target=target):
+                dry_run = subprocess.run(  # noqa: S603 -- a fixed make target printed, not executed
+                    [shutil.which("make") or "make", "-n", target],
+                    cwd=ROOT,
+                    env=env | {"PWD": str(ROOT)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                self.assertIn(expected, dry_run)
 
 
 def requests_headers(headers: dict[str, str]) -> object:

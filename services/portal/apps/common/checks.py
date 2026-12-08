@@ -47,3 +47,31 @@ def check_trusted_proxy_list(app_configs: Iterable[AppConfig] | None, **kwargs: 
             id="portal.W001" if settings.DEBUG else "portal.E001",
         )
     ]
+
+
+@register(Tags.security, deploy=True)
+def check_csp_disposition(app_configs: Iterable[AppConfig] | None, **kwargs: object) -> list[CheckMessage]:
+    """Name a served CSP that does not protect: Report-Only, or a profile the middleware does not know."""
+    from apps.common.middleware import SecurityHeadersMiddleware  # noqa: PLC0415
+
+    if settings.DEBUG:
+        return []
+    issues: list[CheckMessage] = []
+    if getattr(settings, "CSP_REPORT_ONLY", False):
+        issues.append(
+            Warning(
+                "CSP_REPORT_ONLY is set: the Content-Security-Policy only reports violations and blocks nothing.",
+                hint="Unset CSP_REPORT_ONLY once the candidate policy has been qualified.",
+                id="portal.W002",
+            )
+        )
+    profile = str(getattr(settings, "CSP_PROFILE", ""))
+    if profile != "current" and profile not in SecurityHeadersMiddleware._TARGET_CSP_PROFILES:
+        issues.append(
+            Warning(
+                f"CSP_PROFILE {profile!r} is unknown; the Portal serves phase3-target instead.",
+                hint="Set CSP_PROFILE to phase3-target, or leave it unset.",
+                id="portal.W003",
+            )
+        )
+    return issues

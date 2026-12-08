@@ -51,6 +51,9 @@ if _env_path is not None:
 
 from .base import *  # noqa: E402, F403
 
+# make dev-e2e-csp-candidate-bg sets it: report what the strict CSP would refuse without enforcing it (#206).
+CSP_CANDIDATE_REPORT_ONLY = os.environ.get("CSP_CANDIDATE_REPORT_ONLY", "").lower() in ("1", "true", "yes")
+
 # Levels below are adjusted per environment; work on a copy so base's dict stays as it is.
 LOGGING = copy.deepcopy(LOGGING)
 

@@ -201,8 +201,8 @@ function printCodes() {
   const printContent = `
     <h1>{% trans "PRAHO Platform - Backup Codes" %}</h1>
     <p>Generated: ${new Date().toLocaleDateString()}</p>
-    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 20px 0;">
-      ${codes.map(code => `<div style="border: 1px solid #000; padding: 10px; text-align: center; font-family: monospace; font-size: 16px;">${code}</div>`).join('')}
+    <div class="codes">
+      ${codes.map(code => `<div class="code">${code}</div>`).join('')}
     </div>
     <p><strong>IMPORTANT:</strong> Each code can only be used once. Store securely.</p>
   `;
@@ -211,8 +211,16 @@ function printCodes() {
   if (!printWindow) { return; }  // the browser blocked the popup
   printWindow.document.write(`
     <html>
-      <head><title>PRAHO Backup Codes</title></head>
-      <body style="font-family: Arial, sans-serif; padding: 20px;">
+      <head>
+        <title>PRAHO Backup Codes</title>
+        <!-- The popup inherits this page's CSP (#206): its styles need this page's nonce, not style attributes. -->
+        <style nonce="{{ csp_nonce }}">
+          body { font-family: Arial, sans-serif; padding: 20px; }
+          .codes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 20px 0; }
+          .code { border: 1px solid #000; padding: 10px; text-align: center; font-family: monospace; font-size: 16px; }
+        </style>
+      </head>
+      <body>
         ${printContent}
       </body>
     </html>

@@ -1,0 +1,14 @@
+{% load i18n %}
+{% comment %}
+A read-only value with a copy button (order confirmation: IBAN, payment reference).
+The value and the labels travel in data-* attributes, read by the copyToClipboard component's
+init(), never as JS string literals inside x-data (#206). Autoescape is the right encoding for an
+attribute; the labels are force-escaped because a {% templatetag openblock %} trans {% templatetag closeblock %} result is
+marked safe and a translation may contain a quote.
+Params: value, copy_label.
+{% endcomment %}
+{% trans "Copied!" as copied_label %}
+<div x-data="copyToClipboard" data-copy-value="{{ value }}" data-copied-label="{{ copied_label|force_escape }}" data-copy-label="{{ copy_label|force_escape }}" class="flex items-center gap-2">
+  <p class="flex-1 text-white font-mono text-sm bg-slate-700/50 px-3 py-2 rounded select-all">{{ value }}</p>
+  {% include "components/clipboard_button.html" %}
+</div>

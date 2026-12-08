@@ -75,7 +75,7 @@
                     <!-- Preview View -->
                     <div id="html-preview" class="hidden">
                         <div class="bg-white dark:bg-slate-900 rounded-lg p-4 border border-slate-200 dark:border-slate-700">
-                            <iframe id="preview-frame" class="w-full min-h-[400px] border-0" sandbox=""></iframe>
+                            <iframe id="preview-frame" class="w-full min-h-[400px] border-0" sandbox="" data-src="{% url 'notifications:template_preview' pk=object.pk %}" title="{% trans 'HTML Body' %}"></iframe>
                         </div>
                     </div>
                 </div>
@@ -212,11 +212,12 @@ function togglePreview(type) {
         source.classList.add('hidden');
         preview.classList.remove('hidden');
 
-        // Load HTML content into iframe for safe preview
+        // The preview is its own sandboxed document with its own CSP (#206), loaded on first view.
         if (type === 'html') {
             const frame = document.getElementById('preview-frame');
-            const htmlContent = document.querySelector('#html-source pre').textContent;
-            frame.srcdoc = htmlContent;
+            if (!frame.getAttribute('src')) {
+                frame.setAttribute('src', frame.dataset.src);
+            }
         }
     }
 }

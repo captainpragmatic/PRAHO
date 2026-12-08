@@ -35754,3 +35754,38 @@ msgid_plural "Virtualmin still registers the databases %(names)s for %(domain)s,
 msgstr[0] "Virtualmin încă înregistrează baza de date %(names)s pentru %(domain)s, dar MariaDB nu o mai are. Se socotește 0 octeți. Eliminați înregistrarea cu: virtualmin delete-database --domain %(domain)s --name NAME (vezi docs/deployment/HOSTING_USAGE_WARNINGS.md). Nimic nu o elimină automat."
 msgstr[1] "Virtualmin încă înregistrează bazele de date %(names)s pentru %(domain)s, dar MariaDB nu le mai are. Se socotesc 0 octeți. Eliminați fiecare înregistrare cu: virtualmin delete-database --domain %(domain)s --name NAME (vezi docs/deployment/HOSTING_USAGE_WARNINGS.md). Nimic nu le elimină automat."
 msgstr[2] "Virtualmin încă înregistrează bazele de date %(names)s pentru %(domain)s, dar MariaDB nu le mai are. Se socotesc 0 octeți. Eliminați fiecare înregistrare cu: virtualmin delete-database --domain %(domain)s --name NAME (vezi docs/deployment/HOSTING_USAGE_WARNINGS.md). Nimic nu le elimină automat."
+
+#: templates/e2e/csp_violation_positive_control.html:5 templates/e2e/csp_violation_positive_control.html:12
+msgid "CSP violation positive control"
+msgstr "Violație CSP - control pozitiv"
+
+#: templates/e2e/csp_violation_positive_control.html:18
+msgid "Trigger blocked inline handler"
+msgstr "Declanșați handler-ul inline blocat"
+
+#: templates/e2e/csp_violation_positive_control.html:21
+msgid "Style attribute control"
+msgstr "Control pentru atributul style"
+
+#: templates/e2e/csp_violation_positive_control.html:22
+msgid "Un-nonced style element control"
+msgstr "Control pentru elementul style fără nonce"
+
+#: templates/e2e/csp_violation_positive_control.html:23
+msgid "Nonced style element control"
+msgstr "Control pentru elementul style cu nonce"
+
+#: apps/common/e2e_fixtures.py:200
+#, python-format
+msgid "E2E Stripe accepts test keys only: %(name)s"
+msgstr "E2E Stripe acceptă doar chei de test: %(name)s"
+
+#: apps/common/e2e_fixtures.py:202
+#, python-format
+msgid "E2E Stripe needs %(name)s exported"
+msgstr "E2E Stripe are nevoie de %(name)s exportat"
+
+#: apps/common/e2e_fixtures.py:208
+#, python-format
+msgid "E2E Stripe setting %(key)s could not be seeded: %(error)s"
+msgstr "Setarea E2E Stripe %(key)s nu a putut fi configurată: %(error)s"

@@ -30,7 +30,13 @@
   <script nonce="{{ csp_nonce }}">
     // #284: htmx must not eval hx-on / js: bodies once 'unsafe-eval' is dropped. Every hx-on has been migrated
     // to delegated listeners, so the eval path is off on every page, not only pages showing flash messages.
-    if (window.htmx) { htmx.config.allowEval = false; }
+    // #206: htmx's indicator rules ship in tailwind.min.css; the un-nonced style element it injects otherwise would be refused by the CSP.
+    // attributesToSettle drops "style": settle would copy it with setAttribute, which style-src-attr 'none' refuses.
+    if (window.htmx) {
+      htmx.config.allowEval = false;
+      htmx.config.includeIndicatorStyles = false;
+      htmx.config.attributesToSettle = ['class', 'width', 'height'];
+    }
   </script>
   <script defer src="{% static 'js/alpine-shared-components.js' %}"></script>
   <script defer src="{% static 'js/alpine-components.js' %}"></script>
@@ -40,6 +46,7 @@
   <script defer src="{% static 'js/ui-actions.js' %}"></script>
   <script defer src="{% static 'js/platform-actions.js' %}"></script>
   <script defer src="{% static 'js/components/toast.js' %}"></script>
+  <script defer src="{% static 'js/data-width.js' %}"></script>
 
   <style nonce="{{ csp_nonce }}">
     /* Romanian Hosting Brand Colors */
@@ -183,9 +190,8 @@
     {% if messages %}
     <div id="toast-container" class="fixed top-4 lg:top-20 left-1/2 transform -translate-x-1/2 z-50 space-y-2">
         {% for message in messages %}
-        <div class="max-w-sm rounded-lg p-4 shadow-lg border transition-all duration-300 ease-out
+        <div class="max-w-sm rounded-lg p-4 shadow-lg border transition-all duration-300 ease-out toast-enter
                     {% if message.tags == 'success' %}bg-green-50 border-green-200 text-green-800 dark:bg-green-950 dark:border-green-800 dark:text-green-200{% elif message.tags == 'error' %}bg-red-50 border-red-200 text-red-800 dark:bg-red-950 dark:border-red-800 dark:text-red-200{% elif message.tags == 'warning' %}bg-yellow-50 border-yellow-200 text-yellow-800 dark:bg-yellow-950 dark:border-yellow-800 dark:text-yellow-200{% else %}bg-blue-50 border-blue-200 text-blue-800 dark:bg-blue-950 dark:border-blue-800 dark:text-blue-200{% endif %}"
-             style="transform: translateY(-100%); opacity: 0;"
              id="toast-{{ forloop.counter }}">
 
             <div class="flex items-center justify-between">

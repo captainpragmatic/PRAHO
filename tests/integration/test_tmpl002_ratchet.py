@@ -40,6 +40,10 @@ EXPECTED: dict[str, list[str]] = {
         _ROLE_CHOICE,
         _ROLE_CHOICE,
     ],
+    # #206: the Platform's copy of the strict-CSP positive control.
+    "services/platform/templates/e2e/csp_violation_positive_control.html": [
+        "CSP positive control - a deliberately raw inline-handler button the e2e test expects CSP to block",
+    ],
     "services/platform/templates/provisioning/virtualmin/account_detail.html": [
         "holds a second (Protected) span beside its label; the button tag renders one text and one icon",
     ],

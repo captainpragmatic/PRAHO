@@ -155,19 +155,41 @@
    HTMX INDICATORS
    ===============================================================================
    Global HTMX request/loading indicator visibility rules.
-   Extracted from base.html inline <style>.
+   Extracted from base.html inline <style>. The opacity/visibility/transition
+   declarations are the rules htmx 2 injects as an un-nonced <style> unless
+   htmx.config.includeIndicatorStyles is false, which both base templates set so
+   the CSP can refuse inline styles (#206). Keep them unlayered, as the injected
+   style was.
    =============================================================================== */
 
 .htmx-indicator {
   display: none;
+  opacity: 0;
+  visibility: hidden;
 }
 
-.htmx-request .htmx-indicator {
-  display: block;
-}
-
+.htmx-request .htmx-indicator,
 .htmx-request.htmx-indicator {
   display: block;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 200ms ease-in;
+}
+
+/* ===============================================================================
+   PLATFORM FLASH TOAST
+   ===============================================================================
+   Start state of a server-rendered flash toast (platform base.html), once an
+   inline style attribute, which the CSP refuses (#206). The page script slides
+   the toast in by writing style.transform / style.opacity through the CSSOM,
+   which outranks this rule. A plain transform, not Tailwind's translate-*
+   utilities: those set the separate `translate` property, which the script's
+   transform write would not undo.
+   =============================================================================== */
+
+.toast-enter {
+  transform: translateY(-100%);
+  opacity: 0;
 }
 
 /* ===============================================================================

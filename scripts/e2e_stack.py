@@ -44,9 +44,11 @@ def environment(service: str = "platform") -> dict[str, str]:
         "VIRTUAL_ENV",
         "CSP_PROFILE",
         "CSP_REPORT_ONLY",
+        "CSP_CANDIDATE_REPORT_ONLY",
         "EXPECTED_CSP_PROFILE",
     )
     env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env.update(stripe_test_environment(service))
     env.update(
         DJANGO_SETTINGS_MODULE="config.settings.e2e",
         TESTING="1",
@@ -61,18 +63,53 @@ def environment(service: str = "platform") -> dict[str, str]:
     return env
 
 
+STRIPE_KEY_PREFIXES = {
+    "STRIPE_PUBLISHABLE_KEY": ("pk_test_",),
+    "STRIPE_SECRET_KEY": ("sk_test_", "rk_test_"),
+    "STRIPE_WEBHOOK_SECRET": ("whsec_",),
+}
+
+
+def stripe_test_environment(service: str) -> dict[str, str]:
+    """Opt-in Stripe test mode (PRAHO_E2E_STRIPE=1, #206): the keys the operator exported in this shell.
+
+    Never read from a file. Only the Platform server receives the keys; live keys are refused. Off by
+    default, so the ordinary stack keeps carrying no provider credentials.
+    """
+    if os.environ.get("PRAHO_E2E_STRIPE") != "1":
+        return {}
+    env = {"PRAHO_E2E_STRIPE": "1"}
+    for name, prefixes in STRIPE_KEY_PREFIXES.items():
+        value = os.environ.get(name, "")
+        if name == "STRIPE_WEBHOOK_SECRET" and not value:
+            continue  # optional: the Payment Element check needs no webhook
+        if not value.startswith(prefixes):
+            raise RuntimeError(
+                f"PRAHO_E2E_STRIPE=1 needs Stripe TEST keys exported in this shell: {name} must start with "
+                f"{' or '.join(prefixes)}."
+            )
+        if service == "platform":
+            env[name] = value
+    return env
+
+
 STRICT_CSP_PROFILES = ("phase2-target", "phase3-target")
 CSP_CONTROL_URL = f"http://localhost:{SERVICES['portal']}/__e2e__/csp-violation/"
 
 
 def parse_csp(header: str) -> dict[str, list[str]]:
-    """A policy's directives and their sources; a directive named twice is refused."""
+    """A policy's directives and their sources; a directive named twice is refused.
+
+    Directive names are matched case-insensitively, as browsers match them: an upper-case override
+    must not slip past the checks below.
+    """
     directives: dict[str, list[str]] = {}
     for part in header.split(";"):
         tokens = part.strip().split()
         if not tokens:
             continue
         name, *sources = tokens
+        name = name.lower()
         if name in directives:
             raise ValueError(f"Duplicate CSP directive {name!r} in {header!r}")
         directives[name] = sources
@@ -86,6 +123,54 @@ def expected_script_sources(profile: str, nonce_source: str) -> list[str]:
         sources.append("'unsafe-eval'")
     sources.append("https://js.stripe.com")
     return sources
+
+
+def style_policy_problem(directives: dict[str, list[str]], nonce_source: str, header: str) -> str | None:
+    """Why a policy's style directives allow inline styles, or None when they refuse them (#206).
+
+    style-src must be exactly 'self' plus the request nonce (no 'unsafe-inline'; a missing style-src
+    would hand styles to default-src without saying so), style-src-attr must be 'none', and a
+    style-src-elem, which overrides style-src for elements, may only repeat style-src.
+    """
+    expected = ["'self'", nonce_source]
+    if directives.get("style-src") != expected:
+        return f"Expected style-src sources {expected!r}; received {directives.get('style-src')!r} in {header!r}"
+    if directives.get("style-src-attr") != ["'none'"]:
+        return f"Expected \"style-src-attr 'none'\"; received {header!r}"
+    if "style-src-elem" in directives and directives["style-src-elem"] != expected:
+        return f"style-src-elem {directives['style-src-elem']!r} reopens what style-src refuses in {header!r}"
+    return None
+
+
+def script_elem_problem(directives: dict[str, list[str]], header: str) -> str | None:
+    """Why a script-src-elem reopens what script-src refuses, or None.
+
+    script-src-elem overrides script-src for <script> elements, so a permissive one lets un-nonced inline
+    scripts run while script-src looks strict; the browser oracle's script control is an attribute
+    handler and would not notice. It may only repeat script-src exactly.
+    """
+    if "script-src-elem" in directives and directives["script-src-elem"] != directives.get("script-src"):
+        return f"script-src-elem {directives['script-src-elem']!r} reopens what script-src refuses in {header!r}"
+    return None
+
+
+def _single_nonce(sources: list[str]) -> str | None:
+    nonces = [source for source in sources if source.startswith("'nonce-") and source.endswith("'")]
+    return nonces[0] if len(nonces) == 1 else None
+
+
+def platform_policy_problem(header: str) -> str | None:
+    """Why the Platform's enforced policy is not the strict one, or None when it is."""
+    try:
+        directives = parse_csp(header)
+    except ValueError as exc:
+        return str(exc)
+    if directives.get("script-src-attr") != ["'none'"]:
+        return f"Expected \"script-src-attr 'none'\"; received {header!r}"
+    nonce = _single_nonce(directives.get("script-src", []))
+    if nonce is None or directives["script-src"] != ["'self'", nonce]:
+        return f"Expected script-src 'self' plus one request nonce; received {header!r}"
+    return script_elem_problem(directives, header) or style_policy_problem(directives, nonce, header)
 
 
 def strict_profile_problem(header: str, profile: str) -> str | None:
@@ -109,7 +194,7 @@ def strict_profile_problem(header: str, profile: str) -> str | None:
     expected = expected_script_sources(profile, nonces[0])
     if sources != expected:
         return f"Expected script-src sources {expected!r}; received {sources!r}"
-    return None
+    return script_elem_problem(directives, header) or style_policy_problem(directives, nonces[0], header)
 
 
 def csp_check(expected_profile: str) -> str:

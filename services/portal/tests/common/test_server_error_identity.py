@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from unittest.mock import patch
 
 from django.conf import settings
@@ -108,3 +109,26 @@ class PortalServerErrorIdentityTests(SimpleTestCase):
             response = self.response_from_handler()
         self.assert_support(response, settings.COMPANY_IDENTITY_DEFAULTS["email_support"])
         self.assertNotContains(response, "template unavailable", status_code=500)
+
+    @override_settings(PORTAL_EXTRA_PUBLIC_URLS=["/_server-error/"], CSP_PROFILE="phase3-target", CSP_REPORT_ONLY=False)
+    def test_real_500_page_carries_the_request_nonce(self) -> None:
+        """#206: the 500 page renders without context processors, so its inline scripts and styles got an
+        empty nonce and the strict CSP refused them. The handler passes the request's nonce explicitly."""
+        payload = {
+            "success": True,
+            "localisation": LocalisationDefaults().customer_payload(),
+            "company": COMPANY,
+        }
+        with (
+            patch.object(portal_urls, "urlpatterns", [path("_server-error/", crashing_view), *portal_urls.urlpatterns]),
+            patch.object(api_client, "get_localisation_defaults", return_value=payload),
+        ):
+            clear_url_caches()
+            with override_settings(DEBUG=False):
+                response = Client(raise_request_exception=False).get("/_server-error/")
+        self.assertEqual(response.status_code, 500)
+        header_nonces = set(re.findall(r"'nonce-([^']+)'", response["Content-Security-Policy"]))
+        self.assertEqual(len(header_nonces), 1, response["Content-Security-Policy"])
+        rendered = re.findall(r'nonce="([^"]*)"', response.content.decode())
+        self.assertTrue(rendered, "the 500 page renders no nonce'd element; the check would be vacuous")
+        self.assertEqual(set(rendered), header_nonces)

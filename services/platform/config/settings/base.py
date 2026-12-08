@@ -87,6 +87,11 @@ MIDDLEWARE: list[str] = [
 ]
 
 ROOT_URLCONF = "config.urls"
+# Test-only URL surface (the CSP violation positive control). Only the E2E settings turn it on.
+E2E_TEST_ROUTES_ENABLED = False
+# Development/E2E staging aid for the CSP (#206): send the strict policy Report-Only beside an
+# enforced policy that keeps the old style allowance. The middleware ignores it unless DEBUG.
+CSP_CANDIDATE_REPORT_ONLY = False
 
 TEMPLATES = [
     {
@@ -289,13 +294,9 @@ SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
 
-# CSP script hardening (#284): serve a per-request nonce source + script-src-attr 'none'
-# and drop script 'unsafe-inline'. Every inline on*= handler is migrated to the delegated
-# data-action registry (freeze guardrail at 0) and every fragment script is relocated to a
-# static module, verified by the browser violation oracle. 'unsafe-eval' (Alpine/htmx) and
-# style 'unsafe-inline' are intentionally retained. SecurityHeadersMiddleware also honours
-# PLATFORM_CSP_ENFORCE_NONCE=1 to force-enable this per environment.
-CSP_SCRIPT_NONCE_ENFORCED = True
+# Content-Security-Policy: built by apps.common.middleware.SecurityHeadersMiddleware from the
+# per-request nonce (CSPNonceMiddleware). script-src is nonce-based with script-src-attr 'none' and
+# neither 'unsafe-inline' nor 'unsafe-eval' (#284); a request without a nonce fails closed (#206).
 
 # File upload security
 # Not a size cap: an uploaded file larger than this spools to a temporary file instead of memory.
@@ -511,7 +512,9 @@ PRAHO_CROWDSEC_SYNC_ENABLED = os.environ.get("PRAHO_CROWDSEC_SYNC_ENABLED", "fal
 PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED = os.environ.get("PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED", "false").lower() == "true"
 PRAHO_CROWDSEC_ACTIONS_ENABLED = os.environ.get("PRAHO_CROWDSEC_ACTIONS_ENABLED", "false").lower() == "true"
 PRAHO_CROWDSEC_REPLICATION_ENABLED = os.environ.get("PRAHO_CROWDSEC_REPLICATION_ENABLED", "false").lower() == "true"
-CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED = os.environ.get("CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED", "false").lower() == "true"
+CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED = (
+    os.environ.get("CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED", "false").lower() == "true"
+)
 VIRTUALMIN_IMPORTED_SSH_PRIVATE_KEY_PATH = os.environ.get("VIRTUALMIN_IMPORTED_SSH_PRIVATE_KEY_PATH", "")
 
 # e-Factura API settings

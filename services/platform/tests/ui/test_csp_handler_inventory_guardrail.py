@@ -55,6 +55,49 @@ _EVAL_FORCING_RES = {
     "eval() call": re.compile(r"""(?<!\w)eval\s*\("""),  # (?<!\w) not (?<![.\w]) so window.eval( / globalThis.eval( are caught
 }
 
+# A Django tag or variable, so its inner quotes can be neutralised before attributes are split.
+_TEMPLATE_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+# An Alpine directive attribute (x-data, x-init, x-show, x-on:..., @event, :binding, x-bind:...) and
+# its quoted value. data-* attributes are deliberately not matched: the browser decodes those exactly.
+_ALPINE_DIRECTIVE_ATTR_RE = re.compile(r"""(?<![\w:-])(x-[\w:.-]+|@[\w:.-]+|:[\w.-]+)\s*=\s*("[^"]*"|'[^']*')""")
+
+
+def _alpine_escapejs_offenders(text: str) -> list[str]:
+    """Alpine directive attributes whose value runs through escapejs.
+
+    The @alpinejs/csp expression parser decodes only a few string escapes, so escapejs output such as
+    `\\u002D` reaches the component as literal text (#206). Values belong in data-* attributes.
+    """
+    neutral = _TEMPLATE_TAG_RE.sub(lambda match: match.group(0).replace('"', "").replace("'", ""), text)
+    return [
+        f"{match.group(1)} (line {neutral.count(chr(10), 0, match.start()) + 1})"
+        for match in _ALPINE_DIRECTIVE_ATTR_RE.finditer(neutral)
+        if "escapejs" in match.group(2)
+    ]
+
+
+# An inline style attribute, including Alpine's string binding (`:style` / `x-bind:style`), which
+# reaches the DOM through setAttribute and is refused by `style-src-attr 'none'` (#206). Template
+# tags and comments are removed first, so `{% icon style="…" %}` arguments do not count.
+_STYLE_ATTR_RE = re.compile(r"""(?<![\w-])(?:x-bind:|:)?style\s*=\s*["'\\]""", re.IGNORECASE)
+_TEMPLATE_TAG_OR_COMMENT_RE = re.compile(r"\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+# Python files whose HTML is never served under the CSP, or is served only in development:
+#   - Django admin (format_html snippets in list columns; admin is a staff tool and its colour
+#     cues degrade to the default text colour rather than break),
+#   - e-mail bodies (setup_email_templates.py; mail clients, not browsers under our CSP),
+#   - trace_middleware.py: a local debugging aid. No settings module installs TraceMiddleware,
+#     and its HTML overlay needs TRACE_MIDDLEWARE_INJECT_HTML on top, so it never runs in staging
+#     or production; under the CSP its overlay renders unstyled.
+_PY_STYLE_EXEMPT = frozenset(
+    {
+        "apps/common/trace_middleware.py",
+        "apps/notifications/management/commands/setup_email_templates.py",
+    }
+)
+# Deliberate violations the strict-CSP browser oracle expects to see blocked.
+_STYLE_ATTR_FIXTURES = frozenset({"templates/e2e/csp_violation_positive_control.html"})
+
+
 # Current debt. This may only DECREASE — raising it means new inline-handler debt.
 # The #284 handler migration is COMPLETE: every inline on*= handler is now a delegated
 # data-action. 0 is the CSP-flip gate — script-src-attr 'none' can only land at 0.
@@ -65,6 +108,8 @@ class PlatformInlineHandlerFreezeTests(SimpleTestCase):
     def _scan(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for path in _TEMPLATES.rglob("*.html"):
+            if str(path.relative_to(_PLATFORM_ROOT)) in _STYLE_ATTR_FIXTURES:
+                continue  # the strict-CSP oracle's positive control: its inline handler must stay
             n = len(_ON_HANDLER_RE.findall(path.read_text(encoding="utf-8")))
             if n:
                 counts[str(path.relative_to(_PLATFORM_ROOT))] = n
@@ -161,3 +206,82 @@ class AlpineComponentRegistrationTests(SimpleTestCase):
             f"these silently never initialize: {missing}. Register them (alpine-components.js / "
             "alpine-shared-components.js) or use an inline object-literal x-data.",
         )
+
+
+class AlpineEscapejsGuardrailTests(SimpleTestCase):
+    def test_no_escapejs_inside_alpine_directive_attributes(self) -> None:
+        hits = [
+            f"{path.relative_to(_REPO_ROOT)}: {offender}"
+            for root in (_TEMPLATES, _SHARED_UI / "templates")
+            for path in sorted(root.rglob("*.html"))
+            for offender in _alpine_escapejs_offenders(path.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(
+            hits,
+            [],
+            "escapejs inside an Alpine directive: the CSP build's parser does not decode its \\uXXXX "
+            f"escapes. Pass the value in a data-* attribute and read it in the component instead: {hits}",
+        )
+
+    def test_scanner_catches_directives_and_spares_data_attributes(self) -> None:
+        positives = [
+            """<div x-data="copy('{{ v|escapejs }}')">""",
+            """<b @click="pick('{{ v|escapejs }}')">""",
+            """<b x-on:click="pick('{% filter escapejs %}{% trans "a" %}{% endfilter %}')">""",
+            """<b :title="'{{ v|escapejs }}'">""",
+            """<div x-data="c('{% trans "x" %}', '{{ v|escapejs }}')">""",
+        ]
+        for src in positives:
+            self.assertTrue(_alpine_escapejs_offenders(src), f"scanner MISSED escapejs in a directive: {src!r}")
+        negatives = [
+            # settings/partials/setting_row.html: a data-* JSON default next to a directive.
+            """<input data-default='"{{ v|escapejs }}"' x-init="initField($el)">""",
+            """<script nonce="n">const a = '{{ v|escapejs }}';</script>""",
+        ]
+        for src in negatives:
+            self.assertFalse(_alpine_escapejs_offenders(src), f"scanner FALSE-POSITIVED: {src!r}")
+
+
+class InlineStyleAttributeFreezeTests(SimpleTestCase):
+    """#206: `style-src-attr 'none'` refuses every inline style attribute, so a served template carries
+    none. Static styling is a class; a server-computed value goes in a data-* attribute applied through
+    the CSSOM (shared/ui/static/js/data-width.js). E-mail templates are never served under the CSP."""
+
+    def test_no_inline_style_attributes_in_served_templates(self) -> None:
+        counts: dict[str, int] = {}
+        for path in sorted(_TEMPLATES.rglob("*.html")):
+            relative = path.relative_to(_PLATFORM_ROOT).as_posix()
+            if "emails" in path.parts or relative in _STYLE_ATTR_FIXTURES:
+                continue
+            text = _TEMPLATE_TAG_OR_COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
+            if found := len(_STYLE_ATTR_RE.findall(text)):
+                counts[relative] = found
+        self.assertEqual(counts, {}, f"Inline style attributes in served templates: {counts}")
+
+    def test_scanner_still_sees_the_email_templates_it_skips(self) -> None:
+        # Canary: the e-mail exclusion is a path rule, not a blind spot in the regex.
+        email = _TEMPLATES / "customers" / "emails" / "welcome_email.html"
+        text = _TEMPLATE_TAG_OR_COMMENT_RE.sub("", email.read_text(encoding="utf-8"))
+        self.assertGreater(len(_STYLE_ATTR_RE.findall(text)), 0)
+
+    def test_no_inline_style_attributes_in_python_generated_html(self) -> None:
+        """Python-built HTML (flash messages, standalone 503 pages, plain responses) is refused the
+        same way. Style it with classes from the built CSS or a nonce'd style element."""
+        counts: dict[str, int] = {}
+        for service in ("platform", "portal"):
+            service_root = _REPO_ROOT / "services" / service
+            for path in sorted((service_root / "apps").rglob("*.py")):
+                relative = path.relative_to(service_root).as_posix()
+                if "tests" in path.parts or path.name.startswith("test_") or path.name == "admin.py":
+                    continue
+                if relative in _PY_STYLE_EXEMPT:
+                    continue
+                text = _TEMPLATE_TAG_OR_COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
+                if found := len(_STYLE_ATTR_RE.findall(text)):
+                    counts[f"{service}/{relative}"] = found
+        self.assertEqual(counts, {}, f"Inline style attributes in Python-generated HTML: {counts}")
+
+    def test_python_exemptions_still_exist(self) -> None:
+        # A renamed exempt file must not leave a stale exemption behind.
+        for relative in _PY_STYLE_EXEMPT:
+            self.assertTrue((_PLATFORM_ROOT / relative).exists(), relative)

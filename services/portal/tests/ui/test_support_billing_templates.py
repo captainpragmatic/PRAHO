@@ -326,7 +326,7 @@ class Wp16SupportBillingTests(SimpleTestCase):
         dead = [attrs for tag, attrs in elements.elements if tag == "a" and attrs.get("href") == "#"]
         self.assertEqual(dead, [])
         elements.find("div", **{"x-data": "tabs"})
-        self.assertIn("width: 25%", source)
+        self.assertIn('data-width-pct="25"', source)
         self.assertIn("Basic", source)
 
     def test_usage_alerts_use_component_and_preserve_message(self) -> None:

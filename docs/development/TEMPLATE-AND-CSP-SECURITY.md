@@ -91,27 +91,94 @@ If XSS vulnerability is suspected:
 
 ## Content Security Policy (CSP)
 
-### Current CSP Directives
+Each service builds its policy in `apps/common/middleware.py` (`SecurityHeadersMiddleware`), with a
+fresh nonce per request from `CSPNonceMiddleware`. The edge (Caddy) sets no CSP.
 
-Source: `apps/common/middleware.py` — `SecurityHeadersMiddleware`
+### Policies
+
+Platform (always):
 
 ```
 default-src 'self';
-style-src 'self' 'unsafe-inline' fonts.googleapis.com cdn.tailwindcss.com;
-font-src 'self' fonts.gstatic.com;
-script-src 'self' 'unsafe-inline' 'unsafe-eval' unpkg.com cdn.tailwindcss.com;
-img-src 'self' data: https:;
-connect-src 'self';
-object-src 'none';
-base-uri 'self';
-form-action 'self';
+style-src 'self' 'nonce-<request nonce>'; style-src-attr 'none';
+font-src 'self';
+script-src 'self' 'nonce-<request nonce>'; script-src-attr 'none';
+img-src 'self' data:;
+connect-src 'self'; object-src 'none'; base-uri 'self';
+form-action 'self' [+ the hosts a view adds];
 ```
 
-### Why `unsafe-inline` and `unsafe-eval`
+Portal: `CSP_PROFILE` selects the policy, `phase3-target` by default (the shipped one):
 
-Tailwind CSS CDN (`cdn.tailwindcss.com`) injects styles dynamically and requires `unsafe-inline` in `style-src`. Alpine.js and HTMX inline event handlers require `unsafe-inline` in `script-src`. Tailwind's JIT compiler uses `unsafe-eval` for runtime style generation.
+```
+default-src 'self';
+script-src 'self' 'nonce-<request nonce>' https://js.stripe.com; script-src-attr 'none';
+style-src 'self' 'nonce-<request nonce>'; style-src-attr 'none';
+img-src 'self' data: https://*.stripe.com;
+font-src 'self'; connect-src 'self' https://api.stripe.com;
+frame-src 'self' https://js.stripe.com https://*.stripe.com; frame-ancestors 'none';
+form-action 'self'; base-uri 'self'; object-src 'none'; media-src 'self';
+```
 
-**Production hardening path**: Replace CDN Tailwind with a pre-built CSS bundle (already done via `make build-css`), then remove `unsafe-inline`/`unsafe-eval` and implement CSP nonces. This is tracked as a gap in the [Security Compliance Assessment](../security/SECURITY_COMPLIANCE_ASSESSMENT.md).
+`phase2-target` is the same plus `'unsafe-eval'` in `script-src`. `current` is the legacy policy
+(`'unsafe-inline'` and `'unsafe-eval'`) and is served only when named. Both services fail closed
+(#206): an unknown profile serves `phase3-target` (with a 🔥 log and the `portal.W003` deploy
+warning), and a request without a nonce gets no inline allowance at all. `CSP_REPORT_ONLY` switches
+the Portal's header to Report-Only; the deploy check warns (`portal.W002`) when it is set.
+
+### Rules for templates and code
+
+- **No inline scripts or styles without the nonce.** Every `<script>` and `<style>` in a template
+  carries `nonce="{{ csp_nonce }}"`. A page rendered without context processors (the Portal 500
+  page) passes `csp_nonce` from the request explicitly.
+- **No inline event handlers** (`onclick=`, `hx-on`): use `data-action` and the delegated registry
+  (`shared/ui/static/js/ui-actions.js`).
+- **No `style=` attributes**, in templates or in HTML built in Python. Static styling is a class
+  (Tailwind, or a rule in `assets/css/input.css`). A value the server computes, such as a progress bar
+  width, goes in `data-width-pct="{{ value }}"` on an element with the `w-0` class;
+  `shared/ui/static/js/data-width.js` (loaded by both base templates) applies it through the CSSOM,
+  clamped to 0-100, on load and after every htmx swap and settle. Alpine's `:style` binding writes the
+  attribute too, so it is refused the same way.
+- **CSSOM writes are allowed**: `el.style.x = ...`, Alpine `x-show`/`x-transition`, `classList`.
+  `setAttribute('style', ...)` and HTML strings containing `style=` are not.
+- **htmx** runs with `includeIndicatorStyles = false` (its indicator rules ship in the bundle) and
+  `attributesToSettle = ['class', 'width', 'height']` (settle would copy `style` with `setAttribute`).
+- **Don't re-parse a whole page in the browser** to lift a fragment out of it (DOMParser): its style
+  elements carry another response's nonce and are reported. Ask the view for the partial instead.
+- **Values for Alpine go in `data-*` attributes**, never through `escapejs` into a directive. The
+  CSP build's expression parser does not decode `\uXXXX`, so `-` reached the component as `u002D`.
+
+Guardrails pin each rule: `tests/ui/test_csp_handler_inventory_guardrail.py` in both services
+(handlers, `style=` in templates and in Python, `escapejs` in Alpine directives, unregistered named
+`x-data`), `tests/ui/test_csp_nonce_policy.py` (every inline tag has the nonce) and
+`tests/ui/test_htmx_indicator_styles.py`.
+
+Known degraded pages: Django's own CSRF-failure page and the DEBUG-only technical 404/500 pages carry
+un-nonced styles and render unstyled; Django admin colour cues set with `format_html` style
+attributes fall back to the default colour; the local-only `TraceMiddleware` overlay renders
+unstyled. None of them breaks.
+
+### Verifying a policy change
+
+1. **Candidate run (finds stragglers).** `make dev-e2e-csp-candidate-bg` starts the E2E stack with
+   the strict policy sent Report-Only beside an enforced policy that keeps the old style allowance
+   (`CSP_CANDIDATE_REPORT_ONLY`, honoured only with `DEBUG`). `make test-e2e` then fails on every
+   reported violation through the page monitor's CSP check, with the source file and line, while the
+   pages keep working. Report-Only proves nothing about blocking.
+2. **Enforced run (proves blocking).** `make stop-e2e`, `make dev-e2e-csp-bg`, then
+   `make test-e2e-csp` (both default to `phase3-target`). `csp-check` refuses a stack that sends any
+   Report-Only header. The oracle gate loads a control page on each service that plants an inline
+   handler, a style attribute and an un-nonced `<style>`, and requires exactly those three violations,
+   blocked, plus a nonce'd `<style>` that applies. Then run `make test-e2e` against the same stack.
+
+CI's `browser-csp` job runs step 2 at `phase3-target`.
+
+3. **Stripe (opt-in, needs Stripe TEST keys).** In one shell, export `STRIPE_PUBLISHABLE_KEY=pk_test_...`
+   and `STRIPE_SECRET_KEY=sk_test_...` (optionally `STRIPE_WEBHOOK_SECRET=whsec_...`), then
+   `make stop-e2e`, `make dev-e2e-stripe-bg` and `make test-e2e-stripe`. The keys come only from that
+   shell (live keys are refused) and reach only the Platform server; an ordinary stack start clears
+   them again. The check requires the Payment Element to become ready and accept the `4242` test
+   card with zero CSP violations, and lists any it records.
 
 > For full header configuration details, see [Security Configuration Guide](../security/SECURITY_CONFIGURATION.md#4-security-headers).
 

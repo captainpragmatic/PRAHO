@@ -3,6 +3,7 @@ Common middleware for PRAHO Portal Service
 Enhanced with security features for session protection and attack prevention.
 """
 
+import functools
 import hashlib
 import logging
 import threading
@@ -191,6 +192,12 @@ class SessionSecurityMiddleware(MiddlewareMixin):
         return get_safe_client_ip(request)
 
 
+@functools.cache
+def _log_unknown_csp_profile(profile: str) -> None:
+    """Once per process and value: a mistyped CSP_PROFILE is a deploy error, not a per-request event."""
+    logger.error(f"🔥 [CSP] Unknown CSP_PROFILE {profile!r}; serving phase3-target instead")
+
+
 class CSPNonceMiddleware:
     """Generate a per-request CSP nonce for inline scripts/styles.
 
@@ -239,24 +246,35 @@ class SecurityHeadersMiddleware:
 
     @classmethod
     def _build_csp_parts(cls, request: HttpRequest) -> tuple[str, ...]:
-        """Build the server-selected CSP, falling back to current when unsafe."""
+        """Build the server-selected CSP. Fails closed (#206): an unknown profile serves
+        phase3-target and a missing nonce serves the profile with no inline allowance;
+        only an explicit "current" serves the legacy policy."""
         profile = str(getattr(settings, "CSP_PROFILE", "current"))
 
-        if profile == "current" or profile not in cls._TARGET_CSP_PROFILES:
+        if profile == "current":
             return cls._CURRENT_CSP_PARTS
+        if profile not in cls._TARGET_CSP_PROFILES:
+            _log_unknown_csp_profile(profile)
+            profile = "phase3-target"
 
         nonce = getattr(request, "csp_nonce", None)
-        if not isinstance(nonce, str) or not nonce:
-            return cls._CURRENT_CSP_PARTS
+        nonce_source = f" 'nonce-{nonce}'" if isinstance(nonce, str) and nonce else ""
 
         if profile == "phase2-target":
-            script_src = f"script-src 'self' 'nonce-{nonce}' 'unsafe-eval' https://js.stripe.com"
+            script_src = f"script-src 'self'{nonce_source} 'unsafe-eval' https://js.stripe.com"
         else:
-            script_src = f"script-src 'self' 'nonce-{nonce}' https://js.stripe.com"
+            script_src = f"script-src 'self'{nonce_source} https://js.stripe.com"
 
+        # #206: no inline style allowance either. An inline <style> needs the nonce and style
+        # attributes are refused; CSSOM writes (el.style.x, Alpine x-show) are not governed.
         target_parts = list(cls._CURRENT_CSP_PARTS)
         target_parts[1] = script_src
+        target_parts[2] = f"style-src 'self'{nonce_source}"
+        # Images: our own and data: URIs (QR codes); Stripe's only for Stripe.js. The `https:`
+        # wildcard of the legacy policy let an injected <img> beacon anywhere (#206).
+        target_parts[3] = "img-src 'self' data: https://*.stripe.com"
         target_parts.insert(2, "script-src-attr 'none'")
+        target_parts.insert(4, "style-src-attr 'none'")
         return tuple(target_parts)
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
@@ -273,17 +291,28 @@ class SecurityHeadersMiddleware:
         # those settings dead (staging's one-hour policy included).
 
         # CSP rollout profiles (#104 [M7]) separate policy qualification from
-        # disposition. "current" preserves unsafe-inline until nonce migration
-        # is qualified; target profiles inject the per-request nonce and
-        # progressively remove unsafe-inline and unsafe-eval. CSP_REPORT_ONLY
-        # switches the header name without changing the policy content.
-        csp = "; ".join(self._build_csp_parts(request))
-        csp_header = (
-            "Content-Security-Policy-Report-Only"
-            if bool(getattr(settings, "CSP_REPORT_ONLY", False))
-            else "Content-Security-Policy"
-        )
-        response[csp_header] = csp
+        # disposition. Target profiles inject the per-request nonce and drop
+        # unsafe-inline (phase3 also unsafe-eval); "current" is the legacy policy,
+        # served only when named. CSP_REPORT_ONLY switches the header name without
+        # changing the policy content (the deploy check warns when it is set).
+        parts = self._build_csp_parts(request)
+        report_only = bool(getattr(settings, "CSP_REPORT_ONLY", False))
+        if (
+            settings.DEBUG
+            and getattr(settings, "CSP_CANDIDATE_REPORT_ONLY", False)
+            and not report_only
+            and parts is not self._CURRENT_CSP_PARTS
+        ):
+            # Development/E2E staging aid (#206): report what the strict profile would refuse
+            # while the enforced policy keeps the old style allowance. Never honoured without DEBUG.
+            response["Content-Security-Policy-Report-Only"] = "; ".join(parts)
+            parts = tuple(
+                "style-src 'self' 'unsafe-inline'" if part.startswith("style-src ") else part
+                for part in parts
+                if not part.startswith("style-src-attr ")
+            )
+        csp_header = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
+        response[csp_header] = "; ".join(parts)
 
         # 🔒 SECURITY: Permissions Policy (formerly Feature Policy)
         permissions_policy_parts = [

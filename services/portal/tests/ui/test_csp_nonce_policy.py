@@ -6,10 +6,9 @@ Three layers of protection for the CSP hardening rollout:
 1. Plumbing: CSPNonceMiddleware populates a fresh per-request nonce and the
    csp_nonce context processor exposes it to templates, so every
    nonce="{{ csp_nonce }}" attribute renders a non-empty value.
-2. Header state: the portal CSP header still carries 'unsafe-inline' and no
-   nonce-source, so the nonce attributes are inert by spec (browsers ignore
-   nonces until a nonce-source appears in the policy). When [M7] step 3
-   injects the nonce into the header, update these assertions deliberately.
+2. Header state: the strict profiles carry the request nonce in script-src
+   and style-src and no 'unsafe-inline' (#206); a request without a nonce fails
+   closed instead of falling back to the legacy policy.
 3. Completeness: every inline <script>/<style> tag in every template the
    portal can render (service templates + shared UI components) carries a
    nonce attribute. Once 'unsafe-inline' is dropped ([M7] step 4), any
@@ -45,6 +44,8 @@ SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>", re.IGNORECASE | re.DOTALL)
 STYLE_TAG_RE = re.compile(r"<style\b[^>]*>", re.IGNORECASE | re.DOTALL)
 SRC_ATTR_RE = re.compile(r"\bsrc\s*=", re.IGNORECASE)
 NONCE_ATTR_RE = re.compile(r'\bnonce="\{\{ csp_nonce \}\}"')
+# The strict-CSP browser oracle's positive control plants one un-nonced <style> on purpose (#206).
+DELIBERATE_VIOLATION_TEMPLATES = frozenset({"services/portal/templates/e2e/csp_violation_positive_control.html"})
 
 
 def _noop_view(_request: HttpRequest) -> HttpResponse:
@@ -93,31 +94,28 @@ class CSPNoncePlumbingTests(SimpleTestCase):
 
 
 class CSPFailSafeHeaderTests(SimpleTestCase):
-    """The nonce-missing fail-safe. A request that reaches SecurityHeadersMiddleware
-    WITHOUT CSPNonceMiddleware having set ``request.csp_nonce`` must emit the
-    byte-exact ``current`` policy — never a half-enforced phase2 header carrying a
-    missing/empty nonce (which would silently break every inline script).
-
-    Under the now-enforced phase2-target default this fail-safe is the ONLY path
-    that still ships ``current``, so it is pinned explicitly. (Production requests
-    DO carry a nonce — CSPNonceMiddleware runs ahead of SecurityHeadersMiddleware in
-    the real stack — and emit phase2-target; that default is guarded in
-    test_csp_policy_profiles.py.)
+    """The nonce-missing path. A request that reaches SecurityHeadersMiddleware
+    WITHOUT CSPNonceMiddleware having set ``request.csp_nonce`` fails closed (#206):
+    it gets the selected strict profile with no nonce and no inline allowance, so
+    inline scripts are refused. It once fell back to ``current`` ('unsafe-inline'
+    'unsafe-eval'), which let every injected script run. (Production requests DO
+    carry a nonce: CSPNonceMiddleware runs ahead of SecurityHeadersMiddleware, which
+    test_csp_policy_profiles.py pins.)
     """
 
     def _csp_header(self) -> str:
-        # No CSPNonceMiddleware wrapper -> request.csp_nonce is unset -> fail-safe.
+        # No CSPNonceMiddleware wrapper -> request.csp_nonce is unset -> fail closed.
         request = RequestFactory().get("/")
         response = SecurityHeadersMiddleware(_noop_view)(request)
         return response["Content-Security-Policy"]
 
-    def test_failsafe_emits_unsafe_inline_current_policy(self) -> None:
+    def test_failsafe_refuses_inline_and_eval(self) -> None:
         csp = self._csp_header()
-        self.assertIn("'unsafe-inline'", csp)
-        # Prove this is the legacy 'current' policy, not a phase2 HYBRID that
-        # merely also kept 'unsafe-inline': the phase2-only discriminator
-        # `script-src-attr 'none'` must be absent from the fail-safe header.
-        self.assertNotIn("script-src-attr", csp)
+        script_src = next(part for part in csp.split("; ") if part.startswith("script-src "))
+        self.assertNotIn("'unsafe-inline'", script_src)
+        self.assertNotIn("'unsafe-eval'", script_src)
+        # Still the strict profile, not the legacy policy: inline handlers stay refused.
+        self.assertIn("script-src-attr 'none'", csp.split("; "))
 
     def test_failsafe_has_no_nonce_source(self) -> None:
         csp = self._csp_header()
@@ -135,6 +133,8 @@ class InlineNonceCompletenessTests(SimpleTestCase):
         missing: list[str] = []
         for root in TEMPLATE_ROOTS:
             for template in sorted(root.rglob("*.html")):
+                if template.relative_to(REPO_ROOT).as_posix() in DELIBERATE_VIOLATION_TEMPLATES:
+                    continue
                 text = template.read_text(encoding="utf-8")
                 for match in tag_re.finditer(text):
                     tag = match.group(0)

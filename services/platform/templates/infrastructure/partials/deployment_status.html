@@ -30,8 +30,8 @@
             <div class="h-2 rounded-full transition-all duration-500
                 {% if deployment.status == 'completed' %}bg-green-500
                 {% elif deployment.status == 'failed' %}bg-red-500
-                {% else %}bg-blue-500{% endif %}"
-                style="width: {{ progress_percentage }}%"></div>
+                {% else %}bg-blue-500{% endif %} w-0"
+                data-width-pct="{{ progress_percentage }}"></div>
         </div>
     </div>
 

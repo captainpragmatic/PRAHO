@@ -178,6 +178,38 @@ def _document(customer: Customer, key: str, *, proforma: bool = False, paid: boo
     return document
 
 
+STRIPE_TEST_SETTINGS = {
+    "integrations.stripe_publishable_key": ("STRIPE_PUBLISHABLE_KEY", ("pk_test_",)),
+    "integrations.stripe_secret_key": ("STRIPE_SECRET_KEY", ("sk_test_", "rk_test_")),
+    "integrations.stripe_webhook_secret": ("STRIPE_WEBHOOK_SECRET", ("whsec_",)),
+}
+
+
+def seed_stripe_test_mode() -> None:
+    """Stripe test mode for an opted-in stack (PRAHO_E2E_STRIPE=1, keys from the process environment), and
+    nothing otherwise: the default seed clears what an earlier opted-in run stored (#206)."""
+    import os  # noqa: PLC0415 -- the operator's exported keys, read only here
+
+    from apps.settings.services import SettingsService  # noqa: PLC0415 -- cross-domain fixture orchestration
+
+    enabled = os.environ.get("PRAHO_E2E_STRIPE") == "1"
+    values: dict[str, Any] = {"integrations.stripe_enabled": enabled}
+    for key, (variable, prefixes) in STRIPE_TEST_SETTINGS.items():
+        value = os.environ.get(variable, "") if enabled else ""
+        if value and not value.startswith(prefixes):
+            raise CommandError(gettext("E2E Stripe accepts test keys only: %(name)s") % {"name": variable})
+        if enabled and not value and variable != "STRIPE_WEBHOOK_SECRET":
+            raise CommandError(gettext("E2E Stripe needs %(name)s exported") % {"name": variable})
+        values[key] = value
+    for key, value in values.items():
+        result = SettingsService.update_setting(key, value)
+        if result.is_err():
+            raise CommandError(
+                gettext("E2E Stripe setting %(key)s could not be seeded: %(error)s")
+                % {"key": key, "error": result.unwrap_err()}
+            )
+
+
 @transaction.atomic
 def seed_baseline() -> dict[str, Any]:
     """Read-only page prerequisites. Mutating workflows use their own scenarios."""
@@ -211,6 +243,7 @@ def seed_baseline() -> dict[str, Any]:
         raise CommandError(
             gettext("E2E staff 2FA policy could not be reset: %(error)s") % {"error": staff_mfa_policy.unwrap_err()}
         )
+    seed_stripe_test_mode()
     demo = DemoCommand(stdout=StringIO())
     demo.create_service_plans()
     demo.create_support_categories()

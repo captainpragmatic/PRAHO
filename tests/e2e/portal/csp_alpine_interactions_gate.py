@@ -1,16 +1,15 @@
-"""Alpine interaction lock-in gate under the strict phase2-target CSP (UNIT 0.3 Part B).
+"""Alpine interaction lock-in gate under the enforced strict CSP (UNIT 0.3 Part B).
 
-Proves that removing script-src 'unsafe-inline' does NOT break Alpine-driven
-interactions. The cookie-consent banner is the ideal witness: cookieConsent() is
-defined in an INLINE <script> and consumed by x-data="cookieConsent()", so under
-the strict policy the whole chain only works if the inline script's nonce is
-honoured — then the component's assignment, nested state, and method-call
-expressions all run with ZERO CSP violations. This is the lock-in baseline that
-PR 2's @alpinejs/csp build swap must keep green.
+Proves that the strict policy (nonce-only script-src and style-src, no 'unsafe-eval',
+script-src-attr and style-src-attr 'none') does not break Alpine-driven interactions.
+The cookie-consent banner is the witness: its component is registered through
+Alpine.data and driven by the @alpinejs/csp build, and x-show toggles it through the
+CSSOM, which style-src-attr does not govern. Its assignment, nested state and
+method-call expressions must all run with ZERO CSP violations.
 
-Run via `make test-e2e-csp CSP_PROFILE=phase2-target` (boots the portal under the
-enforced strict profile). The filename is intentionally excluded from default
-pytest discovery — the ordinary portal E2E suite runs the current profile.
+Run via `make test-e2e-csp` (default CSP_PROFILE=phase3-target, the shipped policy;
+phase2-target is still accepted). The filename is intentionally excluded from default
+pytest discovery: the ordinary suite runs against whatever stack is up.
 """
 
 import os

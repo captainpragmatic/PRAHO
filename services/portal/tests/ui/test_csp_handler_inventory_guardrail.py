@@ -53,6 +53,63 @@ JS_INLINE_HANDLER_RES = (
     re.compile(r"""\.setAttribute\(\s*['"]on[a-z]+['"]""", re.IGNORECASE),
 )
 
+# A Django tag or variable, so its inner quotes can be neutralised before attributes are split.
+TEMPLATE_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+# An Alpine directive attribute (x-data, x-init, x-show, x-on:..., @event, :binding, x-bind:...) and
+# its quoted value. data-* attributes are deliberately not matched: the browser decodes those exactly.
+ALPINE_DIRECTIVE_ATTR_RE = re.compile(
+    r"""(?<![\w:-])(x-[\w:.-]+|@[\w:.-]+|:[\w.-]+)\s*=\s*("[^"]*"|'[^']*')"""
+)
+
+
+def _alpine_escapejs_offenders(text: str) -> list[str]:
+    """Alpine directive attributes whose value runs through escapejs.
+
+    The @alpinejs/csp expression parser decodes only a few string escapes, so escapejs output such as
+    `\\u002D` reaches the component as literal text (#206: the copied order reference read
+    `ORDu002D...`). Values belong in data-* attributes, read by the registered component.
+    """
+    neutral = TEMPLATE_TAG_RE.sub(lambda match: match.group(0).replace('"', "").replace("'", ""), text)
+    return [
+        f"{match.group(1)} (line {neutral.count(chr(10), 0, match.start()) + 1})"
+        for match in ALPINE_DIRECTIVE_ATTR_RE.finditer(neutral)
+        if "escapejs" in match.group(2)
+    ]
+
+
+def _find_alpine_escapejs(*roots: Path) -> list[str]:
+    return [
+        f"{path.relative_to(REPO_ROOT).as_posix()}: {offender}"
+        for root in roots
+        for path in sorted(root.rglob("*.html"))
+        for offender in _alpine_escapejs_offenders(path.read_text(encoding="utf-8"))
+    ]
+
+
+# An inline style attribute, including Alpine's string binding (`:style` / `x-bind:style`), which
+# reaches the DOM through setAttribute and is refused by `style-src-attr 'none'` exactly like a
+# literal `style=` (#206). Template tags and comments are removed first, so `{% icon style="…" %}`
+# arguments do not count.
+STYLE_ATTR_RE = re.compile(r"""(?<![\w-])(?:x-bind:|:)?style\s*=\s*["'\\]""", re.IGNORECASE)
+TEMPLATE_TAG_OR_COMMENT_RE = re.compile(r"\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+# Deliberate violations the strict-CSP browser oracle expects to see blocked.
+STYLE_ATTR_FIXTURES = frozenset({"services/portal/templates/e2e/csp_violation_positive_control.html"})
+
+
+def _find_style_attrs(*roots: Path) -> dict[str, int]:
+    """{template: inline style attribute count}, skipping e-mail templates (never served under the CSP)."""
+    counts: dict[str, int] = {}
+    for root in roots:
+        for path in sorted(root.rglob("*.html")):
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            if "emails" in path.parts or relative in STYLE_ATTR_FIXTURES:
+                continue
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
+            if found := len(STYLE_ATTR_RE.findall(text)):
+                counts[relative] = found
+    return counts
+
+
 # --- Pinned baseline (lower DELIBERATELY as handlers are refactored away) ---
 # UNIT 2a migrations to the data-action delegated registry (was 35):
 #   -6 row-navigation ("navigate"), -2 error-notification dismiss ("dismiss").
@@ -80,13 +137,16 @@ EXPECTED_PORTAL_HANDLERS = 1
 #   (desktop+mobile tab buttons x (onclick switch-tab + onkeydown roving-focus)),
 #   all migrated to the shared ui-actions.js registry -> shared surface now zero.
 EXPECTED_SHARED_HANDLERS = 0
-EXPECTED_PY_HANDLERS = 1
+# #206 removed the last one: the registration form's dead onchange (register-toggle.js binds the
+#   customer-type select with addEventListener).
+EXPECTED_PY_HANDLERS = 0
 # UNIT 3c exit gate reached: all 9 hx-on eval features were eliminated and
 #   replaced by the two delegated htmx listeners in csp-actions.js.
 EXPECTED_HX_ON = 0
 
-# Canary: the Python-generated onchange a template-only scan would miss.
-CANARY_PY_HANDLER_FILE = "services/portal/apps/users/forms.py"
+# Canary: a Python-generated handler of the shape a template-only scan would miss. The scan must
+# still see it now that the real inventory is zero.
+CANARY_PY_HANDLER_SOURCE = """widget=forms.Select(attrs={"class": "w-full", "onchange": "toggle(this.value)"})"""
 
 HTMX_DELEGATION_TEMPLATE_FILES = (
     "tickets/partials/status_and_comments.html",
@@ -171,8 +231,8 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
             f"Python-generated on*= widget-attr handler count is {count}, "
             f"baseline {EXPECTED_PY_HANDLERS}; found in {files}.",
         )
-        # A template-only regex would miss this; assert the scan still finds it.
-        self.assertIn(CANARY_PY_HANDLER_FILE, files)
+        # A template-only regex would miss this; assert the scanner still finds it.
+        self.assertEqual(len(PY_HANDLER_RE.findall(CANARY_PY_HANDLER_SOURCE)), 1)
 
     def test_button_attrs_onclick_is_stripped_not_escaped(self) -> None:
         """The button tag must STRIP an on*= handler smuggled via attrs, not just
@@ -297,3 +357,103 @@ class CSPHandlerInventoryGuardrailTests(SimpleTestCase):
         ]
         for src in negatives:
             self.assertFalse(_scan_js_text(src), f"scanner FALSE-POSITIVED: {src!r}")
+
+    def test_no_escapejs_inside_alpine_directive_attributes(self) -> None:
+        hits = _find_alpine_escapejs(PORTAL_TEMPLATES, SHARED_TEMPLATES)
+        self.assertEqual(
+            hits,
+            [],
+            "escapejs inside an Alpine directive: the CSP build's parser does not decode its \\uXXXX "
+            f"escapes. Pass the value in a data-* attribute and read it in the component instead: {hits}",
+        )
+
+    def test_alpine_escapejs_scanner_catches_directives_and_spares_data_attributes(self) -> None:
+        positives = [
+            """<div x-data="copy('{{ v|escapejs }}')">""",
+            """<div x-init="go('{{ v|escapejs }}')">""",
+            """<b @click="pick('{{ v|escapejs }}')">""",
+            """<b x-on:click="pick('{% filter escapejs %}{% trans "a" %}{% endfilter %}')">""",
+            """<b :title="'{{ v|escapejs }}'">""",
+            """<b x-show='ok("{{ v|escapejs }}")'>""",
+            """<div x-data="c('{% trans "x" %}', '{{ v|escapejs }}')">""",
+        ]
+        for src in positives:
+            self.assertTrue(_alpine_escapejs_offenders(src), f"scanner MISSED escapejs in a directive: {src!r}")
+        negatives = [
+            """<input data-default='"{{ v|escapejs }}"' x-init="initField($el)">""",
+            """<div x-data="copyToClipboard" data-copy-value="{{ v }}">""",
+            """<script nonce="n">const a = '{{ v|escapejs }}';</script>""",
+        ]
+        for src in negatives:
+            self.assertFalse(_alpine_escapejs_offenders(src), f"scanner FALSE-POSITIVED: {src!r}")
+
+    def test_no_inline_style_attributes_in_served_templates(self) -> None:
+        """#206: `style-src-attr 'none'` refuses every inline style attribute, so a served template
+        carries none. Static styling is a class (Tailwind or assets/css/input.css); a value computed
+        on the server goes in a data-* attribute applied through the CSSOM (data-width.js)."""
+        counts = _find_style_attrs(PORTAL_TEMPLATES, SHARED_TEMPLATES)
+        self.assertEqual(counts, {}, f"Inline style attributes in served templates: {counts}")
+
+    def test_style_attribute_scanner_catches_real_forms(self) -> None:
+        positives = [
+            """<div style="width: 3%">""",
+            """<div class="a" STYLE='display:none'>""",
+            """<div style="{% if x %}display: none;{% endif %}">""",
+            """<div :style="'width: ' + w">""",
+            """<div x-bind:style="s">""",
+            """el.innerHTML = '<b style=\\"color:red\\">';""",
+        ]
+        for src in positives:
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", src)
+            self.assertTrue(STYLE_ATTR_RE.search(text), f"scanner MISSED an inline style: {src!r}")
+        negatives = [
+            """{% icon "check" style="filled" %}""",
+            """<div data-style="x" class="border-style-dashed">""",
+            """{# style="x" #}""",
+            """el.style.width = '3%';""",
+        ]
+        for src in negatives:
+            text = TEMPLATE_TAG_OR_COMMENT_RE.sub("", src)
+            self.assertFalse(STYLE_ATTR_RE.search(text), f"scanner FALSE-POSITIVED: {src!r}")
+
+
+# Alpine component registrations and named x-data usages (#206: ported from the platform guardrail).
+ALPINE_REGISTER_RE = re.compile(r"""Alpine\.data\(\s*['"]([\w$]+)['"]""")
+XDATA_RE = re.compile(r"""x-data\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+XDATA_NAME_RE = re.compile(r"""^\s*([A-Za-z_$][\w$]*)""")
+PORTAL_ALPINE_JS = (
+    PORTAL_STATIC_JS / "alpine-components.js",
+    SHARED_STATIC_JS / "alpine-shared-components.js",
+)
+
+
+class PortalAlpineComponentRegistrationTests(SimpleTestCase):
+    """Under the @alpinejs/csp build a NAMED x-data with no Alpine.data() registration silently
+    never initialises: no CSP violation, no exception. Inline object literals ("{ open: false }")
+    are evaluated by the CSP build's parser and need no registration."""
+
+    def _registered(self) -> set[str]:
+        names: set[str] = set()
+        for js in PORTAL_ALPINE_JS:
+            names.update(ALPINE_REGISTER_RE.findall(js.read_text(encoding="utf-8")))
+        return names
+
+    def _used(self) -> dict[str, set[str]]:
+        used: dict[str, set[str]] = {}
+        for root in (PORTAL_TEMPLATES, SHARED_TEMPLATES):
+            for path in root.rglob("*.html"):
+                for double, single in XDATA_RE.findall(path.read_text(encoding="utf-8")):
+                    value = double or single
+                    if value.lstrip().startswith("{"):
+                        continue
+                    if match := XDATA_NAME_RE.match(value):
+                        used.setdefault(match.group(1), set()).add(path.relative_to(REPO_ROOT).as_posix())
+        return used
+
+    def test_every_named_xdata_component_is_registered(self) -> None:
+        registered = self._registered()
+        used = self._used()
+        self.assertTrue(registered, "found no Alpine.data() registrations; the JS paths are wrong")
+        self.assertGreaterEqual(len(used), 5, f"scan found too few named x-data components: {sorted(used)}")
+        missing = {name: sorted(paths) for name, paths in used.items() if name not in registered}
+        self.assertEqual(missing, {}, f"Named x-data components with no Alpine.data() registration: {missing}")

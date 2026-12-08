@@ -363,6 +363,9 @@ ALTCHA_EXPIRY_SECONDS = 10 * 60
 # module is the sole enabler; base/dev/staging/prod keep this False so the
 # route 404s even if config.e2e_urls is somehow loaded.
 E2E_TEST_ROUTES_ENABLED = False
+# Development/E2E staging aid for the CSP (#206): send the strict policy Report-Only beside an
+# enforced policy that keeps the old style allowance. The middleware ignores it unless DEBUG.
+CSP_CANDIDATE_REPORT_ONLY = False
 
 # HTTPS redirect in production
 SECURE_SSL_REDIRECT = not DEBUG
