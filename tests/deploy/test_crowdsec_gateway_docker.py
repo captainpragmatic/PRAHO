@@ -20,6 +20,7 @@ from test_ssh_hardening_docker import ROOT, docker
 
 from apps.common.crowdsec_transport import CrowdSecRPCError, Endpoint, remote_rpc
 
+GATEWAY_KEY_OPTIONS = 'restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway" '
 pytestmark = pytest.mark.docker
 INSTALLATION = "417ebf86-1d99-45ec-91bf-16a1a7878e7f"
 
@@ -184,7 +185,7 @@ def install_ssh(container: str, directory: Path) -> Endpoint:
         container,
         "tee",
         "/home/praho-crowdsec/.ssh/authorized_keys",
-        input_text="restrict " + public + "\n",
+        input_text=GATEWAY_KEY_OPTIONS + public + "\n",
     )
     docker("exec", container, "chown", "-R", "root:root", "/home/praho-crowdsec")
     docker("exec", container, "chmod", "755", "/home/praho-crowdsec", "/home/praho-crowdsec/.ssh")

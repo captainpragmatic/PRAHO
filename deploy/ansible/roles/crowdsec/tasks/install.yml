@@ -687,7 +687,7 @@
 
 - name: Install the restricted gateway key after helpers sudo and effective SSH proof
   ansible.builtin.copy:
-    content: "restrict {{ crowdsec_gateway_public_key | trim }}\n"
+    content: "{{ crowdsec_gateway_key_line }}\n"
     dest: /home/praho-crowdsec/.ssh/authorized_keys
     owner: root
     group: root

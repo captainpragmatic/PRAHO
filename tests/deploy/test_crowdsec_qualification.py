@@ -9,8 +9,9 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from django.core.exceptions import ValidationError
-from jinja2 import Environment
+from jinja2 import Environment, StrictUndefined
 
 from apps.provisioning import crowdsec_policy as policy
 from apps.provisioning.crowdsec_policy import verify_owned_firewall
@@ -467,7 +468,7 @@ def qualified_node(configuration_facts: tuple[list[str], str]):
             }
         ),
         'PRAHO_SSH_GATEWAY_KEYS {"status":"complete","files":[".ssh/authorized_keys",".ssh/authorized_keys2"]}',
-        "PRAHO_SSH_GATEWAY_KEY " + json.dumps({"fingerprint": module.OPERATOR_FINGERPRINT, "options": ["restrict"]}),
+        gateway_key_row(role_gateway_key_line(module.OPERATOR_KEY + " operator@example.test")),
         *configuration_facts[0],
     ]
     evidence["listeners"].append("tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*")
@@ -475,6 +476,80 @@ def qualified_node(configuration_facts: tuple[list[str], str]):
         evidence["firewall"].append("NFT input chain: " + family + ":" + table + ":input")
     evidence["firewall"] += ["PRAHO_CROWDSEC_NFT " + json.dumps(entry) for entry in owned_firewall()]
     return evidence, configuration_facts[1], module.OPERATOR_FINGERPRINT
+
+
+ROLE = ROOT / "deploy/ansible/roles/crowdsec"
+PINNED_GATEWAY_OPTIONS = f'restrict,command="{policy.GATEWAY_COMMAND}"'
+
+
+def role_gateway_key_line(public_key: str) -> str:
+    """The exact line the role installs, rendered from its single producer."""
+    variables = yaml.safe_load((ROLE / "vars/main.yml").read_text())
+    return Environment(undefined=StrictUndefined).from_string(variables["crowdsec_gateway_key_line"]).render(  # noqa: S701 -- authorized_keys line
+        crowdsec_gateway_public_key=public_key
+    )
+
+
+def gateway_key_row(line: str) -> str:
+    """Inspect one installed line exactly as the node inspector reports it."""
+    return "PRAHO_SSH_GATEWAY_KEY " + json.dumps(inspector()._gateway_key(line))
+
+
+def _replace_gateway_key(evidence: dict[str, list[str]], line: str) -> None:
+    services = evidence["services"]
+    index = next(index for index, row in enumerate(services) if row.startswith("PRAHO_SSH_GATEWAY_KEY "))
+    services[index] = gateway_key_row(line)
+
+
+def test_role_installs_one_pinned_gateway_key_line_everywhere() -> None:
+    variables = yaml.safe_load((ROLE / "vars/main.yml").read_text())
+    managed = next(
+        item["content"]
+        for item in variables["crowdsec_core_rendered_files"]
+        if item["path"] == "/home/praho-crowdsec/.ssh/authorized_keys"
+    )
+    installed = next(
+        task["ansible.builtin.copy"]["content"]
+        for task in yaml.safe_load((ROLE / "tasks/install.yml").read_text())
+        if task.get("ansible.builtin.copy", {}).get("dest") == "/home/praho-crowdsec/.ssh/authorized_keys"
+    )
+    assert managed == installed == "{{ crowdsec_gateway_key_line }}\n"
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+    assert role_gateway_key_line(f"  {key} operator@example.test ") == f"{PINNED_GATEWAY_OPTIONS} {key} operator@example.test"
+
+
+@pytest.mark.parametrize("comment", ["", " operator@example.test", " two words"])
+def test_role_gateway_key_round_trips_through_node_inspection_and_qualification(qualified_node, comment: str) -> None:
+    evidence, digest, fingerprint = qualified_node
+    module = inspector()
+    line = role_gateway_key_line(qualified_node_key() + comment)
+    assert module._gateway_key(line)["options"] == ["command=" + policy.GATEWAY_COMMAND, "restrict"]
+    _replace_gateway_key(evidence, line)
+    qualify(evidence, digest, fingerprint)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "restrict",
+        'restrict,command="sudo -n /usr/local/libexec/other-helper"',
+        f'command="{policy.GATEWAY_COMMAND}",restrict',
+        f'restrict,command="{policy.GATEWAY_COMMAND}",pty',
+        f'restrict,environment="LC_ALL=C",command="{policy.GATEWAY_COMMAND}"',
+        f'restrict,command="{policy.GATEWAY_COMMAND} --x"',
+        f' restrict,command="{policy.GATEWAY_COMMAND}"',
+    ],
+    ids=["restrict-only", "other-command", "reordered", "extra-pty", "environment", "command-argument", "indented"],
+)
+def test_gateway_key_without_the_exact_pinned_command_is_refused(qualified_node, options: str) -> None:
+    evidence, digest, fingerprint = qualified_node
+    _replace_gateway_key(evidence, f"{options} {qualified_node_key()} operator@example.test")
+    with pytest.raises(ValidationError):
+        qualify(evidence, digest, fingerprint)
+
+
+def qualified_node_key() -> str:
+    return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
 
 
 def qualify(evidence, digest: str, fingerprint: str) -> None:

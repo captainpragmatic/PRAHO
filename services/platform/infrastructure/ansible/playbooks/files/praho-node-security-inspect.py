@@ -309,26 +309,52 @@ def inspect_ssh_files() -> list[str]:
     return [_ssh_row("CONFIG", config), _ssh_row("STARTUP", {"canonical": startup})]
 
 
-def _authorized_key(line: str) -> dict[str, object]:
-    lexer = shlex.shlex(line, posix=True)
-    lexer.whitespace_split, lexer.commenters = True, ""
-    algorithms = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
-    first = next(lexer)
-    options = [] if first in algorithms else first.split(",")
-    algorithm = first if first in algorithms else next(lexer)
-    encoded = next(lexer)
-    if algorithm not in algorithms:
+KEY_ALGORITHMS = frozenset(
+    {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
+)
+GATEWAY_KEY_PREFIX = f'restrict,command="{GATEWAY_COMMAND}" '
+
+
+def _key_fingerprint(algorithm: str, encoded: str) -> str:
+    if algorithm not in KEY_ALGORITHMS:
         raise ValueError("Unrecognized tunnel key")
     public = base64.b64decode(encoded, validate=True)
     kind_length = int.from_bytes(public[:SSH_WIRE_LENGTH_BYTES], "big")
     kind_end = SSH_WIRE_LENGTH_BYTES + kind_length
     if public[SSH_WIRE_LENGTH_BYTES:kind_end] != algorithm.encode() or len(public) <= kind_end:
         raise ValueError("Tunnel key type differs from its wire encoding")
-    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip("=")
+    return "SHA256:" + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip("=")
+
+
+def _authorized_key(line: str) -> dict[str, object]:
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    first = next(lexer)
+    options = [] if first in KEY_ALGORITHMS else first.split(",")
+    algorithm = first if first in KEY_ALGORITHMS else next(lexer)
+    fingerprint = _key_fingerprint(algorithm, next(lexer))
     allowed_options = {"restrict", "port-forwarding", "permitopen=127.0.0.1:10000"}
     return {
         "fingerprint": fingerprint,
         "options": sorted(options) if set(options) <= allowed_options else ["unreviewed"],
+    }
+
+
+def _gateway_key(line: str) -> dict[str, object]:
+    """The gateway key is reviewed only with its exact pinned options; a trailing comment is allowed.
+
+    The prefix is compared byte for byte before any parsing, so a quote or comma inside the options
+    cannot reshape them. Any other gateway line is reported with the ordinary option review, which
+    never yields the pinned pair, so qualification refuses it.
+    """
+    if not line.startswith(GATEWAY_KEY_PREFIX):
+        return _authorized_key(line)
+    fields = line[len(GATEWAY_KEY_PREFIX) :].split()
+    if len(fields) < 2:  # noqa: PLR2004 -- algorithm and base64 key, then an optional comment
+        raise ValueError("Incomplete gateway key")
+    return {
+        "fingerprint": _key_fingerprint(fields[0], fields[1]),
+        "options": ["command=" + GATEWAY_COMMAND, "restrict"],
     }
 
 
@@ -369,7 +395,7 @@ def _tunnel_keys(account: pwd.struct_passwd, files: list[str], *, gateway: bool 
                 raise ValueError("Tunnel key file exceeds inspection limit")
             for line in content.decode().splitlines():
                 if line.strip() and not line.lstrip().startswith("#"):
-                    rows.append(_ssh_row(tag + "KEY", _authorized_key(line)))
+                    rows.append(_ssh_row(tag + "KEY", (_gateway_key if gateway else _authorized_key)(line)))
                 if len(rows) > MAX_SSH_KEYS:
                     raise ValueError("Too many tunnel keys")
     except (OSError, ValueError, StopIteration, UnicodeError):

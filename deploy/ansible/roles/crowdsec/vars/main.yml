@@ -1,5 +1,8 @@
 ---
 # Render once on the controller, hash those exact bytes, and copy the same values.
+# The key itself can only start the gateway, even if sshd's Match block for the account is lost.
+# Node inspection and Platform qualification require exactly this option prefix.
+crowdsec_gateway_key_line: 'restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway" {{ crowdsec_gateway_public_key | trim }}'
 crowdsec_rendered_files: "{{ crowdsec_core_rendered_files + (crowdsec_portal_rendered_files if crowdsec_host_kind == 'portal' else []) }}"
 crowdsec_portal_rendered_files:
   - path: /etc/crowdsec/parsers/s01-parse/praho-portal-auth.yaml
@@ -52,7 +55,7 @@ crowdsec_core_rendered_files:
     content: "{{ lookup('ansible.builtin.file', role_path + '/files/gateway.py', rstrip=false) }}"
     mode: '0755'
   - path: /home/praho-crowdsec/.ssh/authorized_keys
-    content: "restrict {{ crowdsec_gateway_public_key | trim }}\n"
+    content: "{{ crowdsec_gateway_key_line }}\n"
     mode: '0644'
   - path: /etc/sudoers.d/praho-crowdsec
     content: "{{ lookup('ansible.builtin.template', role_path + '/templates/sudoers.j2') }}"
