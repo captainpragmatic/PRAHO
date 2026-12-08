@@ -110,6 +110,15 @@
       PORTAL_PAYMENT_WEBHOOK_URL: "{{ deployed_env.PORTAL_PAYMENT_WEBHOOK_URL | default('https://' + deployed_env.PORTAL_DOMAIN + '/order/payment/webhook/') }}"
       DJANGO_SECURE_SSL_REDIRECT: "{{ deployed_env.DJANGO_SECURE_SSL_REDIRECT | default('false') }}"
 
+# The key carries the gateway's mutation authority. Root-owned parents and a Platform-only group keep
+# the Portal and every other account from reading or replacing it.
+- name: Refuse a CrowdSec gateway key that others could read or replace
+  ansible.builtin.script:
+    cmd: crowdsec_key_guard.py {{ deployed_env.PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH | quote }} {{ project_group | quote }} {{ portal_user | quote }}
+    executable: /usr/bin/python3
+  changed_when: false
+  when: deployed_env.PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH | default('') | length > 0
+
 - name: Install private Platform management environment
   copy:
     content: "{{ django_env | native_systemd_env }}"

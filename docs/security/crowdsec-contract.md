@@ -50,12 +50,19 @@ table names avoid the candidate's name-only table lookup across address families
 
 LAPI: `127.0.0.1:8080`. No public listener; no outbound CAPI, console or telemetry.
 Gateway principal `praho-crowdsec`, home `/home/praho-crowdsec`, shell `/bin/sh`;
-root-owned `.ssh/authorized_keys`, key option `restrict`. Canonical sshd Match:
+root-owned `.ssh/authorized_keys` with exactly one line per key:
+`restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway" <type> <base64> [comment]`.
+Node inspection compares that option prefix byte for byte and qualification
+requires exactly the forced command plus `restrict`. Canonical sshd Match:
 `ForceCommand sudo -n /usr/local/libexec/praho-crowdsec-gateway`, `PermitTTY no`,
-`DisableForwarding yes`. Global forwarding policy remains disabled. Sudo permits
-that executable with no arguments only, with `env_reset`, a fixed secure PATH and
-an exact `env_keep += "SSH_ORIGINAL_COMMAND"` exception so command rejection survives sudo.
+`DisableForwarding yes`; the SSH role keeps it on every run once the gateway is
+adopted. Global forwarding policy remains disabled. Sudo permits that executable
+with no arguments only, with `env_reset`, a fixed secure PATH, a replaced
+`env_keep = "SSH_ORIGINAL_COMMAND"` list so command rejection survives sudo, and
+`!env_check`, so client-sent `LANG`/`LC_*` values never reach the root helper.
 The helper refuses nonempty SSH_ORIGINAL_COMMAND, command-line arguments and TTY.
+Platform reaches every source, the staging Portal's own host included, only over
+this SSH gateway; there is no local or sudo transport.
 
 ## Wire envelope
 

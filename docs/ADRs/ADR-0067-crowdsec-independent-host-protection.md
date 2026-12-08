@@ -215,3 +215,35 @@ composes `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` and optional
 explicit `crowdsec_protected_cidrs` still wins but must cover them and the operator
 SSH sources. The
 split-host topology from #769 has merged.
+
+## Gateway transport and restriction, 2026-12-08
+
+**Staging reads its own host over the SSH gateway.** The staging local transport
+ran `sudo -n <helper>` from inside the Platform services, whose `NoNewPrivileges`,
+`ProtectSystem=strict` and `ProtectHome` sandbox makes that impossible, and the
+failure was not logged. Platform now has one transport: SSH through the forced
+gateway, which sshd starts outside the service sandbox. The staging Portal enrols
+its own host as the literal `127.0.0.1`, only under the staging settings module
+with `PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED`. Every other loopback, unspecified or
+non-canonical numeric destination is refused at enrolment, and each connection
+resolves the name once, refuses the whole answer if any address is forbidden, and
+hands paramiko the socket it validated, so a rebinding resolver cannot reach
+loopback. The local transport and its sudo reader are removed; migration
+`security.0005` refuses to run while a live local source exists and keeps retired
+ones as history. Failures are logged by a closed category only.
+
+**Deploys keep the gateway's SSH restriction.** Native deploys ran the SSH role
+with the gateway flag at its default false and dropped the Match block, leaving a
+key that could run any command as the gateway account. The role now decides the
+restriction from the requested flag and read-only host evidence (account, a key in
+any effective authorized-keys file, installation marker, the managed block),
+read under the SSH transition lock. Unset keeps it on an adopted host; an
+explicit false there is refused before any change, which on a Virtualmin node
+means selecting the CrowdSec profile right after adoption; withdrawal is explicit,
+recorded on the host, and only after every key is gone. Each phase proves the
+gateway context before it commits. The key is pinned with
+`restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway"`, so it can
+only start the helper even without the Match block, and the sudoers grant replaces
+`env_keep` and sets `!env_check` so client-sent `LC_*` values never reach the root
+helper. These change every host's configuration digest once; see the operations
+guide for the requalification order.

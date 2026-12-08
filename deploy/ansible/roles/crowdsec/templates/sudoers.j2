@@ -1,4 +1,5 @@
 Defaults:praho-crowdsec env_reset
 Defaults:praho-crowdsec secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
-Defaults:praho-crowdsec env_keep += "SSH_ORIGINAL_COMMAND"
+Defaults:praho-crowdsec env_keep = "SSH_ORIGINAL_COMMAND"
+Defaults:praho-crowdsec !env_check
 praho-crowdsec ALL=(root) NOPASSWD: /usr/local/libexec/praho-crowdsec-gateway ""

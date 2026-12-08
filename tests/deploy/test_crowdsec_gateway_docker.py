@@ -191,7 +191,7 @@ def install_ssh(container: str, directory: Path) -> Endpoint:
     docker("exec", container, "chmod", "755", "/home/praho-crowdsec", "/home/praho-crowdsec/.ssh")
     docker("exec", container, "chmod", "644", "/home/praho-crowdsec/.ssh/authorized_keys")
     sudoers = (
-        'Defaults:praho-crowdsec env_reset\nDefaults:praho-crowdsec env_keep += "SSH_ORIGINAL_COMMAND"\n'
+        'Defaults:praho-crowdsec env_reset\nDefaults:praho-crowdsec env_keep = "SSH_ORIGINAL_COMMAND"\nDefaults:praho-crowdsec !env_check\n'
         'Defaults:praho-crowdsec secure_path="/usr/sbin:/usr/bin:/sbin:/bin"\n'
         'praho-crowdsec ALL=(root) NOPASSWD: /usr/local/libexec/praho-crowdsec-gateway ""\n'
     )

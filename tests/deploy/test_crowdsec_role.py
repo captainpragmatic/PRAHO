@@ -251,6 +251,10 @@ def test_role_sudoers_rendering_matches_reviewed_remote_contract() -> None:
     )
     # Only the gateway account is granted the helper: no second, local reader exists any more.
     assert environment.from_string(source).render() == GATEWAY_SUDO
+    # sshd accepts client LANG/LC_*, and sudo's default env_keep and env_check lists would hand them to the
+    # root helper: the list is replaced and the check pass-through is off.
+    assert 'env_keep = "SSH_ORIGINAL_COMMAND"' in GATEWAY_SUDO and "env_keep +=" not in GATEWAY_SUDO
+    assert "Defaults:praho-crowdsec !env_check\n" in GATEWAY_SUDO
 
 
 def test_role_refuses_a_policy_that_still_names_the_removed_local_reader() -> None:

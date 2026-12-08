@@ -68,10 +68,13 @@ MANAGED_FILES = frozenset(
     }
 )
 GATEWAY_COMMAND = "sudo -n /usr/local/libexec/praho-crowdsec-gateway"
+# env_keep replaces sudo's default list and !env_check drops its LANG/LC_*/TERM pass-through, so no
+# client-sent variable but SSH_ORIGINAL_COMMAND (which the helper refuses) reaches the root helper.
 GATEWAY_SUDO = (
     "Defaults:praho-crowdsec env_reset\n"
     'Defaults:praho-crowdsec secure_path="/usr/sbin:/usr/bin:/sbin:/bin"\n'
-    'Defaults:praho-crowdsec env_keep += "SSH_ORIGINAL_COMMAND"\n'
+    'Defaults:praho-crowdsec env_keep = "SSH_ORIGINAL_COMMAND"\n'
+    "Defaults:praho-crowdsec !env_check\n"
     'praho-crowdsec ALL=(root) NOPASSWD: /usr/local/libexec/praho-crowdsec-gateway ""\n'
 )
 

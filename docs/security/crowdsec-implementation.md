@@ -31,7 +31,7 @@ acceptance gates.
 | 7 | Audited actions and uncertain-result reconciliation | Integrated; issuance precedes I/O, immutable request identities and per-target results preserve unknown outcomes; native receipts and actual transport adapter verified |
 | 8 | Qualified replication and revoke races | Integrated; exact scenario/acquisition/ingress approvals, no loops, fixed Portal admission expiry and delayed-create/revoke races pass PostgreSQL checks |
 | 9 | Portal sanitized instrumentation/customer observations | Integrated; real middleware/MFA/outage paths, concurrent rotation, signed successful-login IPs, CRITICAL matching, export and both erasure race orders verified |
-| 10 | Staging source, separately qualified Portal protection | Local staging enrollment UI/settings/role and native Portal qualification implemented; actual enrollment/observation pending; the split-host topology (#769) is merged and the Portal never-ban list derives from inventory |
+| 10 | Staging source, separately qualified Portal protection | Staging reads its own host over the SSH gateway at 127.0.0.1 (no local or sudo transport), proven from the deployed service sandbox; native Portal qualification implemented; actual enrollment/observation pending; the split-host topology (#769) is merged and the Portal never-ban list derives from inventory |
 
 ## Native rejection evidence
 

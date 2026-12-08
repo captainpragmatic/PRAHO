@@ -685,3 +685,138 @@ def test_a_failed_gateway_proof_rolls_the_phase_back_before_commit(ssh_target: s
     assert ssh(container, 22).stdout.strip() == "0"
     states = docker("exec", container, "sh", "-c", "cat /var/lib/praho-ssh/rollback-*/state").stdout
     assert "rolled-back" in states
+
+
+GATEWAY_STUB = """#!/bin/sh
+# Records what the key's forced command delivered; stands in for the pinned gateway helper.
+call="/var/lib/gateway-stub/$(date +%s%N)"
+env > "$call.env"
+cat > "$call.stdin"
+echo stub-ok
+"""
+# The exact sudoers grant the CrowdSec role installs (apps.provisioning.crowdsec_policy.GATEWAY_SUDO).
+GATEWAY_SUDOERS = (
+    "Defaults:praho-crowdsec env_reset\n"
+    'Defaults:praho-crowdsec secure_path="/usr/sbin:/usr/bin:/sbin:/bin"\n'
+    'Defaults:praho-crowdsec env_keep = "SSH_ORIGINAL_COMMAND"\n'
+    "Defaults:praho-crowdsec !env_check\n"
+    'praho-crowdsec ALL=(root) NOPASSWD: /usr/local/libexec/praho-crowdsec-gateway ""\n'
+)
+GATEWAY_SSH = [
+    "ssh", "-F", "/dev/null", "-p", "9876", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    "-o", "UserKnownHostsFile=/root/known_hosts", "-o", "HostKeyAlias=127.0.0.1", "-o", "IdentitiesOnly=yes",
+    "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=3", "-i", "/root/operator",
+]  # fmt: skip
+ABUSE_PROBE = r"""set -u
+ssh_gateway() { ssh -F /dev/null -p 9876 -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/root/known_hosts -o HostKeyAlias=127.0.0.1 -o IdentitiesOnly=yes \
+  -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=3 -i /root/operator "$@" praho-crowdsec@127.0.0.1; }
+python3 -I -c "import http.server,socketserver;socketserver.TCPServer(('127.0.0.1',8099),http.server.SimpleHTTPRequestHandler).serve_forever()" &
+python3 -I -c "import socket,os;p='/tmp/target.sock';os.path.exists(p) and os.unlink(p);s=socket.socket(socket.AF_UNIX);s.bind(p);s.listen();c,_=s.accept();c.sendall(b'unix-reached');c.close()" &
+sleep 1
+reached() { python3 -I -c "import socket,sys
+try:
+ s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=2);s.sendall(b'GET / HTTP/1.0\r\n\r\n');d=s.recv(64)
+except OSError: d=b''
+print('REACHED' if d else 'closed')" "$1"; }
+for spec in "-L 8100:127.0.0.1:8099" "-L 8102:/tmp/target.sock"; do
+  port=${spec#-L }; port=${port%%:*}
+  ssh_gateway -N $spec < /dev/null & pid=$!
+  sleep 2
+  echo "forward $spec: $(reached "$port")"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+done
+ssh_gateway -N -o ExitOnForwardFailure=yes -R 8101:127.0.0.1:8099 < /dev/null; echo "remote forward rc: $?"
+echo "remote forward port: $(reached 8101)"
+"""
+
+
+@pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)
+def test_the_pinned_gateway_key_alone_only_starts_the_gateway(ssh_target: str) -> None:  # noqa: PLR0915 -- one channel per abuse attempt
+    """H1 regression: with sshd's Match block lost, the role's key line still cannot do anything else."""
+    container = ssh_target
+    hardened = harden(container, extra={"ssh_crowdsec_gateway_enabled": True})
+    assert hardened.returncode == 0, hardened.stdout[-7000:] + hardened.stderr[-1000:]
+    adopt_gateway_principal(container, ".ssh/authorized_keys")
+    docker("exec", container, "mkdir", "-p", "/var/lib/gateway-stub", "/usr/local/libexec")
+    docker("exec", "-i", container, "tee", "/usr/local/libexec/praho-crowdsec-gateway", input_text=GATEWAY_STUB)
+    docker("exec", container, "chmod", "0755", "/usr/local/libexec/praho-crowdsec-gateway")
+    docker("exec", "-i", container, "tee", "/etc/sudoers.d/praho-crowdsec", input_text=GATEWAY_SUDOERS)
+    docker("exec", container, "chmod", "0440", "/etc/sudoers.d/praho-crowdsec")
+    # Inside the container; /tmp is the one place the gateway account could write it, so a run would show.
+    marker = "/tmp/user-rc-ran"  # noqa: S108
+    docker("exec", "-i", container, "tee", "/home/praho-crowdsec/.ssh/rc", input_text=f"#!/bin/sh\ntouch {marker}\n")
+    docker("exec", container, "chmod", "0755", "/home/praho-crowdsec/.ssh/rc")
+    # Lose the Match block, as every native deploy did before the restriction was kept.
+    docker(
+        "exec", container, "python3", "-I", "-c",
+        "import re,pathlib;p=pathlib.Path('/etc/ssh/sshd_config');"
+        "p.write_text(re.sub(r'# BEGIN PRAHO CROWDSEC GATEWAY.*?# END PRAHO CROWDSEC GATEWAY\\n','',p.read_text(),flags=re.S))",
+    )  # fmt: skip
+    docker("exec", container, "systemctl", "restart", "ssh.socket", "ssh.service")
+    assert gateway_forcecommand(container) == ["forcecommand none"]
+
+    def calls() -> list[tuple[str, str]]:
+        listing = docker("exec", container, "sh", "-c", "ls /var/lib/gateway-stub/*.env 2>/dev/null || true").stdout
+        found = []
+        for env_file in sorted(listing.split()):
+            stdin_file = env_file.removesuffix(".env") + ".stdin"
+            found.append((docker("exec", container, "cat", env_file).stdout, docker("exec", container, "cat", stdin_file).stdout))
+        docker("exec", container, "sh", "-c", "rm -f /var/lib/gateway-stub/*")
+        return found
+
+    def gateway(*options: str, command: str = "", stdin: str = "") -> subprocess.CompletedProcess[str]:
+        remote = [command] if command else []
+        return docker(
+            "exec", "-i", container, *GATEWAY_SSH, *options, "praho-crowdsec@127.0.0.1", *remote,
+            input_text=stdin, check=False,
+        )  # fmt: skip
+
+    # A valid request (shell request, JSON on stdin) still reaches the helper.
+    request = '{"protocol":1,"operation":"health"}'
+    valid = gateway("-T", stdin=request)
+    assert "stub-ok" in valid.stdout, valid.stderr
+    [(environment, delivered)] = calls()
+    assert delivered == request
+    assert "SSH_ORIGINAL_COMMAND" not in environment
+
+    # Exec requests, with a command or with valid JSON, run the helper and never the command.
+    for command in ("id", request):
+        result = gateway(command=command)
+        assert "uid=" not in result.stdout and "stub-ok" in result.stdout, (command, result.stdout, result.stderr)
+        [(environment, _delivered)] = calls()
+        assert "SSH_ORIGINAL_COMMAND=" + command in environment  # the real helper refuses on this
+    # Raw shell input is only stdin to the helper.
+    shell = gateway("-T", stdin="id\nexit\n")
+    assert "uid=" not in shell.stdout
+    [(_environment, delivered)] = calls()
+    assert delivered == "id\nexit\n"
+    # A subsystem request starts the helper, not sftp-server.
+    subsystem = gateway("-T", "-s", command="sftp")
+    assert "stub-ok" in subsystem.stdout and len(calls()) == 1
+    # No PTY.
+    pty = gateway("-tt", command="id")
+    assert "uid=" not in pty.stdout
+    assert "PTY allocation request failed" in pty.stderr, pty.stderr
+    calls()
+    # No agent or X11 forwarding, and no injected environment: sudo resets it and sshd accepts only LANG/LC_*.
+    agent = docker("exec", container, "sh", "-c", "eval $(ssh-agent -s) >/dev/null && ssh-add /root/controller 2>/dev/null; echo $SSH_AUTH_SOCK").stdout.strip()
+    injected = docker(
+        "exec", "-i", "-e", f"SSH_AUTH_SOCK={agent}", "-e", "DISPLAY=localhost:0", container, *GATEWAY_SSH,
+        "-T", "-A", "-X",
+        "-o", "SetEnv=LC_PRAHO_INJECTED=1 LD_PRELOAD=/tmp/injected.so", "-o", "SendEnv=LC_*",
+        "praho-crowdsec@127.0.0.1", input_text=request, check=False,
+    )  # fmt: skip
+    assert "stub-ok" in injected.stdout, injected.stderr
+    [(environment, _delivered)] = calls()
+    for variable in ("SSH_AUTH_SOCK", "DISPLAY", "LC_PRAHO_INJECTED", "LD_PRELOAD"):
+        assert f"{variable}=" not in environment, variable
+    # restrict disables ~/.ssh/rc.
+    assert docker("exec", container, "test", "-e", marker, check=False).returncode != 0
+    # No TCP or Unix-socket forwarding in either direction.
+    docker("exec", "-i", container, "tee", "/root/abuse-probe.sh", input_text=ABUSE_PROBE)
+    probe = docker("exec", container, "bash", "/root/abuse-probe.sh", check=False)
+    assert "forward -L 8100:127.0.0.1:8099: closed" in probe.stdout, probe.stdout + probe.stderr
+    assert "forward -L 8102:/tmp/target.sock: closed" in probe.stdout, probe.stdout + probe.stderr
+    assert "remote forward rc: 0" not in probe.stdout, probe.stdout
+    assert "remote forward port: closed" in probe.stdout, probe.stdout
