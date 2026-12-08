@@ -137,6 +137,18 @@ def style_policy_problem(directives: dict[str, list[str]], nonce_source: str, he
     return None
 
 
+def script_elem_problem(directives: dict[str, list[str]], header: str) -> str | None:
+    """Why a script-src-elem reopens what script-src refuses, or None.
+
+    script-src-elem overrides script-src for <script> elements, so a permissive one lets un-nonced inline
+    scripts run while script-src looks strict; the browser oracle's script control is an attribute
+    handler and would not notice. It may only repeat script-src exactly.
+    """
+    if "script-src-elem" in directives and directives["script-src-elem"] != directives.get("script-src"):
+        return f"script-src-elem {directives['script-src-elem']!r} reopens what script-src refuses in {header!r}"
+    return None
+
+
 def _single_nonce(sources: list[str]) -> str | None:
     nonces = [source for source in sources if source.startswith("'nonce-") and source.endswith("'")]
     return nonces[0] if len(nonces) == 1 else None
@@ -153,7 +165,7 @@ def platform_policy_problem(header: str) -> str | None:
     nonce = _single_nonce(directives.get("script-src", []))
     if nonce is None or directives["script-src"] != ["'self'", nonce]:
         return f"Expected script-src 'self' plus one request nonce; received {header!r}"
-    return style_policy_problem(directives, nonce, header)
+    return script_elem_problem(directives, header) or style_policy_problem(directives, nonce, header)
 
 
 def strict_profile_problem(header: str, profile: str) -> str | None:
@@ -177,7 +189,7 @@ def strict_profile_problem(header: str, profile: str) -> str | None:
     expected = expected_script_sources(profile, nonces[0])
     if sources != expected:
         return f"Expected script-src sources {expected!r}; received {sources!r}"
-    return style_policy_problem(directives, nonces[0], header)
+    return script_elem_problem(directives, header) or style_policy_problem(directives, nonces[0], header)
 
 
 def csp_check(expected_profile: str) -> str:

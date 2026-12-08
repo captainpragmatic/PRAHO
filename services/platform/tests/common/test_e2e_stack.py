@@ -651,6 +651,25 @@ class CSPCheckTests(TestCase):
             with self.subTest(profile=profile, case="strict"):
                 self.assertIsNone(stack.strict_profile_problem(_csp(profile), profile))
 
+    def test_strict_policies_refuse_a_script_src_elem_that_reopens_inline_scripts(self) -> None:
+        """script-src-elem overrides script-src for <script> elements, so a permissive one lets un-nonced
+        inline scripts run while script-src looks strict. The browser oracle's script control is an
+        attribute handler, so it would not notice: the validator must."""
+        for profile in ("phase2-target", "phase3-target"):
+            strict = _csp(profile)
+            script_src = " ".join(stack.parse_csp(strict)["script-src"])
+            with self.subTest(profile=profile, case="permissive script-src-elem"):
+                weak = f"{strict}; script-src-elem 'self' 'unsafe-inline'"
+                self.assertIsNotNone(stack.strict_profile_problem(weak, profile))
+            with self.subTest(profile=profile, case="script-src-elem repeating script-src"):
+                self.assertIsNone(stack.strict_profile_problem(f"{strict}; script-src-elem {script_src}", profile))
+        platform = (
+            "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; "
+            "script-src 'self' 'nonce-n0'; script-src-attr 'none'"
+        )
+        self.assertIsNotNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'unsafe-inline'"))
+        self.assertIsNone(stack.platform_policy_problem(f"{platform}; script-src-elem 'self' 'nonce-n0'"))
+
     def test_platform_policy_check_accepts_only_the_strict_platform_policy(self) -> None:
         strict = (
             "default-src 'self'; style-src 'self' 'nonce-n0'; style-src-attr 'none'; font-src 'self'; "
