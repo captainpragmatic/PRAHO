@@ -73,12 +73,13 @@
         networks=[ipaddress.ip_network(v,strict=True) for v in values];
         assert all(v.prefixlen>0 for v in networks);
         required=[ipaddress.ip_network(v,strict=True) for v in platform];
-        assert all(any(r.version==n.version and r.subnet_of(n) for n in networks) for r in required), 'Platform addresses must be protected';
+        assert all(any(r.version==n.version and r.subnet_of(n) for n in networks) for r in required), 'Platform and operator addresses must be protected';
         result=sorted({str(v) for v in networks}|{'127.0.0.1/32','::1/128'});
         assert len(result)<=256;
         print(json.dumps(result))
       - "{{ crowdsec_protected_cidrs | to_json }}"
-      - "{{ crowdsec_platform_cidrs | to_json }}"
+      # A Portal's never-ban list must cover Platform and the operator SSH sources, even when set explicitly.
+      - "{{ ((crowdsec_platform_cidrs + (ssh_allowed_cidrs | default([]))) if crowdsec_host_kind == 'portal' else []) | to_json }}"
   delegate_to: localhost
   become: false
   changed_when: false

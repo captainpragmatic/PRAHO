@@ -47,7 +47,9 @@ from those. On a combined staging host include its own public addresses, since
 Platform's callbacks reach the Portal through them. Monitoring takes
 `PRAHO_MONITORING_CIDRS`. The role refuses a Portal policy without Platform
 addresses, and an explicit `crowdsec_protected_cidrs` still replaces the derived
-list but must contain every `crowdsec_platform_cidrs` entry.
+list but must still cover every `crowdsec_platform_cidrs` and `ssh_allowed_cidrs`
+entry, compared as networks. Nodes keep `node_admin_allowed_cidrs` and are not
+checked against Portal inputs.
 
 ```yaml
 crowdsec_host_kind: portal

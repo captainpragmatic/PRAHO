@@ -212,5 +212,6 @@ CrowdSec sees.
 **The Portal never-ban list derives from inventory.** For a Portal host the role
 composes `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` and optional
 `crowdsec_monitoring_cidrs`, and refuses a policy without Platform's addresses. An
-explicit `crowdsec_protected_cidrs` still wins but must include them. The
+explicit `crowdsec_protected_cidrs` still wins but must cover them and the operator
+SSH sources. The
 split-host topology from #769 has merged.

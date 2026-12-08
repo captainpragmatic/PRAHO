@@ -108,8 +108,8 @@ def test_portal_monitoring_sources_are_optional(tmp_path: Path) -> None:
     assert accepted
 
 
-def test_explicit_protected_list_wins_but_must_still_cover_platform(tmp_path: Path) -> None:
-    explicit = ["192.0.2.99/32", *PLATFORM]
+def test_explicit_protected_list_wins_but_must_still_cover_platform_and_operators(tmp_path: Path) -> None:
+    explicit = ["192.0.2.0/24", "2001:db8::/64", *PLATFORM]
     protected, accepted = _resolve(
         tmp_path,
         {
@@ -130,6 +130,29 @@ def test_explicit_protected_list_wins_but_must_still_cover_platform(tmp_path: Pa
         },
     )
     assert not accepted
+    _, accepted = _resolve(
+        tmp_path / "operators-left-out",
+        {
+            "crowdsec_host_kind": "portal",
+            "ssh_allowed_cidrs": OPERATOR,
+            "crowdsec_platform_cidrs": PLATFORM,
+            "crowdsec_protected_cidrs": PLATFORM,
+        },
+    )
+    assert not accepted
+
+
+def test_node_inheriting_portal_platform_addresses_keeps_its_own_inventory(tmp_path: Path) -> None:
+    protected, accepted = _resolve(
+        tmp_path,
+        {
+            "node_admin_allowed_cidrs": ["10.9.9.9/32"],
+            "ssh_allowed_cidrs": OPERATOR,
+            "crowdsec_platform_cidrs": PLATFORM,
+        },
+    )
+    assert protected == ["10.9.9.9/32"]
+    assert accepted
 
 
 def test_platform_coverage_compares_networks_not_spellings(tmp_path: Path) -> None:
