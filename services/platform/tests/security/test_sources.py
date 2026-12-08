@@ -94,7 +94,7 @@ class SourceEnrollmentTests(TestCase):
             services.enroll_source(self.config, self.admin)
         self.assertEqual(SecuritySource.objects.count(), 1)
 
-    def test_key_file_changes_require_explicit_reconfiguration_and_local_is_staging_portal_only(self) -> None:
+    def test_key_file_changes_require_explicit_reconfiguration_and_loopback_is_staging_portal_only(self) -> None:
         source = services.enroll_source(self.config, self.admin)
         before = transport.capture_connection(source).identity
         self.key.write_bytes(b"fixture private identity two")
@@ -102,21 +102,22 @@ class SourceEnrollmentTests(TestCase):
             transport.capture_connection(source)
         source = services.reconfigure_source(source.pk, self.config, self.admin)
         self.assertNotEqual(transport.capture_connection(source).identity, before)
-        local = replace(
-            self.config, transport="local", hostname="localhost", port=0, host_keys="", installation_id=uuid4()
-        )
+        loopback = replace(self.config, hostname="127.0.0.1", installation_id=uuid4())
         with self.assertRaises(ValidationError):
-            services.enroll_source(local, self.admin)
+            services.enroll_source(loopback, self.admin)
         with (
             override_settings(PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED=True, ENVIRONMENT="production"),
             self.assertRaises(ValidationError),
         ):
-            services.enroll_source(local, self.admin)
+            services.enroll_source(loopback, self.admin)
         with override_settings(PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED=True, ENVIRONMENT="staging"):
-            enrolled = services.enroll_source(local, self.admin)
-            with patch("apps.common.crowdsec_transport.local_rpc") as call:
-                self.assertEqual(transport.capture_connection(enrolled).transport, "local")
+            enrolled = services.enroll_source(loopback, self.admin)
+            with patch("apps.common.crowdsec_transport.remote_rpc") as call:
+                captured = transport.capture_connection(enrolled)
                 call.assert_not_called()
+            self.assertEqual(captured.transport, "ssh")
+            assert captured.endpoint is not None
+            self.assertTrue(captured.endpoint.loopback_allowed)
 
     def test_retirement_preserves_last_observed_ban_and_its_absolute_expiry(self) -> None:
         source = services.enroll_source(self.config, self.admin)

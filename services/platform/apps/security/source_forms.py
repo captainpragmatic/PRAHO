@@ -28,15 +28,16 @@ class SourceReasonForm(forms.Form):
 
 class SourceEnrollmentForm(forms.Form):
     kind = forms.ChoiceField(choices=[("node", _("Node")), ("portal", _("Portal"))], label=_("Source kind"))
-    transport = forms.ChoiceField(
-        choices=[("ssh", _("SSH")), ("local", _("Local staging source"))], label=_("Connection")
+    hostname = forms.CharField(
+        max_length=253,
+        label=_("Enrolled hostname"),
+        help_text=_("A DNS name or canonical address. The staging Portal enrols its own host as 127.0.0.1."),
     )
-    hostname = forms.CharField(max_length=253, label=_("Enrolled hostname"))
-    port = forms.IntegerField(min_value=0, max_value=65535, initial=9876, label=_("SSH port (0 for local)"))
+    port = forms.IntegerField(min_value=1, max_value=65535, initial=9876, label=_("SSH port"))
     host_keys = forms.CharField(
         max_length=16384,
-        required=False,
         label=_("Independently enrolled SSH host keys"),
+        help_text=_("One key per line, type and base64 only, without the trailing comment."),
         widget=forms.Textarea(attrs={"rows": 3}),
     )
     virtualmin_server: forms.ModelChoiceField[VirtualminServer] = forms.ModelChoiceField(
@@ -78,7 +79,7 @@ class SourceEnrollmentForm(forms.Form):
         node = cast("VirtualminServer | None", self.cleaned_data["virtualmin_server"])
         return SourceConfiguration(
             kind=cast("str", self.cleaned_data["kind"]),
-            transport=cast("str", self.cleaned_data["transport"]),
+            transport="ssh",
             hostname=cast("str", self.cleaned_data["hostname"]),
             port=cast("int", self.cleaned_data["port"]),
             host_keys=cast("str", self.cleaned_data["host_keys"]),

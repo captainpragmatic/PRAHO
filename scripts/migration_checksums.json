@@ -170,6 +170,7 @@
     "services/platform/apps/security/migrations/0002_customer_ip_observations.py": "3b8d89961adadb9a8e49cb2ad266c1cbfa60d8d46522ef49e3dd42023f4b4344",
     "services/platform/apps/security/migrations/0003_merge_actions_observations.py": "1f4f7a5fc98dc8fcb7fd1b9d254ce398a173a94a757b6eaf5f03ee8589066084",
     "services/platform/apps/security/migrations/0004_customer_ip_erasure_guard.py": "b5736d70dc877d66aab544dcaf6864259eacba623c082f9923e96f38d209cd50",
+    "services/platform/apps/security/migrations/0005_ssh_only_transport.py": "41167b39dfe124fe94b1ae4803e85ff1dd9133e7e9ae3d907f80862b197ccf6f",
     "services/platform/apps/settings/migrations/0001_initial.py": "871979fab3cd12b6043a52acee99bef62a7007e2bf90ed6430411d6082cb2f24",
     "services/platform/apps/settings/migrations/0002_seed_selling_currency.py": "77f062e980f5edc970631b944dd0f0561c9fa059611c3f11f7c803c53a6bc16a",
     "services/platform/apps/settings/migrations/0003_setting_activation.py": "495c17809a3fb388e088f7c03cf4fc80508d38fde6040b963c92496dfe6d034c",

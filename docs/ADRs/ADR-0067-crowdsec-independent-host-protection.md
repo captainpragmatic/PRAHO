@@ -187,3 +187,63 @@ use interval+timeout ban sets with the opt-in backend. Exact hashes and source
 provenance are locked. See [the trials](../security/crowdsec-bouncer-trials.md).
 This amends the candidate artifact choice; it does not waive host installation,
 configuration, kernel or rollout qualification.
+
+## Portal decisions recorded, 2026-12-08
+
+**Per-account brute force from many addresses is not CrowdSec's job.** CrowdSec
+stays IP-based, and the Portal parser deliberately leaves the account pseudonym
+out of event metadata ([contract](../security/crowdsec-contract.md), Portal
+acquisition and privacy). A slow attack on one account from many addresses never makes a single
+address worth banning, and banning one of them would not stop it. The per-account
+defence is Platform's lockout: `portal_login_api` refuses a locked account and
+charges each failed password through `User.increment_failed_login_attempts`
+(`ACCOUNT_LOCKOUT_THRESHOLD`, default 5, then progressive delays capped at four
+hours). Signed-in password checks use the same counter through
+`apps/users/credentials.py`. CrowdSec covers the other shape: many failures, or
+spraying across accounts, from one address.
+
+**Passive password-reset requests are not counted.** Only reset throttle refusals
+reach `praho-portal-auth-throttle`. A reset request is not evidence of an attack.
+Customers who forgot their password send several, and shared NAT puts many of
+them behind one address. Counting requests would ban the people trying to get
+back in. The reset throttles already bound a flood, and their refusals are what
+CrowdSec sees.
+
+**The Portal never-ban list derives from inventory.** For a Portal host the role
+composes `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` and optional
+`crowdsec_monitoring_cidrs`, and refuses a policy without Platform's addresses. An
+explicit `crowdsec_protected_cidrs` still wins but must cover them and the operator
+SSH sources. The
+split-host topology from #769 has merged.
+
+## Gateway transport and restriction, 2026-12-08
+
+**Staging reads its own host over the SSH gateway.** The staging local transport
+ran `sudo -n <helper>` from inside the Platform services, whose `NoNewPrivileges`,
+`ProtectSystem=strict` and `ProtectHome` sandbox makes that impossible, and the
+failure was not logged. Platform now has one transport: SSH through the forced
+gateway, which sshd starts outside the service sandbox. The staging Portal enrols
+its own host as the literal `127.0.0.1`, only under the staging settings module
+with `PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED`. Every other loopback, unspecified or
+non-canonical numeric destination is refused at enrolment, and each connection
+resolves the name once, refuses the whole answer if any address is forbidden, and
+hands paramiko the socket it validated, so a rebinding resolver cannot reach
+loopback. The local transport and its sudo reader are removed; migration
+`security.0005` refuses to run while a live local source exists and keeps retired
+ones as history. Failures are logged by a closed category only.
+
+**Deploys keep the gateway's SSH restriction.** Native deploys ran the SSH role
+with the gateway flag at its default false and dropped the Match block, leaving a
+key that could run any command as the gateway account. The role now decides the
+restriction from the requested flag and read-only host evidence (account, a key in
+any effective authorized-keys file, installation marker, the managed block),
+read under the SSH transition lock. Unset keeps it on an adopted host; an
+explicit false there is refused before any change, which on a Virtualmin node
+means selecting the CrowdSec profile right after adoption; withdrawal is explicit,
+recorded on the host, and only after every key is gone. Each phase proves the
+gateway context before it commits. The key is pinned with
+`restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway"`, so it can
+only start the helper even without the Match block, and the sudoers grant replaces
+`env_keep` and sets `!env_check` so client-sent `LC_*` values never reach the root
+helper. These change every host's configuration digest once; see the operations
+guide for the requalification order.

@@ -38,7 +38,7 @@ Match User praho-webmin-tunnel
 Match all
 # END PRAHO WEBMIN TUNNEL
 {% endif %}
-{% if ssh_crowdsec_gateway_enabled | default(false) %}
+{% if ssh_crowdsec_gateway_effective | default(false) %}
 # BEGIN PRAHO CROWDSEC GATEWAY
 Match User praho-crowdsec
     ForceCommand sudo -n /usr/local/libexec/praho-crowdsec-gateway

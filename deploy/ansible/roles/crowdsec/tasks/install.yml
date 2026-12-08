@@ -13,12 +13,15 @@
       - crowdsec_ssh_acquisition in ['journalctl', 'file']
       - crowdsec_protected_cidrs is sequence and crowdsec_protected_cidrs is not string
       - crowdsec_protected_cidrs | length > 0
+      - crowdsec_platform_cidrs is sequence and crowdsec_platform_cidrs is not string
+      - crowdsec_monitoring_cidrs is sequence and crowdsec_monitoring_cidrs is not string
+      # A Portal ban on Platform's addresses would cut API calls and webhooks in both directions.
+      - crowdsec_host_kind != 'portal' or crowdsec_platform_cidrs | length > 0
       - >-
         crowdsec_gateway_public_key | trim is match('^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+(?: [^\r\n]*)?$')
       - crowdsec_policy_preview or crowdsec_simulation or crowdsec_enforcement_qualified | bool
-      - not crowdsec_local_reader_user or (crowdsec_host_kind == 'portal' and crowdsec_staging_local_source | bool)
-      - not crowdsec_local_reader_user or crowdsec_local_reader_user is match('^[a-z_][a-z0-9_-]{0,31}$')
-      - crowdsec_local_reader_user not in ['root', 'praho-crowdsec']
+      # Removed: staging reads its own host through the SSH gateway at 127.0.0.1, never a sudo grant.
+      - crowdsec_local_reader_user is not defined and crowdsec_staging_local_source is not defined
     fail_msg: Explicit protected inventory, a dedicated gateway key and fresh enforcement qualification are required.
 
 - name: Load immutable controller artifacts
@@ -64,13 +67,18 @@
       - >-
         import ipaddress,json,sys;
         values=json.loads(sys.argv[1]);
-        assert all(isinstance(v,str) and '%' not in v for v in values);
+        platform=json.loads(sys.argv[2]);
+        assert all(isinstance(v,str) and '%' not in v for v in values+platform);
         networks=[ipaddress.ip_network(v,strict=True) for v in values];
         assert all(v.prefixlen>0 for v in networks);
+        required=[ipaddress.ip_network(v,strict=True) for v in platform];
+        assert all(any(r.version==n.version and r.subnet_of(n) for n in networks) for r in required), 'Platform and operator addresses must be protected';
         result=sorted({str(v) for v in networks}|{'127.0.0.1/32','::1/128'});
         assert len(result)<=256;
         print(json.dumps(result))
       - "{{ crowdsec_protected_cidrs | to_json }}"
+      # A Portal's never-ban list must cover Platform and the operator SSH sources, even when set explicitly.
+      - "{{ ((crowdsec_platform_cidrs + (ssh_allowed_cidrs | default([]))) if crowdsec_host_kind == 'portal' else []) | to_json }}"
   delegate_to: localhost
   become: false
   changed_when: false
@@ -81,30 +89,12 @@
     crowdsec_inventory: "{{ crowdsec_inventory_result.stdout | from_json }}"
     crowdsec_hub_leaves: "{{ crowdsec_lock.hub.files | selectattr('host_kinds', 'contains', crowdsec_host_kind) | list }}"
 
-- name: Require the restricted SSH context before creating a login principal
-  ansible.builtin.command:
-    argv: [/usr/sbin/sshd, -T, -C, 'user=praho-crowdsec,host=localhost,addr=127.0.0.1']
-  changed_when: false
-  register: crowdsec_ssh_context
-
 - name: Refuse a gateway key before effective SSH restrictions exist
-  ansible.builtin.assert:
-    that:
-      - "'forcecommand sudo -n /usr/local/libexec/praho-crowdsec-gateway' in crowdsec_ssh_context.stdout_lines"
-      - "'disableforwarding yes' in crowdsec_ssh_context.stdout_lines"
-      - "'permittty no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowtcpforwarding no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowstreamlocalforwarding no' in crowdsec_ssh_context.stdout_lines"
-      - "'allowagentforwarding no' in crowdsec_ssh_context.stdout_lines"
-    fail_msg: Apply and prove the SSH CrowdSec extension before adopting its working-shell principal.
-
-- name: Verify an explicitly configured staging reader exists and is nonroot
-  ansible.builtin.command:
-    argv: [/usr/bin/id, -u, '{{ crowdsec_local_reader_user }}']
-  changed_when: false
-  register: crowdsec_local_reader_uid
-  when: crowdsec_local_reader_user | length > 0
-  failed_when: crowdsec_local_reader_uid.rc != 0 or crowdsec_local_reader_uid.stdout | int == 0
+  ansible.builtin.include_role:
+    name: ssh-hardening
+    tasks_from: gateway_proof.yml
+  vars:
+    ssh_crowdsec_gateway_effective: true
 
 - name: Refuse database replacement before persistent changes
   ansible.builtin.script:
@@ -679,7 +669,7 @@
 
 - name: Install the restricted gateway key after helpers sudo and effective SSH proof
   ansible.builtin.copy:
-    content: "restrict {{ crowdsec_gateway_public_key | trim }}\n"
+    content: "{{ crowdsec_gateway_key_line }}\n"
     dest: /home/praho-crowdsec/.ssh/authorized_keys
     owner: root
     group: root

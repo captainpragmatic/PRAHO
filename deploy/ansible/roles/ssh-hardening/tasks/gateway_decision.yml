@@ -1,0 +1,41 @@
+---
+# Decide whether sshd keeps the CrowdSec gateway's Match block. The inputs are the requested flag
+# (Platform passes it as an extra variable, which outranks set_fact) and the host evidence that
+# gateway_state.yml gathers. The template reads only ssh_crowdsec_gateway_effective.
+- name: Validate the CrowdSec gateway inputs
+  ansible.builtin.assert:
+    that:
+      - ssh_crowdsec_gateway_enabled is none or ssh_crowdsec_gateway_enabled is boolean
+      - ssh_crowdsec_gateway_withdraw is boolean
+      - ssh_crowdsec_gateway_adopted is boolean
+      - ssh_crowdsec_gateway_keys_present is boolean
+      - not ssh_crowdsec_gateway_withdraw or ssh_crowdsec_gateway_enabled is sameas false
+    fail_msg: >-
+      ssh_crowdsec_gateway_enabled must be true, false or unset, and ssh_crowdsec_gateway_withdraw
+      needs ssh_crowdsec_gateway_enabled false.
+
+- name: Refuse to drop an adopted CrowdSec gateway restriction implicitly
+  ansible.builtin.assert:
+    that:
+      - not (ssh_crowdsec_gateway_enabled is sameas false and ssh_crowdsec_gateway_adopted) or ssh_crowdsec_gateway_withdraw
+      - not ssh_crowdsec_gateway_withdraw or not ssh_crowdsec_gateway_keys_present
+    fail_msg: >-
+      The CrowdSec gateway is adopted on this host, but this run would remove its SSH restriction.
+      On a Virtualmin node, select the CrowdSec profile with the adoption digest first. To withdraw,
+      remove every gateway key file, then run with ssh_crowdsec_gateway_enabled false and
+      ssh_crowdsec_gateway_withdraw true.
+
+- name: Decide the effective CrowdSec gateway restriction
+  ansible.builtin.set_fact:
+    ssh_crowdsec_gateway_effective: >-
+      {{ ssh_crowdsec_gateway_enabled is sameas true
+      or (ssh_crowdsec_gateway_enabled is none and ssh_crowdsec_gateway_adopted) }}
+
+- name: Refuse an overridden CrowdSec gateway decision
+  ansible.builtin.assert:
+    that:
+      - ssh_crowdsec_gateway_effective is boolean
+      - >-
+        ssh_crowdsec_gateway_effective == (ssh_crowdsec_gateway_enabled is sameas true
+        or (ssh_crowdsec_gateway_enabled is none and ssh_crowdsec_gateway_adopted))
+    fail_msg: ssh_crowdsec_gateway_effective is derived; it cannot be supplied as a variable.

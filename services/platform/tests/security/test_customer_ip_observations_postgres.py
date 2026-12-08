@@ -148,7 +148,7 @@ class CustomerIPObservationPostgreSQLTests(HMACTestMixin, TransactionTestCase):
         initial_tables = {name for name in connection.introspection.table_names() if name.startswith("security_")}
         source = SecuritySource.objects.create(
             kind="portal",
-            transport="local",
+            transport="ssh",
             hostname="portal.example.test",
             installation_id="11111111-2222-4333-8444-555555555555",
             configuration_digest="a" * 64,

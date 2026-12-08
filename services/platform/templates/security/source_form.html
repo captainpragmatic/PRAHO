@@ -5,7 +5,7 @@
 <div class="mx-auto max-w-3xl space-y-6 px-4 py-6 sm:px-6 [&_a]:inline-flex [&_a]:min-h-11 [&_a]:min-w-11 [&_a]:items-center [&_a]:px-2 [&_button]:min-h-11 [&_button]:min-w-11 [&_input]:text-base [&_select]:text-base [&_textarea]:text-base [&_input:not([type=checkbox])]:min-h-11 [&_select]:min-h-11 [&_textarea]:min-h-11 [&_input[type=checkbox]]:h-5 [&_input[type=checkbox]]:w-5 [&_input[type=checkbox]]:shrink-0">
   <header>
     <h1 class="break-all text-2xl font-semibold text-slate-100">{% if source %}{% trans "Security source" %}: {{ source.hostname }}{% else %}{% trans "Enroll security source" %}{% endif %}</h1>
-    <p class="mt-2 text-sm text-slate-400">{% trans "Use the physical installation UUID, configuration digest and host keys verified during qualification. Source enrollment schedules background reads; local transport requires explicit staging configuration." %}</p>
+    <p class="mt-2 text-sm text-slate-400">{% trans "Use the physical installation UUID, configuration digest and host keys verified during qualification. Source enrollment schedules background reads over the SSH gateway; only the staging Portal may enrol its own host, as 127.0.0.1." %}</p>
   </header>
   {% if source.retired_at %}
   <p class="text-amber-300">{% trans "This source is retired. A replacement installation needs a new enrollment." %}</p>

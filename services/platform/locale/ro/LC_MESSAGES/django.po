@@ -35095,11 +35095,6 @@ msgstr "Portal"
 msgid "SSH"
 msgstr "SSH"
 
-#: apps/security/models.py:37
-#| msgid "Locale"
-msgid "Local"
-msgstr "Local"
-
 #: apps/security/presentation.py:48 templates/security/dashboard.html:84
 #| msgid "Retained source:"
 msgid "Retired source"
@@ -35237,22 +35232,34 @@ msgstr ""
 msgid "Source kind"
 msgstr "Tipul sursei"
 
-#: apps/security/source_forms.py:32
-#| msgid "Removing source"
-msgid "Local staging source"
-msgstr "Sursă locală de preproducție"
+#: apps/security/models.py:39
+msgid "Local"
+msgstr "Local"
 
-#: apps/security/source_forms.py:34
+#: apps/security/source_forms.py:33
 msgid "Enrolled hostname"
 msgstr "Numele de gazdă înregistrat"
 
-#: apps/security/source_forms.py:35
-msgid "SSH port (0 for local)"
-msgstr "Port SSH (0 pentru acces local)"
+#: apps/security/source_forms.py:34
+msgid ""
+"A DNS name or canonical address. The staging Portal enrols its own host as "
+"127.0.0.1."
+msgstr ""
+"Un nume DNS sau o adresă canonică. Portalul de preproducție își înregistrează"
+" propria gazdă ca 127.0.0.1."
+
+#: apps/security/source_forms.py:36
+msgid "SSH port"
+msgstr "Port SSH"
 
 #: apps/security/source_forms.py:39
 msgid "Independently enrolled SSH host keys"
 msgstr "Chei SSH de gazdă înregistrate independent"
+
+#: apps/security/source_forms.py:40
+msgid "One key per line, type and base64 only, without the trailing comment."
+msgstr ""
+"O cheie pe rând, doar tipul și valoarea base64, fără comentariul de la final."
 
 #: apps/security/source_forms.py:43
 #| msgid "Virtualmin Jobs"
@@ -35296,13 +35303,15 @@ msgstr ""
 "Nodul trebuie să selecteze explicit profilul de validare CrowdSec "
 "corespunzător."
 
-#: apps/security/transport.py:97
-msgid ""
-"A local CrowdSec source requires the explicitly enabled staging Portal "
-"installation."
+#: apps/security/transport.py:111
+msgid "Enrol a CrowdSec source by its canonical address or a DNS name."
+msgstr "Înregistrați o sursă CrowdSec după adresa canonică sau după un nume DNS."
+
+#: apps/security/transport.py:115 apps/security/transport.py:121
+msgid "Only the staging Portal may enrol its own host, as 127.0.0.1."
 msgstr ""
-"O sursă CrowdSec locală necesită instalarea Portal de preproducție activată "
-"explicit."
+"Doar Portalul de preproducție își poate înregistra propria gazdă, ca "
+"127.0.0.1."
 
 #: apps/security/transport.py:105
 #| msgid "Server hostname is required"
@@ -35592,13 +35601,14 @@ msgstr "Înregistrați o sursă de securitate"
 #: templates/security/source_form.html:8
 msgid ""
 "Use the physical installation UUID, configuration digest and host keys "
-"verified during qualification. Source enrollment schedules background reads;"
-" local transport requires explicit staging configuration."
+"verified during qualification. Source enrollment schedules background reads "
+"over the SSH gateway; only the staging Portal may enrol its own host, as "
+"127.0.0.1."
 msgstr ""
 "Folosiți UUID-ul instalării fizice, amprenta configurației și cheile gazdei "
-"verificate la validare. Înregistrarea sursei programează citiri în fundal; "
-"conectarea locală necesită configurarea explicită a mediului de "
-"preproducție."
+"verificate la validare. Înregistrarea sursei programează citiri în fundal "
+"prin poarta SSH; doar Portalul de preproducție își poate înregistra propria "
+"gazdă, ca 127.0.0.1."
 
 #: templates/security/source_form.html:11
 msgid ""

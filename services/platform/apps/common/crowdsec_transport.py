@@ -6,11 +6,9 @@ import hashlib
 import ipaddress
 import json
 import math
-import os
 import queue
 import re
-import select
-import subprocess
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -55,8 +53,39 @@ ACTION_EVIDENCE = {
 _PENDING = threading.BoundedSemaphore(MAX_PENDING_RPCS)
 
 
+# Logged as the only description of a failure: never stderr, never a remote message.
+RPC_FAILURE_CATEGORIES = frozenset(
+    {
+        "destination_forbidden",
+        "resolve",
+        "connect",
+        "host_key",
+        "auth",
+        "deadline",
+        "exit_status",
+        "protocol",
+        "oversize",
+    }
+)
+# Loopback and unspecified destinations, in every family; IPv4-mapped and IPv4-compatible IPv6
+# forms are reduced to IPv4 before this check.
+_FORBIDDEN_DESTINATIONS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+)
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+_STAGING_LOOPBACK = ipaddress.ip_address("127.0.0.1")
+
+
 class CrowdSecRPCError(RuntimeError):
     """No response is committed unless a complete matching success was verified."""
+
+    def __init__(self, message: str = "CrowdSec RPC failed", *, category: str = "protocol") -> None:
+        super().__init__(message)
+        self.category = category if category in RPC_FAILURE_CATEGORIES else "protocol"
+        self.stderr_bytes = 0
 
 
 @dataclass(frozen=True)
@@ -65,10 +94,56 @@ class Endpoint:
     port: int
     host_keys: str
     private_key_path: str
+    # Set only by enrolment for the staging Portal reading its own host at the literal 127.0.0.1.
+    loopback_allowed: bool = False
 
 
-def _fail() -> NoReturn:
-    raise CrowdSecRPCError("CrowdSec RPC failed")
+def _fail(category: str = "protocol") -> NoReturn:
+    raise CrowdSecRPCError("CrowdSec RPC failed", category=category)
+
+
+def destination_forbidden(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether an address is loopback or unspecified, including its IPv6 spellings of IPv4."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif address in _IPV4_COMPATIBLE and address not in _FORBIDDEN_DESTINATIONS[2:]:
+            address = ipaddress.IPv4Address(int(address))
+    return any(address in network for network in _FORBIDDEN_DESTINATIONS if network.version == address.version)
+
+
+def connect_validated(endpoint: Endpoint, *, deadline: float) -> socket.socket:
+    """Resolve once, refuse any forbidden answer, and connect to a validated address.
+
+    The returned socket is handed to paramiko, so the name is never resolved a second time: a
+    rebinding resolver cannot swap a validated public answer for loopback.
+    """
+    try:
+        answers = socket.getaddrinfo(endpoint.hostname, endpoint.port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise CrowdSecRPCError(category="resolve") from error
+    candidates = []
+    for family, kind, protocol, _canonical, sockaddr in answers:
+        address = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
+        if destination_forbidden(address) and not (
+            endpoint.loopback_allowed and endpoint.hostname == str(_STAGING_LOOPBACK) and address == _STAGING_LOOPBACK
+        ):
+            raise CrowdSecRPCError(category="destination_forbidden")
+        candidates.append((family, kind, protocol, sockaddr))
+    if not candidates:
+        _fail("resolve")
+    failure: OSError | None = None
+    for family, kind, protocol, sockaddr in candidates:
+        connection = socket.socket(family, kind, protocol)
+        try:
+            connection.settimeout(max(0.01, deadline - time.monotonic()))
+            connection.connect(sockaddr)
+        except OSError as error:
+            connection.close()
+            failure = error
+            continue
+        return connection
+    raise CrowdSecRPCError(category="connect") from failure
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -501,9 +576,11 @@ def _remote(client: paramiko.SSHClient, endpoint: Endpoint, raw: bytes, deadline
     configure_strict_host_key_checking(
         client, host_keys=endpoint.host_keys, hostnames=(endpoint.hostname,), port=endpoint.port
     )
+    validated = connect_validated(endpoint, deadline=deadline)
     client.connect(
         hostname=endpoint.hostname,
         port=endpoint.port,
+        sock=validated,
         username="praho-crowdsec",
         key_filename=endpoint.private_key_path,
         allow_agent=False,
@@ -527,21 +604,23 @@ def _remote(client: paramiko.SSHClient, endpoint: Endpoint, raw: bytes, deadline
             if channel.recv_ready():
                 output.extend(channel.recv(min(CHUNK_SIZE, MAX_RESPONSE + 1 - len(output))))
                 if len(output) > MAX_RESPONSE:
-                    _fail()
+                    _fail("oversize")
                 continue
             if channel.recv_stderr_ready():
                 error_bytes += len(channel.recv_stderr(CHUNK_SIZE))
                 if error_bytes > MAX_REQUEST:
-                    _fail()
+                    _fail("oversize")
                 continue
             if channel.exit_status_ready() and getattr(channel, "eof_received", False):
                 if channel.recv_exit_status() != 0:
-                    _fail()
+                    failure = CrowdSecRPCError(category="exit_status")
+                    failure.stderr_bytes = error_bytes  # a count only; the bytes are never kept
+                    raise failure
                 return bytes(output)
             if channel.closed:
-                _fail()
+                _fail("exit_status")
             time.sleep(0.01)
-        _fail()
+        _fail("deadline")
     finally:
         channel.close()
 
@@ -568,53 +647,26 @@ def remote_rpc(endpoint: Endpoint, raw: bytes) -> dict[str, object]:
     worker.start()
     try:
         result = completed.get(timeout=RPC_TIMEOUT)
+        if isinstance(result, CrowdSecRPCError):
+            raise result
         if isinstance(result, Exception):
-            raise CrowdSecRPCError("CrowdSec RPC failed") from result
+            raise CrowdSecRPCError(category=_failure_category(result)) from result
         return parse_response(result, raw)
     except queue.Empty as error:
-        raise CrowdSecRPCError("CrowdSec RPC deadline exceeded") from error
+        raise CrowdSecRPCError("CrowdSec RPC deadline exceeded", category="deadline") from error
     finally:
         client.close()
 
 
-def local_rpc(raw: bytes) -> dict[str, object]:
-    """Staging uses the same root-owned helper through one no-argument sudo grant."""
-    _request(raw)
-    deadline = time.monotonic() + RPC_TIMEOUT
-    argv = ["/usr/bin/sudo", "-n", "/usr/local/libexec/praho-crowdsec-gateway"]
-    try:
-        with subprocess.Popen(  # noqa: S603 -- fixed helper and sudo only
-            argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
-        ) as child:
-            timer = threading.Timer(RPC_TIMEOUT, child.kill)
-            timer.daemon = True
-            timer.start()
-            try:
-                assert child.stdin is not None and child.stdout is not None
-                child.stdin.write(raw)
-                child.stdin.close()
-                output = bytearray()
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
-                        _fail()
-                    part = os.read(child.stdout.fileno(), min(CHUNK_SIZE, MAX_RESPONSE + 1 - len(output)))
-                    if not part:
-                        break
-                    output.extend(part)
-                    if len(output) > MAX_RESPONSE:
-                        _fail()
-                if child.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-                    _fail()
-                return parse_response(bytes(output), raw)
-            finally:
-                timer.cancel()
-                if child.poll() is None:
-                    child.kill()
-                    child.wait()
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        raise CrowdSecRPCError("CrowdSec RPC failed") from error
+def _failure_category(error: BaseException) -> str:
+    if isinstance(error, paramiko.BadHostKeyException) or (
+        isinstance(error, paramiko.SSHException) and "known_hosts" in str(error)
+    ):
+        return "host_key"
+    if isinstance(error, paramiko.AuthenticationException):
+        return "auth"
+    if isinstance(error, TimeoutError):
+        return "deadline"
+    if isinstance(error, paramiko.SSHException | EOFError | ValueError):
+        return "protocol"
+    return "connect"

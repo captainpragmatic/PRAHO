@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -81,38 +82,69 @@ def _node_identity(source: SecuritySource) -> str:
     return connection_identity(server)
 
 
-def _connection(source: SecuritySource, *, enrolling: bool) -> SourceConnection:
-    endpoint = None
-    node_identity = _node_identity(source)
-    if source.transport == "local":
-        if not (
-            getattr(settings, "PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED", False)
-            and getattr(settings, "ENVIRONMENT", "") == "staging"
-            and source.kind == "portal"
-            and source.hostname == "localhost"
-            and source.port == 0
-            and not source.host_keys
-        ):
+def _staging_loopback_enabled(source: SecuritySource) -> bool:
+    return (
+        bool(getattr(settings, "PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED", False))
+        and getattr(settings, "ENVIRONMENT", "") == "staging"
+        and source.kind == "portal"
+        and source.hostname == "127.0.0.1"
+    )
+
+
+def _destination_authority(source: SecuritySource) -> bool:
+    """Refuse loopback, unspecified and non-canonical numeric destinations; True for staging's own host.
+
+    Only the staging Portal reading its own host may enrol the literal 127.0.0.1. The connection
+    check repeats this on every resolved address, so a DNS name cannot reach loopback either.
+    """
+    hostname = source.hostname
+    lowered = hostname.lower()
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+        try:
+            socket.inet_aton(hostname)
+        except OSError:
+            pass
+        else:  # 127.1, 2130706433, 0x7f000001, 0177.0.0.1: numeric, but not a canonical address
             raise ValidationError(
-                _("A local CrowdSec source requires the explicitly enabled staging Portal installation.")
-            )
-        key_identity = ""
-    elif source.transport == "ssh":
-        try:
-            ipaddress.ip_address(source.hostname)
-        except ValueError:
-            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", source.hostname):
-                raise ValidationError(_("An enrolled CrowdSec SSH hostname is required.")) from None
-        try:
-            parse_ssh_host_keys(source.host_keys)
-        except ValueError as error:
-            raise ValidationError(_("Strict independently enrolled CrowdSec SSH host keys are required.")) from error
-        if not 1 <= source.port <= MAX_SSH_PORT:
-            raise ValidationError(_("The enrolled CrowdSec SSH port is invalid."))
-        key_path, key_identity = _key()
-        endpoint = gateway.Endpoint(source.hostname, source.port, source.host_keys, key_path)
-    else:
-        raise ValidationError(_("The CrowdSec source transport is unsupported."))
+                _("Enrol a CrowdSec source by its canonical address or a DNS name."), code="noncanonical_address"
+            ) from None
+        if lowered == "localhost" or lowered.endswith(".localhost"):
+            raise ValidationError(
+                _("Only the staging Portal may enrol its own host, as 127.0.0.1."), code="loopback_source"
+            ) from None
+    if literal is None or not gateway.destination_forbidden(literal):
+        return False
+    if not _staging_loopback_enabled(source):
+        raise ValidationError(
+            _("Only the staging Portal may enrol its own host, as 127.0.0.1."), code="loopback_source"
+        )
+    return True
+
+
+def _connection(source: SecuritySource, *, enrolling: bool) -> SourceConnection:
+    if source.transport != "ssh":
+        raise ValidationError(_("The CrowdSec source transport is unsupported."), code="unsupported_transport")
+    # Decided before the key or host keys are read, so a refusal names the destination itself.
+    loopback_allowed = _destination_authority(source)
+    node_identity = _node_identity(source)
+    try:
+        ipaddress.ip_address(source.hostname)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", source.hostname):
+            raise ValidationError(_("An enrolled CrowdSec SSH hostname is required.")) from None
+    try:
+        parse_ssh_host_keys(source.host_keys)
+    except ValueError as error:
+        raise ValidationError(_("Strict independently enrolled CrowdSec SSH host keys are required.")) from error
+    if not 1 <= source.port <= MAX_SSH_PORT:
+        raise ValidationError(_("The enrolled CrowdSec SSH port is invalid."))
+    key_path, key_identity = _key()
+    endpoint = gateway.Endpoint(
+        source.hostname, source.port, source.host_keys, key_path, loopback_allowed=loopback_allowed
+    )
     if enrolling:
         source.key_identity, source.virtualmin_identity = key_identity, node_identity
     elif source.key_identity != key_identity or source.virtualmin_identity != node_identity:
@@ -136,6 +168,19 @@ def _connection(source: SecuritySource, *, enrolling: bool) -> SourceConnection:
     )
 
 
+def failure_category(error: BaseException) -> str:
+    """A bounded, non-secret description of a failed host read or action, for log lines only."""
+    if isinstance(error, gateway.CrowdSecRPCError):
+        return error.category
+    if isinstance(error, ValidationError):
+        return "enrolment"
+    if isinstance(error, ValueError | TypeError):
+        return "protocol"
+    if isinstance(error, OSError):
+        return "connect"
+    return "internal"
+
+
 def bind_connection(source: SecuritySource) -> SourceConnection:
     return _connection(source, enrolling=True)
 
@@ -156,12 +201,9 @@ def _call(connection: SourceConnection, operation: str, payload: dict[str, objec
         },
         separators=(",", ":"),
     ).encode()
-    if connection.transport == "local":
-        response = gateway.local_rpc(request)
-    elif connection.endpoint is not None:
-        response = gateway.remote_rpc(connection.endpoint, request)
-    else:
+    if connection.endpoint is None:
         raise gateway.CrowdSecRPCError("CrowdSec RPC failed")
+    response = gateway.remote_rpc(connection.endpoint, request)
     # Preserve protocol checks at this adapter boundary as well, including alternate clients.
     checked = gateway.parse_response(json.dumps(response, allow_nan=False).encode(), request)
     return cast("dict[str, object]", checked["result"])

@@ -13,6 +13,7 @@ from apps.provisioning.crowdsec_policy import CROWDSEC_PROFILE, verify_configura
 from apps.provisioning.virtualmin_security_policy import verify_ssh_policy
 
 __all__ = ["ssh_target"]
+GATEWAY_KEY_OPTIONS = 'restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway" '
 pytestmark = pytest.mark.docker
 
 
@@ -23,7 +24,7 @@ def test_gateway_qualification_requires_exact_principal_key_and_effective_force_
     docker("exec", container, "mkdir", "-p", "/home/praho-crowdsec/.ssh")
     public = docker("exec", container, "cat", "/root/controller.pub").stdout
     key_path = "/home/praho-crowdsec/.ssh/authorized_keys"
-    docker("exec", "-i", container, "tee", key_path, input_text="restrict " + public)
+    docker("exec", "-i", container, "tee", key_path, input_text=GATEWAY_KEY_OPTIONS + public)
     docker("exec", container, "chmod", "600", key_path)
     applied = harden(container, extra={"ssh_webmin_tunnel_enabled": True, "ssh_crowdsec_gateway_enabled": True})
     assert applied.returncode == 0, applied.stdout[-6000:] + applied.stderr[-1000:]
@@ -60,10 +61,11 @@ def test_gateway_qualification_requires_exact_principal_key_and_effective_force_
     with pytest.raises(ValidationError):
         verify_ssh_policy(evidence, [expected_operator])
 
-    docker("exec", "-i", container, "tee", key_path, input_text=public)
-    with pytest.raises(ValidationError):
-        qualify(inspect())
-    docker("exec", "-i", container, "tee", key_path, input_text="restrict " + public)
+    for unpinned in (public, "restrict " + public):
+        docker("exec", "-i", container, "tee", key_path, input_text=unpinned)
+        with pytest.raises(ValidationError):
+            qualify(inspect())
+    docker("exec", "-i", container, "tee", key_path, input_text=GATEWAY_KEY_OPTIONS + public)
     docker("exec", container, "usermod", "--shell", "/usr/sbin/nologin", "praho-crowdsec")
     with pytest.raises(ValidationError):
         qualify(inspect())

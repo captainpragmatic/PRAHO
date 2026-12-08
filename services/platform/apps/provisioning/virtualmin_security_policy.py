@@ -811,7 +811,8 @@ def _verify_gateway_ssh(rows: dict[str, list[object]], key_files: list[str], fin
         or account["home"] != "/home/praho-crowdsec"
         or account["shell"] != "/bin/sh"
         or _ssh_single(rows, "GATEWAY_KEYS") != {"status": "complete", "files": key_files}
-        or rows.get("GATEWAY_KEY") != [{"fingerprint": fingerprint, "options": ["restrict"]}]
+        or rows.get("GATEWAY_KEY")
+        != [{"fingerprint": fingerprint, "options": ["command=" + GATEWAY_COMMAND, "restrict"]}]
     ):
         _ssh_fail()
 

@@ -166,6 +166,10 @@
 
 - name: Transition with a timed recovery path
   block:
+    # Read under the transition lock, so a concurrent adoption cannot leave a stale decision.
+    - name: Decide the CrowdSec gateway restriction from the input and the host, before any change
+      ansible.builtin.include_tasks: gateway_state.yml
+
     - name: Prepare keys and firewall with exclusive transition ownership
       ansible.builtin.include_tasks: prepare.yml
 
@@ -249,6 +253,21 @@
       delegate_to: localhost
       become: false
       when: ssh_previous_port | int != ssh_target_port | int
+
+    - name: Record an explicit CrowdSec gateway withdrawal
+      ansible.builtin.copy:
+        content: "withdrawn\n"
+        dest: "{{ ssh_crowdsec_gateway_withdrawn_marker }}"
+        owner: root
+        group: root
+        mode: '0600'
+      when: ssh_crowdsec_gateway_withdraw | bool
+
+    - name: Clear an earlier withdrawal once the gateway is adopted again
+      ansible.builtin.file:
+        path: "{{ ssh_crowdsec_gateway_withdrawn_marker }}"
+        state: absent
+      when: ssh_crowdsec_gateway_enabled is sameas true
   rescue:
     - name: Restore the last verified configuration
       ansible.builtin.command:

@@ -37,6 +37,28 @@ separate from the administrative identity. Keep its private half outside the
 repository. Platform enrollment must contain the exact host keys and the separate
 gateway public key through `PRAHO_CROWDSEC_SSH_PUBLIC_KEY_PATH`.
 
+A Portal host (`crowdsec_host_kind: portal`) derives its never-ban list instead:
+the operator SSH sources (`ssh_allowed_cidrs`, already in the reviewed SSH
+variables), `crowdsec_platform_cidrs` and the optional `crowdsec_monitoring_cidrs`,
+deduplicated. Set `crowdsec_platform_cidrs` to the Portal environment's
+`PRAHO_PLATFORM_WEBHOOK_SOURCE_CIDRS` plus Platform's public ingress addresses
+(`PRAHO_PLATFORM_PUBLIC_IPV4`/`_IPV6`), because the Portal's API calls are answered
+from those. On a combined staging host include its own public addresses, since
+Platform's callbacks reach the Portal through them. Monitoring takes
+`PRAHO_MONITORING_CIDRS`. The role refuses a Portal policy without Platform
+addresses, and an explicit `crowdsec_protected_cidrs` still replaces the derived
+list but must still cover every `crowdsec_platform_cidrs` and `ssh_allowed_cidrs`
+entry, compared as networks. Nodes keep `node_admin_allowed_cidrs` and are not
+checked against Portal inputs.
+
+```yaml
+crowdsec_host_kind: portal
+crowdsec_platform_cidrs:
+  - 198.51.100.20/32  # Replace with Platform's egress and ingress addresses.
+  - 2001:db8:1::20/128
+crowdsec_monitoring_cidrs: []
+```
+
 ## Adopt simulation on one host
 
 Both targets require an explicit inventory, host limit and policy file. Paths are
@@ -119,11 +141,14 @@ the explicitly selected CrowdSec extension defers legacy removal to this path.
 
 ## Staging and recovery
 
-An explicitly shared staging host may use `crowdsec_host_kind: portal`,
-`crowdsec_staging_local_source: true` and `crowdsec_local_reader_user` naming its
-existing nonroot Platform service account. This grants only no-argument execution
-of the same fixed helper through sudo. Node qualification refuses this local grant.
-Register the source explicitly using the workflow below.
+An explicitly shared staging host uses `crowdsec_host_kind: portal` and is read
+the same way as every other host: Platform connects to its own SSH gateway at
+`127.0.0.1` on the host's SSH port. sshd starts the forced helper outside the
+Platform services' sandbox (`NoNewPrivileges`, `ProtectSystem=strict`,
+`ProtectHome`), where sudo cannot run. The earlier `crowdsec_staging_local_source`
+and `crowdsec_local_reader_user` variables are removed, and the role refuses a
+policy that still sets them. Register the source explicitly using the workflow
+below.
 
 The Portal service must already run as its isolated nonroot identity with private
 `/var/log/praho/portal` (0700). The role creates `portal-auth.jsonl` for that user
@@ -147,14 +172,43 @@ PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH=/etc/praho/keys/crowdsec
 CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED=true
 ```
 
-The selected Django **staging** settings module authorizes local transport; an
-environment variable named `ENVIRONMENT` cannot authorize it in production.
-For staging, open `/security/` as an administrator, select **Enroll source**, use
-kind Portal, local transport, hostname `localhost`, port `0`, no SSH host keys,
-and the installation UUID/configuration digest emitted by the role. Leave the
-Virtualmin binding empty. In production use strictly enrolled SSH and keep local
-transport disabled. Node sources also require the matching persistent CrowdSec
-Virtualmin profile. No enrollment request connects to a host.
+Place the gateway key pair outside `/home`, where the Platform services can read it:
+
+```sh
+install -d -o root -g root -m 0755 /etc/praho
+install -d -o root -g praho -m 0750 /etc/praho/keys
+install -o root -g praho -m 0640 crowdsec /etc/praho/keys/crowdsec
+install -o root -g praho -m 0644 crowdsec.pub /etc/praho/keys/crowdsec.pub
+```
+
+Every parent is root-owned and writable by no one else, and the Portal user must
+not be in the `praho` group, which is the only boundary between the Portal and the
+key. Each Platform deploy checks this, refuses any extended ACL on the key or its
+parents, and refuses otherwise. The private key
+carries the gateway's mutation authority whatever the feature flags say.
+
+Only the selected Django **staging** settings module, together with
+`PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED`, lets a Portal source enrol the host's own
+loopback address; an environment variable named `ENVIRONMENT` cannot authorize
+it in production. For staging, open `/security/` as an administrator, select
+**Enroll source**, and use kind Portal, hostname `127.0.0.1` (exactly that; other
+loopback spellings are refused), the host's SSH port, and the installation
+UUID/configuration digest emitted by the role. Paste the host key as type and
+base64 only, without the trailing comment:
+
+```sh
+cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Leave the Virtualmin binding empty. In production every source is a separate
+host enrolled by DNS name or canonical address; Platform refuses loopback and
+unspecified destinations, checks every address a name resolves to on each
+connection, and connects only to the address it checked. Node sources also
+require the matching persistent CrowdSec Virtualmin profile. No enrollment
+request connects to a host. A transport failure is logged as one category
+(`destination_forbidden`, `resolve`, `connect`, `host_key`, `auth`, `deadline`,
+`exit_status`, `protocol`, `oversize`); remote and sudo text never reaches a log
+or the database.
 
 The existing native deployment registers the task catalog. For an existing
 database, its `setup_scheduled_tasks --security-only` management command uses the
@@ -232,7 +286,86 @@ clocks are unqualified. A CRITICAL customer-IP warning prioritizes review withou
 revoking the recorded ban. Revoke before retiring a source when removal is needed;
 retirement preserves independent host protection and history.
 
+## Gateway SSH restriction on deploys
+
+Every native deploy runs the SSH role. On a host that has adopted the gateway
+(the `praho-crowdsec` account, a gateway key in any effective authorized-keys
+file, the CrowdSec installation marker, or the managed Match block), the role
+keeps the block without any inventory variable, and each SSH phase proves the
+gateway context before it commits. The gateway key itself is pinned with
+`restrict,command="sudo -n /usr/local/libexec/praho-crowdsec-gateway"`, so it can
+only start the helper even if the block were lost.
+
+On a Virtualmin node, select the CrowdSec profile in Platform with the adoption
+digest immediately after `crowdsec-adopt`, before any other Platform node
+operation: while Platform still selects the base profile it passes an explicit
+gateway `false`, and the SSH role refuses to run on the adopted host rather than
+drop or silently keep the block. Withdrawal is explicit only: remove every
+gateway key file first, then run the SSH role with
+`ssh_crowdsec_gateway_enabled: false` and `ssh_crowdsec_gateway_withdraw: true`.
+The host records the withdrawal; adopting the gateway again clears it.
+
+## Requalify after upgrading to the pinned key
+
+The pinned key line and the tightened sudoers grant change every host's
+configuration digest once; a staging host that had the removed local reader also
+loses its sudoers block. For each host:
+
+1. Run the role with `crowdsec_policy_preview: true` to print the new digest. Preview
+   stops before installing anything.
+2. Apply it: run the role again with `crowdsec_policy_preview: false`,
+   `crowdsec_enforcement_qualified: true` and
+   `crowdsec_expected_configuration_digest` set to that digest (or in simulation,
+   as the host currently runs), and confirm it finished and the gateway's health
+   reports the new digest as qualified.
+3. Only then, in Platform, reconfigure the source with the new digest (audited).
+   For a node, update its CrowdSec profile digest through the audited profile
+   path. Updating Platform first makes every read fail until the host matches.
+4. Approve coverage and scenario sharing again: a configuration change withdraws
+   earlier authority.
+
+A staging source enrolled with the removed local transport must be moved before
+upgrading, because Platform migration `security.0005` refuses to run while a live
+local source exists (retired ones stay as history). On the release you are
+upgrading from, open the source on the Security page and reconfigure it in place:
+connection SSH, hostname `127.0.0.1`, the host's SSH port and its host key (type
+and base64), with the gateway key installed as above. This keeps the source's
+UUID, installation identity and history. Do not retire it instead: a retired
+installation's identity can never be enrolled again, and a retired source cannot
+be reconfigured.
+
 ## Console recovery
+
+### Unban one address
+
+Use this when one address is banned and the host otherwise works: an operator,
+monitoring or customer IP, while the bouncer, the role and the other bans are
+fine. If Platform is reachable, revoke it on the Security page instead, so the
+action is audited. Without SSH (the operator's own address is banned), open the
+provider's web console and run:
+
+```sh
+cscli decisions list --ip 192.0.2.10
+cscli decisions delete --ip 192.0.2.10
+cscli decisions list --ip 192.0.2.10
+nft list set ip praho_crowdsec4 bans
+```
+
+Replace the documentation address with the banned one; for IPv6 check
+`nft list set ip6 praho_crowdsec6 bans`. The guarded `cscli` allows deletion in
+both simulation and enforcement. The bouncer removes the kernel entry on its next
+stream update, so wait a few seconds and confirm the address left the set before
+retrying SSH. The ban returns if the same scenario fires again. An operator,
+Platform or monitoring address that was banned means the never-ban list missed it:
+add it to `ssh_allowed_cidrs`, `crowdsec_platform_cidrs` or
+`crowdsec_monitoring_cidrs` (or the explicit `crowdsec_protected_cidrs`) and
+converge the role.
+
+Use the full recovery below instead when many addresses are banned wrongly, when
+the bouncer or the role is misbehaving, or when you cannot tell which decision
+blocks you.
+
+### Recover enforcement
 
 For enforcement recovery, use the console to apply the reviewed simulation policy
 with `crowdsec_simulation: true` and `crowdsec_retire_fail2ban: false`. The existing

@@ -40,7 +40,6 @@ class SecurityViewPermissionTests(TestCase):
         self.client.force_login(admin)
         with (
             patch("apps.common.crowdsec_transport.remote_rpc", side_effect=AssertionError("Remote I/O during render")),
-            patch("apps.common.crowdsec_transport.local_rpc", side_effect=AssertionError("Local RPC during render")),
         ):
             response = self.client.get("/security/")
         self.assertEqual(response.status_code, 200)
