@@ -8,7 +8,6 @@ import io
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -543,6 +542,7 @@ def test_remote_transport_uses_fresh_strict_identity_and_no_exec_or_pty(
             assert kwargs["username"] == "praho-crowdsec"
             assert kwargs["allow_agent"] is False and kwargs["look_for_keys"] is False
             assert kwargs["key_filename"] == str(tmp_path / "key")
+            assert kwargs["sock"] is validated  # paramiko never resolves the name itself
             assert self.keys.lookup("[node.example]:9876")["ssh-rsa"].get_base64() == key.get_base64()
 
         def get_transport(self) -> Client:
@@ -555,7 +555,9 @@ def test_remote_transport_uses_fresh_strict_identity_and_no_exec_or_pty(
         def close(self) -> None:
             self.closed = True
 
+    validated = object()
     monkeypatch.setattr(transport.paramiko, "SSHClient", Client)
+    monkeypatch.setattr(transport, "connect_validated", lambda endpoint, *, deadline: validated)
     endpoint = transport.Endpoint("node.example", 9876, f"ssh-rsa {key.get_base64()}", str(tmp_path / "key"))
     result = transport.remote_rpc(endpoint, raw)
     assert result["result"]["has_more"] is False
@@ -621,6 +623,7 @@ def test_exit_status_before_eof_cannot_commit_a_json_prefix(
 
     channel = DelayedChannel()
     client = paramiko.SSHClient()
+    monkeypatch.setattr(transport, "connect_validated", lambda endpoint, *, deadline: object())
     monkeypatch.setattr(client, "connect", lambda **_kwargs: None)
     monkeypatch.setattr(client, "get_transport", lambda: SimpleNamespace(open_session=lambda **_kwargs: channel))
     key = paramiko.RSAKey.generate(2048)
@@ -630,38 +633,11 @@ def test_exit_status_before_eof_cannot_commit_a_json_prefix(
         transport.parse_response(output, raw)
 
 
-@pytest.mark.parametrize("outcome", ["success", "nonzero", "oversize", "timeout"])
-def test_local_rpc_has_fixed_sudo_argv_and_bounded_output(
-    transport: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    outcome: str,
-) -> None:
-    raw = request()
-    output_expression = repr(response_for(raw)) if outcome != "oversize" else "b' ' * (8 * 1024 * 1024 + 1)"
-    actual_popen = subprocess.Popen
-    children = []
-    monkeypatch.setattr(transport, "RPC_TIMEOUT", 0.1 if outcome == "timeout" else 3)
-    script = (
-        f"import sys,time; assert sys.stdin.buffer.read()=={raw!r}; "
-        + ("time.sleep(1); " if outcome == "timeout" else "")
-        + f"sys.stdout.buffer.write({output_expression}); sys.exit({1 if outcome == 'nonzero' else 0})"
-    )
-
-    def popen(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-        assert argv == ["/usr/bin/sudo", "-n", "/usr/local/libexec/praho-crowdsec-gateway"]
-        child = actual_popen([sys.executable, "-S", "-c", script], **kwargs)
-        children.append(child)
-        return child
-
-    monkeypatch.setattr(transport.subprocess, "Popen", popen)
-    if outcome == "success":
-        assert transport.local_rpc(raw)["result"]["has_more"] is False
-    else:
-        with pytest.raises(transport.CrowdSecRPCError):
-            transport.local_rpc(raw)
-    assert len(children) == 1 and children[0].poll() is not None
-    if outcome == "nonzero":
-        assert children[0].returncode == 1
+def test_no_local_execution_path_remains(transport: ModuleType) -> None:
+    """Staging reads its own host through the SSH gateway; Platform never runs the helper itself."""
+    source = Path(transport.__file__).read_text()
+    assert not hasattr(transport, "local_rpc")
+    assert "subprocess" not in source and "sudo" not in source
 
 
 def nft_table(family: str, protected: str) -> dict[str, object]:

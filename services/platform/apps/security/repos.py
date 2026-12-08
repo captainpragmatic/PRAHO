@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -17,6 +18,8 @@ from .addresses import address_bounds
 from .locks import lock_source
 from .models import SecurityAlert, SecurityDecision, SecuritySource, SecuritySyncState
 from .transport import Observation, SourceConnection, capture_connection, validate_observation
+
+logger = logging.getLogger(__name__)
 
 LEASE_SECONDS = 120
 BATCH_SIZE = 500
@@ -79,7 +82,10 @@ def claim_for_queue(source_id: UUID) -> QueuedClaim | None:
         return None
     try:
         connection = capture_connection(source)
-    except ValidationError:
+    except ValidationError as error:
+        logger.warning(
+            "⚠️ [Security] CrowdSec source %s enrolment no longer matches: %s", source.pk, error.code or "invalid"
+        )
         _clear(state, "identity_changed")
         state.next_run = _next_minute(now)
         state.save()

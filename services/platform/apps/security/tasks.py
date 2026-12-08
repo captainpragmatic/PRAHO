@@ -68,7 +68,11 @@ def sync_source(source_id: str, queued_token: str) -> dict[str, str]:
         if not repos.publish_observation(claim, observation):
             return {"state": "superseded"}
         return {"state": "catching_up" if observation.snapshot["has_more"] else "ok"}
-    except (CrowdSecRPCError, ValidationError, ValueError, OSError, TypeError):
+    except (CrowdSecRPCError, ValidationError, ValueError, OSError, TypeError) as error:
+        # The category only: stderr and remote text can carry secrets and never reach a log or the database.
+        logger.warning(
+            "⚠️ [Security] CrowdSec source %s unavailable: %s", source_uuid, transport.failure_category(error)
+        )
         repos.fail_claim(source_uuid, claim.token, "unavailable")
         return {"state": "unavailable"}
 

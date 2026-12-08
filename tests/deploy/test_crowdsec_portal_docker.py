@@ -124,8 +124,6 @@ def test_portal_role_detects_throttles_locally_and_enforces_five_minute_bans(  #
         "crowdsec_protected_cidrs": ["198.51.100.7/32", "fd00:767::7/128"],
         "crowdsec_platform_cidrs": ["198.51.100.7/32", "fd00:767::7/128"],
         "crowdsec_gateway_public_key": public_key,
-        "crowdsec_local_reader_user": "ssh-test-user",
-        "crowdsec_staging_local_source": True,
         "crowdsec_artifact_lock_path": "/work/crowdsec/artifacts.lock.json",
         "crowdsec_repository_root": "/work/repository",
         "crowdsec_package_cache": "/work/packages",
@@ -192,18 +190,7 @@ def test_portal_role_detects_throttles_locally_and_enforces_five_minute_bans(  #
         "payload": {},
     }
     response = docker(
-        "exec",
-        "-i",
-        target,
-        "runuser",
-        "-u",
-        "ssh-test-user",
-        "--",
-        "sudo",
-        "-n",
-        "/usr/local/libexec/praho-crowdsec-gateway",
-        input_text=json.dumps(request),
-        check=False,
+        "exec", "-i", target, "/usr/local/libexec/praho-crowdsec-gateway", input_text=json.dumps(request), check=False
     )
     assert response.returncode == 0, response.stderr
     assert json.loads(response.stdout)["result"]["configuration"]["qualified"] is True

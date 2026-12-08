@@ -26,9 +26,9 @@ class SecurityCustomerMatchViewTests(TestCase):
         self.membership = CustomerMembership.objects.create(user=self.user, customer=self.customer, role="owner")
         self.source = SecuritySource.objects.create(
             kind="portal",
-            transport="local",
-            hostname="localhost",
-            port=0,
+            transport="ssh",
+            hostname="portal.example.test",
+            port=9876,
             installation_id=uuid4(),
             configuration_digest="a" * 64,
         )

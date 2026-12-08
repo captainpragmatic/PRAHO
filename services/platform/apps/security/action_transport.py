@@ -38,12 +38,9 @@ def send_request(
         ensure_ascii=False,
         allow_nan=False,
     ).encode()
-    if connection.transport == "local":
-        response = gateway.local_rpc(request)
-    elif connection.endpoint is not None:
-        response = gateway.remote_rpc(connection.endpoint, request)
-    else:
+    if connection.endpoint is None:
         raise gateway.CrowdSecRPCError("CrowdSec RPC failed")
+    response = gateway.remote_rpc(connection.endpoint, request)
     return cast(
         "dict[str, object]", gateway.parse_response(json.dumps(response, allow_nan=False).encode(), request)["result"]
     )

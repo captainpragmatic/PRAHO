@@ -20,9 +20,8 @@
       - >-
         crowdsec_gateway_public_key | trim is match('^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+(?: [^\r\n]*)?$')
       - crowdsec_policy_preview or crowdsec_simulation or crowdsec_enforcement_qualified | bool
-      - not crowdsec_local_reader_user or (crowdsec_host_kind == 'portal' and crowdsec_staging_local_source | bool)
-      - not crowdsec_local_reader_user or crowdsec_local_reader_user is match('^[a-z_][a-z0-9_-]{0,31}$')
-      - crowdsec_local_reader_user not in ['root', 'praho-crowdsec']
+      # Removed: staging reads its own host through the SSH gateway at 127.0.0.1, never a sudo grant.
+      - crowdsec_local_reader_user is not defined and crowdsec_staging_local_source is not defined
     fail_msg: Explicit protected inventory, a dedicated gateway key and fresh enforcement qualification are required.
 
 - name: Load immutable controller artifacts
@@ -96,14 +95,6 @@
     tasks_from: gateway_proof.yml
   vars:
     ssh_crowdsec_gateway_effective: true
-
-- name: Verify an explicitly configured staging reader exists and is nonroot
-  ansible.builtin.command:
-    argv: [/usr/bin/id, -u, '{{ crowdsec_local_reader_user }}']
-  changed_when: false
-  register: crowdsec_local_reader_uid
-  when: crowdsec_local_reader_user | length > 0
-  failed_when: crowdsec_local_reader_uid.rc != 0 or crowdsec_local_reader_uid.stdout | int == 0
 
 - name: Refuse database replacement before persistent changes
   ansible.builtin.script:

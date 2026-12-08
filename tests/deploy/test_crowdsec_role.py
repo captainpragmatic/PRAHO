@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment
+from jinja2 import Environment, StrictUndefined
 
 from apps.provisioning.crowdsec_policy import GATEWAY_SUDO
 
@@ -243,8 +243,24 @@ def test_adoption_recognizes_its_permanent_hub_timer_mask(tmp_path: Path, monkey
 
 def test_role_sudoers_rendering_matches_reviewed_remote_contract() -> None:
     source = (ROLE / "templates/sudoers.j2").read_text()
-    environment = Environment(trim_blocks=True, keep_trailing_newline=True, autoescape=False)  # noqa: S701 -- exact plaintext Ansible sudo configuration, no HTML
-    assert environment.from_string(source).render(crowdsec_local_reader_user="") == GATEWAY_SUDO
+    environment = Environment(
+        trim_blocks=True,
+        keep_trailing_newline=True,
+        autoescape=False,  # noqa: S701 -- exact plaintext Ansible sudo configuration, no HTML
+        undefined=StrictUndefined,
+    )
+    # Only the gateway account is granted the helper: no second, local reader exists any more.
+    assert environment.from_string(source).render() == GATEWAY_SUDO
+
+
+def test_role_refuses_a_policy_that_still_names_the_removed_local_reader() -> None:
+    import yaml  # noqa: PLC0415 -- only this structural check reads the task file
+
+    first = yaml.safe_load((ROLE / "tasks/install.yml").read_text())[0]
+    conditions = first["ansible.builtin.assert"]["that"]
+    assert "crowdsec_local_reader_user is not defined and crowdsec_staging_local_source is not defined" in conditions
+    assert "crowdsec_local_reader" not in (ROLE / "templates/sudoers.j2").read_text()
+    assert "crowdsec_local_reader" not in (ROLE / "defaults/main.yml").read_text()
 
 
 @pytest.mark.parametrize(

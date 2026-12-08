@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from functools import partial
 from typing import cast
@@ -18,6 +19,9 @@ from apps.common.crowdsec_transport import CrowdSecRPCError
 
 from . import action_repos, action_transport
 from .models import SecurityActionTarget
+from .transport import failure_category
+
+logger = logging.getLogger(__name__)
 
 
 def run_target(target_id: str) -> dict[str, str]:
@@ -63,9 +67,14 @@ def execute_claim(target_id: str, token: str) -> dict[str, str]:
             if not action_repos.prepare_verified_repair(claim, result):
                 target.refresh_from_db()
                 return {"state": target.state}
-            result = action_transport.send_request(claim.connection, target.operation, target.payload, target.request_id)
+            result = action_transport.send_request(
+                claim.connection, target.operation, target.payload, target.request_id
+            )
         action_repos.record_result(claim, result)
-    except (CrowdSecRPCError, ValidationError, ValueError, TypeError, OSError, RuntimeError):
+    except (CrowdSecRPCError, ValidationError, ValueError, TypeError, OSError, RuntimeError) as error:
+        logger.warning(
+            "⚠️ [Security] CrowdSec action target %s outcome unknown: %s", claim.target_id, failure_category(error)
+        )
         action_repos.mark_unknown(claim)
     target.refresh_from_db()
     return {"state": target.state}

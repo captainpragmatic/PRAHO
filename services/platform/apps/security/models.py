@@ -44,7 +44,8 @@ class SecurityModel(models.Model):
 
 class SecuritySource(SecurityModel):
     kind = models.CharField(max_length=6, choices=[("node", _("Node")), ("portal", _("Portal"))])
-    transport = models.CharField(max_length=5, choices=[("ssh", _("SSH")), ("local", _("Local"))])
+    # SSH only: staging reads its own host through the same gateway at 127.0.0.1 (ADR-0067).
+    transport = models.CharField(max_length=5, choices=[("ssh", _("SSH"))])
     virtualmin_server = models.ForeignKey(
         "provisioning.VirtualminServer",
         null=True,
@@ -68,9 +69,7 @@ class SecuritySource(SecurityModel):
         db_table_comment = "Explicitly enrolled physical LAPI installations; retired identities are never reused."
         constraints: ClassVar[list[models.BaseConstraint]] = [
             models.CheckConstraint(condition=models.Q(kind__in=("node", "portal")), name="security_source_kind"),
-            models.CheckConstraint(
-                condition=models.Q(transport__in=("ssh", "local")), name="security_source_transport"
-            ),
+            models.CheckConstraint(condition=models.Q(transport="ssh"), name="security_source_transport"),
             models.CheckConstraint(condition=models.Q(generation__gte=1), name="security_source_generation"),
             models.UniqueConstraint(
                 fields=("transport", "hostname", "port"),
