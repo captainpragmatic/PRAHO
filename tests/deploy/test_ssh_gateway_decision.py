@@ -206,3 +206,29 @@ def test_detection_inspects_every_effective_authorized_keys_path() -> None:
     )
     assert "/home/praho-crowdsec/.ssh/authorized_keys" in loop
     assert "/home/praho-crowdsec/.ssh/authorized_keys2" in loop
+
+
+def test_gateway_evidence_is_read_under_the_transition_lock() -> None:
+    """A deploy that read 'not adopted' before a concurrent adoption could otherwise drop the block."""
+    tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text())
+    names = [task.get("name", "") for task in tasks]
+    lock = names.index("Refuse concurrent SSH transitions")
+    block = next(index for index, task in enumerate(tasks) if "block" in task)
+    assert lock < block
+    inside = [task.get("name", "") for task in tasks[block]["block"]]
+    detection = "Decide the CrowdSec gateway restriction from the input and the host, before any change"
+    assert detection in inside
+    assert inside.index(detection) < inside.index("Prepare keys and firewall with exclusive transition ownership")
+    assert all("gateway_state.yml" not in str(task) for task in tasks[:block])
+
+
+def test_withdrawal_is_persisted_and_cleared_only_by_readoption() -> None:
+    state = (ROLE / "tasks/gateway_state.yml").read_text()
+    assert "ssh_crowdsec_gateway_withdrawn_marker" in state
+    block = next(task for task in yaml.safe_load((ROLE / "tasks/main.yml").read_text()) if "block" in task)["block"]
+    record = next(task for task in block if task.get("name") == "Record an explicit CrowdSec gateway withdrawal")
+    clear = next(task for task in block if task.get("name") == "Clear an earlier withdrawal once the gateway is adopted again")
+    assert record["when"] == "ssh_crowdsec_gateway_withdraw | bool"
+    assert clear["when"] == "ssh_crowdsec_gateway_enabled is sameas true"
+    names = [task.get("name", "") for task in block]
+    assert names.index("Record an explicit CrowdSec gateway withdrawal") > names.index("Require the final listener and authentication policy")

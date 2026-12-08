@@ -643,11 +643,31 @@ def test_deploys_keep_an_adopted_gateway_restriction_until_it_is_withdrawn(ssh_t
     assert redeployed.returncode == 0, redeployed.stdout[-7000:] + redeployed.stderr[-1000:]
     assert gateway_forcecommand(container) == ["forcecommand " + GATEWAY_COMMAND]
 
+    # A real installed host keeps the account and the CrowdSec installation marker after withdrawal.
+    docker(
+        "exec", container, "useradd", "--system", "--no-create-home", "--home-dir", "/home/praho-crowdsec",
+        "--shell", "/bin/sh", "praho-crowdsec",
+    )  # fmt: skip
+    docker("exec", container, "mkdir", "-p", "/var/lib/praho-crowdsec")
+    docker("exec", "-i", container, "tee", "/var/lib/praho-crowdsec/installation.json", input_text="{}\n")
     docker("exec", container, "rm", "/home/praho-crowdsec/.ssh/authorized_keys2")
     withdrawn = harden(container, 9876, extra=withdraw)
     assert withdrawn.returncode == 0, withdrawn.stdout[-7000:] + withdrawn.stderr[-1000:]
     assert gateway_forcecommand(container) == ["forcecommand none"]
     assert ssh(container, 9876).stdout.strip() == "0"
+
+    # The withdrawal holds for the next ordinary deploy and for a base-profile run.
+    for extra in (None, {"ssh_crowdsec_gateway_enabled": False}):
+        after = harden(container, 9876, extra=extra)
+        assert after.returncode == 0, after.stdout[-7000:] + after.stderr[-1000:]
+        assert gateway_forcecommand(container) == ["forcecommand none"]
+
+    # Adopting again restores the block and clears the withdrawal.
+    readopted = harden(container, 9876, extra={"ssh_crowdsec_gateway_enabled": True})
+    assert readopted.returncode == 0, readopted.stdout[-7000:] + readopted.stderr[-1000:]
+    assert gateway_forcecommand(container) == ["forcecommand " + GATEWAY_COMMAND]
+    marker = docker("exec", container, "test", "-e", "/var/lib/praho-ssh/crowdsec-gateway-withdrawn", check=False)
+    assert marker.returncode != 0
 
 
 @pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)

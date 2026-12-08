@@ -10,3 +10,5 @@ ssh_rollback_seconds: 180
 ssh_crowdsec_gateway_enabled: null
 # Explicit withdrawal, only with ssh_crowdsec_gateway_enabled false and no gateway key left in any key file.
 ssh_crowdsec_gateway_withdraw: false
+# Written after an explicit withdrawal; adoption artifacts left behind then no longer re-add the block.
+ssh_crowdsec_gateway_withdrawn_marker: /var/lib/praho-ssh/crowdsec-gateway-withdrawn
