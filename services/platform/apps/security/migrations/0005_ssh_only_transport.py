@@ -21,8 +21,10 @@ def refuse_local_sources(apps: StateApps, schema_editor: BaseDatabaseSchemaEdito
     if remaining:
         raise RuntimeError(
             f"{remaining} live CrowdSec source(s) still use the removed local transport. Nothing was changed. "
-            "Retire them and enrol the staging host again as SSH 127.0.0.1 "
-            "(docs/security/crowdsec-operations.md); this migration never rewrites source history."
+            "On the release you are upgrading from, reconfigure each one in place to SSH 127.0.0.1 with the "
+            "host's SSH port and host key, which keeps its identity and history, then upgrade "
+            "(docs/security/crowdsec-operations.md). Do not retire it: a retired installation cannot be "
+            "enrolled again. This migration never rewrites source history."
         )
 
 

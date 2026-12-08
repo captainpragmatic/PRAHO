@@ -324,10 +324,15 @@ loses its sudoers block. For each host:
 4. Approve coverage and scenario sharing again: a configuration change withdraws
    earlier authority.
 
-On staging, also retire a source that still uses the removed local transport and
-enrol the host again as SSH `127.0.0.1` as described above. Platform migration
-`security.0005` refuses to run while a live local source exists; retired ones stay
-as history.
+A staging source enrolled with the removed local transport must be moved before
+upgrading, because Platform migration `security.0005` refuses to run while a live
+local source exists (retired ones stay as history). On the release you are
+upgrading from, open the source on the Security page and reconfigure it in place:
+connection SSH, hostname `127.0.0.1`, the host's SSH port and its host key (type
+and base64), with the gateway key installed as above. This keeps the source's
+UUID, installation identity and history. Do not retire it instead: a retired
+installation's identity can never be enrolled again, and a retired source cannot
+be reconfigured.
 
 ## Console recovery
 

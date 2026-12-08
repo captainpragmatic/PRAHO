@@ -243,10 +243,16 @@ class LocalTransportMigrationTests(TransactionTestCase):
         self._old_source(transport="ssh")
         MigrationExecutor(connection).migrate(self.after)
 
-    def test_an_active_local_source_stops_the_migration(self) -> None:
+    def test_an_active_local_source_stops_the_migration_and_names_the_in_place_fix(self) -> None:
+        """Retiring is not a way out: a retired installation's identity can never be enrolled again."""
         self._old_source(transport="local")
-        with self.assertRaisesMessage(RuntimeError, "local transport"):
+        with self.assertRaises(RuntimeError) as stopped:
             MigrationExecutor(connection).migrate(self.after)
+        message = str(stopped.exception)
+        self.assertIn("local transport", message)
+        self.assertIn("reconfigure", message)
+        self.assertIn("127.0.0.1", message)
+        self.assertNotIn("Retire", message)
 
     def test_a_retired_local_source_is_kept_as_history(self) -> None:
         """Retired sources cannot be reconfigured, so their history migrates unchanged instead of blocking."""
