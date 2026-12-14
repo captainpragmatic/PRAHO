@@ -9,11 +9,12 @@ from uuid import uuid4
 
 from django.test import Client, TestCase, override_settings
 
+from apps.security import action_repos, action_services, replication
 from apps.security.action_forms import CoverageForm
 from apps.security.addresses import address_bounds
 from apps.security.models import SecurityActionRequest, SecurityActionTarget, SecurityAllowlist, SecurityDecision
 from apps.users.models import User
-from tests.security.action_fixtures import ActionFixture
+from tests.security.action_fixtures import ActionFixture, approve_replication, prepare_replication
 
 
 @override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True)
@@ -33,7 +34,9 @@ class SecurityActionViewTests(ActionFixture, TestCase):
 
     def test_ban_post_records_once_and_never_calls_a_host(self) -> None:
         payload = self.ban()
-        with patch("apps.security.action_transport.send_request", side_effect=AssertionError("Host I/O during request")):
+        with patch(
+            "apps.security.action_transport.send_request", side_effect=AssertionError("Host I/O during request")
+        ):
             first = self.client.post("/security/actions/ban/", payload)
             self.assertEqual(first.status_code, 302)
             self.assertEqual(self.client.post("/security/actions/ban/", payload).status_code, 302)
@@ -114,7 +117,9 @@ class SecurityActionViewTests(ActionFixture, TestCase):
         )
         action.status = "unknown"
         action.save(update_fields=["status"])
-        with patch("apps.security.action_transport.send_request", side_effect=AssertionError("RPC during result rendering")):
+        with patch(
+            "apps.security.action_transport.send_request", side_effect=AssertionError("RPC during result rendering")
+        ):
             response = self.client.get(f"/security/actions/{action.pk}/")
         self.assertContains(response, "Unknown")
         self.assertContains(response, "may have applied")
@@ -156,7 +161,9 @@ class SecurityActionViewTests(ActionFixture, TestCase):
     def test_action_history_filters_unknown_results_and_never_calls_a_host(self) -> None:
         unknown, pending = self.issue(), self.issue()
         SecurityActionRequest.objects.filter(pk=unknown.pk).update(status="unknown")
-        with patch("apps.security.action_transport.send_request", side_effect=AssertionError("RPC during history rendering")):
+        with patch(
+            "apps.security.action_transport.send_request", side_effect=AssertionError("RPC during history rendering")
+        ):
             response = self.client.get("/security/actions/", {"state": "unknown"})
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, f"/security/actions/{unknown.pk}/")
@@ -174,3 +181,60 @@ class SecurityActionViewTests(ActionFixture, TestCase):
         )
         self.assertFalse(form.is_valid())
         self.assertIn("native_evidence", form.errors)
+
+
+@override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True, PRAHO_CROWDSEC_REPLICATION_ENABLED=True)
+class CompoundActionViewTests(ActionFixture, TestCase):
+    """A combined revocation reads as complete only when the revoke and every linked allowlist are."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        prepare_replication(self)
+        approve_replication(self)
+        replication.replicate_decision(self.decision.pk)
+        self.client.force_login(self.admin)
+        self.parent = action_services.revoke_and_allowlist(
+            actor=self.admin,
+            reason="Confirmed false positive",
+            idempotency_key=uuid4(),
+            decision_id=self.decision.pk,
+        )
+        self.children = list(self.parent.children.order_by("pk"))
+
+    def settle(self, action: SecurityActionRequest) -> None:
+        SecurityActionTarget.objects.filter(action=action).update(state="succeeded")
+        action_repos.refresh_request(action.pk)
+
+    def test_a_complete_revoke_with_a_pending_allowlist_is_not_complete_and_lists_its_children(self) -> None:
+        self.settle(self.parent)
+        self.settle(self.children[0])
+        self.parent.refresh_from_db()
+        self.assertEqual(self.parent.status, "complete")
+        response = self.client.get(f"/security/actions/{self.parent.pk}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(str(response.context["status_label"]), "Pending")
+        for child in self.children:
+            self.assertContains(response, f"/security/actions/{child.pk}/")
+        self.assertEqual(
+            {row["action"].pk: str(row["label"]) for row in response.context["children"]},
+            {self.children[0].pk: "Complete", self.children[1].pk: "Pending"},
+        )
+        for row in response.context["children"]:
+            self.assertEqual(len(row["targets"]), 1)
+
+    def test_the_combined_result_is_complete_once_every_linked_request_is(self) -> None:
+        for action in (self.parent, *self.children):
+            self.settle(action)
+        response = self.client.get(f"/security/actions/{self.parent.pk}/")
+        self.assertEqual(str(response.context["status_label"]), "Complete")
+
+    def test_a_child_links_back_to_its_combined_revocation(self) -> None:
+        response = self.client.get(f"/security/actions/{self.children[0].pk}/")
+        self.assertContains(response, f'href="/security/actions/{self.parent.pk}/"')
+        self.assertContains(response, "Part of a combined revocation")
+
+    def test_history_shows_the_parent_child_relation(self) -> None:
+        response = self.client.get("/security/actions/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Part of a combined revocation", count=2)
+        self.assertContains(response, "With 2 linked allowlist requests")

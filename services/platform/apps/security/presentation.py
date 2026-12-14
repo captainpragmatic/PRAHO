@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -11,6 +12,8 @@ from django.utils.translation import gettext as _
 from .models import SecuritySource, SecuritySyncState
 
 STALE_AFTER = timedelta(minutes=3)
+# Worst first: a combined staff action reports the worst outcome among its linked requests.
+OUTCOME_SEVERITY = ("unknown", "partial", "rejected", "superseded", "expired", "unverified", "pending", "complete")
 FAILED_OUTCOMES = frozenset({"unavailable", "enqueue_failed", "identity_changed", "superseded", "reconfigured"})
 
 
@@ -76,3 +79,9 @@ def source_status(source: SecuritySource, now: datetime) -> SourceStatus:
     else:
         alerts = _("Not current")
     return SourceStatus(source, state, freshness, detection, enforcement, clock, alerts, stale)
+
+
+def compound_status(statuses: Iterable[str]) -> str:
+    """Complete only when every linked request is complete; otherwise the worst recorded outcome."""
+    present = set(statuses)
+    return next((status for status in OUTCOME_SEVERITY if status in present), "unknown")

@@ -35398,7 +35398,27 @@ msgstr "Identificatorii deciziilor înregistrate"
 msgid "Requested staff allowlist"
 msgstr "Lista de permisiuni solicitată de personal"
 
-#: templates/security/action_detail.html:26
+#: templates/security/action_detail.html:14 templates/security/action_list.html:16
+msgid "Part of a combined revocation"
+msgstr "Parte a unei revocări combinate"
+
+#: templates/security/action_detail.html:27
+msgid "Linked staff allowlist requests"
+msgstr "Cereri asociate pentru lista de permisiuni a personalului"
+
+#: templates/security/action_detail.html:28
+msgid "The combined result is complete only when the revocation and every linked allowlist request are complete."
+msgstr "Rezultatul combinat este finalizat doar când revocarea și fiecare cerere asociată pentru lista de permisiuni sunt finalizate."
+
+#: templates/security/action_list.html:16
+#, python-format
+msgid "With %(counter)s linked allowlist request"
+msgid_plural "With %(counter)s linked allowlist requests"
+msgstr[0] "Cu %(counter)s cerere asociată pentru lista de permisiuni"
+msgstr[1] "Cu %(counter)s cereri asociate pentru lista de permisiuni"
+msgstr[2] "Cu %(counter)s de cereri asociate pentru lista de permisiuni"
+
+#: templates/security/action_detail.html:27
 msgid ""
 "Verified removal refers to the local API. Packet-filter changes follow "
 "bouncer polling; detection and enforcement health are reported separately on"
@@ -35409,7 +35429,7 @@ msgstr ""
 "blocărilor; starea detecției și a aplicării este raportată separat în "
 "Securitate."
 
-#: templates/security/action_detail.html:27
+#: templates/security/action_detail.html:28
 #: templates/security/action_form.html:37
 #: templates/security/action_list.html:26
 #: templates/security/source_form.html:40

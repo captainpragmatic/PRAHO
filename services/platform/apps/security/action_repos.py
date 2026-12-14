@@ -95,10 +95,8 @@ def _locked(target_id: UUID) -> tuple[SecurityActionTarget, SecuritySource]:
     return target, sources[target.source_id]
 
 
-@transaction.atomic
-def refresh_request(action_id: UUID) -> None:
-    action = SecurityActionRequest.objects.select_for_update().get(pk=action_id)
-    now = timezone.now()
+def classify(action: SecurityActionRequest, now: datetime) -> str:
+    """The request outcome from its targets, read-only; refresh_request stores the same value."""
     pending_create = (
         action.kind == "revoke"
         and action.decision_id is not None
@@ -108,9 +106,15 @@ def refresh_request(action_id: UUID) -> None:
             create_target__state__in=("issued", "dispatching", "unknown"),
         ).exists()
     )
-    status = request_status(
+    return request_status(
         action.targets.values_list("operation", "state", "expires_at"), pending_create=pending_create, now=now
     )
+
+
+@transaction.atomic
+def refresh_request(action_id: UUID) -> None:
+    action = SecurityActionRequest.objects.select_for_update().get(pk=action_id)
+    status = classify(action, timezone.now())
     SecurityActionRequest.objects.filter(pk=action_id).update(status=status, updated_at=timezone.now())
 
 
