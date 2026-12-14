@@ -11,10 +11,38 @@ from django.db import InterfaceError
 from django.test import TestCase, override_settings
 
 from apps.common import crowdsec_transport as gateway
-from apps.security import action_repos, action_services, action_tasks, action_transport, services, transport
-from apps.security.models import SecurityActionRequest, SecurityActionTarget, SecuritySyncState
+from apps.security import (
+    action_repos,
+    action_services,
+    action_tasks,
+    action_transport,
+    replication,
+    services,
+    transport,
+)
+from apps.security.models import (
+    SecurityActionRequest,
+    SecurityActionTarget,
+    SecurityReplication,
+    SecuritySource,
+    SecuritySyncState,
+)
 from apps.users.models import User
-from tests.security.action_fixtures import ActionFixture, prepare_replication
+from tests.security.action_fixtures import ActionFixture, ActionPeer, approve_replication, prepare_replication
+
+
+def source_config(source: SecuritySource) -> services.SourceConfiguration:
+    return services.SourceConfiguration(
+        kind=source.kind,
+        transport=source.transport,
+        hostname=source.hostname,
+        port=source.port,
+        host_keys=source.host_keys,
+        installation_id=source.installation_id,
+        configuration_digest=source.configuration_digest,
+        sync_enabled=source.sync_enabled,
+        virtualmin_server_id=source.virtualmin_server_id,
+    )
 
 
 @override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True)
@@ -301,3 +329,79 @@ class SecurityActionTests(ActionFixture, TestCase):
         self.assertEqual(rpc.call_count, 1)
         target.refresh_from_db()
         self.assertEqual(target.state, "unknown")
+
+
+@override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True, PRAHO_CROWDSEC_REPLICATION_ENABLED=True)
+class InaccessibleReplicaRevokeTests(ActionFixture, TestCase):
+    """A replica host that can no longer be reached never blocks or falsely completes a revoke."""
+
+    def replicated(self) -> SecurityActionRequest:
+        prepare_replication(self)
+        approve_replication(self)
+        created = replication.replicate_decision(self.decision.pk)
+        self.assertEqual(len(created), 1)
+        return created[0]
+
+    def revoke(self) -> SecurityActionRequest:
+        return action_services.issue_revoke(
+            actor=self.admin, reason="Confirmed false positive", idempotency_key=uuid4(), decision_id=self.decision.pk
+        )
+
+    def run_all(self, action: SecurityActionRequest) -> None:
+        with patch("apps.security.action_transport.send_request", side_effect=ActionPeer(self)):
+            for target in action.targets.all():
+                action_tasks.run_target(str(target.pk))
+        action.refresh_from_db()
+
+    def test_retired_replica_target_after_key_rotation_still_revokes_reachable_targets(self) -> None:
+        self.replicated()
+        services.retire_source(self.target.pk, self.admin)
+        self.key.write_bytes(b"rotated gateway identity")
+        services.reconfigure_source(self.source.pk, self.config, self.admin)
+        action = self.revoke()
+        live = action.targets.get(source=self.source)
+        self.assertEqual(live.state, "issued")
+        unreachable = action.targets.get(source=self.target)
+        self.assertEqual(unreachable.state, "unverifiable")
+        self.assertEqual(unreachable.evidence, {"local": "unverifiable", "evidence": "target_retired"})
+        replica = SecurityReplication.objects.get()
+        self.assertEqual(replica.revision, 2)
+        self.assertEqual(replica.revoke_target_id, unreachable.pk)
+
+    def test_drifted_live_replica_binding_is_recorded_unverifiable_not_refused(self) -> None:
+        self.replicated()
+        self.key.write_bytes(b"rotated gateway identity")
+        services.reconfigure_source(self.source.pk, self.config, self.admin)
+        action = self.revoke()
+        self.assertEqual(action.targets.get(source=self.source).state, "issued")
+        drifted = action.targets.get(source=self.target)
+        self.assertEqual(drifted.state, "unverifiable")
+        self.assertEqual(drifted.evidence["evidence"], "binding_changed")
+        self.assertEqual(SecurityReplication.objects.get().revision, 2)
+
+    def test_unexpired_retired_replica_keeps_revoke_unverified_until_its_expiry(self) -> None:
+        self.replicated()
+        services.retire_source(self.target.pk, self.admin)
+        action = self.revoke()
+        self.run_all(action)
+        self.assertEqual(action.status, "unverified")
+        replica = SecurityReplication.objects.get()
+        with patch("django.utils.timezone.now", return_value=replica.expires_at - timedelta(seconds=1)):
+            action_tasks.dispatch_actions()
+        action.refresh_from_db()
+        self.assertEqual(action.status, "unverified")
+        with patch("django.utils.timezone.now", return_value=replica.expires_at):
+            action_tasks.dispatch_actions()
+        action.refresh_from_db()
+        self.assertEqual(action.status, "complete")
+
+    def test_expired_replica_needs_no_revoke_target_and_success_is_complete(self) -> None:
+        created = self.replicated()
+        with patch("apps.security.action_transport.send_request", side_effect=ActionPeer(self)):
+            action_tasks.run_target(str(created.targets.get().pk))
+        with patch("django.utils.timezone.now", return_value=self.now + timedelta(minutes=6)):
+            action = self.revoke()
+            self.assertEqual(list(action.targets.values_list("source_id", flat=True)), [self.source.pk])
+            self.run_all(action)
+        self.assertEqual(action.status, "complete")
+        self.assertEqual(SecurityReplication.objects.get().revision, 2)

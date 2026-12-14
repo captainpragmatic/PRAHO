@@ -264,6 +264,32 @@ def _lock_revoke_sources(decision: SecurityDecision) -> dict[UUID, SecuritySourc
     raise ValidationError(_("Replica admission changed during revocation; reload and retry this request."))
 
 
+def _replica_revoke_target(
+    action: SecurityActionRequest, source: SecuritySource, payload: dict[str, object], expires_at: datetime
+) -> SecurityActionTarget:
+    """A replica host PRAHO can no longer reach is recorded as unverifiable instead of blocking the revoke."""
+    reason = "target_retired" if source.retired_at is not None else None
+    if reason is None:
+        try:
+            return target_record(action, source, "revoke", payload, expires_at=expires_at)
+        except ValidationError:
+            reason = "binding_changed"
+    return SecurityActionTarget.objects.create(
+        action=action,
+        source=source,
+        operation="revoke",
+        payload=payload,
+        payload_digest=payload_digest("revoke", payload),
+        source_generation=source.generation,
+        connection_identity="",
+        provenance_id=cast("str", payload["provenance_id"]),
+        revision=cast("int", payload["revision"]),
+        expires_at=expires_at,
+        state="unverifiable",
+        evidence={"local": "unverifiable", "evidence": reason},
+    )
+
+
 @transaction.atomic
 def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID) -> SecurityActionRequest:
     authorize(actor, revoke=True)
@@ -318,6 +344,7 @@ def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id
         payload,
         expires_at=mapping.issuing_target.expires_at if mapping else decision.expires_at,
     )
+    now = timezone.now()
     for replica in SecurityReplication.objects.select_for_update().filter(decision=decision).order_by("pk"):
         replica.revision += 1
         created_target = replica.create_target
@@ -330,9 +357,13 @@ def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id
                 evidence={"local": "suppressed_before_dispatch"},
             )
             refresh_request(created_target.action_id)
+        if replica.expires_at <= now:
+            # An expired copy is already inactive on its host; it needs no revoke work.
+            replica.save(update_fields=["revision", "updated_at"])
+            continue
         payload = {"provenance_id": str(replica.provenance_id), "revision": replica.revision, "decision": None}
-        replica.revoke_target = target_record(
-            action, sources[replica.target_source_id], "revoke", payload, expires_at=replica.expires_at
+        replica.revoke_target = _replica_revoke_target(
+            action, sources[replica.target_source_id], payload, replica.expires_at
         )
         replica.save(update_fields=["revision", "revoke_target", "updated_at"])
     refresh_request(action.pk)

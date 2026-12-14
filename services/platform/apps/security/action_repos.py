@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
@@ -25,7 +26,27 @@ from .models import (
 from .transport import SourceConnection, capture_connection
 
 LEASE_SECONDS = 120
-TERMINAL = frozenset({"succeeded", "rejected", "superseded", "expired"})
+# "unverifiable" is recorded locally for a replica host PRAHO can no longer reach; it is never dispatched.
+TERMINAL = frozenset({"succeeded", "rejected", "superseded", "expired", "unverifiable"})
+
+
+def request_status(targets: Iterable[tuple[str, datetime | None]], *, pending_create: bool, now: datetime) -> str:
+    """Classify a request; an unreachable replica settles only once its fixed expiry has passed."""
+    states = {
+        "succeeded" if state == "unverifiable" and expires_at is not None and expires_at <= now else state
+        for state, expires_at in targets
+    }
+    if "unknown" in states or "dispatching" in states or pending_create:
+        return "unknown"
+    if "issued" in states or not states:
+        return "pending"
+    if states == {"succeeded"}:
+        return "complete"
+    if states == {"succeeded", "unverifiable"}:
+        return "unverified"
+    if len(states) == 1 and states <= {"rejected", "superseded", "expired"}:
+        return next(iter(states))
+    return "partial"
 
 
 def lock_sources(source_ids: list[UUID]) -> dict[UUID, SecuritySource]:
@@ -71,26 +92,17 @@ def _locked(target_id: UUID) -> tuple[SecurityActionTarget, SecuritySource]:
 @transaction.atomic
 def refresh_request(action_id: UUID) -> None:
     action = SecurityActionRequest.objects.select_for_update().get(pk=action_id)
-    states = set(action.targets.values_list("state", flat=True))
+    now = timezone.now()
     pending_create = (
         action.kind == "revoke"
         and action.decision_id is not None
         and SecurityReplication.objects.filter(
             decision_id=action.decision_id,
-            expires_at__gt=timezone.now(),
+            expires_at__gt=now,
             create_target__state__in=("issued", "dispatching", "unknown"),
         ).exists()
     )
-    if "unknown" in states or "dispatching" in states or pending_create:
-        status = "unknown"
-    elif "issued" in states or not states:
-        status = "pending"
-    elif states == {"succeeded"}:
-        status = "complete"
-    elif len(states) == 1 and states <= {"rejected", "superseded", "expired"}:
-        status = next(iter(states))
-    else:
-        status = "partial"
+    status = request_status(action.targets.values_list("state", "expires_at"), pending_create=pending_create, now=now)
     SecurityActionRequest.objects.filter(pk=action_id).update(status=status, updated_at=timezone.now())
 
 

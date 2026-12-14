@@ -33,6 +33,8 @@ STATUS_LABELS = {
     "succeeded": gettext_lazy("Verified"),
     "complete": gettext_lazy("Complete"),
     "partial": gettext_lazy("Partial"),
+    "unverified": gettext_lazy("Unverified"),
+    "unverifiable": gettext_lazy("Unverifiable"),
     "rejected": gettext_lazy("Rejected"),
     "superseded": gettext_lazy("Superseded"),
     "expired": gettext_lazy("Expired"),
@@ -59,6 +61,8 @@ EVIDENCE_LABELS = {
     "revoked": gettext_lazy("A recorded revocation suppresses this create"),
     "newer_revision": gettext_lazy("A newer revision superseded this operation"),
     "capacity": gettext_lazy("The qualified decision capacity was reached"),
+    "target_retired": gettext_lazy("The copy's host is retired; the copy lapses at its fixed expiry"),
+    "binding_changed": gettext_lazy("The copy's host binding changed; the copy lapses at its fixed expiry"),
 }
 
 
@@ -272,7 +276,9 @@ def action_list(request: HttpRequest) -> HttpResponse:
     elif state := form.cleaned_data.get("state"):
         rows = rows.filter(status=state)
     page = Paginator(rows, 25).get_page(request.GET.get("page"))
-    summaries = [{"action": action, "label": STATUS_LABELS.get(action.status, gettext_lazy("Unknown"))} for action in page]
+    summaries = [
+        {"action": action, "label": STATUS_LABELS.get(action.status, gettext_lazy("Unknown"))} for action in page
+    ]
     return render(
         request,
         "security/action_list.html",

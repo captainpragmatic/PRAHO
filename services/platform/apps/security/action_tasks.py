@@ -18,7 +18,7 @@ from django_q.tasks import async_task
 from apps.common.crowdsec_transport import CrowdSecRPCError
 
 from . import action_repos, action_transport
-from .models import SecurityActionTarget
+from .models import SecurityActionRequest, SecurityActionTarget
 from .transport import failure_category
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,17 @@ def dispatch_actions() -> dict[str, int]:
             if claim is not None:
                 transaction.on_commit(partial(_enqueue, claim), robust=True)
                 queued += 1
+    # A request waiting on an unreachable replica settles once that replica's fixed expiry passes.
+    settled = list(
+        SecurityActionRequest.objects.filter(
+            status="unverified", targets__state="unverifiable", targets__expires_at__lte=timezone.now()
+        )
+        .order_by("pk")
+        .values_list("pk", flat=True)
+        .distinct()[:20]
+    )
+    for action_id in settled:
+        action_repos.refresh_request(action_id)
     return {"queued": queued}
 
 

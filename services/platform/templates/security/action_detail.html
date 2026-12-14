@@ -12,6 +12,7 @@
     <p class="mt-1 break-all font-mono text-xs text-slate-400">{{ action.pk }}</p>
   </header>
   {% if action.status == "unknown" %}<p class="text-amber-300" role="alert">{% trans "A dispatched operation may have applied. Read-only reconciliation is pending; an absent receipt does not prove that nothing happened." %}</p>{% endif %}
+  {% if action.status == "unverified" %}<p class="text-amber-300" role="alert">{% trans "A copy's host can no longer be reached, so its removal cannot be verified. The copy lapses at its fixed expiry; the result completes then." %}</p>{% endif %}
   <div class="min-w-0 overflow-x-auto rounded-xl border border-slate-700" tabindex="0" role="region" aria-label="{% trans 'Per-target security action results' %}">
     <table class="w-full text-left text-sm text-slate-200">
       <thead class="bg-slate-800"><tr><th class="min-w-64 px-4 py-3" scope="col">{% trans "Source" %}</th><th class="min-w-64 px-4 py-3" scope="col">{% trans "Result" %}</th><th class="px-4 py-3" scope="col">{% trans "Expires" %}</th><th class="px-4 py-3" scope="col">{% trans "Recorded decision IDs" %}</th></tr></thead>

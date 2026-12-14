@@ -34613,6 +34613,14 @@ msgstr "Toate rezultatele"
 msgid "Partial"
 msgstr "Parțial"
 
+#: apps/security/action_forms.py:67 apps/security/action_views.py:36
+msgid "Unverified"
+msgstr "Neverificat"
+
+#: apps/security/action_views.py:37
+msgid "Unverifiable"
+msgstr "Neverificabil"
+
 #: apps/security/action_forms.py:82
 #| msgid "Target server"
 msgid "Target sources"
@@ -34902,6 +34910,18 @@ msgstr "O revizie mai nouă a înlocuit această operațiune"
 #: apps/security/action_views.py:61
 msgid "The qualified decision capacity was reached"
 msgstr "A fost atinsă capacitatea validată de decizii"
+
+#: apps/security/action_views.py:64
+msgid "The copy's host is retired; the copy lapses at its fixed expiry"
+msgstr "Gazda copiei este retrasă; copia expiră la termenul fix"
+
+#: apps/security/action_views.py:65
+msgid "The copy's host binding changed; the copy lapses at its fixed expiry"
+msgstr "Asocierea gazdei copiei s-a schimbat; copia expiră la termenul fix"
+
+#: templates/security/action_detail.html:15
+msgid "A copy's host can no longer be reached, so its removal cannot be verified. The copy lapses at its fixed expiry; the result completes then."
+msgstr "Gazda unei copii nu mai poate fi contactată, deci eliminarea ei nu poate fi verificată. Copia expiră la termenul fix; rezultatul se finalizează atunci."
 
 #: apps/security/action_views.py:125 templates/security/dashboard.html:13
 #| msgid "Create Database"
