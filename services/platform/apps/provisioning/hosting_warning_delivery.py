@@ -173,6 +173,7 @@ def setup_warning_pipeline() -> dict[str, str]:
             "schedule_type": "I",
             "minutes": 5,
             "repeats": -1,
+            "cluster": "praho-cluster",  # Named, so a row relabelled elsewhere is put back on the worker's cluster.
         },
     )
     return {"hosting_warnings": "created" if created else "updated"}

@@ -51,7 +51,14 @@ def setup_overage_sweep() -> dict[str, str]:
 
     _schedule, created = Schedule.objects.update_or_create(
         name=SCHEDULE_NAME,
-        defaults={"func": SWEEP_FUNCTION, "schedule_type": "I", "minutes": 15, "repeats": -1},
+        # The cluster too: update_or_create keeps any field left out, so a row on another cluster would never run.
+        defaults={
+            "func": SWEEP_FUNCTION,
+            "schedule_type": "I",
+            "minutes": 15,
+            "repeats": -1,
+            "cluster": "praho-cluster",
+        },
     )
     return {"database_overages": "created" if created else "updated"}
 

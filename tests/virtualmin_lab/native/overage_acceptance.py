@@ -30,7 +30,12 @@ sys.path.insert(0, str(HERE))
 
 import overage_logic as logic  # noqa: E402 -- Explicit repository CLI bootstrap.
 
-from apps.infrastructure.native_lab import NativeAuthority, native_authority, native_driver  # noqa: E402
+from apps.infrastructure.native_lab import (  # noqa: E402 -- Explicit repository CLI bootstrap.
+    NativeAuthority,
+    native_authority,
+    native_driver,
+    native_run_lock,
+)
 
 FILL, ROWS, DROPPED = "praho_overage_fill", "praho_overage_rows", "praho_overage_drop"
 FILL_BATCH = 64  # 1 MiB rows per tenant call: 64 MiB of incompressible data, then measure again.
@@ -168,13 +173,22 @@ class Run:
         fields["day0_accepted"] = day0 is not None and day0.accepted_at is not None and day0.email_log_id is not None
         fields["day0_ticket"] = day0 is not None and day0.ticket_id is not None
         fields["day0_sink"] = bound("verify-day0") is not None
+        # Production sends one day-14 notice per episode, for the hold it reports; a later re-hold (a drift
+        # reconciliation) sends none. So the notice and its sink evidence are checked against the generation the
+        # notice was sent for, while the hold itself and the tenant checks follow the current generation.
         fields["day14_accepted"] = (
             day14 is not None
             and day14.accepted_at is not None
             and day14.email_log_id is not None
-            and day14.hold_generation == episode.hold_generation
+            and 1 <= day14.hold_generation <= episode.hold_generation
         )
-        fields["day14_sink"] = bound("verify-day14", generation=True) is not None
+        day14_sink = bound("verify-day14")
+        fields["day14_sink"] = (
+            day14 is not None
+            and day14_sink is not None
+            and day14_sink.get("notice_id") == str(day14.pk)
+            and day14_sink.get("hold_generation") == day14.hold_generation
+        )
         live_held = (
             episode.state == EpisodeState.HELD and episode.verified_at is not None and not episode.sessions_remaining
         )
@@ -349,6 +363,11 @@ class Run:
             account = created.unwrap()
         if account.server_id != server.pk or account.domain != domain:
             raise ValueError("The overage account's ownership changed")
+        # The run needs an active account; recording any other one would loop on "account" without waiting.
+        if account.status == "provisioning":
+            raise Waiting("waiting for the account to finish provisioning")
+        if account.status != "active":
+            raise ValueError(f"The overage account is {account.status}, not active; this run can't continue")
         allowance = allowance_bytes(service, account, at=datetime.now(UTC))
         if not allowance:
             raise Waiting("waiting for the account's purchased allowance to be verified on the node")
@@ -545,27 +564,35 @@ def main() -> None:
         authority = native_authority(args.manifest.absolute())
         if os.environ.get("NATIVE_VM_MANIFEST", str(authority.path)) != str(authority.path):
             raise ValueError("The harness must use this exact native VM authority")
-        os.environ["NATIVE_VM_MANIFEST"] = str(authority.path)
-        os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings.native"
-        # The harness reads the sink; it never sends through it.
-        os.environ.pop("PRAHO_NATIVE_SMTP_MANIFEST", None)
-        import django  # noqa: PLC0415 -- After the authority and settings are pinned.
-
-        django.setup()
-        from django.conf import settings  # noqa: PLC0415
-        from django.db import connection  # noqa: PLC0415
-
-        logic.require_native_canary(
-            settings_module=settings.SETTINGS_MODULE,
-            vendor=connection.vendor,
-            database=str(connection.settings_dict["NAME"]),
-            configured_manifest=getattr(settings, "NATIVE_VM_MANIFEST", None),
-            manifest=authority.path,
-        )
-        run = Run(authority, args.smtp_manifest.absolute(), (args.run_dir or authority.path.parent).absolute(), args.mode)
-        sys.exit(advance(run, wait_minutes=args.wait_minutes, poll_seconds=args.poll_seconds))
+        # One controller per VM: a second advance (or a workflow on the same manifest) is refused, so evidence
+        # writes and canary changes never interleave.
+        with native_run_lock(authority):
+            sys.exit(_advance_locked(authority, args))
     except (OSError, ValueError, TypeError, AssertionError) as error:
         parser.exit(1, "Native overage acceptance refused: " + str(error) + "\n")
+
+
+def _advance_locked(authority: NativeAuthority, args: argparse.Namespace) -> int:
+    """Under the run lock: pin the canary Platform, then build the run and advance it."""
+    os.environ["NATIVE_VM_MANIFEST"] = str(authority.path)
+    os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings.native"
+    # The harness reads the sink; it never sends through it.
+    os.environ.pop("PRAHO_NATIVE_SMTP_MANIFEST", None)
+    import django  # noqa: PLC0415 -- After the authority and settings are pinned.
+
+    django.setup()
+    from django.conf import settings  # noqa: PLC0415
+    from django.db import connection  # noqa: PLC0415
+
+    logic.require_native_canary(
+        settings_module=settings.SETTINGS_MODULE,
+        vendor=connection.vendor,
+        database=str(connection.settings_dict["NAME"]),
+        configured_manifest=getattr(settings, "NATIVE_VM_MANIFEST", None),
+        manifest=authority.path,
+    )
+    run = Run(authority, args.smtp_manifest.absolute(), (args.run_dir or authority.path.parent).absolute(), args.mode)
+    return advance(run, wait_minutes=args.wait_minutes, poll_seconds=args.poll_seconds)
 
 
 if __name__ == "__main__":

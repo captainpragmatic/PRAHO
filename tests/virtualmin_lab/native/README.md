@@ -200,6 +200,10 @@ make native-overage-run
 make native-vm-fresh-destroy
 ```
 
-Each `advance` checks every precondition again, so it is safe to stop and rerun at any point. Its evidence goes
+Each `advance` checks every precondition again, so it is safe to stop and rerun at any point. Only one controller
+works a manifest at a time: while an `advance` holds the run lock, a second one (or a native workflow on the same
+manifest) is refused. The day-14 notice goes out once per episode. If a drift reconciliation holds the account
+again, the run verifies the new hold and repeats the tenant checks, and the notice still counts for the hold it
+reported. An account that is suspended, terminated or in error fails the run. Its evidence goes
 into the manifest's directory: `logs/overage-NN-<phase>.log`, `evidence/overage-acceptance.json` and, when the
 mode completes, `evidence/overage-acceptance-proof.json`, all private.

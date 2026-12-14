@@ -13,6 +13,7 @@ from django_q import scheduler as q_scheduler
 from django_q.conf import Conf
 from django_q.models import Schedule
 
+from apps.provisioning.virtualmin_tasks import setup_virtualmin_scheduled_tasks
 from tests.helpers.native_authority import make_authority, native_settings
 
 
@@ -38,3 +39,12 @@ class NativeWorkerScheduleTests(TestCase):
         failed.assert_not_called()  # The pass stops at its first error; a swallowed one would hide schedules.
         run = {call.kwargs["q_options"]["group"] for call in enqueue.call_args_list}
         self.assertEqual(sorted(installed - run), [])
+
+    def test_reinstalling_the_schedules_repairs_a_stale_cluster_label(self) -> None:
+        # A row left on another cluster by an older install would never run; setup must put it back.
+        names = ("database-overages", "hosting-warning-deliveries")
+        setup_virtualmin_scheduled_tasks()
+        Schedule.objects.filter(name__in=names).update(cluster="another-cluster")
+        setup_virtualmin_scheduled_tasks()
+        clusters = dict(Schedule.objects.filter(name__in=names).values_list("name", "cluster"))
+        self.assertEqual(clusters, dict.fromkeys(names, "praho-cluster"))
