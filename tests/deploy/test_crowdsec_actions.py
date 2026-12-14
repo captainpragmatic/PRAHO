@@ -675,3 +675,93 @@ def test_staff_allowlist_waits_for_earlier_unknown_create_then_repairs_late_comm
     assert repaired["status"] == "succeeded" and repaired["evidence"] == "allowlist_matches"
     assert len(repaired["decision_ids"]) == 1
     assert [value[0] for value in actions.calls] == ["POST", "POST", "DELETE"]
+
+
+# Characterization for the combined revoke-and-allowlist action (#767): the Platform issues an allowlist
+# replace and a revoke for the same address, and the dispatcher may run them in either order on one host.
+
+
+def native_detection(actions: LocalAPI, value: str) -> dict[str, object]:
+    """A fresh CrowdSec detection, outside any PRAHO provenance, returned as its snapshot summary."""
+    module = actions.module
+    actions(
+        "POST",
+        "/v1/alerts",
+        [
+            {
+                "scenario": "crowdsecurity/ssh-bf",
+                "stop_at": datetime.now(UTC).isoformat(),
+                "decisions": [
+                    {
+                        "duration": "3600s",
+                        "scope": "Ip",
+                        "value": value,
+                        "scenario": "crowdsecurity/ssh-bf",
+                        "type": "ban",
+                        "origin": "crowdsec",
+                    }
+                ],
+            }
+        ],
+    )
+    rows = module.handle(rpc(module, "snapshot", {"after_alert_id": 0}))["result"]["decisions"]
+    return next(row for row in rows if row["value"] == value and row["origin"] == "crowdsec")
+
+
+def active_overlapping(module: ModuleType, cidr: str) -> list[dict[str, object]]:
+    rows = module.handle(rpc(module, "snapshot", {"after_alert_id": 0}))["result"]["decisions"]
+    network = ipaddress.ip_network(cidr)
+    return [row for row in rows if ipaddress.ip_network(row["value"], strict=False).overlaps(network)]
+
+
+@pytest.mark.parametrize("provenance", ["managed", "native"])
+def test_allowlist_first_removes_the_ban_and_a_later_revoke_reports_it_absent(
+    actions: LocalAPI, provenance: str
+) -> None:
+    module = actions.module
+    if provenance == "managed":
+        payload = ban()
+        module.handle(rpc(module, "ban_put", payload))
+        revoke = {"provenance_id": payload["provenance_id"], "revision": 2, "decision": None}
+    else:
+        revoke = {"provenance_id": str(uuid4()), "revision": 1, "decision": native_detection(actions, "198.51.100.9")}
+    # The fake CLI's own overlap expiry is off, so the gateway's _expire_staff_overlaps does the removal.
+    actions.skip_allowlist_expiry = True
+    allowed = module.handle(rpc(module, "allowlist_replace", {"revision": 1, "cidrs": ["198.51.100.9/32"]}))["result"]
+    assert allowed["status"] == "succeeded" and allowed["evidence"] == "allowlist_matches"
+    assert len(allowed["decision_ids"]) == 1
+    assert active_overlapping(module, "198.51.100.9/32") == []
+    deletes = [call for call in actions.calls if call[0] == "DELETE"]
+    result = module.handle(rpc(module, "revoke", revoke))["result"]
+    assert result["status"] == "succeeded" and result["evidence"] == "decision_absent"
+    assert [call for call in actions.calls if call[0] == "DELETE"] == deletes
+
+
+def test_revoke_then_rebanned_address_then_allowlist_leaves_no_overlapping_decision(actions: LocalAPI) -> None:
+    module = actions.module
+    payload = ban()
+    module.handle(rpc(module, "ban_put", payload))
+    revoked = module.handle(
+        rpc(module, "revoke", {"provenance_id": payload["provenance_id"], "revision": 2, "decision": None})
+    )["result"]
+    assert revoked["status"] == "succeeded" and revoked["evidence"] == "decision_absent"
+    native_detection(actions, "198.51.100.9")
+    assert len(active_overlapping(module, "198.51.100.9/32")) == 1
+    actions.skip_allowlist_expiry = True
+    allowed = module.handle(rpc(module, "allowlist_replace", {"revision": 1, "cidrs": ["198.51.100.9/32"]}))["result"]
+    assert allowed["status"] == "succeeded" and allowed["evidence"] == "allowlist_matches"
+    assert active_overlapping(module, "198.51.100.9/32") == []
+
+
+def test_allowlist_does_not_weaken_the_unresolved_earlier_create_contract(actions: LocalAPI) -> None:
+    module = actions.module
+    payload = ban()
+    actions.timeout_before = True
+    assert module.handle(rpc(module, "ban_put", payload))["result"]["status"] == "unknown"
+    actions.timeout_before = False
+    allowed = module.handle(rpc(module, "allowlist_replace", {"revision": 1, "cidrs": ["198.51.100.9/32"]}))["result"]
+    assert allowed["status"] == "unknown" and allowed["evidence"] == "pending_create"
+    result = module.handle(
+        rpc(module, "revoke", {"provenance_id": payload["provenance_id"], "revision": 2, "decision": None})
+    )["result"]
+    assert result["status"] == "unknown" and result["evidence"] == "pending_create"
