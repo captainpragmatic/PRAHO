@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import InterfaceError
+from django.db.models import ProtectedError
 from django.test import TestCase, override_settings
 
 from apps.common import crowdsec_transport as gateway
@@ -450,3 +451,20 @@ class InaccessibleReplicaRevokeTests(ActionFixture, TestCase):
         settled.refresh_from_db()
         self.assertEqual(settled.status, "complete")
         self.assertEqual(SecurityActionRequest.objects.filter(status="unverified").count(), 25)
+
+
+class ActionRequestParentTests(TestCase):
+    def test_a_child_request_links_to_its_parent_and_the_parent_cannot_be_deleted_under_it(self) -> None:
+        def request(kind: str) -> SecurityActionRequest:
+            return SecurityActionRequest.objects.create(
+                kind=kind, idempotency_key=uuid4(), payload={}, payload_digest="0" * 64, reason="Linked intent"
+            )
+
+        parent = request("revoke")
+        child = request("allowlist")
+        child.parent = parent
+        child.save(update_fields=["parent", "updated_at"])
+        self.assertEqual(list(parent.children.all()), [child])
+        self.assertIsNone(parent.parent)
+        with self.assertRaises(ProtectedError):
+            parent.delete()
