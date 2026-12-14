@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import InterfaceError
@@ -405,3 +405,48 @@ class InaccessibleReplicaRevokeTests(ActionFixture, TestCase):
             self.run_all(action)
         self.assertEqual(action.status, "complete")
         self.assertEqual(SecurityReplication.objects.get().revision, 2)
+
+    def test_reachable_replica_expiring_before_dispatch_still_completes_the_revoke(self) -> None:
+        self.replicated()
+        action = self.revoke()
+        replica = SecurityReplication.objects.get()
+        with patch("django.utils.timezone.now", return_value=replica.expires_at):
+            self.run_all(action)
+        self.assertEqual(SecurityActionTarget.objects.get(pk=replica.revoke_target_id).state, "expired")
+        self.assertEqual(action.status, "complete")
+
+    def test_requests_still_waiting_on_an_unexpired_replica_never_starve_the_settle_sweep(self) -> None:
+        self.replicated()
+        services.retire_source(self.target.pk, self.admin)
+        settled = self.revoke()
+        self.run_all(settled)
+        expiry = SecurityReplication.objects.get().expires_at
+        for index in range(25):
+            blocked = SecurityActionRequest.objects.create(
+                pk=UUID(int=index + 1),
+                kind="revoke",
+                idempotency_key=uuid4(),
+                payload={},
+                payload_digest="0" * 64,
+                reason="Waiting on a node copy",
+                status="unverified",
+            )
+            for lapse in (expiry - timedelta(minutes=1), expiry + timedelta(hours=4)):
+                SecurityActionTarget.objects.create(
+                    action=blocked,
+                    source=self.target,
+                    operation="revoke",
+                    payload={},
+                    payload_digest="0" * 64,
+                    source_generation=1,
+                    connection_identity="",
+                    provenance_id=uuid4(),
+                    expires_at=lapse,
+                    state="unverifiable",
+                )
+        self.assertLess(SecurityActionRequest.objects.filter(status="unverified").order_by("pk").first().pk, settled.pk)
+        with patch("django.utils.timezone.now", return_value=expiry):
+            action_tasks.dispatch_actions()
+        settled.refresh_from_db()
+        self.assertEqual(settled.status, "complete")
+        self.assertEqual(SecurityActionRequest.objects.filter(status="unverified").count(), 25)

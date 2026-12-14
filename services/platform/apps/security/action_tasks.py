@@ -11,6 +11,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, InterfaceError, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django_q.models import Schedule
 from django_q.tasks import async_task
@@ -94,14 +95,16 @@ def dispatch_actions() -> dict[str, int]:
             if claim is not None:
                 transaction.on_commit(partial(_enqueue, claim), robust=True)
                 queued += 1
-    # A request waiting on an unreachable replica settles once that replica's fixed expiry passes.
+    # A request waiting on an unreachable replica settles once its last such replica's fixed expiry passes.
+    now = timezone.now()
+    outstanding = SecurityActionTarget.objects.filter(action=OuterRef("pk"), state="unverifiable").filter(
+        Q(expires_at__gt=now) | Q(expires_at__isnull=True)
+    )
     settled = list(
-        SecurityActionRequest.objects.filter(
-            status="unverified", targets__state="unverifiable", targets__expires_at__lte=timezone.now()
-        )
+        SecurityActionRequest.objects.filter(status="unverified")
+        .exclude(Exists(outstanding))
         .order_by("pk")
-        .values_list("pk", flat=True)
-        .distinct()[:20]
+        .values_list("pk", flat=True)[:20]
     )
     for action_id in settled:
         action_repos.refresh_request(action_id)

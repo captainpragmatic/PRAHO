@@ -30,12 +30,18 @@ LEASE_SECONDS = 120
 TERMINAL = frozenset({"succeeded", "rejected", "superseded", "expired", "unverifiable"})
 
 
-def request_status(targets: Iterable[tuple[str, datetime | None]], *, pending_create: bool, now: datetime) -> str:
-    """Classify a request; an unreachable replica settles only once its fixed expiry has passed."""
-    states = {
-        "succeeded" if state == "unverifiable" and expires_at is not None and expires_at <= now else state
-        for state, expires_at in targets
-    }
+def _settled(operation: str, state: str, expires_at: datetime | None, now: datetime) -> str:
+    """A revoke whose fixed expiry has passed needs no host work: the decision lapsed on its own."""
+    if operation == "revoke" and (
+        state == "expired" or (state == "unverifiable" and expires_at is not None and expires_at <= now)
+    ):
+        return "succeeded"
+    return state
+
+
+def request_status(targets: Iterable[tuple[str, str, datetime | None]], *, pending_create: bool, now: datetime) -> str:
+    """Classify a request from (operation, state, expires_at); an unreachable replica settles at its expiry."""
+    states = {_settled(operation, state, expires_at, now) for operation, state, expires_at in targets}
     if "unknown" in states or "dispatching" in states or pending_create:
         return "unknown"
     if "issued" in states or not states:
@@ -102,7 +108,9 @@ def refresh_request(action_id: UUID) -> None:
             create_target__state__in=("issued", "dispatching", "unknown"),
         ).exists()
     )
-    status = request_status(action.targets.values_list("state", "expires_at"), pending_create=pending_create, now=now)
+    status = request_status(
+        action.targets.values_list("operation", "state", "expires_at"), pending_create=pending_create, now=now
+    )
     SecurityActionRequest.objects.filter(pk=action_id).update(status=status, updated_at=timezone.now())
 
 
