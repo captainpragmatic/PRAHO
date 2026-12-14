@@ -281,15 +281,25 @@ def _lock_revoke_sources(decision: SecurityDecision) -> dict[UUID, SecuritySourc
     raise ValidationError(_("Replica admission changed during revocation; reload and retry this request."))
 
 
-def _replica_revoke_target(
-    action: SecurityActionRequest, source: SecuritySource, payload: dict[str, object], expires_at: datetime
+def _revoke_target(
+    action: SecurityActionRequest,
+    source: SecuritySource,
+    payload: dict[str, object],
+    expires_at: datetime | None,
+    *,
+    replica: bool,
 ) -> SecurityActionTarget:
-    """A replica host PRAHO can no longer reach is recorded as unverifiable instead of blocking the revoke."""
+    """A retired host, or a replica host whose binding drifted, is recorded unverifiable instead of blocking.
+
+    A live original whose binding drifted still fails closed: that host must be reviewed first.
+    """
     reason = "target_retired" if source.retired_at is not None else None
     if reason is None:
         try:
             return target_record(action, source, "revoke", payload, expires_at=expires_at)
         except ValidationError:
+            if not replica:
+                raise
             reason = "binding_changed"
     return SecurityActionTarget.objects.create(
         action=action,
@@ -370,12 +380,12 @@ def _issue_revoke(
         "revision": (previous.revision + 1) if previous else 1,
         "decision": None if mapping else decision_fingerprint(decision),
     }
-    target_record(
+    _revoke_target(
         action,
         sources[decision.source_id],
-        "revoke",
         payload,
-        expires_at=mapping.issuing_target.expires_at if mapping else decision.expires_at,
+        mapping.issuing_target.expires_at if mapping else decision.expires_at,
+        replica=False,
     )
     now = timezone.now()
     for replica in SecurityReplication.objects.select_for_update().filter(decision=decision).order_by("pk"):
@@ -395,8 +405,8 @@ def _issue_revoke(
             replica.save(update_fields=["revision", "updated_at"])
             continue
         payload = {"provenance_id": str(replica.provenance_id), "revision": replica.revision, "decision": None}
-        replica.revoke_target = _replica_revoke_target(
-            action, sources[replica.target_source_id], payload, replica.expires_at
+        replica.revoke_target = _revoke_target(
+            action, sources[replica.target_source_id], payload, replica.expires_at, replica=True
         )
         replica.save(update_fields=["revision", "revoke_target", "updated_at"])
     refresh_request(action.pk)
@@ -448,6 +458,22 @@ def replace_allowlist(  # noqa: PLR0913 -- reviewed revision is an independent c
     return action
 
 
+def _lock_combined_sources(
+    clicked: SecurityDecision,
+) -> tuple[SecurityDecision | None, dict[UUID, SecuritySource]]:
+    """Resolve the original again under the locks; a mapping published while waiting restarts the lock set."""
+    for _attempt in range(REVOKE_LOCK_ATTEMPTS):
+        candidate = _original_decision(clicked)
+        with transaction.atomic():
+            sources = _lock_revoke_sources(candidate or clicked)
+            resolved = _original_decision(clicked)
+            if (resolved.pk if resolved else None) == (candidate.pk if candidate else None):
+                return candidate, sources
+            # Rolling back this savepoint releases its locks, so the new set keeps the global pk order.
+            transaction.set_rollback(True)
+    raise ValidationError(_("Replica admission changed during revocation; reload and retry this request."))
+
+
 @transaction.atomic
 def revoke_and_allowlist(
     *, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID
@@ -461,8 +487,7 @@ def revoke_and_allowlist(
     require_facility()
     reason = reason_text(reason)
     clicked = SecurityDecision.objects.get(pk=decision_id)
-    candidate = _original_decision(clicked)
-    sources = _lock_revoke_sources(candidate or clicked)
+    candidate, sources = _lock_combined_sources(clicked)
     existing = SecurityActionRequest.objects.filter(idempotency_key=idempotency_key).first()
     if existing is not None:
         if candidate is None:

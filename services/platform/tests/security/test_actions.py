@@ -715,3 +715,39 @@ class RevokeAndAllowlistTests(ActionFixture, TestCase):
             {child.payload["payload"]["source"] for child in parent.children.all()},
             {str(self.source.pk), str(self.target.pk)},
         )
+
+    def test_a_replica_mapping_published_during_the_lock_wait_is_followed_to_the_original(self) -> None:
+        admitted = SecurityReplication.objects.get()
+        clicked = self.local_decision("198.51.100.8", source=self.target, remote_id=90, origin="cscli")
+        SecurityManagedDecision.objects.create(
+            source=self.target,
+            remote_id=90,
+            provenance_id=admitted.provenance_id,
+            issuing_target=admitted.create_target,
+        )
+        resolve = action_services._original_decision
+        reads: list[UUID] = []
+
+        def stale_before_the_lock(decision: SecurityDecision) -> SecurityDecision | None:
+            # The first, unlocked read predates the receipt that published the replica mapping.
+            reads.append(decision.pk)
+            return decision if len(reads) == 1 else resolve(decision)
+
+        with patch("apps.security.action_services._original_decision", side_effect=stale_before_the_lock):
+            parent = self.combined(decision_id=clicked.pk)
+        self.assertEqual(parent.decision_id, self.decision.pk)
+        self.assertEqual(
+            {child.payload["payload"]["source"] for child in parent.children.all()},
+            {str(self.source.pk), str(self.target.pk)},
+        )
+
+    def test_a_retired_unreachable_origin_does_not_block_protecting_its_live_replica(self) -> None:
+        services.retire_source(self.source.pk, self.admin)
+        self.key.write_bytes(b"rotated gateway identity")
+        target = SecuritySource.objects.get(pk=self.target.pk)
+        services.reconfigure_source(target.pk, source_config(target), self.admin)
+        parent = self.combined()
+        origin = parent.targets.get(source=self.source)
+        self.assertEqual(origin.state, "unverifiable")
+        self.assertEqual(origin.evidence["evidence"], "target_retired")
+        self.assertEqual([child.payload["payload"]["source"] for child in parent.children.all()], [str(self.target.pk)])

@@ -358,11 +358,13 @@ class SecurityActionPostgresTests(ActionFixture, TransactionTestCase):
             except ValidationError as error:
                 return error
 
-        first, second = self.wait_source(
-            self.source, partial(attempt, plain), partial(attempt, partial(self.combined, key))
+        # The writer holds the lowest-pk source, as every lock set is taken in pk order.
+        lowest = min(self.source, self.target, key=lambda item: item.pk)
+        written, waited = self.wait_source(
+            lowest, partial(attempt, plain), partial(attempt, partial(self.combined, key))
         )
-        self.assertIsInstance(second, SecurityActionRequest)
-        self.assertIsInstance(first, ValidationError)
+        self.assertIsInstance(written, SecurityActionRequest)
+        self.assertIsInstance(waited, ValidationError)
         self.assertEqual(SecurityActionRequest.objects.filter(kind="revoke").count(), 1)
         self.assertEqual(SecurityActionRequest.objects.get(kind="revoke").children.count(), 2)
 
