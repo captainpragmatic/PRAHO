@@ -122,6 +122,24 @@ def audit(action: SecurityActionRequest) -> None:
     )
 
 
+DIFFERENT_PAYLOAD = _("This idempotency identity already belongs to a different action payload.")
+UNRESOLVED_ORIGINAL = _("The original decision summary expired; reconcile this historical managed record.")
+COMBINED_MODE = "revoke_and_allowlist"
+
+
+def canonical_intent(
+    kind: str, payload: dict[str, object], actor: User | None, reason: str
+) -> tuple[dict[str, object], str]:
+    """The immutable intent an idempotency key binds; replay lookups compare the same digest."""
+    canonical: dict[str, object] = {
+        "kind": kind,
+        "payload": payload,
+        "actor": str(actor.pk) if actor else None,
+        "reason": reason,
+    }
+    return canonical, digest(canonical)
+
+
 def request_record(  # noqa: PLR0913 -- canonical intent, actor and original remain separate audit bindings.
     kind: str,
     key: UUID,
@@ -130,8 +148,7 @@ def request_record(  # noqa: PLR0913 -- canonical intent, actor and original rem
     reason: str,
     decision: SecurityDecision | None = None,
 ) -> tuple[SecurityActionRequest, bool]:
-    canonical = {"kind": kind, "payload": payload, "actor": str(actor.pk) if actor else None, "reason": reason}
-    checksum = digest(canonical)
+    canonical, checksum = canonical_intent(kind, payload, actor, reason)
     try:
         with transaction.atomic():
             request, created = SecurityActionRequest.objects.get_or_create(
@@ -148,7 +165,7 @@ def request_record(  # noqa: PLR0913 -- canonical intent, actor and original rem
     except IntegrityError:
         request, created = SecurityActionRequest.objects.get(idempotency_key=key), False
     if request.payload_digest != checksum:
-        raise ValidationError(_("This idempotency identity already belongs to a different action payload."))
+        raise ValidationError(DIFFERENT_PAYLOAD)
     return request, created
 
 
@@ -290,33 +307,49 @@ def _replica_revoke_target(
     )
 
 
-@transaction.atomic
-def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID) -> SecurityActionRequest:
-    authorize(actor, revoke=True)
-    require_facility()
-    reason = reason_text(reason)
-    decision = SecurityDecision.objects.get(pk=decision_id)
-    requested_id = decision.pk
+def _original_decision(decision: SecurityDecision) -> SecurityDecision | None:
+    """A clicked PRAHO replica resolves to its original; None when that summary is gone."""
     clicked_mapping = SecurityManagedDecision.objects.filter(
         source_id=decision.source_id, remote_id=decision.remote_id
     ).first()
     if clicked_mapping:
         replica_origin = SecurityReplication.objects.filter(provenance_id=clicked_mapping.provenance_id).first()
         if replica_origin:
-            original = replica_origin.decision
-            if original is None:
-                raise ValidationError(
-                    _("The original decision summary expired; reconcile this historical managed record.")
-                )
-            decision = original
+            return replica_origin.decision
+    return decision
+
+
+def _revoke_payload(decision: SecurityDecision, requested_id: UUID, mode: str) -> dict[str, object]:
+    # A plain revoke keeps the original payload shape, so earlier request digests stay identical;
+    # the combined action binds its mode, so one key can never name both intents.
+    payload: dict[str, object] = {"decision": str(decision.pk), "requested_decision": str(requested_id)}
+    if mode != "revoke":
+        payload["mode"] = mode
+    return payload
+
+
+@transaction.atomic
+def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID) -> SecurityActionRequest:
+    return _issue_revoke(
+        actor=actor, reason=reason, idempotency_key=idempotency_key, decision_id=decision_id, mode="revoke"
+    )
+
+
+def _issue_revoke(
+    *, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID, mode: str
+) -> SecurityActionRequest:
+    authorize(actor, revoke=True)
+    require_facility()
+    reason = reason_text(reason)
+    clicked = SecurityDecision.objects.get(pk=decision_id)
+    requested_id = clicked.pk
+    original = _original_decision(clicked)
+    if original is None:
+        raise ValidationError(UNRESOLVED_ORIGINAL)
+    decision = original
     sources = _lock_revoke_sources(decision)
     action, created = request_record(
-        "revoke",
-        idempotency_key,
-        {"decision": str(decision.pk), "requested_decision": str(requested_id)},
-        actor,
-        reason,
-        decision,
+        "revoke", idempotency_key, _revoke_payload(decision, requested_id, mode), actor, reason, decision
     )
     if not created:
         return action
@@ -413,3 +446,57 @@ def replace_allowlist(  # noqa: PLR0913 -- reviewed revision is an independent c
     target_record(action, source, "allowlist_replace", {"revision": allowlist.revision, "cidrs": canonical})
     audit(action)
     return action
+
+
+@transaction.atomic
+def revoke_and_allowlist(
+    *, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID
+) -> SecurityActionRequest:
+    """Revoke a decision and allowlist its address on that decision's live sources, as one audited intent.
+
+    Lock order: every source of the original decision (retired ones included) is locked first, then the key
+    is checked for a replay, and only then is eligibility re-read under those locks.
+    """
+    authorize(actor)
+    require_facility()
+    reason = reason_text(reason)
+    clicked = SecurityDecision.objects.get(pk=decision_id)
+    candidate = _original_decision(clicked)
+    sources = _lock_revoke_sources(candidate or clicked)
+    existing = SecurityActionRequest.objects.filter(idempotency_key=idempotency_key).first()
+    if existing is not None:
+        if candidate is None:
+            raise ValidationError(UNRESOLVED_ORIGINAL)
+        _intent, checksum = canonical_intent(
+            "revoke", _revoke_payload(candidate, clicked.pk, COMBINED_MODE), actor, reason
+        )
+        if existing.payload_digest != checksum:
+            raise ValidationError(DIFFERENT_PAYLOAD)
+        return existing
+    if candidate is None:
+        raise ValidationError(UNRESOLVED_ORIGINAL)
+    original = SecurityDecision.objects.get(pk=candidate.pk)
+    if original.scope != "ip" or original.ended_at is not None or original.expires_at <= timezone.now():
+        raise ValidationError(_("Only an active single-address decision can be revoked and allowlisted."))
+    recipients = [source for _key, source in sorted(sources.items()) if source.retired_at is None]
+    if not recipients:
+        raise ValidationError(_("No live source of this decision can receive the staff allowlist."))
+    address = ipaddress.ip_address(canonical_address("ip", original.value))
+    cidr = f"{address}/{address.max_prefixlen}"
+    revoke = _issue_revoke(
+        actor=actor, reason=reason, idempotency_key=idempotency_key, decision_id=clicked.pk, mode=COMBINED_MODE
+    )
+    for source in recipients:
+        current = SecurityAllowlist.objects.filter(source=source).first()
+        # Deduplicate before the size check: an address already listed never counts as an overflow.
+        child = replace_allowlist(
+            actor=actor,
+            reason=reason,
+            idempotency_key=uuid5(idempotency_key, f"allowlist:{source.pk}"),
+            source_id=source.pk,
+            cidrs=sorted(set(current.cidrs if current else []) | {cidr}),
+            expected_revision=current.revision if current else 0,
+        )
+        child.parent = revoke
+        child.save(update_fields=["parent", "updated_at"])
+    return revoke

@@ -34806,6 +34806,14 @@ msgstr ""
 "Istoricul unei surse retrase nu poate primi o nouă acțiune asupra listei de "
 "permisiuni."
 
+#: apps/security/action_services.py:480
+msgid "Only an active single-address decision can be revoked and allowlisted."
+msgstr "Doar o decizie activă pentru o singură adresă poate fi revocată și adăugată în lista de permisiuni."
+
+#: apps/security/action_services.py:483
+msgid "No live source of this decision can receive the staff allowlist."
+msgstr "Nicio sursă activă a acestei decizii nu poate primi lista de permisiuni a personalului."
+
 #: apps/security/action_services.py:363
 #| msgid "The provided information is invalid."
 msgid "The reviewed staff allowlist revision is invalid."
