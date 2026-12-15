@@ -378,3 +378,47 @@ class SecurityActionPostgresTests(ActionFixture, TransactionTestCase):
         claimed, parent = self.wait_source(lowest, self.combined, lambda: action_repos.claim_target(stale.pk))
         self.assertIsNone(claimed)
         self.assertEqual([child.payload["payload"]["source"] for child in parent.children.all()], [str(self.source.pk)])
+
+    def test_plain_revoke_of_a_copy_follows_a_receipt_published_during_its_lock_wait(self) -> None:
+        from apps.security.addresses import address_bounds  # noqa: PLC0415 -- this case only
+        from apps.security.models import SecurityDecision, SecurityManagedDecision, SecurityReplication  # noqa: PLC0415
+
+        prepare_replication(self)
+        approve_replication(self)
+        created = replication.replicate_decision(self.decision.pk)[0]
+        admitted = SecurityReplication.objects.get()
+        created.targets.update(state="dispatching", dispatched_at=self.now)
+        bounds = address_bounds("ip", "198.51.100.8")
+        copy = SecurityDecision.objects.create(
+            source=self.target,
+            remote_id=90,
+            source_created_at=self.now,
+            expires_at=admitted.expires_at,
+            scenario="cscli/manual",
+            type="ban",
+            scope="ip",
+            value="198.51.100.8",
+            origin="cscli",
+            address_family=bounds.address_family,
+            network_start=bounds.network_start,
+            network_end=bounds.network_end,
+        )
+
+        def publish_receipt():
+            created.targets.update(state="succeeded")
+            SecurityManagedDecision.objects.create(
+                source=self.target,
+                remote_id=90,
+                provenance_id=admitted.provenance_id,
+                issuing_target=created.targets.get(),
+            )
+
+        _, revoke = self.wait_source(
+            self.target,
+            lambda: action_services.issue_revoke(
+                actor=self.admin, reason="Revoke a copy", idempotency_key=uuid4(), decision_id=copy.pk
+            ),
+            publish_receipt,
+        )
+        self.assertEqual(revoke.decision_id, self.decision.pk)
+        self.assertEqual({target.source_id for target in revoke.targets.all()}, {self.source.pk, self.target.pk})

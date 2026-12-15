@@ -848,3 +848,21 @@ class UnreconciledCopyAndReplayTests(ActionFixture, TestCase):
             actor=self.admin, reason="Revoke a copy", idempotency_key=key, decision_id=copy.pk
         )
         self.assertEqual(again.pk, parent.pk)
+
+    def test_a_plain_revoke_follows_a_mapping_published_during_its_lock_wait(self) -> None:
+        copy = self.mirrored_copy()
+        self.publish_mapping(copy)
+        resolve = action_services._original_decision
+        reads: list[UUID] = []
+
+        def stale_before_the_lock(decision: SecurityDecision) -> SecurityDecision | None:
+            # The first, unlocked read predates the receipt that published the replica mapping.
+            reads.append(decision.pk)
+            return decision if len(reads) == 1 else resolve(decision)
+
+        with patch("apps.security.action_services._original_decision", side_effect=stale_before_the_lock):
+            action = action_services.issue_revoke(
+                actor=self.admin, reason="Revoke a copy", idempotency_key=uuid4(), decision_id=copy.pk
+            )
+        self.assertEqual(action.decision_id, self.decision.pk)
+        self.assertEqual(set(action.targets.values_list("source_id", flat=True)), {self.source.pk, self.target.pk})

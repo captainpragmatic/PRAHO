@@ -460,8 +460,8 @@ def _issue_revoke(
     reason = reason_text(reason)
     clicked = SecurityDecision.objects.get(pk=decision_id)
     requested_id = clicked.pk
-    original = _original_decision(clicked)
-    sources = _lock_revoke_sources(original or clicked)
+    # Resolved again under the locks: a receipt published during the wait restarts the ordered lock set.
+    original, sources = _lock_resolved_sources(clicked)
     stored = _stored_revoke(idempotency_key, clicked, actor, reason, mode)
     if stored is not None:
         return stored
@@ -569,7 +569,7 @@ def replace_allowlist(  # noqa: PLR0913 -- reviewed revision is an independent c
     return action
 
 
-def _lock_combined_sources(
+def _lock_resolved_sources(
     clicked: SecurityDecision,
 ) -> tuple[SecurityDecision | None, dict[UUID, SecuritySource]]:
     """Resolve the original again under the locks; a mapping published while waiting restarts the lock set."""
@@ -598,7 +598,7 @@ def revoke_and_allowlist(
     require_facility()
     reason = reason_text(reason)
     clicked = SecurityDecision.objects.get(pk=decision_id)
-    candidate, sources = _lock_combined_sources(clicked)
+    candidate, sources = _lock_resolved_sources(clicked)
     stored = _stored_revoke(idempotency_key, clicked, actor, reason, COMBINED_MODE)
     if stored is not None:
         return stored
