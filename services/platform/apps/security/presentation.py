@@ -85,3 +85,19 @@ def compound_status(statuses: Iterable[str]) -> str:
     """Complete only when every linked request is complete; otherwise the worst recorded outcome."""
     present = set(statuses)
     return next((status for status in OUTCOME_SEVERITY if status in present), "unknown")
+
+
+def summarize_sources(statuses: Iterable[SourceStatus]) -> dict[str, int]:
+    """Bucket sources once each: retired, then synchronization disabled, then stale, else current."""
+    buckets = {"current": 0, "stale": 0, "disabled": 0, "retired": 0}
+    for status in statuses:
+        source = status.source
+        if source.retired_at is not None:
+            buckets["retired"] += 1
+        elif not source.sync_enabled or not settings.PRAHO_CROWDSEC_SYNC_ENABLED:
+            buckets["disabled"] += 1
+        elif status.stale:
+            buckets["stale"] += 1
+        else:
+            buckets["current"] += 1
+    return buckets

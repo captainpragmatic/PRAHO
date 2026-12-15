@@ -19094,7 +19094,7 @@ msgstr "Nu s-au găsit elemente"
 msgid "staff only"
 msgstr "doar pentru personal"
 
-#: templates/billing/proforma_detail.html:299
+#: templates/billing/proforma_detail.html:299 templates/security/dashboard.html:17
 msgid "Summary"
 msgstr "Sumar"
 
@@ -35541,6 +35541,31 @@ msgstr "Istoricul acțiunilor"
 #| msgid "Source Node"
 msgid "Source health"
 msgstr "Starea surselor"
+
+#: templates/security/dashboard.html:19
+msgid "Active bans (recorded)"
+msgstr "Interdicții active (înregistrate)"
+
+#: templates/security/dashboard.html:20
+msgid "Simulated would-bans (recorded)"
+msgstr "Interdicții simulate (înregistrate)"
+
+#: templates/security/dashboard.html:21
+msgid "Simulated alerts, 24 h (recorded)"
+msgstr "Alerte simulate, 24 h (înregistrate)"
+
+#: templates/security/dashboard.html:22
+msgid "Sources up to date"
+msgstr "Surse actualizate"
+
+#: templates/security/dashboard.html:22
+#, python-format
+msgid "%(stale)s stale · %(disabled)s sync off · %(retired)s retired"
+msgstr "%(stale)s neactualizate · %(disabled)s fără sincronizare · %(retired)s retrase"
+
+#: templates/security/dashboard.html:24
+msgid "Totals count observations recorded at the last synchronization across every source, independent of the filters below. They do not confirm live firewall state."
+msgstr "Totalurile numără observațiile înregistrate la ultima sincronizare pentru toate sursele, independent de filtrele de mai jos. Ele nu confirmă starea actuală a firewall-ului."
 
 #: templates/security/dashboard.html:23
 #| msgid "Manager"
