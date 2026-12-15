@@ -17,12 +17,6 @@ ssh_password_authentication: false
 ssh_use_dns: false
 ssh_max_auth_tries: 3
 
-# Security settings
-fail2ban_enabled: true
-fail2ban_ignoreip: "127.0.0.1/8 ::1"
-fail2ban_bantime: 3600
-fail2ban_maxretry: 5
-
 # Automatic updates
 automatic_updates_enabled: true
 automatic_updates_mail_to: "root"
