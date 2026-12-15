@@ -35,20 +35,74 @@ def _package(lock: dict[str, object], architecture: str, name: str, temporary: P
     return path
 
 
-def _wait_for_alerts(target: str, address: str) -> list[list[int]]:
+APACHE_LOG = "/var/log/virtualmin/fixture.example.test_access_log"
+WEBMIN_LOG = "/var/webmin/webmin.log"
+
+
+def _alerts(target: str, address: str, scenario: str) -> list[list[int]]:
     script = (
         "import sqlite3,json,sys; from contextlib import closing; "
         "\nwith closing(sqlite3.connect('file:/var/lib/crowdsec/data/crowdsec.db?mode=ro',uri=True,timeout=1)) as c: "
-        "print(json.dumps(c.execute(\"SELECT simulated FROM alerts WHERE scenario LIKE 'crowdsecurity/ssh-bf%' AND source_value=?\", (sys.argv[1],)).fetchall()))"
+        'print(json.dumps(c.execute("SELECT simulated FROM alerts WHERE scenario LIKE ? AND source_value=?", '
+        "(sys.argv[1] + '%', sys.argv[2])).fetchall()))"
     )
+    return json.loads(docker("exec", target, "python3", "-I", "-c", script, scenario, address).stdout)
+
+
+def _wait_for_alerts(target: str, address: str, scenario: str = "crowdsecurity/ssh-bf") -> list[list[int]]:
     deadline = time.monotonic() + 25
     rows = []
     while time.monotonic() < deadline:
-        rows = json.loads(docker("exec", target, "python3", "-I", "-c", script, address).stdout)
+        rows = _alerts(target, address, scenario)
         if rows:
             break
         time.sleep(0.1)
     return rows
+
+
+def _wait_for_tailers(target: str, paths: tuple[str, ...]) -> None:
+    """CrowdSec only tails files that existed when acquisition started; wait until its log reports each one."""
+    deadline = time.monotonic() + 30
+    log = ""
+    while time.monotonic() < deadline:
+        log = docker("exec", target, "cat", "/var/log/crowdsec.log", check=False).stdout
+        if all(path in log for path in paths):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"CrowdSec never reported tailing {paths}: {log[-3000:]}")
+
+
+def _feed_node_service_logs(target: str, address: str) -> None:
+    """Apache probing (distinct non-static 404 paths) and Webmin failed logins, in the pinned hub formats."""
+    stamp = docker("exec", target, "date", "-u", "+%d/%b/%Y:%H:%M:%S +0000").stdout.strip()
+    epoch = docker("exec", target, "date", "+%s").stdout.strip()
+    apache = "".join(
+        f'{address} - - [{stamp}] "GET /fixture-probe-{index}/admin HTTP/1.1" 404 196 "-" "fixture-scanner"\n'
+        for index in range(15)
+    )
+    docker("exec", "-i", target, "tee", "-a", APACHE_LOG, input_text=apache)
+    webmin = "".join(
+        f'{epoch}.{index}.1 [{stamp}] fixture-admin - {address} global miniserv.pl "failed" "-" "wrongpass"\n'
+        for index in range(8)
+    )
+    docker("exec", "-i", target, "tee", "-a", WEBMIN_LOG, input_text=webmin)
+
+
+def _assert_node_service_detection(target: str) -> None:
+    """Apache probing and Webmin brute force are detected from a documentation address, never the protected one."""
+    _wait_for_tailers(target, (APACHE_LOG, WEBMIN_LOG))
+    # The protected inventory address goes first, so it is parsed before the positive controls fire.
+    _feed_node_service_logs(target, "127.0.0.1")
+    _feed_node_service_logs(target, "198.51.100.21")
+    for scenario in ("crowdsecurity/http-probing", "andreasbrett/webmin-bf"):
+        fired = _wait_for_alerts(target, "198.51.100.21", scenario)
+        assert fired and all(row == [1] for row in fired), (
+            scenario,
+            docker("exec", target, "tail", "-n", "80", "/var/log/crowdsec.log", check=False).stdout,
+        )
+    time.sleep(3)  # Bounded window after the positive controls fired.
+    for scenario in ("crowdsecurity/http-probing", "andreasbrett/webmin-bf"):
+        assert _alerts(target, "127.0.0.1", scenario) == [], scenario
 
 
 @pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)
@@ -80,6 +134,9 @@ def test_shared_role_install_convergence_acquisition_and_simulation_transitions(
     docker("exec", target, "apt-get", "update")
     docker("exec", target, "apt-get", "install", "-y", "--no-install-recommends", "gnupg")
     docker("exec", target, "touch", "/var/log/auth.log")
+    # Created before acquisition starts, as for auth.log: CrowdSec does not pick up a glob match created later.
+    docker("exec", target, "mkdir", "-p", "/var/log/virtualmin", "/var/webmin")
+    docker("exec", target, "touch", APACHE_LOG, WEBMIN_LOG)
     docker("exec", target, "apt-get", "install", "-y", "--no-install-recommends", "fail2ban", "python3-systemd")
     docker(
         "cp", str(ROOT / "deploy/ansible/roles/common/templates/jail.local.j2"), target + ":/etc/fail2ban/jail.local"
@@ -242,6 +299,7 @@ def test_shared_role_install_convergence_acquisition_and_simulation_transitions(
     assert detected and all(row == [1] for row in detected), docker(
         "exec", target, "journalctl", "-u", "crowdsec", "--no-pager", "-n", "50"
     ).stdout
+    _assert_node_service_detection(target)
     variables["crowdsec_simulation"] = False
     refused_enforcement = apply()
     assert refused_enforcement.returncode != 0
