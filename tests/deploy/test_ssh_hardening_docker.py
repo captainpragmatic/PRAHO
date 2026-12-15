@@ -761,7 +761,9 @@ def test_the_pinned_gateway_key_alone_only_starts_the_gateway(ssh_target: str) -
         found = []
         for env_file in sorted(listing.split()):
             stdin_file = env_file.removesuffix(".env") + ".stdin"
-            found.append((docker("exec", container, "cat", env_file).stdout, docker("exec", container, "cat", stdin_file).stdout))
+            found.append(
+                (docker("exec", container, "cat", env_file).stdout, docker("exec", container, "cat", stdin_file).stdout)
+            )
         docker("exec", container, "sh", "-c", "rm -f /var/lib/gateway-stub/*")
         return found
 
@@ -800,7 +802,13 @@ def test_the_pinned_gateway_key_alone_only_starts_the_gateway(ssh_target: str) -
     assert "PTY allocation request failed" in pty.stderr, pty.stderr
     calls()
     # No agent or X11 forwarding, and no injected environment: sudo resets it and sshd accepts only LANG/LC_*.
-    agent = docker("exec", container, "sh", "-c", "eval $(ssh-agent -s) >/dev/null && ssh-add /root/controller 2>/dev/null; echo $SSH_AUTH_SOCK").stdout.strip()
+    agent = docker(
+        "exec",
+        container,
+        "sh",
+        "-c",
+        "eval $(ssh-agent -s) >/dev/null && ssh-add /root/controller 2>/dev/null; echo $SSH_AUTH_SOCK",
+    ).stdout.strip()
     injected = docker(
         "exec", "-i", "-e", f"SSH_AUTH_SOCK={agent}", "-e", "DISPLAY=localhost:0", container, *GATEWAY_SSH,
         "-T", "-A", "-X",
@@ -820,3 +828,80 @@ def test_the_pinned_gateway_key_alone_only_starts_the_gateway(ssh_target: str) -
     assert "forward -L 8102:/tmp/target.sock: closed" in probe.stdout, probe.stdout + probe.stderr
     assert "remote forward rc: 0" not in probe.stdout, probe.stdout
     assert "remote forward port: closed" in probe.stdout, probe.stdout
+
+
+# Ubuntu 26.04 hosts run sudo-rs by default; classic sudo is the other alternative. Pinned in the fixture image.
+SUDO_IMPLEMENTATIONS = {"sudo-rs": "/usr/lib/cargo/bin/sudo", "classic": "/usr/bin/sudo.ws"}
+SUDO_VERSIONS = {"sudo-rs": "sudo-rs 0.2.13", "classic": "Sudo version 1.9.17"}
+SUDO_PATHS = {
+    "sudo-rs": lambda _container: "/usr/sbin:/usr/bin:/sbin:/bin",
+    "classic": lambda container: (
+        docker("exec", container, "sh", "-c", '. /etc/environment && printf %s "$PATH"').stdout
+    ),
+}
+SUDO_PROBE_STUB = '#!/bin/sh\necho "uid=$(id -u) args=$#"\nenv\n'
+
+
+def _role_sudoers() -> str:
+    from jinja2 import Environment, StrictUndefined  # noqa: PLC0415 -- only this probe renders a role template
+
+    environment = Environment(
+        trim_blocks=True,
+        keep_trailing_newline=True,
+        autoescape=False,  # noqa: S701 -- exact plaintext sudoers, no HTML
+        undefined=StrictUndefined,
+    )
+    return environment.from_string((ROOT / "deploy/ansible/roles/crowdsec/templates/sudoers.j2").read_text()).render()
+
+
+@pytest.mark.parametrize("ssh_target", ["26.04"], indirect=True)
+@pytest.mark.parametrize("implementation", sorted(SUDO_IMPLEMENTATIONS))
+def test_gateway_sudoers_contract_holds_under_classic_sudo_and_sudo_rs(ssh_target: str, implementation: str) -> None:
+    container = ssh_target
+    binary = SUDO_IMPLEMENTATIONS[implementation]
+    selected = docker("exec", container, "update-alternatives", "--set", "sudo", binary, check=False)
+    assert selected.returncode == 0, selected.stderr
+    assert docker("exec", container, "readlink", "-f", "/usr/bin/sudo").stdout.strip() == binary
+    version = docker("exec", container, "sudo", "--version").stdout.splitlines()[0]
+    assert version.startswith(SUDO_VERSIONS[implementation]), version
+    docker("exec", container, "sh", "-c", "id praho-crowdsec || useradd --system --create-home praho-crowdsec")
+    docker("exec", container, "mkdir", "-p", "/usr/local/libexec")
+    docker("exec", "-i", container, "tee", "/usr/local/libexec/praho-crowdsec-gateway", input_text=SUDO_PROBE_STUB)
+    docker("exec", container, "chmod", "0755", "/usr/local/libexec/praho-crowdsec-gateway")
+    docker("exec", "-i", container, "tee", "/etc/sudoers.d/praho-crowdsec", input_text=_role_sudoers())
+    docker("exec", container, "chmod", "0440", "/etc/sudoers.d/praho-crowdsec")
+    checked = docker("exec", container, "visudo", "-cf", "/etc/sudoers.d/praho-crowdsec", check=False)
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+    def as_gateway(*command: str) -> subprocess.CompletedProcess[str]:
+        hostile = (
+            "PATH=/tmp/hostile:/usr/local/bin:/usr/bin:/bin",
+            "SSH_ORIGINAL_COMMAND=ssh-request-marker",
+            "LD_PRELOAD=/tmp/hostile.so",
+            "LANG=hostile-locale",
+            "LC_ALL=hostile-locale",
+            "PYTHONPATH=/tmp/hostile",
+            "BASH_ENV=/tmp/hostile.sh",
+            "IFS=x",
+        )
+        return docker(
+            "exec", container, "runuser", "-u", "praho-crowdsec", "--", "env", "-i", *hostile, "sudo", "-n", *command,
+            check=False,
+        )  # fmt: skip
+
+    granted = as_gateway("/usr/local/libexec/praho-crowdsec-gateway")
+    assert granted.returncode == 0, granted.stderr
+    lines = granted.stdout.splitlines()
+    assert lines[0] == "uid=0 args=0"
+    environment = dict(line.split("=", 1) for line in lines[1:] if "=" in line)
+    assert environment["SSH_ORIGINAL_COMMAND"] == "ssh-request-marker"
+    # The caller's PATH never arrives. sudo-rs applies the grant's secure_path; classic sudo on Ubuntu then
+    # lets pam_env (/etc/pam.d/sudo) replace it with /etc/environment's root-owned PATH. The gateway runs only
+    # absolute executables with its own fixed child PATH, so either value is safe.
+    assert "/tmp/hostile" not in environment["PATH"]  # noqa: S108 -- the caller-supplied marker directory
+    assert environment["PATH"] == SUDO_PATHS[implementation](container), (implementation, environment["PATH"])
+    for hostile in ("LD_PRELOAD", "LANG", "LC_ALL", "PYTHONPATH", "BASH_ENV"):
+        assert hostile not in environment, (implementation, hostile)
+    for refused in (("/usr/local/libexec/praho-crowdsec-gateway", "extra"), ("/usr/bin/id",)):
+        attempt = as_gateway(*refused)
+        assert attempt.returncode != 0 and "uid=" not in attempt.stdout, (implementation, refused, attempt.stdout)
