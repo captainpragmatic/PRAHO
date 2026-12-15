@@ -405,6 +405,24 @@ class InaccessibleReplicaRevokeTests(ActionFixture, TestCase):
         action.refresh_from_db()
         self.assertEqual(action.status, "complete")
 
+    def test_a_revoke_with_every_host_retired_is_unverified_and_settles_through_the_dispatcher(self) -> None:
+        self.replicated()
+        services.retire_source(self.target.pk, self.admin)
+        services.retire_source(self.source.pk, self.admin)
+        action = self.revoke()
+        self.assertEqual(set(action.targets.values_list("state", flat=True)), {"unverifiable"})
+        action.refresh_from_db()
+        self.assertEqual(action.status, "unverified")
+        last = max(action.targets.values_list("expires_at", flat=True))
+        with patch("django.utils.timezone.now", return_value=last - timedelta(seconds=1)):
+            action_tasks.dispatch_actions()
+        action.refresh_from_db()
+        self.assertEqual(action.status, "unverified")
+        with patch("django.utils.timezone.now", return_value=last):
+            action_tasks.dispatch_actions()
+        action.refresh_from_db()
+        self.assertEqual(action.status, "complete")
+
     def test_expired_replica_needs_no_revoke_target_and_success_is_complete(self) -> None:
         created = self.replicated()
         with patch("apps.security.action_transport.send_request", side_effect=ActionPeer(self)):

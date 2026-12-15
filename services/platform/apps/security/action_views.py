@@ -21,7 +21,7 @@ from . import action_repos, action_services, replication
 from .action_forms import ActionHistoryFilter, ActionReasonForm, AllowlistForm, BanForm, CoverageForm, ReasonForm
 from .models import SecurityActionRequest, SecurityAllowlist, SecurityDecision, SecuritySource
 from .permissions import can_manage_security, can_revoke_security, can_view_security
-from .presentation import compound_status
+from .presentation import OUTCOME_SEVERITY, combined_outcome_rank, compound_status
 
 if TYPE_CHECKING:
     from django.forms import Form
@@ -307,14 +307,18 @@ def action_list(request: HttpRequest) -> HttpResponse:
     if not can_view_security(cast("User", request.user)):
         raise PermissionDenied
     form = ActionHistoryFilter(request.GET)
-    rows = SecurityActionRequest.objects.annotate(child_count=Count("children")).order_by("-created_at", "pk")
+    # A combined revocation is listed by the worst outcome among it and its linked requests, as on its detail page.
+    rows = SecurityActionRequest.objects.annotate(
+        child_count=Count("children"), outcome=combined_outcome_rank()
+    ).order_by("-created_at", "pk")
     if not form.is_valid():
         rows = rows.none()
     elif state := form.cleaned_data.get("state"):
-        rows = rows.filter(status=state)
+        rows = rows.filter(outcome=OUTCOME_SEVERITY.index(state))
     page = Paginator(rows, 25).get_page(request.GET.get("page"))
     summaries = [
-        {"action": action, "label": STATUS_LABELS.get(action.status, gettext_lazy("Unknown"))} for action in page
+        {"action": action, "label": STATUS_LABELS.get(OUTCOME_SEVERITY[action.outcome], gettext_lazy("Unknown"))}
+        for action in page
     ]
     return render(
         request,

@@ -240,6 +240,22 @@ class CompoundActionViewTests(ActionFixture, TestCase):
         self.assertContains(response, f'href="/security/actions/{self.parent.pk}/"')
         self.assertContains(response, "Part of a combined revocation")
 
+    def test_history_labels_and_filters_a_combined_action_by_its_combined_outcome(self) -> None:
+        self.settle(self.parent)
+        self.parent.refresh_from_db()
+        self.assertEqual(self.parent.status, "complete")
+        listed = self.client.get("/security/actions/")
+        [row] = [row for row in listed.context["summaries"] if row["action"].pk == self.parent.pk]
+        self.assertEqual(str(row["label"]), "Pending")
+        complete = self.client.get("/security/actions/", {"state": "complete"})
+        self.assertNotContains(complete, f"/security/actions/{self.parent.pk}/")
+        pending = self.client.get("/security/actions/", {"state": "pending"})
+        self.assertContains(pending, f"/security/actions/{self.parent.pk}/")
+        for child in self.children:
+            self.settle(child)
+        complete = self.client.get("/security/actions/", {"state": "complete"})
+        self.assertContains(complete, f"/security/actions/{self.parent.pk}/")
+
     def test_history_shows_the_parent_child_relation(self) -> None:
         response = self.client.get("/security/actions/")
         self.assertEqual(response.status_code, 200)

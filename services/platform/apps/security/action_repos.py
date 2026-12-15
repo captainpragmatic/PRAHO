@@ -48,7 +48,7 @@ def request_status(targets: Iterable[tuple[str, str, datetime | None]], *, pendi
         return "pending"
     if states == {"succeeded"}:
         return "complete"
-    if states == {"succeeded", "unverifiable"}:
+    if "unverifiable" in states and states <= {"succeeded", "unverifiable"}:
         return "unverified"
     if len(states) == 1 and states <= {"rejected", "superseded", "expired"}:
         return next(iter(states))
