@@ -394,6 +394,57 @@ def _revoke_payload(decision: SecurityDecision, requested_id: UUID, mode: str) -
     return payload
 
 
+UNRECONCILED_COPY = _(
+    "This decision looks like a PRAHO-issued ban whose host receipt is not reconciled yet; retry shortly."
+)
+
+
+def _refuse_unreconciled(clicked: SecurityDecision, original: SecurityDecision) -> None:
+    """Refuse an unmapped decision that matches a PRAHO ban still awaiting its receipt on that host.
+
+    The mirror hides PRAHO's provenance marker (a cscli row reads as cscli/manual), so until the receipt
+    publishes the mapping, a copy would be taken for an original and revoked or allowlisted on its host alone.
+    """
+    if original.pk != clicked.pk or clicked.origin != "cscli":
+        return
+    if SecurityManagedDecision.objects.filter(source_id=clicked.source_id, remote_id=clicked.remote_id).exists():
+        return
+    if SecurityActionTarget.objects.filter(
+        source_id=clicked.source_id,
+        operation="ban_put",
+        state__in=("dispatching", "unknown"),
+        payload__scope=clicked.scope,
+        payload__value=clicked.value,
+    ).exists():
+        raise ValidationError(UNRECONCILED_COPY)
+
+
+def _stored_revoke(
+    key: UUID, clicked: SecurityDecision, actor: User, reason: str, mode: str
+) -> SecurityActionRequest | None:
+    """A replay is compared with what staff submitted (clicked decision, actor, reason, mode).
+
+    The original the clicked decision resolves to can change later (a mapping published, a summary expired),
+    so it is not part of the replay comparison.
+    """
+    existing = SecurityActionRequest.objects.filter(idempotency_key=key).first()
+    if existing is None:
+        return None
+    stored: dict[str, object] = existing.payload if isinstance(existing.payload, dict) else {}
+    nested = stored.get("payload")
+    body: dict[str, object] = nested if isinstance(nested, dict) else {}
+    submitted = ("revoke", str(clicked.pk), mode, str(actor.pk), reason)
+    if (
+        stored.get("kind"),
+        body.get("requested_decision"),
+        body.get("mode", "revoke"),
+        stored.get("actor"),
+        stored.get("reason"),
+    ) != submitted:
+        raise ValidationError(DIFFERENT_PAYLOAD)
+    return existing
+
+
 @transaction.atomic
 def issue_revoke(*, actor: User, reason: str, idempotency_key: UUID, decision_id: UUID) -> SecurityActionRequest:
     return _issue_revoke(
@@ -410,10 +461,14 @@ def _issue_revoke(
     clicked = SecurityDecision.objects.get(pk=decision_id)
     requested_id = clicked.pk
     original = _original_decision(clicked)
+    sources = _lock_revoke_sources(original or clicked)
+    stored = _stored_revoke(idempotency_key, clicked, actor, reason, mode)
+    if stored is not None:
+        return stored
     if original is None:
         raise ValidationError(UNRESOLVED_ORIGINAL)
+    _refuse_unreconciled(clicked, original)
     decision = original
-    sources = _lock_revoke_sources(decision)
     action, created = request_record(
         "revoke", idempotency_key, _revoke_payload(decision, requested_id, mode), actor, reason, decision
     )
@@ -544,18 +599,12 @@ def revoke_and_allowlist(
     reason = reason_text(reason)
     clicked = SecurityDecision.objects.get(pk=decision_id)
     candidate, sources = _lock_combined_sources(clicked)
-    existing = SecurityActionRequest.objects.filter(idempotency_key=idempotency_key).first()
-    if existing is not None:
-        if candidate is None:
-            raise ValidationError(UNRESOLVED_ORIGINAL)
-        _intent, checksum = canonical_intent(
-            "revoke", _revoke_payload(candidate, clicked.pk, COMBINED_MODE), actor, reason
-        )
-        if existing.payload_digest != checksum:
-            raise ValidationError(DIFFERENT_PAYLOAD)
-        return existing
+    stored = _stored_revoke(idempotency_key, clicked, actor, reason, COMBINED_MODE)
+    if stored is not None:
+        return stored
     if candidate is None:
         raise ValidationError(UNRESOLVED_ORIGINAL)
+    _refuse_unreconciled(clicked, candidate)
     original = SecurityDecision.objects.get(pk=candidate.pk)
     if original.scope != "ip" or original.ended_at is not None or original.expires_at <= timezone.now():
         raise ValidationError(_("Only an active single-address decision can be revoked and allowlisted."))

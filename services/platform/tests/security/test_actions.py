@@ -769,3 +769,82 @@ class RevokeAndAllowlistTests(ActionFixture, TestCase):
         self.assertEqual(origin.state, "unverifiable")
         self.assertEqual(origin.evidence["evidence"], "target_retired")
         self.assertEqual([child.payload["payload"]["source"] for child in parent.children.all()], [str(self.target.pk)])
+
+
+@override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True, PRAHO_CROWDSEC_REPLICATION_ENABLED=True)
+class UnreconciledCopyAndReplayTests(ActionFixture, TestCase):
+    """A copy mirrored before its receipt is refused for now, and a replay keys on what staff submitted."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        prepare_replication(self)
+        approve_replication(self)
+        self.created = replication.replicate_decision(self.decision.pk)[0]
+        self.replica = SecurityReplication.objects.get()
+
+    def mirrored_copy(self, remote_id: int = 90) -> SecurityDecision:
+        bounds = address_bounds("ip", "198.51.100.8")
+        return SecurityDecision.objects.create(
+            source=self.target,
+            remote_id=remote_id,
+            source_created_at=self.now,
+            expires_at=self.replica.expires_at,
+            scenario="cscli/manual",
+            type="ban",
+            scope="ip",
+            value="198.51.100.8",
+            origin="cscli",
+            address_family=bounds.address_family,
+            network_start=bounds.network_start,
+            network_end=bounds.network_end,
+        )
+
+    def publish_mapping(self, decision: SecurityDecision) -> None:
+        SecurityManagedDecision.objects.create(
+            source=decision.source,
+            remote_id=decision.remote_id,
+            provenance_id=self.replica.provenance_id,
+            issuing_target=self.created.targets.get(),
+        )
+
+    def test_a_copy_mirrored_before_its_receipt_is_refused_by_both_revoke_paths(self) -> None:
+        SecurityActionTarget.objects.filter(action=self.created).update(state="dispatching", dispatched_at=self.now)
+        copy = self.mirrored_copy()
+        before = SecurityActionRequest.objects.count()
+        for issue in (action_services.revoke_and_allowlist, action_services.issue_revoke):
+            with self.subTest(issue=issue.__name__), self.assertRaises(ValidationError) as refused:
+                issue(actor=self.admin, reason="Revoke a copy", idempotency_key=uuid4(), decision_id=copy.pk)
+            self.assertIn("not reconciled yet", " ".join(refused.exception.messages))
+        self.assertEqual(SecurityActionRequest.objects.count(), before)
+        SecurityActionTarget.objects.filter(action=self.created).update(state="succeeded")
+        self.publish_mapping(copy)
+        parent = action_services.revoke_and_allowlist(
+            actor=self.admin, reason="Revoke a copy", idempotency_key=uuid4(), decision_id=copy.pk
+        )
+        self.assertEqual(parent.decision_id, self.decision.pk)
+        self.assertEqual(parent.children.count(), 2)
+
+    def test_an_identical_resubmission_survives_a_mapping_published_after_submission(self) -> None:
+        native = self.mirrored_copy(remote_id=91)
+        for issue in (action_services.issue_revoke, action_services.revoke_and_allowlist):
+            with self.subTest(issue=issue.__name__):
+                SecurityManagedDecision.objects.filter(source=self.target, remote_id=91).delete()
+                key = uuid4()
+                first = issue(actor=self.admin, reason="Revoke this one", idempotency_key=key, decision_id=native.pk)
+                self.assertEqual(first.decision_id, native.pk)
+                self.publish_mapping(native)
+                again = issue(actor=self.admin, reason="Revoke this one", idempotency_key=key, decision_id=native.pk)
+                self.assertEqual(again.pk, first.pk)
+
+    def test_an_identical_resubmission_survives_the_original_summary_expiring(self) -> None:
+        copy = self.mirrored_copy()
+        self.publish_mapping(copy)
+        key = uuid4()
+        parent = action_services.revoke_and_allowlist(
+            actor=self.admin, reason="Revoke a copy", idempotency_key=key, decision_id=copy.pk
+        )
+        SecurityReplication.objects.update(decision=None)
+        again = action_services.revoke_and_allowlist(
+            actor=self.admin, reason="Revoke a copy", idempotency_key=key, decision_id=copy.pk
+        )
+        self.assertEqual(again.pk, parent.pk)

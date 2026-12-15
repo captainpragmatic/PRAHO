@@ -34810,6 +34810,10 @@ msgstr ""
 msgid "Only an active single-address decision can be revoked and allowlisted."
 msgstr "Doar o decizie activă pentru o singură adresă poate fi revocată și adăugată în lista de permisiuni."
 
+#: apps/security/action_services.py:398
+msgid "This decision looks like a PRAHO-issued ban whose host receipt is not reconciled yet; retry shortly."
+msgstr "Această decizie pare o interdicție emisă de PRAHO a cărei confirmare de la gazdă nu este încă reconciliată; reîncercați în curând."
+
 #: apps/security/action_services.py:483
 msgid "No live source of this decision can receive the staff allowlist."
 msgstr "Nicio sursă activă a acestei decizii nu poate primi lista de permisiuni a personalului."
