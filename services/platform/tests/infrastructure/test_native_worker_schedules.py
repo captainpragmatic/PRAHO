@@ -47,4 +47,4 @@ class NativeWorkerScheduleTests(TestCase):
         Schedule.objects.filter(name__in=names).update(cluster="another-cluster")
         setup_virtualmin_scheduled_tasks()
         clusters = dict(Schedule.objects.filter(name__in=names).values_list("name", "cluster"))
-        self.assertEqual(clusters, dict.fromkeys(names, "praho-cluster"))
+        self.assertEqual(clusters, dict.fromkeys(names))  # Unnamed, as the production catalog pins them.
