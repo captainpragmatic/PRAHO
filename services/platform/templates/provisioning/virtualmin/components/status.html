@@ -25,7 +25,7 @@
           {% trans "Keep source and compensate selected components" as resume_label %}
         {% endif %}
         {% trans "Continue the recorded component recovery path while preserving retained source services?" as recovery_confirmation %}
-        {% button resume_label type="submit" variant="warning" hx_confirm=recovery_confirmation %}
+        {% button resume_label type="submit" variant="warning" data_action="confirm-submit" data_confirm=recovery_confirmation %}
       </form>
     {% endif %}
     {% if not component_management %}{% url 'provisioning:component_migration' account.pk as component_url %}{% trans "Review component migration and retained responsibilities" as component_label %}{% button component_label href=component_url variant="secondary" size="sm" %}{% endif %}

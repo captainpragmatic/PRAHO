@@ -13,6 +13,17 @@
     {% if can_manage_security %}<a href="{% url 'security:ban-create' %}" class="mt-3 inline-block text-sm text-blue-300 hover:text-blue-200">{% trans "Create manual ban" %}</a>{% endif %}
   </header>
 
+  <section aria-labelledby="security-summary-title" class="space-y-3">
+    <h2 id="security-summary-title" class="text-lg font-medium text-slate-100">{% trans "Summary" %}</h2>
+    <div class="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      {% trans "Active bans (recorded)" as bans_label %}{% stat_tile bans_label summary.active_bans %}
+      {% trans "Simulated would-bans (recorded)" as simulated_label %}{% stat_tile simulated_label summary.simulated_decisions %}
+      {% trans "Simulated alerts, 24 h (recorded)" as alerts_label %}{% stat_tile alerts_label summary.simulated_alerts %}
+      {% trans "Sources up to date" as sources_label %}{% blocktrans with stale=summary.sources.stale disabled=summary.sources.disabled retired=summary.sources.retired asvar sources_meta %}{{ stale }} stale · {{ disabled }} sync off · {{ retired }} retired{% endblocktrans %}{% stat_tile sources_label summary.sources.current meta=sources_meta %}
+    </div>
+    <p class="text-sm text-slate-400">{% trans "Totals count observations recorded at the last synchronization across every source, independent of the filters below. They do not confirm live firewall state." %}</p>
+  </section>
+
   <section aria-labelledby="security-source-title" class="space-y-3">
     <h2 id="security-source-title" class="text-lg font-medium text-slate-100">{% trans "Source health" %}</h2>
     <div class="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-3">

@@ -26,7 +26,6 @@ ansible/
 │   ├── virtualmin_harden.yml    # Security hardening
 │   └── virtualmin_backup.yml    # Backup configuration
 └── templates/
-    ├── jail.local.j2            # Fail2ban configuration
     ├── 50unattended-upgrades.j2 # Auto-updates configuration
     └── s3_backup_sync.sh.j2     # Offsite copy of the local archives
 ```
@@ -49,7 +48,9 @@ For a new node deployment, playbooks are executed in this order:
    - Generates Let's Encrypt certificate
 
 3. **virtualmin_harden.yml** - Security hardening
-   - Fail2ban installation and configuration
+   - Removes unused authentication services, including fail2ban. Brute-force detection comes only from
+     CrowdSec, which is enabled separately: select the node's CrowdSec profile, then deploy and qualify the
+     role as in `docs/security/crowdsec-operations.md`
    - UFW firewall: SSH (22) and Webmin (10000) only from `node_admin_allowed_cidrs`;
      web, mail, FTP, DNS and Usermin open; refuses an empty allowlist (ADR-0060)
    - Automatic security updates
@@ -90,11 +91,6 @@ system_swap_size_mb: 2048
 # SSH
 ssh_permit_root_login: "prohibit-password"
 ssh_password_authentication: false
-
-# Security
-fail2ban_enabled: true
-fail2ban_bantime: 3600
-fail2ban_maxretry: 5
 
 # PHP
 php_default_version: "8.2"
@@ -141,7 +137,9 @@ Update these when upgrading to new versions. Test thoroughly before deploying.
 
 - Root login is key-only (no password)
 - SSH password authentication is disabled
-- Fail2ban protects SSH, Webmin, mail, FTP, web
+- Once CrowdSec is enabled and qualified on a node (`docs/security/crowdsec-operations.md`), it detects SSH,
+  Webmin and Apache attacks; this sequence alone installs no brute-force protection. Blesta panel nodes keep
+  an inline fail2ban jail
 - UFW provides host-level firewall (backup to cloud firewall)
 - Automatic security updates enabled
 - Let's Encrypt certificate for Webmin HTTPS

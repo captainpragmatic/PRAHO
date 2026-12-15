@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
@@ -25,7 +26,33 @@ from .models import (
 from .transport import SourceConnection, capture_connection
 
 LEASE_SECONDS = 120
-TERMINAL = frozenset({"succeeded", "rejected", "superseded", "expired"})
+# "unverifiable" is recorded locally for a replica host PRAHO can no longer reach; it is never dispatched.
+TERMINAL = frozenset({"succeeded", "rejected", "superseded", "expired", "unverifiable"})
+
+
+def _settled(operation: str, state: str, expires_at: datetime | None, now: datetime) -> str:
+    """A revoke whose fixed expiry has passed needs no host work: the decision lapsed on its own."""
+    if operation == "revoke" and (
+        state == "expired" or (state == "unverifiable" and expires_at is not None and expires_at <= now)
+    ):
+        return "succeeded"
+    return state
+
+
+def request_status(targets: Iterable[tuple[str, str, datetime | None]], *, pending_create: bool, now: datetime) -> str:
+    """Classify a request from (operation, state, expires_at); an unreachable replica settles at its expiry."""
+    states = {_settled(operation, state, expires_at, now) for operation, state, expires_at in targets}
+    if "unknown" in states or "dispatching" in states or pending_create:
+        return "unknown"
+    if "issued" in states or not states:
+        return "pending"
+    if states == {"succeeded"}:
+        return "complete"
+    if "unverifiable" in states and states <= {"succeeded", "unverifiable"}:
+        return "unverified"
+    if len(states) == 1 and states <= {"rejected", "superseded", "expired"}:
+        return next(iter(states))
+    return "partial"
 
 
 def lock_sources(source_ids: list[UUID]) -> dict[UUID, SecuritySource]:
@@ -68,29 +95,26 @@ def _locked(target_id: UUID) -> tuple[SecurityActionTarget, SecuritySource]:
     return target, sources[target.source_id]
 
 
-@transaction.atomic
-def refresh_request(action_id: UUID) -> None:
-    action = SecurityActionRequest.objects.select_for_update().get(pk=action_id)
-    states = set(action.targets.values_list("state", flat=True))
+def classify(action: SecurityActionRequest, now: datetime) -> str:
+    """The request outcome from its targets, read-only; refresh_request stores the same value."""
     pending_create = (
         action.kind == "revoke"
         and action.decision_id is not None
         and SecurityReplication.objects.filter(
             decision_id=action.decision_id,
-            expires_at__gt=timezone.now(),
+            expires_at__gt=now,
             create_target__state__in=("issued", "dispatching", "unknown"),
         ).exists()
     )
-    if "unknown" in states or "dispatching" in states or pending_create:
-        status = "unknown"
-    elif "issued" in states or not states:
-        status = "pending"
-    elif states == {"succeeded"}:
-        status = "complete"
-    elif len(states) == 1 and states <= {"rejected", "superseded", "expired"}:
-        status = next(iter(states))
-    else:
-        status = "partial"
+    return request_status(
+        action.targets.values_list("operation", "state", "expires_at"), pending_create=pending_create, now=now
+    )
+
+
+@transaction.atomic
+def refresh_request(action_id: UUID) -> None:
+    action = SecurityActionRequest.objects.select_for_update().get(pk=action_id)
+    status = classify(action, timezone.now())
     SecurityActionRequest.objects.filter(pk=action_id).update(status=status, updated_at=timezone.now())
 
 

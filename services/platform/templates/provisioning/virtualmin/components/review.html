@@ -86,7 +86,7 @@
           <p>{% trans "Acceptance triggers a fresh native inspection. Replaced roots, changed principals, writers, routes or retained dependencies require another preview." %}</p>
           {% trans "Accept reviewed impact and start" as accept_label %}
           {% trans "Hold only the reviewed website and SQL components, retain source mail/DNS/authentication, and continue forward after native seals?" as accept_confirmation %}
-          {% button accept_label type="submit" variant="warning" hx_confirm=accept_confirmation %}
+          {% button accept_label type="submit" variant="warning" data_action="confirm-submit" data_confirm=accept_confirmation %}
         </form>
       {% else %}
         <p>{% trans "This preview cannot authorize another migration. Inspect the current scope again after resolving preparation or the existing operation." %}</p>

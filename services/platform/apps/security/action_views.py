@@ -9,16 +9,19 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
+from django.db.models import Count
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.utils.translation import gettext as _
 from django.utils.translation import gettext_lazy
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import action_services, replication
+from . import action_repos, action_services, replication
 from .action_forms import ActionHistoryFilter, ActionReasonForm, AllowlistForm, BanForm, CoverageForm, ReasonForm
 from .models import SecurityActionRequest, SecurityAllowlist, SecurityDecision, SecuritySource
 from .permissions import can_manage_security, can_revoke_security, can_view_security
+from .presentation import OUTCOME_SEVERITY, combined_outcome_rank, compound_status
 
 if TYPE_CHECKING:
     from django.forms import Form
@@ -33,6 +36,8 @@ STATUS_LABELS = {
     "succeeded": gettext_lazy("Verified"),
     "complete": gettext_lazy("Complete"),
     "partial": gettext_lazy("Partial"),
+    "unverified": gettext_lazy("Unverified"),
+    "unverifiable": gettext_lazy("Unverifiable"),
     "rejected": gettext_lazy("Rejected"),
     "superseded": gettext_lazy("Superseded"),
     "expired": gettext_lazy("Expired"),
@@ -59,6 +64,8 @@ EVIDENCE_LABELS = {
     "revoked": gettext_lazy("A recorded revocation suppresses this create"),
     "newer_revision": gettext_lazy("A newer revision superseded this operation"),
     "capacity": gettext_lazy("The qualified decision capacity was reached"),
+    "target_retired": gettext_lazy("The copy's host is retired; the copy lapses at its fixed expiry"),
+    "binding_changed": gettext_lazy("The copy's host binding changed; the copy lapses at its fixed expiry"),
 }
 
 
@@ -69,13 +76,14 @@ def _actor(request: HttpRequest, *, revoke: bool = False) -> User:
     return actor
 
 
-def _page(
+def _page(  # noqa: PLR0913 -- the revoke page alone adds the combined-action flag.
     request: HttpRequest,
     form: Form,
     copy: tuple[str, str],
     *,
     status: int = 200,
     subject: SecuritySource | SecurityDecision | None = None,
+    combined_revoke: bool = False,
 ) -> HttpResponse:
     title, explanation = copy
     withdraw = ReasonForm() if isinstance(form, CoverageForm) else None
@@ -93,6 +101,7 @@ def _page(
             "decision": subject if isinstance(subject, SecurityDecision) else None,
             "actions_enabled": getattr(settings, "PRAHO_CROWDSEC_ACTIONS_ENABLED", False),
             "withdraw_form": withdraw,
+            "combined_revoke": combined_revoke,
         },
         status=status,
     )
@@ -102,7 +111,18 @@ def _page(
 @require_http_methods(["GET", "POST"])
 def ban_create(request: HttpRequest) -> HttpResponse:
     actor = _actor(request)
-    form = BanForm(request.POST if request.method == "POST" else None)
+    note = ""
+    initial: dict[str, object] | None = None
+    if request.method != "POST":
+        # Only an unbound form is preselected; a submitted form always keeps its own selection.
+        ready = action_services.ban_ready_sources(timezone.now())
+        if len(ready) > action_services.MAX_TARGETS:
+            note = _(
+                "More sources can accept a ban than one ban may target, so none is preselected; choose the targets."
+            )
+        else:
+            initial = {"sources": ready}
+    form = BanForm(request.POST if request.method == "POST" else None, initial=initial)
     if request.method == "POST" and form.is_valid():
         try:
             address = cast("str", form.cleaned_data["address"])
@@ -123,8 +143,16 @@ def ban_create(request: HttpRequest) -> HttpResponse:
         form,
         (
             _("Create manual ban"),
-            _(
-                "New bans require fresh enforcing sources and qualified clocks. Portal targets keep a fixed expiry of at most five minutes; node targets allow at most four hours."
+            " ".join(
+                part
+                for part in (
+                    _(
+                        "New bans require fresh enforcing sources and qualified clocks. Portal targets keep a fixed expiry of at most five minutes; node targets allow at most four hours."
+                    ),
+                    _("Sources that can accept a ban now are preselected."),
+                    note,
+                )
+                if part
             ),
         ),
         status=400 if request.method == "POST" else 200,
@@ -136,10 +164,16 @@ def ban_create(request: HttpRequest) -> HttpResponse:
 def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
     actor = _actor(request, revoke=True)
     decision = get_object_or_404(SecurityDecision.objects.select_related("source"), pk=decision_id)
+    combined = request.method == "POST" and "also_allowlist" in request.POST
+    if combined and not can_manage_security(actor):
+        raise PermissionDenied
     form = ActionReasonForm(request.POST if request.method == "POST" else None)
     if request.method == "POST" and form.is_valid():
+        # Both submits use the form key as the revoke's own identity; the combined mode is bound into its
+        # payload, so a resubmit through the other button is refused instead of recording a second revoke.
+        issue = action_services.revoke_and_allowlist if combined else action_services.issue_revoke
         try:
-            action = action_services.issue_revoke(
+            action = issue(
                 actor=actor,
                 reason=form.cleaned_data["reason"],
                 idempotency_key=form.cleaned_data["idempotency_key"],
@@ -148,6 +182,12 @@ def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
             return redirect("security:action-detail", action_id=action.pk)
         except ValidationError as error:
             form.add_error(None, "; ".join(error.messages))
+    offer_combined = (
+        can_manage_security(actor)
+        and decision.scope == "ip"
+        and decision.ended_at is None
+        and decision.expires_at > timezone.now()
+    )
     return _page(
         request,
         form,
@@ -159,6 +199,7 @@ def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
         ),
         subject=decision,
         status=400 if request.method == "POST" else 200,
+        combined_revoke=offer_combined,
     )
 
 
@@ -266,13 +307,19 @@ def action_list(request: HttpRequest) -> HttpResponse:
     if not can_view_security(cast("User", request.user)):
         raise PermissionDenied
     form = ActionHistoryFilter(request.GET)
-    rows = SecurityActionRequest.objects.order_by("-created_at", "pk")
+    # A combined revocation is listed by the worst outcome among it and its linked requests, as on its detail page.
+    rows = SecurityActionRequest.objects.annotate(
+        child_count=Count("children"), outcome=combined_outcome_rank()
+    ).order_by("-created_at", "pk")
     if not form.is_valid():
         rows = rows.none()
     elif state := form.cleaned_data.get("state"):
-        rows = rows.filter(status=state)
+        rows = rows.filter(outcome=OUTCOME_SEVERITY.index(state))
     page = Paginator(rows, 25).get_page(request.GET.get("page"))
-    summaries = [{"action": action, "label": STATUS_LABELS.get(action.status, gettext_lazy("Unknown"))} for action in page]
+    summaries = [
+        {"action": action, "label": STATUS_LABELS.get(OUTCOME_SEVERITY[action.outcome], gettext_lazy("Unknown"))}
+        for action in page
+    ]
     return render(
         request,
         "security/action_list.html",
@@ -296,7 +343,37 @@ def action_detail(request: HttpRequest, action_id: UUID) -> HttpResponse:
         SecurityActionRequest.objects.select_related("actor", "decision").prefetch_related("targets__source"),
         pk=action_id,
     )
-    targets = [
+    now = timezone.now()
+    own = action_repos.classify(action, now)
+    children: list[dict[str, object]] = []
+    outcomes = [own]
+    for child in action.children.prefetch_related("targets__source").order_by("created_at", "pk"):
+        outcome = action_repos.classify(child, now)
+        outcomes.append(outcome)
+        children.append(
+            {
+                "action": child,
+                "label": STATUS_LABELS.get(outcome, gettext_lazy("Unknown")),
+                "targets": _target_rows(child),
+            }
+        )
+    overall = compound_status(outcomes)
+    return render(
+        request,
+        "security/action_detail.html",
+        {
+            "page_title": _("Security action result"),
+            "action": action,
+            "outcome": overall,
+            "status_label": STATUS_LABELS.get(overall, _("Unknown")),
+            "targets": _target_rows(action),
+            "children": children,
+        },
+    )
+
+
+def _target_rows(action: SecurityActionRequest) -> list[dict[str, object]]:
+    return [
         {
             "target": target,
             "label": STATUS_LABELS.get(target.state, gettext_lazy("Unknown")),
@@ -306,13 +383,3 @@ def action_detail(request: HttpRequest, action_id: UUID) -> HttpResponse:
         }
         for target in action.targets.all()
     ]
-    return render(
-        request,
-        "security/action_detail.html",
-        {
-            "page_title": _("Security action result"),
-            "action": action,
-            "status_label": STATUS_LABELS.get(action.status, _("Unknown")),
-            "targets": targets,
-        },
-    )

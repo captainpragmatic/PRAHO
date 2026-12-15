@@ -7,6 +7,7 @@ from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.core.exceptions import ValidationError
 from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings
 
@@ -301,3 +302,123 @@ class SecurityActionPostgresTests(ActionFixture, TransactionTestCase):
         )
         self.assertEqual(revoke.targets.count(), 2)
         self.assertEqual(replication.replicate_decision(self.decision.pk), [])
+
+    def combined(self, key=None):
+        return action_services.revoke_and_allowlist(
+            actor=self.admin,
+            reason="Revoke and protect a reviewed address",
+            idempotency_key=key or uuid4(),
+            decision_id=self.decision.pk,
+        )
+
+    def test_combined_action_waits_for_an_admission_and_also_allowlists_the_new_live_target(self) -> None:
+        prepare_replication(self)
+        approve_replication(self)
+        _, parent = self.wait_source(
+            self.source, self.combined, lambda: replication.replicate_decision(self.decision.pk)
+        )
+        self.assertEqual(parent.targets.count(), 2)
+        self.assertEqual(
+            {child.payload["payload"]["source"] for child in parent.children.all()},
+            {str(self.source.pk), str(self.target.pk)},
+        )
+
+    def test_combined_action_and_a_concurrent_plain_revoke_serialize_without_deadlock(self) -> None:
+        prepare_replication(self)
+        approve_replication(self)
+        replication.replicate_decision(self.decision.pk)
+        plain = partial(
+            action_services.issue_revoke,
+            actor=self.admin,
+            reason="Concurrent plain revoke",
+            idempotency_key=uuid4(),
+            decision_id=self.decision.pk,
+        )
+        _, parent = self.wait_source(min(self.source, self.target, key=lambda item: item.pk), self.combined, plain)
+        self.assertEqual(parent.children.count(), 2)
+        self.assertEqual(SecurityActionRequest.objects.filter(kind="revoke").count(), 2)
+
+    def test_concurrent_cross_button_submits_with_one_key_issue_one_revoke(self) -> None:
+        prepare_replication(self)
+        approve_replication(self)
+        replication.replicate_decision(self.decision.pk)
+        key = uuid4()
+
+        def plain():
+            return action_services.issue_revoke(
+                actor=self.admin,
+                reason="Revoke and protect a reviewed address",
+                idempotency_key=key,
+                decision_id=self.decision.pk,
+            )
+
+        def attempt(action):
+            try:
+                return action()
+            except ValidationError as error:
+                return error
+
+        # The writer holds the lowest-pk source, as every lock set is taken in pk order.
+        lowest = min(self.source, self.target, key=lambda item: item.pk)
+        written, waited = self.wait_source(
+            lowest, partial(attempt, plain), partial(attempt, partial(self.combined, key))
+        )
+        self.assertIsInstance(written, SecurityActionRequest)
+        self.assertIsInstance(waited, ValidationError)
+        self.assertEqual(SecurityActionRequest.objects.filter(kind="revoke").count(), 1)
+        self.assertEqual(SecurityActionRequest.objects.get(kind="revoke").children.count(), 2)
+
+    def test_combined_action_and_a_dispatcher_claim_on_a_retired_source_do_not_deadlock(self) -> None:
+        prepare_replication(self)
+        approve_replication(self)
+        created = replication.replicate_decision(self.decision.pk)[0]
+        services.retire_source(self.target.pk, self.admin)
+        stale = created.targets.get()
+        lowest = min(self.source, self.target, key=lambda item: item.pk)
+        claimed, parent = self.wait_source(lowest, self.combined, lambda: action_repos.claim_target(stale.pk))
+        self.assertIsNone(claimed)
+        self.assertEqual([child.payload["payload"]["source"] for child in parent.children.all()], [str(self.source.pk)])
+
+    def test_plain_revoke_of_a_copy_follows_a_receipt_published_during_its_lock_wait(self) -> None:
+        from apps.security.addresses import address_bounds  # noqa: PLC0415 -- this case only
+        from apps.security.models import SecurityDecision, SecurityManagedDecision, SecurityReplication  # noqa: PLC0415
+
+        prepare_replication(self)
+        approve_replication(self)
+        created = replication.replicate_decision(self.decision.pk)[0]
+        admitted = SecurityReplication.objects.get()
+        created.targets.update(state="dispatching", dispatched_at=self.now)
+        bounds = address_bounds("ip", "198.51.100.8")
+        copy = SecurityDecision.objects.create(
+            source=self.target,
+            remote_id=90,
+            source_created_at=self.now,
+            expires_at=admitted.expires_at,
+            scenario="cscli/manual",
+            type="ban",
+            scope="ip",
+            value="198.51.100.8",
+            origin="cscli",
+            address_family=bounds.address_family,
+            network_start=bounds.network_start,
+            network_end=bounds.network_end,
+        )
+
+        def publish_receipt():
+            created.targets.update(state="succeeded")
+            SecurityManagedDecision.objects.create(
+                source=self.target,
+                remote_id=90,
+                provenance_id=admitted.provenance_id,
+                issuing_target=created.targets.get(),
+            )
+
+        _, revoke = self.wait_source(
+            self.target,
+            lambda: action_services.issue_revoke(
+                actor=self.admin, reason="Revoke a copy", idempotency_key=uuid4(), decision_id=copy.pk
+            ),
+            publish_receipt,
+        )
+        self.assertEqual(revoke.decision_id, self.decision.pk)
+        self.assertEqual({target.source_id for target in revoke.targets.all()}, {self.source.pk, self.target.pk})

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Q, QuerySet
+from django.db.models import Count, Q, QuerySet
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -19,20 +20,45 @@ from .customer_matches import with_customer_matches
 from .forms import SecurityFilterForm
 from .models import SecurityAlert, SecurityDecision, SecuritySource
 from .permissions import can_manage_security, can_revoke_security, can_view_security
-from .presentation import source_status
+from .presentation import source_status, summarize_sources
 
 if TYPE_CHECKING:
     from apps.users.models import User
 
+    from .presentation import SourceStatus
 
-def _decision_rows(form: SecurityFilterForm) -> QuerySet[SecurityDecision]:
+
+SIMULATED_ALERT_WINDOW = timedelta(hours=24)
+
+
+def active_decisions(now: datetime) -> Q:
+    """A recorded decision that has neither ended nor passed its expiry; the table and the tiles share it."""
+    return Q(ended_at__isnull=True, expires_at__gt=now)
+
+
+def _summary(now: datetime, source_statuses: list[SourceStatus]) -> dict[str, object]:
+    """Global recorded totals for one frozen instant, independent of the table filters."""
+    # Only ban decisions count; another remediation type (e.g. captcha) is neither a ban nor a would-ban.
+    decisions = SecurityDecision.objects.filter(active_decisions(now), type="ban").aggregate(
+        bans=Count("pk", filter=Q(simulated=False)), simulated=Count("pk", filter=Q(simulated=True))
+    )
+    return {
+        "active_bans": decisions["bans"],
+        "simulated_decisions": decisions["simulated"],
+        "simulated_alerts": SecurityAlert.objects.filter(
+            simulated=True, source_created_at__gte=now - SIMULATED_ALERT_WINDOW, source_created_at__lte=now
+        ).count(),
+        "sources": summarize_sources(source_statuses),
+    }
+
+
+def _decision_rows(form: SecurityFilterForm, now: datetime) -> QuerySet[SecurityDecision]:
     rows = SecurityDecision.objects.select_related("source")
     if not form.is_valid():
         return rows.none()
-    now = timezone.now()
     state = form.cleaned_data.get("state") or "active"
     if state == "active":
-        rows = rows.filter(ended_at__isnull=True, expires_at__gt=now)
+        rows = rows.filter(active_decisions(now))
     elif state == "ended":
         rows = rows.filter(Q(ended_at__isnull=False) | Q(expires_at__lte=now))
     if source := form.cleaned_data.get("source"):
@@ -91,13 +117,14 @@ def dashboard(request: HttpRequest) -> HttpResponse:
     form.fields.pop("state" if kind == "alerts" else "simulated")
     if kind == "alerts":
         form.fields.pop("origin")
-    rows = _alert_rows(form) if kind == "alerts" else _decision_rows(form)
+    now = timezone.now()
+    rows = _alert_rows(form) if kind == "alerts" else _decision_rows(form, now)
     page = Paginator(rows, 25).get_page(request.GET.get("page"))
     parameters.pop("page", None)
     parameters.pop("kind", None)
     query = parameters.urlencode()
-    now = timezone.now()
     sources = SecuritySource.objects.select_related("sync_state").order_by("hostname", "created_at")
+    source_statuses = [source_status(source, now) for source in sources]
     return render(
         request,
         "security/dashboard.html",
@@ -107,7 +134,8 @@ def dashboard(request: HttpRequest) -> HttpResponse:
             "security_page": page,
             "kind": kind,
             "query": query,
-            "source_statuses": [source_status(source, now) for source in sources],
+            "source_statuses": source_statuses,
+            "summary": _summary(now, source_statuses),
             "can_manage_security": can_manage_security(user),
             "can_revoke_security": can_revoke_security(user),
         },

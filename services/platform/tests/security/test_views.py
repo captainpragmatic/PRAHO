@@ -7,7 +7,9 @@ from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.db import connection
 from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from apps.security.addresses import address_bounds
@@ -221,3 +223,132 @@ class SecurityStoredDataViewTests(TestCase):
         self.assertEqual([row.pk for row in response.context["security_page"]], [manual.pk])
         self.assertContains(response, "cscli")
         self.assertNotContains(response, native.scenario)
+
+
+@override_settings(PRAHO_CROWDSEC_SYNC_ENABLED=True)
+class SecuritySummaryTileTests(TestCase):
+    """Global recorded totals, independent of the table filters, for one frozen instant."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(email="security-tiles@example.test", staff_role="support", is_staff=True)
+        self.client.force_login(self.user)
+        self.now = timezone.now()
+        self.source = self.enrolled("portal.example.test", current=True)
+        self.frozen = patch("django.utils.timezone.now", return_value=self.now)
+        self.frozen.start()
+        self.addCleanup(self.frozen.stop)
+
+    def enrolled(self, hostname: str, *, current: bool = False, **fields: object) -> SecuritySource:
+        source = SecuritySource.objects.create(
+            kind="portal",
+            transport="ssh",
+            hostname=hostname,
+            installation_id=uuid4(),
+            configuration_digest="a" * 64,
+            sync_enabled=fields.pop("sync_enabled", True),
+            **fields,
+        )
+        if current:
+            SecuritySyncState.objects.create(
+                source=source,
+                last_published_generation=source.generation,
+                last_decision_sync_at=self.now,
+                outcome="ok",
+            )
+        return source
+
+    def decision(self, remote_id: int, *, simulated: bool = False, **fields: object) -> SecurityDecision:
+        value = f"198.51.100.{remote_id}"
+        return SecurityDecision.objects.create(
+            source=self.source,
+            remote_id=remote_id,
+            source_created_at=self.now,
+            expires_at=fields.pop("expires_at", self.now + timedelta(hours=1)),
+            scenario="crowdsecurity/ssh-bf",
+            type=fields.pop("type", "ban"),
+            scope="ip",
+            value=value,
+            origin="crowdsec",
+            simulated=simulated,
+            **asdict(address_bounds("ip", value)),
+            **fields,
+        )
+
+    def alert(self, remote_id: int, created_at: object, *, simulated: bool = True) -> None:
+        SecurityAlert.objects.create(
+            source=self.source,
+            remote_id=remote_id,
+            source_created_at=created_at,
+            scenario="crowdsecurity/ssh-bf",
+            event_count=3,
+            scope="",
+            value="",
+            simulated=simulated,
+        )
+
+    def summary(self, **query: str) -> dict[str, object]:
+        response = self.client.get("/security/", query)
+        return response.context["summary"]
+
+    def test_active_bans_and_simulated_would_bans_split_the_tables_active_default(self) -> None:
+        self.decision(1)
+        self.decision(2)
+        self.decision(3, simulated=True)
+        self.decision(4, expires_at=self.now)
+        self.decision(5, simulated=True, ended_at=self.now)
+        response = self.client.get("/security/")
+        summary = response.context["summary"]
+        self.assertEqual((summary["active_bans"], summary["simulated_decisions"]), (2, 1))
+        self.assertEqual(response.context["security_page"].paginator.count, 3)
+        self.assertContains(response, "Active bans (recorded)")
+
+    def test_only_ban_decisions_count_as_bans_or_would_bans(self) -> None:
+        self.decision(1)
+        self.decision(2, simulated=True)
+        self.decision(3, type="captcha")
+        self.decision(4, simulated=True, type="captcha")
+        summary = self.summary()
+        self.assertEqual((summary["active_bans"], summary["simulated_decisions"]), (1, 1))
+
+    def test_simulated_alert_window_includes_exactly_24_hours_and_excludes_the_future(self) -> None:
+        self.alert(1, self.now - timedelta(hours=24))
+        self.alert(2, self.now - timedelta(hours=24, seconds=1))
+        self.alert(3, self.now + timedelta(seconds=1))
+        self.alert(4, self.now)
+        self.alert(5, self.now, simulated=False)
+        self.assertEqual(self.summary()["simulated_alerts"], 2)
+
+    def test_an_invalid_filter_does_not_zero_the_tiles(self) -> None:
+        self.decision(1)
+        response = self.client.get("/security/", {"address": "not-an-ip"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.context["summary"]["active_bans"], 1)
+        self.assertEqual(self.summary(source=str(uuid4()))["active_bans"], 1)
+
+    def test_sources_are_bucketed_with_sync_disabled_and_retired_apart(self) -> None:
+        self.enrolled("stale.example.test")
+        self.enrolled("disabled.example.test", current=True, sync_enabled=False)
+        self.enrolled("retired.example.test", current=True, retired_at=self.now)
+        self.assertEqual(self.summary()["sources"], {"current": 1, "stale": 1, "disabled": 1, "retired": 1})
+
+    def test_billing_cannot_read_the_tiles(self) -> None:
+        billing = User.objects.create_user(
+            email="security-tiles-billing@example.test", staff_role="billing", is_staff=True
+        )
+        self.client.force_login(billing)
+        self.assertEqual(self.client.get("/security/").status_code, 403)
+
+    def test_the_tiles_cost_a_constant_number_of_queries(self) -> None:
+        def queries() -> int:
+            with CaptureQueriesContext(connection) as captured:
+                self.assertEqual(self.client.get("/security/").status_code, 200)
+            return len(captured)
+
+        self.decision(1)
+        self.alert(1, self.now)
+        baseline = queries()
+        for index in range(3):
+            self.enrolled(f"extra-{index}.example.test", current=True)
+            self.decision(10 + index)
+            self.alert(10 + index, self.now)
+        self.assertEqual(queries(), baseline)

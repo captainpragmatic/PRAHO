@@ -357,3 +357,36 @@ def test_applied_service_witnesses_are_bounded_private_and_exact(
     engine.symlink_to(secret)
     with pytest.raises(ValueError, match="applied service"):
         preflight.read_service_stamps()
+
+
+@pytest.mark.parametrize("ssh_acquisition", ["journalctl", "file"])
+def test_node_acquisition_tails_apache_and_webmin_with_the_labels_the_locked_parsers_select(
+    ssh_acquisition: str,
+) -> None:
+    """The Docker role test proves real parsing nightly; this guard runs in every merge-queue build."""
+    environment = Environment(
+        trim_blocks=True,
+        keep_trailing_newline=True,
+        autoescape=False,  # noqa: S701 -- plaintext CrowdSec acquisition YAML, no HTML
+        undefined=StrictUndefined,
+    )
+    rendered = environment.from_string((ROLE / "templates/acquis.yaml.j2").read_text()).render(
+        crowdsec_host_kind="node", crowdsec_ssh_acquisition=ssh_acquisition
+    )
+    import yaml  # noqa: PLC0415 -- only this guard parses the rendered documents
+
+    documents = [document for document in yaml.safe_load_all(rendered) if document]
+    by_type = {document["labels"]["type"]: document.get("filenames") for document in documents}
+    # crowdsecurity/apache2-logs selects program startsWith 'apache2'; andreasbrett/webmin-logs selects
+    # Upper(program) == 'WEBMIN'. For file sources the label type becomes the program.
+    assert by_type["apache2"] == ["/var/log/virtualmin/*_access_log"]
+    assert by_type["webmin"] == ["/var/webmin/webmin.log"]
+    files = json.loads((ROOT / "deploy/crowdsec/artifacts.lock.json").read_text())["hub"]["files"]
+    node_leaves = {entry["path"] for entry in files if "node" in entry["host_kinds"]}
+    for leaf in (
+        "parsers/s01-parse/crowdsecurity/apache2-logs.yaml",
+        "parsers/s01-parse/andreasbrett/webmin-logs.yaml",
+        "scenarios/crowdsecurity/http-probing.yaml",
+        "scenarios/andreasbrett/webmin-bf.yaml",
+    ):
+        assert leaf in node_leaves

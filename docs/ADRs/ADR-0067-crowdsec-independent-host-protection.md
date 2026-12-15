@@ -247,3 +247,46 @@ only start the helper even without the Match block, and the sudoers grant replac
 `env_keep` and sets `!env_check` so client-sent `LC_*` values never reach the root
 helper. These change every host's configuration digest once; see the operations
 guide for the requalification order.
+
+## Remaining #767 decisions, 2026-12-15
+
+**Revoke and allowlist is decision-scoped.** The revoke page offers an admin-only
+second action that revokes a decision and adds its address (/32 or /128) to the
+staff allowlist of every live source of that decision: the original's source and
+its replica targets, the same set a revoke covers. A clicked replica resolves to
+its original first. Fleet-wide allowlisting of an address stays with the staff
+allowlist page. The confirmation states the collateral effect: allowlisting also
+removes overlapping broader range bans on those hosts. The revoke and one
+allowlist request per recipient are written in one transaction; each allowlist
+request records the revoke as its `parent`. The result reads complete only when
+the revoke and every linked request are complete.
+
+**Lock, replay, then eligibility.** The action locks every source of the original
+(retired ones included, pk order) before anything else. It then checks the form
+key: a stored request whose full intent digest matches (actor, reason, clicked
+decision, mode) is returned as is, even after the decision ended or a list
+changed; a mismatch is refused. Only then is eligibility re-read under the locks
+(active, single address, resolved mapping). The original is resolved again under
+the locks, and a replica mapping published during the wait restarts the lock set.
+Both submit buttons use the form key as the revoke's own identity. The combined
+mode is bound into the revoke payload; a plain revoke keeps its original payload
+shape, so existing digests are unchanged and one key never names both intents.
+
+**An unreachable replica host is unverifiable, not failed and not complete.** A
+retired replica host, or one whose binding can no longer be captured, gets a local
+revoke target in the terminal state `unverifiable` and is never dispatched; the
+reachable targets proceed. The request stays `unverified` until that replica's
+fixed expiry passes, then settles. An expired replica needs no revoke target. A
+retired original is treated the same way. A live original or a live allowlist
+recipient whose binding drifted still fails closed, because those hosts must be
+reviewed before PRAHO acts on them.
+
+**Other closures.** Per-entry allowlist editing is the existing full-list,
+revision-fenced edit. Blesta panel nodes keep their inline fail2ban jail; the
+dead node-tree fail2ban template and variables are removed. The Virtualmin-lab
+acceptance criterion is replaced by the Ubuntu 26.04 fixtures plus real-host
+qualification. The SFTP listener belongs to #787. The gateway sudoers grant is
+qualified under sudo-rs 0.2.13 as well as classic sudo: under sudo-rs the helper
+receives the grant's `secure_path`; classic sudo on Ubuntu lets `pam_env` replace
+it with `/etc/environment`'s root-owned PATH, which is safe because the helper
+runs only absolute executables with its own fixed PATH.

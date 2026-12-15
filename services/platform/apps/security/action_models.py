@@ -25,6 +25,8 @@ class SecurityActionRequest(SecurityModel):
         "security.SecurityDecision", null=True, on_delete=models.SET_NULL, related_name="actions"
     )
     status = models.CharField(max_length=16, default="pending")
+    # A combined staff action records its follow-up requests (e.g. per-source allowlists) under its revoke.
+    parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.PROTECT, related_name="children")
 
     class Meta:
         db_table = "security_action_request"

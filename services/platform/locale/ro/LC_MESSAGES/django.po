@@ -19094,7 +19094,7 @@ msgstr "Nu s-au găsit elemente"
 msgid "staff only"
 msgstr "doar pentru personal"
 
-#: templates/billing/proforma_detail.html:299
+#: templates/billing/proforma_detail.html:299 templates/security/dashboard.html:17
 msgid "Summary"
 msgstr "Sumar"
 
@@ -34613,6 +34613,14 @@ msgstr "Toate rezultatele"
 msgid "Partial"
 msgstr "Parțial"
 
+#: apps/security/action_forms.py:67 apps/security/action_views.py:36
+msgid "Unverified"
+msgstr "Neverificat"
+
+#: apps/security/action_views.py:37
+msgid "Unverifiable"
+msgstr "Neverificabil"
+
 #: apps/security/action_forms.py:82
 #| msgid "Target server"
 msgid "Target sources"
@@ -34798,6 +34806,18 @@ msgstr ""
 "Istoricul unei surse retrase nu poate primi o nouă acțiune asupra listei de "
 "permisiuni."
 
+#: apps/security/action_services.py:480
+msgid "Only an active single-address decision can be revoked and allowlisted."
+msgstr "Doar o decizie activă pentru o singură adresă poate fi revocată și adăugată în lista de permisiuni."
+
+#: apps/security/action_services.py:398
+msgid "This decision looks like a PRAHO-issued ban whose host receipt is not reconciled yet; retry shortly."
+msgstr "Această decizie pare o interdicție emisă de PRAHO a cărei confirmare de la gazdă nu este încă reconciliată; reîncercați în curând."
+
+#: apps/security/action_services.py:483
+msgid "No live source of this decision can receive the staff allowlist."
+msgstr "Nicio sursă activă a acestei decizii nu poate primi lista de permisiuni a personalului."
+
 #: apps/security/action_services.py:363
 #| msgid "The provided information is invalid."
 msgid "The reviewed staff allowlist revision is invalid."
@@ -34903,10 +34923,35 @@ msgstr "O revizie mai nouă a înlocuit această operațiune"
 msgid "The qualified decision capacity was reached"
 msgstr "A fost atinsă capacitatea validată de decizii"
 
+#: apps/security/action_views.py:64
+msgid "The copy's host is retired; the copy lapses at its fixed expiry"
+msgstr "Gazda copiei este retrasă; copia expiră la termenul fix"
+
+#: apps/security/action_views.py:65
+msgid "The copy's host binding changed; the copy lapses at its fixed expiry"
+msgstr "Asocierea gazdei copiei s-a schimbat; copia expiră la termenul fix"
+
+#: templates/security/action_detail.html:15
+msgid "A copy's host can no longer be reached, so its removal cannot be verified. The copy lapses at its fixed expiry; the result completes then."
+msgstr "Gazda unei copii nu mai poate fi contactată, deci eliminarea ei nu poate fi verificată. Copia expiră la termenul fix; rezultatul se finalizează atunci."
+
 #: apps/security/action_views.py:125 templates/security/dashboard.html:13
 #| msgid "Create Database"
 msgid "Create manual ban"
 msgstr "Creați o blocare manuală"
+
+#: apps/security/action_services.py:300
+#, python-format
+msgid "%(source)s: %(reason)s"
+msgstr "%(source)s: %(reason)s"
+
+#: apps/security/action_views.py:121
+msgid "More sources can accept a ban than one ban may target, so none is preselected; choose the targets."
+msgstr "Mai multe surse pot primi o interdicție decât poate viza o singură interdicție, așa că niciuna nu este preselectată; alegeți țintele."
+
+#: apps/security/action_views.py:152
+msgid "Sources that can accept a ban now are preselected."
+msgstr "Sursele care pot primi acum o interdicție sunt preselectate."
 
 #: apps/security/action_views.py:127
 msgid ""
@@ -35370,7 +35415,27 @@ msgstr "Identificatorii deciziilor înregistrate"
 msgid "Requested staff allowlist"
 msgstr "Lista de permisiuni solicitată de personal"
 
-#: templates/security/action_detail.html:26
+#: templates/security/action_detail.html:14 templates/security/action_list.html:16
+msgid "Part of a combined revocation"
+msgstr "Parte a unei revocări combinate"
+
+#: templates/security/action_detail.html:27
+msgid "Linked staff allowlist requests"
+msgstr "Cereri asociate pentru lista de permisiuni a personalului"
+
+#: templates/security/action_detail.html:28
+msgid "The combined result is complete only when the revocation and every linked allowlist request are complete."
+msgstr "Rezultatul combinat este finalizat doar când revocarea și fiecare cerere asociată pentru lista de permisiuni sunt finalizate."
+
+#: templates/security/action_list.html:16
+#, python-format
+msgid "With %(counter)s linked allowlist request"
+msgid_plural "With %(counter)s linked allowlist requests"
+msgstr[0] "Cu %(counter)s cerere asociată pentru lista de permisiuni"
+msgstr[1] "Cu %(counter)s cereri asociate pentru lista de permisiuni"
+msgstr[2] "Cu %(counter)s de cereri asociate pentru lista de permisiuni"
+
+#: templates/security/action_detail.html:27
 msgid ""
 "Verified removal refers to the local API. Packet-filter changes follow "
 "bouncer polling; detection and enforcement health are reported separately on"
@@ -35381,7 +35446,7 @@ msgstr ""
 "blocărilor; starea detecției și a aplicării este raportată separat în "
 "Securitate."
 
-#: templates/security/action_detail.html:27
+#: templates/security/action_detail.html:28
 #: templates/security/action_form.html:37
 #: templates/security/action_list.html:26
 #: templates/security/source_form.html:40
@@ -35398,6 +35463,18 @@ msgstr "Acțiunile pe gazde sunt dezactivate în configurația Platform."
 #| msgid "Reply action"
 msgid "Record action"
 msgstr "Înregistrați acțiunea"
+
+#: templates/security/action_form.html:39
+msgid "Allowlisting this address on this decision's sources also removes overlapping broader range bans on those hosts, which unblocks other addresses in those ranges."
+msgstr "Adăugarea acestei adrese în lista de permisiuni pe sursele acestei decizii elimină și interdicțiile mai largi pe intervale care se suprapun pe acele gazde, deblocând alte adrese din acele intervale."
+
+#: templates/security/action_form.html:40
+msgid "Revoke and allowlist on this decision's sources"
+msgstr "Revocați și adăugați în lista de permisiuni pe sursele acestei decizii"
+
+#: templates/security/action_form.html:40
+msgid "Revoke this decision and allowlist its address on this decision's sources? Overlapping broader range bans on those hosts are removed too."
+msgstr "Revocați această decizie și adăugați adresa ei în lista de permisiuni pe sursele acestei decizii? Interdicțiile mai largi pe intervale care se suprapun pe acele gazde sunt eliminate și ele."
 
 #: templates/security/action_form.html:30
 msgid "Withdraw sharing approval"
@@ -35481,6 +35558,31 @@ msgstr "Istoricul acțiunilor"
 #| msgid "Source Node"
 msgid "Source health"
 msgstr "Starea surselor"
+
+#: templates/security/dashboard.html:19
+msgid "Active bans (recorded)"
+msgstr "Interdicții active (înregistrate)"
+
+#: templates/security/dashboard.html:20
+msgid "Simulated would-bans (recorded)"
+msgstr "Interdicții simulate (înregistrate)"
+
+#: templates/security/dashboard.html:21
+msgid "Simulated alerts, 24 h (recorded)"
+msgstr "Alerte simulate, 24 h (înregistrate)"
+
+#: templates/security/dashboard.html:22
+msgid "Sources up to date"
+msgstr "Surse actualizate"
+
+#: templates/security/dashboard.html:22
+#, python-format
+msgid "%(stale)s stale · %(disabled)s sync off · %(retired)s retired"
+msgstr "%(stale)s neactualizate · %(disabled)s fără sincronizare · %(retired)s retrase"
+
+#: templates/security/dashboard.html:24
+msgid "Totals count observations recorded at the last synchronization across every source, independent of the filters below. They do not confirm live firewall state."
+msgstr "Totalurile numără observațiile înregistrate la ultima sincronizare pentru toate sursele, independent de filtrele de mai jos. Ele nu confirmă starea actuală a firewall-ului."
 
 #: templates/security/dashboard.html:23
 #| msgid "Manager"

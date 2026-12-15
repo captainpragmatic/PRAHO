@@ -31,7 +31,7 @@
             {% trans "Preview" as preview_label %}
             {% button preview_label type="submit" variant="secondary" attrs='name="action" value="preview"' %}
             {% trans "Publish" as publish_label %}{% trans "Publish this release? It cannot be edited or removed afterwards." as publish_confirm %}
-            {% button publish_label type="submit" variant="primary" attrs='name="action" value="publish"' hx_confirm=publish_confirm %}
+            {% button publish_label type="submit" variant="primary" attrs='name="action" value="publish"' data_action="confirm-submit" data_confirm=publish_confirm %}
           </div>
         </form>
 

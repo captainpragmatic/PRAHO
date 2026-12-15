@@ -64,6 +64,7 @@ class ActionHistoryFilter(forms.Form):
             ("pending", _("Pending")),
             ("unknown", _("Unknown")),
             ("partial", _("Partial")),
+            ("unverified", _("Unverified")),
             ("complete", _("Complete")),
             ("superseded", _("Superseded")),
             ("expired", _("Expired")),
