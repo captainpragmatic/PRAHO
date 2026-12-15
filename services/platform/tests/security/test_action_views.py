@@ -21,7 +21,7 @@ from apps.security.models import (
     SecuritySyncState,
 )
 from apps.users.models import User
-from tests.security.action_fixtures import ActionFixture, approve_replication, prepare_replication
+from tests.security.action_fixtures import ActionFixture, approve_replication, prepare_node, prepare_replication
 
 
 @override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True)
@@ -418,6 +418,25 @@ class BanTargetPreselectionTests(ActionFixture, TestCase):
             action_tasks.run_target(str(target.pk))
         target.refresh_from_db()
         self.assertEqual((target.state, target.evidence), ("superseded", {"local": "create_authority_withdrawn"}))
+
+    def test_a_node_whose_binding_changed_is_not_preselected_and_its_refusal_is_named(self) -> None:
+        node, server, _review, _proof = prepare_node(self)
+        self.assertIn(node.pk, self.preselected())
+        server.security_configuration_digest = "f" * 64
+        server.save(update_fields=["security_configuration_digest"])
+        self.assertNotIn(node.pk, self.preselected())
+        response = self.client.post(
+            "/security/actions/ban/",
+            {
+                "idempotency_key": str(uuid4()),
+                "sources": [str(self.source.pk), str(node.pk)],
+                "address": "198.51.100.8",
+                "duration_seconds": "3600",
+                "reason": "Confirmed administrative attack",
+            },
+        )
+        self.assertContains(response, f"{node.hostname}: ", status_code=400)
+        self.assertFalse(SecurityActionRequest.objects.exists())
 
     def test_readiness_reads_every_sync_state_in_one_query(self) -> None:
         for index in range(3):

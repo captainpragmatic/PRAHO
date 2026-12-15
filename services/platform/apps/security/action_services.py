@@ -122,10 +122,27 @@ def create_refusal(source: SecuritySource, state: SecuritySyncState | None, now:
     return next((reason for reason, refused in checks if refused()), None)
 
 
+def _enrollment_current(source: SecuritySource) -> bool:
+    """Whether issuance could bind this source's connection now (a local check; no host I/O)."""
+    try:
+        capture_connection(source)
+    except ValidationError:
+        return False
+    return True
+
+
 def ban_ready_sources(now: datetime) -> list[UUID]:
     """Live sources that could accept a new ban now, read with their sync states in one query."""
-    sources = SecuritySource.objects.filter(retired_at__isnull=True).select_related("sync_state").order_by("hostname")
-    return [source.pk for source in sources if create_refusal(source, getattr(source, "sync_state", None), now) is None]
+    sources = (
+        SecuritySource.objects.filter(retired_at__isnull=True)
+        .select_related("sync_state", "virtualmin_server")
+        .order_by("hostname")
+    )
+    return [
+        source.pk
+        for source in sources
+        if create_refusal(source, getattr(source, "sync_state", None), now) is None and _enrollment_current(source)
+    ]
 
 
 def require_create(source: SecuritySource, payload: dict[str, object] | None = None) -> None:
@@ -271,17 +288,17 @@ def issue_ban(  # noqa: PLR0913 -- explicit audited web API fields remain indepe
             "value": value,
             "source": None,
         }
-        try:
-            require_create(source, payload)
-        except ValidationError as error:
-            raise ValidationError(
-                _("%(source)s: %(reason)s"), params={"source": source.hostname, "reason": " ".join(error.messages)}
-            ) from error
         expires = action.created_at + timedelta(
             seconds=min(duration_seconds, PORTAL_BAN_SECONDS if source.kind == "portal" else NODE_BAN_SECONDS)
         )
         payload["expires_at"] = expires.astimezone(UTC).isoformat()
-        target_record(action, source, "ban_put", payload, expires_at=expires)
+        try:
+            require_create(source, payload)
+            target_record(action, source, "ban_put", payload, expires_at=expires)
+        except ValidationError as error:
+            raise ValidationError(
+                _("%(source)s: %(reason)s"), params={"source": source.hostname, "reason": " ".join(error.messages)}
+            ) from error
     audit(action)
     return action
 

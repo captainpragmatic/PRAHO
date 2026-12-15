@@ -34936,7 +34936,7 @@ msgstr "Gazda unei copii nu mai poate fi contactată, deci eliminarea ei nu poat
 msgid "Create manual ban"
 msgstr "Creați o blocare manuală"
 
-#: apps/security/action_services.py:278
+#: apps/security/action_services.py:300
 #, python-format
 msgid "%(source)s: %(reason)s"
 msgstr "%(source)s: %(reason)s"
