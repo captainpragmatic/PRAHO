@@ -238,3 +238,82 @@ class CompoundActionViewTests(ActionFixture, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Part of a combined revocation", count=2)
         self.assertContains(response, "With 2 linked allowlist requests")
+
+
+@override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True, PRAHO_CROWDSEC_REPLICATION_ENABLED=True)
+class RevokePageCombinedActionTests(ActionFixture, TestCase):
+    """The revoke page offers revoke-and-allowlist to admins, behind the CSP-safe confirmation gate."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        prepare_replication(self)
+        approve_replication(self)
+        replication.replicate_decision(self.decision.pk)
+        self.url = f"/security/decisions/{self.decision.pk}/revoke/"
+
+    def post(self, *, key: str | None = None, combined: bool = True) -> object:
+        data = {"reason": "Confirmed false positive", "idempotency_key": key or str(uuid4())}
+        if combined:
+            data["also_allowlist"] = "1"
+        return self.client.post(self.url, data)
+
+    def test_admin_sees_the_gated_button_and_a_post_records_the_parent_and_its_children(self) -> None:
+        self.client.force_login(self.admin)
+        page = self.client.get(self.url)
+        self.assertContains(page, 'name="also_allowlist"')
+        self.assertContains(page, 'data-action="confirm-submit"')
+        self.assertContains(page, "data-confirm=")
+        self.assertNotContains(page, "hx-confirm")
+        response = self.post()
+        self.assertEqual(response.status_code, 302)
+        parent = SecurityActionRequest.objects.get(kind="revoke")
+        self.assertEqual(response.url, f"/security/actions/{parent.pk}/")
+        self.assertEqual(parent.children.count(), 2)
+
+    def test_support_and_managers_do_not_see_it_and_a_forged_post_is_refused(self) -> None:
+        for role in ("support", "manager"):
+            with self.subTest(role=role):
+                user = User.objects.create_user(
+                    email=f"combined-ui-{role}@example.test", staff_role=role, is_staff=True
+                )
+                self.client.force_login(user)
+                page = self.client.get(self.url)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotContains(page, 'name="also_allowlist"')
+                self.assertEqual(self.post().status_code, 403)
+        self.assertFalse(SecurityActionRequest.objects.filter(kind__in=("revoke", "allowlist")).exists())
+        self.assertFalse(SecurityAllowlist.objects.exists())
+
+    def test_range_and_expired_decisions_offer_no_combined_button(self) -> None:
+        self.client.force_login(self.admin)
+        for value, scope, expires in (
+            ("203.0.113.0/24", "range", self.now + timedelta(hours=1)),
+            ("203.0.113.9", "ip", self.now - timedelta(seconds=1)),
+        ):
+            with self.subTest(scope=scope):
+                decision = SecurityDecision.objects.create(
+                    source=self.source,
+                    remote_id=800 + SecurityDecision.objects.count(),
+                    source_created_at=self.now,
+                    expires_at=expires,
+                    scenario="crowdsecurity/ssh-bf",
+                    type="ban",
+                    scope=scope,
+                    value=value,
+                    origin="crowdsec",
+                    **asdict(address_bounds(scope, value)),
+                )
+                page = self.client.get(f"/security/decisions/{decision.pk}/revoke/")
+                self.assertEqual(page.status_code, 200)
+                self.assertNotContains(page, 'name="also_allowlist"')
+
+    def test_one_form_key_never_records_both_a_plain_and_a_combined_revoke(self) -> None:
+        self.client.force_login(self.admin)
+        key = str(uuid4())
+        self.assertEqual(self.post(key=key, combined=False).status_code, 302)
+        self.assertEqual(self.post(key=key).status_code, 400)
+        other = str(uuid4())
+        self.assertEqual(self.post(key=other).status_code, 302)
+        self.assertEqual(self.post(key=other).status_code, 302)
+        self.assertEqual(self.post(key=other, combined=False).status_code, 400)
+        self.assertEqual(SecurityActionRequest.objects.filter(kind="revoke").count(), 2)

@@ -34,6 +34,12 @@
       {% endif %}
     {% endfor %}
     {% trans "Record action" as submit_label %}{% button submit_label type="submit" variant="primary" %}
+    {% if combined_revoke %}
+    <div class="space-y-2 border-t border-slate-700 pt-4">
+      <p class="text-sm text-slate-400">{% trans "Allowlisting this address on this decision's sources also removes overlapping broader range bans on those hosts, which unblocks other addresses in those ranges." %}</p>
+      {% trans "Revoke and allowlist on this decision's sources" as combined_label %}{% trans "Revoke this decision and allowlist its address on this decision's sources? Overlapping broader range bans on those hosts are removed too." as combined_confirm %}{% button combined_label type="submit" variant="danger" attrs='name="also_allowlist" value="1"' data_action="confirm-submit" data_confirm=combined_confirm %}
+    </div>
+    {% endif %}
   </form>
   {% if withdraw_form and source %}
   <form method="post" action="{% url 'security:coverage-withdraw' source_id=source.pk %}" class="space-y-4 rounded-xl border border-slate-700 bg-slate-800 p-4">

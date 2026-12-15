@@ -35447,6 +35447,18 @@ msgstr "Acțiunile pe gazde sunt dezactivate în configurația Platform."
 msgid "Record action"
 msgstr "Înregistrați acțiunea"
 
+#: templates/security/action_form.html:39
+msgid "Allowlisting this address on this decision's sources also removes overlapping broader range bans on those hosts, which unblocks other addresses in those ranges."
+msgstr "Adăugarea acestei adrese în lista de permisiuni pe sursele acestei decizii elimină și interdicțiile mai largi pe intervale care se suprapun pe acele gazde, deblocând alte adrese din acele intervale."
+
+#: templates/security/action_form.html:40
+msgid "Revoke and allowlist on this decision's sources"
+msgstr "Revocați și adăugați în lista de permisiuni pe sursele acestei decizii"
+
+#: templates/security/action_form.html:40
+msgid "Revoke this decision and allowlist its address on this decision's sources? Overlapping broader range bans on those hosts are removed too."
+msgstr "Revocați această decizie și adăugați adresa ei în lista de permisiuni pe sursele acestei decizii? Interdicțiile mai largi pe intervale care se suprapun pe acele gazde sunt eliminate și ele."
+
 #: templates/security/action_form.html:30
 msgid "Withdraw sharing approval"
 msgstr "Retrageți aprobarea partajării"

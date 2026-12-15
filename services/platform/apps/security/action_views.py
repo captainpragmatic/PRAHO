@@ -76,13 +76,14 @@ def _actor(request: HttpRequest, *, revoke: bool = False) -> User:
     return actor
 
 
-def _page(
+def _page(  # noqa: PLR0913 -- the revoke page alone adds the combined-action flag.
     request: HttpRequest,
     form: Form,
     copy: tuple[str, str],
     *,
     status: int = 200,
     subject: SecuritySource | SecurityDecision | None = None,
+    combined_revoke: bool = False,
 ) -> HttpResponse:
     title, explanation = copy
     withdraw = ReasonForm() if isinstance(form, CoverageForm) else None
@@ -100,6 +101,7 @@ def _page(
             "decision": subject if isinstance(subject, SecurityDecision) else None,
             "actions_enabled": getattr(settings, "PRAHO_CROWDSEC_ACTIONS_ENABLED", False),
             "withdraw_form": withdraw,
+            "combined_revoke": combined_revoke,
         },
         status=status,
     )
@@ -143,10 +145,16 @@ def ban_create(request: HttpRequest) -> HttpResponse:
 def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
     actor = _actor(request, revoke=True)
     decision = get_object_or_404(SecurityDecision.objects.select_related("source"), pk=decision_id)
+    combined = request.method == "POST" and "also_allowlist" in request.POST
+    if combined and not can_manage_security(actor):
+        raise PermissionDenied
     form = ActionReasonForm(request.POST if request.method == "POST" else None)
     if request.method == "POST" and form.is_valid():
+        # Both submits use the form key as the revoke's own identity; the combined mode is bound into its
+        # payload, so a resubmit through the other button is refused instead of recording a second revoke.
+        issue = action_services.revoke_and_allowlist if combined else action_services.issue_revoke
         try:
-            action = action_services.issue_revoke(
+            action = issue(
                 actor=actor,
                 reason=form.cleaned_data["reason"],
                 idempotency_key=form.cleaned_data["idempotency_key"],
@@ -155,6 +163,12 @@ def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
             return redirect("security:action-detail", action_id=action.pk)
         except ValidationError as error:
             form.add_error(None, "; ".join(error.messages))
+    offer_combined = (
+        can_manage_security(actor)
+        and decision.scope == "ip"
+        and decision.ended_at is None
+        and decision.expires_at > timezone.now()
+    )
     return _page(
         request,
         form,
@@ -166,6 +180,7 @@ def decision_revoke(request: HttpRequest, decision_id: UUID) -> HttpResponse:
         ),
         subject=decision,
         status=400 if request.method == "POST" else 200,
+        combined_revoke=offer_combined,
     )
 
 
@@ -307,18 +322,19 @@ def action_detail(request: HttpRequest, action_id: UUID) -> HttpResponse:
     )
     now = timezone.now()
     own = action_repos.classify(action, now)
-    children = []
+    children: list[dict[str, object]] = []
+    outcomes = [own]
     for child in action.children.prefetch_related("targets__source").order_by("created_at", "pk"):
         outcome = action_repos.classify(child, now)
+        outcomes.append(outcome)
         children.append(
             {
                 "action": child,
-                "outcome": outcome,
                 "label": STATUS_LABELS.get(outcome, gettext_lazy("Unknown")),
                 "targets": _target_rows(child),
             }
         )
-    overall = compound_status([own, *(row["outcome"] for row in children)])
+    overall = compound_status(outcomes)
     return render(
         request,
         "security/action_detail.html",
