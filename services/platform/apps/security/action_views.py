@@ -111,7 +111,18 @@ def _page(  # noqa: PLR0913 -- the revoke page alone adds the combined-action fl
 @require_http_methods(["GET", "POST"])
 def ban_create(request: HttpRequest) -> HttpResponse:
     actor = _actor(request)
-    form = BanForm(request.POST if request.method == "POST" else None)
+    note = ""
+    initial: dict[str, object] | None = None
+    if request.method != "POST":
+        # Only an unbound form is preselected; a submitted form always keeps its own selection.
+        ready = action_services.ban_ready_sources(timezone.now())
+        if len(ready) > action_services.MAX_TARGETS:
+            note = _(
+                "More sources can accept a ban than one ban may target, so none is preselected; choose the targets."
+            )
+        else:
+            initial = {"sources": ready}
+    form = BanForm(request.POST if request.method == "POST" else None, initial=initial)
     if request.method == "POST" and form.is_valid():
         try:
             address = cast("str", form.cleaned_data["address"])
@@ -132,8 +143,16 @@ def ban_create(request: HttpRequest) -> HttpResponse:
         form,
         (
             _("Create manual ban"),
-            _(
-                "New bans require fresh enforcing sources and qualified clocks. Portal targets keep a fixed expiry of at most five minutes; node targets allow at most four hours."
+            " ".join(
+                part
+                for part in (
+                    _(
+                        "New bans require fresh enforcing sources and qualified clocks. Portal targets keep a fixed expiry of at most five minutes; node targets allow at most four hours."
+                    ),
+                    _("Sources that can accept a ban now are preselected."),
+                    note,
+                )
+                if part
             ),
         ),
         status=400 if request.method == "POST" else 200,

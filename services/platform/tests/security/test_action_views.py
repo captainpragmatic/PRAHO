@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import Client, TestCase, override_settings
 
-from apps.security import action_repos, action_services, replication
+from apps.security import action_repos, action_services, action_tasks, replication, services
 from apps.security.action_forms import CoverageForm
 from apps.security.addresses import address_bounds
-from apps.security.models import SecurityActionRequest, SecurityActionTarget, SecurityAllowlist, SecurityDecision
+from apps.security.models import (
+    SecurityActionRequest,
+    SecurityActionTarget,
+    SecurityAllowlist,
+    SecurityDecision,
+    SecuritySource,
+    SecuritySyncState,
+)
 from apps.users.models import User
 from tests.security.action_fixtures import ActionFixture, approve_replication, prepare_replication
 
@@ -317,3 +324,104 @@ class RevokePageCombinedActionTests(ActionFixture, TestCase):
         self.assertEqual(self.post(key=other).status_code, 302)
         self.assertEqual(self.post(key=other, combined=False).status_code, 400)
         self.assertEqual(SecurityActionRequest.objects.filter(kind="revoke").count(), 2)
+
+
+@override_settings(PRAHO_CROWDSEC_ACTIONS_ENABLED=True)
+class BanTargetPreselectionTests(ActionFixture, TestCase):
+    """The ban form preselects only sources that can accept a ban now; a refusal names its source."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.force_login(self.admin)
+        self.ready = self.enrolled("ready.example.test")
+
+    def enrolled(self, hostname: str) -> SecuritySource:
+        source = services.enroll_source(replace(self.config, hostname=hostname, installation_id=uuid4()), self.admin)
+        state = SecuritySyncState.objects.get(source=self.source)
+        SecuritySyncState.objects.filter(source=source).update(
+            health=state.health,
+            last_decision_sync_at=self.now,
+            last_published_generation=source.generation,
+            outcome="ok",
+        )
+        return source
+
+    def degrade(self, source: SecuritySource, **changes: object) -> None:
+        state = SecuritySyncState.objects.get(source=source)
+        for name, value in changes.items():
+            if name == "health":
+                state.health = {**state.health, **value}
+            else:
+                setattr(state, name, value)
+        state.save()
+
+    def preselected(self) -> set[object]:
+        response = self.client.get("/security/actions/ban/")
+        self.assertEqual(response.status_code, 200)
+        return set(response.context["form"].initial.get("sources", []))
+
+    def test_only_sources_that_can_accept_a_ban_are_preselected(self) -> None:
+        simulated, stale, clock, retired, missing = (
+            self.enrolled(f"{name}.example.test") for name in ("simulated", "stale", "clock", "retired", "missing")
+        )
+        self.degrade(simulated, health={"simulation": True})
+        self.degrade(stale, last_decision_sync_at=self.now - timedelta(minutes=10))
+        self.degrade(clock, health={"clock": {"qualified": False}})
+        services.retire_source(retired.pk, self.admin)
+        SecuritySyncState.objects.filter(source=missing).delete()
+        self.assertEqual(self.preselected(), {self.source.pk, self.ready.pk})
+
+    def test_more_ready_sources_than_one_ban_allows_preselects_none_and_says_why(self) -> None:
+        with patch("apps.security.action_services.MAX_TARGETS", 1):
+            response = self.client.get("/security/actions/ban/")
+        self.assertNotIn("sources", response.context["form"].initial)
+        self.assertContains(response, "none is preselected")
+
+    def test_a_bound_post_keeps_its_own_selection(self) -> None:
+        response = self.client.post(
+            "/security/actions/ban/",
+            {"idempotency_key": str(uuid4()), "sources": [str(self.ready.pk)], "address": "198.51.100.8"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.context["form"]["sources"].value(), [str(self.ready.pk)])
+
+    def test_health_degrading_after_the_page_loaded_is_refused_naming_the_source(self) -> None:
+        self.assertIn(self.ready.pk, self.preselected())
+        self.degrade(self.ready, health={"simulation": True})
+        response = self.client.post(
+            "/security/actions/ban/",
+            {
+                "idempotency_key": str(uuid4()),
+                "sources": [str(self.source.pk), str(self.ready.pk)],
+                "address": "198.51.100.8",
+                "duration_seconds": "3600",
+                "reason": "Confirmed administrative attack",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "ready.example.test: New bans require", status_code=400)
+        self.assertFalse(SecurityActionRequest.objects.exists())
+
+    def test_health_degrading_after_issuance_withdraws_the_undispatched_create(self) -> None:
+        action = action_services.issue_ban(
+            actor=self.admin,
+            reason="Confirmed administrative attack",
+            idempotency_key=uuid4(),
+            source_ids=[self.ready.pk],
+            scope="ip",
+            value="198.51.100.8",
+            duration_seconds=3600,
+        )
+        self.degrade(self.ready, health={"simulation": True})
+        target = action.targets.get()
+        with patch("apps.security.action_transport.send_request", side_effect=AssertionError("Dispatched")):
+            action_tasks.run_target(str(target.pk))
+        target.refresh_from_db()
+        self.assertEqual((target.state, target.evidence), ("superseded", {"local": "create_authority_withdrawn"}))
+
+    def test_readiness_reads_every_sync_state_in_one_query(self) -> None:
+        for index in range(3):
+            self.enrolled(f"extra-{index}.example.test")
+        with self.assertNumQueries(1):
+            ready = action_services.ban_ready_sources(self.now)
+        self.assertEqual(len(ready), 5)

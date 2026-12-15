@@ -30,6 +30,8 @@ from .permissions import can_manage_security, can_revoke_security
 from .transport import capture_connection
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from apps.users.models import User
 
 MAX_TARGETS = 100
@@ -83,20 +85,52 @@ def overlaps(first: str, second: str) -> bool:
     return left.version == right.version and left.overlaps(right)
 
 
+REFUSED_OUTCOMES = frozenset({"never", "identity_changed", "unavailable", "superseded", "reconfigured"})
+
+
+def create_refusal(source: SecuritySource, state: SecuritySyncState | None, now: datetime) -> str | None:
+    """Why this source cannot accept a new ban now, or None when it can."""
+    if source.retired_at is not None:
+        return "retired"
+    if state is None:
+        return "never_synchronized"
+    health = state.health if isinstance(state.health, dict) else {}
+
+    def component(name: str) -> dict[str, object]:
+        value = health.get(name)
+        return value if isinstance(value, dict) else {}
+
+    checks: tuple[tuple[str, Callable[[], bool]], ...] = (
+        (
+            "stale",
+            lambda: (
+                state.last_published_generation != source.generation
+                or state.last_decision_sync_at is None
+                or not 0 <= (now - state.last_decision_sync_at).total_seconds() <= FRESH_SECONDS
+                or state.outcome in REFUSED_OUTCOMES
+            ),
+        ),
+        ("simulation", lambda: health.get("simulation") is not False),
+        ("not_enforcing", lambda: any(component(name).get("active") is not True for name in ("engine", "bouncer"))),
+        (
+            "unqualified",
+            lambda: any(
+                component(name).get("qualified") is not True for name in ("configuration", "firewall", "clock")
+            ),
+        ),
+    )
+    return next((reason for reason, refused in checks if refused()), None)
+
+
+def ban_ready_sources(now: datetime) -> list[UUID]:
+    """Live sources that could accept a new ban now, read with their sync states in one query."""
+    sources = SecuritySource.objects.filter(retired_at__isnull=True).select_related("sync_state").order_by("hostname")
+    return [source.pk for source in sources if create_refusal(source, getattr(source, "sync_state", None), now) is None]
+
+
 def require_create(source: SecuritySource, payload: dict[str, object] | None = None) -> None:
-    state = SecuritySyncState.objects.get(source=source)
-    now = timezone.now()
-    health = state.health
-    if (
-        source.retired_at is not None
-        or state.last_published_generation != source.generation
-        or state.last_decision_sync_at is None
-        or not 0 <= (now - state.last_decision_sync_at).total_seconds() <= FRESH_SECONDS
-        or state.outcome in {"never", "identity_changed", "unavailable", "superseded", "reconfigured"}
-        or health.get("simulation") is not False
-        or any(health.get(name, {}).get("active") is not True for name in ("engine", "bouncer"))
-        or any(health.get(name, {}).get("qualified") is not True for name in ("configuration", "firewall", "clock"))
-    ):
+    state = SecuritySyncState.objects.filter(source=source).first()
+    if create_refusal(source, state, timezone.now()) is not None:
         raise ValidationError(_("New bans require fresh canonical enforcing protection and qualified clocks."))
     if payload:
         desired = SecurityAllowlist.objects.filter(source=source).first()
@@ -237,7 +271,12 @@ def issue_ban(  # noqa: PLR0913 -- explicit audited web API fields remain indepe
             "value": value,
             "source": None,
         }
-        require_create(source, payload)
+        try:
+            require_create(source, payload)
+        except ValidationError as error:
+            raise ValidationError(
+                _("%(source)s: %(reason)s"), params={"source": source.hostname, "reason": " ".join(error.messages)}
+            ) from error
         expires = action.created_at + timedelta(
             seconds=min(duration_seconds, PORTAL_BAN_SECONDS if source.kind == "portal" else NODE_BAN_SECONDS)
         )

@@ -34936,6 +34936,19 @@ msgstr "Gazda unei copii nu mai poate fi contactată, deci eliminarea ei nu poat
 msgid "Create manual ban"
 msgstr "Creați o blocare manuală"
 
+#: apps/security/action_services.py:278
+#, python-format
+msgid "%(source)s: %(reason)s"
+msgstr "%(source)s: %(reason)s"
+
+#: apps/security/action_views.py:121
+msgid "More sources can accept a ban than one ban may target, so none is preselected; choose the targets."
+msgstr "Mai multe surse pot primi o interdicție decât poate viza o singură interdicție, așa că niciuna nu este preselectată; alegeți țintele."
+
+#: apps/security/action_views.py:152
+msgid "Sources that can accept a ban now are preselected."
+msgstr "Sursele care pot primi acum o interdicție sunt preselectate."
+
 #: apps/security/action_views.py:127
 msgid ""
 "New bans require fresh enforcing sources and qualified clocks. Portal "
