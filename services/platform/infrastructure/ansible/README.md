@@ -48,7 +48,9 @@ For a new node deployment, playbooks are executed in this order:
    - Generates Let's Encrypt certificate
 
 3. **virtualmin_harden.yml** - Security hardening
-   - Removes unused authentication services; CrowdSec (deploy/ansible/roles/crowdsec) handles brute force
+   - Removes unused authentication services, including fail2ban. Brute-force detection comes only from
+     CrowdSec, which is enabled separately: select the node's CrowdSec profile, then deploy and qualify the
+     role as in `docs/security/crowdsec-operations.md`
    - UFW firewall: SSH (22) and Webmin (10000) only from `node_admin_allowed_cidrs`;
      web, mail, FTP, DNS and Usermin open; refuses an empty allowlist (ADR-0060)
    - Automatic security updates
@@ -135,7 +137,9 @@ Update these when upgrading to new versions. Test thoroughly before deploying.
 
 - Root login is key-only (no password)
 - SSH password authentication is disabled
-- CrowdSec detects SSH, Webmin and Apache attacks on Virtualmin nodes (Blesta panel nodes keep an inline fail2ban jail)
+- Once CrowdSec is enabled and qualified on a node (`docs/security/crowdsec-operations.md`), it detects SSH,
+  Webmin and Apache attacks; this sequence alone installs no brute-force protection. Blesta panel nodes keep
+  an inline fail2ban jail
 - UFW provides host-level firewall (backup to cloud firewall)
 - Automatic security updates enabled
 - Let's Encrypt certificate for Webmin HTTPS
