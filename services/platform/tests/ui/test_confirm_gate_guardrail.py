@@ -5,10 +5,11 @@ submit button is silently ignored and a destructive action runs without the prom
 confirmations use the shared CSP-safe gate instead: `data-action="confirm-submit"` with
 `data-confirm` (shared/ui/static/js/ui-actions.js).
 
-The scan reads every template in source order, tracking the enclosing `<form>`. A `{% button %}`
-call is rendered through the real component, with variable arguments replaced by placeholders, so
-the check sees the attributes the browser receives. An element is an htmx context when it or its
-enclosing form carries an htmx verb (hx-get/post/put/patch/delete) or hx-boost.
+The scan reads every template in source order. A `{% button %}` call is rendered through the real
+component, with variable arguments replaced by placeholders, so the check sees the attributes the
+browser receives. htmx 2 reads hx-confirm from the element that issues the request and its
+ancestors: inside an hx-post form that is the form, not the submit button. So an hx-confirm counts
+only on an element that itself carries an htmx verb (hx-get/post/put/patch/delete) or hx-boost.
 """
 
 from __future__ import annotations
@@ -27,12 +28,11 @@ _TEMPLATE_ROOTS = (
     _REPO_ROOT / "services" / "portal" / "templates",
     _REPO_ROOT / "shared" / "ui" / "templates",
 )
-# The button component defines the attribute conditionally; it has no form context of its own.
+# The button component defines the attribute conditionally; it issues no request of its own.
 _COMPONENT_DEFINITIONS = frozenset({_REPO_ROOT / "shared" / "ui" / "templates" / "components" / "button.html"})
 
 _EVENTS_RE = re.compile(
     r"(?P<button>\{%\s*button\b.*?%\})"
-    r"|(?P<close></form\s*>)"
     r"|(?P<open><(?P<tag>[a-zA-Z][\w-]*)\b(?:[^>{]|\{\{.*?\}\}|\{%.*?%\}|\{(?![{%]))*>)",
     re.DOTALL,
 )
@@ -62,26 +62,19 @@ def render_button(tag: str) -> str:
 def confirm_offenders(text: str) -> list[str]:
     """Each element carrying hx-confirm outside an htmx context, with its line number."""
     offenders = []
-    forms: list[str] = []
     for match in _EVENTS_RE.finditer(text):
         line = text.count("\n", 0, match.start()) + 1
-        if match.group("close"):
-            if forms:
-                forms.pop()
-            continue
         if match.group("button"):
             if "hx_confirm=" not in match.group("button"):
                 continue
             element = render_button(match.group("button"))
         else:
             element = match.group("open")
-            if match.group("tag").lower() == "form":
-                forms.append(element)
-            if not _HX_CONFIRM_RE.search(element):
-                continue
         if not _HX_CONFIRM_RE.search(element):
             continue
-        if _HTMX_CONTEXT_RE.search(element) or any(_HTMX_CONTEXT_RE.search(form) for form in forms):
+        # htmx reads hx-confirm from the element issuing the request and its ancestors, never from a
+        # submit button inside a form that issues it, so only a requesting element's own attribute counts.
+        if _HTMX_CONTEXT_RE.search(element):
             continue
         offenders.append(f"line {line}")
     return offenders
@@ -136,7 +129,8 @@ class ConfirmGateGuardrailTests(SimpleTestCase):
         cases = {
             '<form method="post" hx-confirm="Sure?"><button type="submit">Go</button></form>': 1,
             '<form method="post">{% button "Go" type="submit" hx_confirm=question %}</form>': 1,
-            '<form method="post" hx-post="/x/">{% button "Go" type="submit" hx_confirm=question %}</form>': 0,
+            '<form method="post" hx-post="/x/">{% button "Go" type="submit" hx_confirm=question %}</form>': 1,
+            '<form method="post" hx-post="/x/" hx-confirm="Sure?">{% button "Go" type="submit" %}</form>': 0,
             '<div>{% button "Go" hx_post=url hx_confirm="Sure?" %}</div>': 0,
             '<form method="post" hx-boost="true" hx-confirm="Sure?"></form>': 0,
             '<form method="post">{% button "Go" type="submit" data_action="confirm-submit" data_confirm=q %}</form>': 0,
