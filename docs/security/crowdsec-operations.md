@@ -286,6 +286,26 @@ clocks are unqualified. A CRITICAL customer-IP warning prioritizes review withou
 revoking the recorded ban. Revoke before retiring a source when removal is needed;
 retirement preserves independent host protection and history.
 
+**Revoke and allowlist.** On a decision's revoke page, admins also see "Revoke
+and allowlist on this decision's sources". It revokes the decision and adds its
+address to the staff allowlist of each live source of that decision (the
+original's source and its replica targets), as linked requests under the revoke.
+It does not allowlist the address on other hosts; use each source's staff
+allowlist page for that. Allowlisting removes overlapping broader range bans on
+those hosts, which unblocks other addresses in those ranges. Resubmitting the
+same form through either button never records a second revoke. A live recipient
+whose binding changed refuses the whole action until it is reviewed.
+
+**Unverified results.** A replica on a retired host, or on a host whose binding
+changed, cannot receive the revoke. Its target reads **Unverifiable** and the
+request **Unverified** until the copy's fixed expiry passes; it then completes.
+
+**Security page totals and ban targets.** The summary tiles count recorded
+active bans, simulated would-bans, simulated alerts in the last 24 hours, and
+sources by freshness, independent of the filters; they do not confirm live
+firewall state. The ban form preselects the sources that can accept a ban now;
+a refusal names the source.
+
 ## Gateway SSH restriction on deploys
 
 Every native deploy runs the SSH role. On a host that has adopted the gateway

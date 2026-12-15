@@ -302,6 +302,27 @@ tree before merging.
   files across workers. Outages do not count as attacks, and recording failure
   degrades status without introducing a login refusal.
 
+## #767 remainder, 2026-12-15
+
+- H2: a retired or drifted replica target no longer blocks a revoke; it is
+  recorded `unverifiable`.
+- M1: an expired replica needs no revoke target, so a fully successful revoke
+  no longer reports Partial; an `unverified` request settles at the replica's
+  expiry.
+- M2: plain-POST destructive forms used `hx-confirm`, which htmx ignores there.
+  They use the CSP-safe confirm-submit gate; a guardrail renders every template's
+  `{% button %}` and fails on an `hx-confirm` that is not on the requesting element.
+- Revoke and allowlist (decision-scoped, admin-only, `SecurityActionRequest.parent`,
+  migration `security.0006`); PostgreSQL tests cover admission during the lock
+  wait, a concurrent revoke, a same-key cross-button race and a dispatcher claim
+  on a retired source.
+- Gateway convergence of allowlist and revoke in either order is characterized
+  in `tests/deploy/test_crowdsec_actions.py`.
+- Apache probing and Webmin brute force are detected on a node in the Docker role
+  test (nightly and release candidates); a merge-queue guard checks the rendered
+  acquisition and pinned leaves.
+- The gateway sudoers grant is qualified under sudo-rs 0.2.13 and classic sudo.
+
 ## Remaining gates
 
 The candidate blocker is resolved; see [the comparison](crowdsec-bouncer-trials.md).

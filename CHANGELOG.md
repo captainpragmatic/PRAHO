@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Revoke and allowlist on a decision's sources (#767): from a decision's revoke page, admins can revoke it and add its address to the staff allowlist of every live source of that decision in one audited action, behind the shared confirmation. The result page lists the linked allowlist requests and reads complete only when all of them are. The Security page gains recorded summary tiles (active bans, simulated would-bans, simulated alerts in the last 24 hours, source freshness), and the ban form preselects the sources that can accept a ban now and names a refusing source.
+
 - Database over-allowance episodes (#776), behind `provisioning.database_overage_enabled` (off by default): an account whose databases put it over its verified allowance gets a day-0 email and support ticket, and writes stay enabled for `provisioning.database_overage_grace_days` (14). At the deadline, database writes are held on the node (`SELECT`, `DELETE` and `DROP` keep working) and a day-14 notice follows; the episode closes after 24 observed hours under the allowance. Staff can extend or waive, a cross-service list shows the episodes that need them, and `release_database_holds --all` is the rollback. Every step is audited as contract evidence; see [ADR-0075](docs/ADRs/ADR-0075-database-files-outside-the-kernel-quota.md) and [the runbook](docs/deployment/DATABASE_OVERAGE_RUNBOOK.md).
 
 - Hosting usage warnings and temporary disk relief (#783): owner-scoped 80/95/100-percent warnings, optional-mail preferences, current and pending allowance details, and staff delivery history. Audited raises expire against the current operational limit without changing billing. Platform owns warning delivery after explicit native mail handover; activation remains gated by native acceptance.
@@ -123,6 +125,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hosting provisioning no longer deadlocks with immediate subscription cancellation on PostgreSQL; it observes cancellation before validating the service and refuses a changed customer safely (#823).
 
 ### Security
+
+- **Destructive actions on plain forms ask for confirmation again (#767).** htmx ignores `hx-confirm` on a form it does not submit, so applying or declining node hardening, destroying a VM, drain steps, restores, migration recovery, obligation release, review acceptance, e-Factura retries, deleting expired GDPR exports and publishing a legal document ran without the prompt. They now use the shared CSP-safe confirmation, and a template guardrail keeps it that way.
+
+- **A host PRAHO can no longer reach no longer blocks or falsely completes a revoke (#767).** Revoking a decision failed outright when one of its copies sat on a retired host after a key rotation, or on a host whose binding changed. Those copies are now marked unverifiable and the reachable hosts are revoked; the result stays Unverified until the copy's fixed expiry. A fully successful revoke no longer reports Partial because of an already expired copy.
 
 - **CrowdSec gateway: staging reads work, and deploys keep the restriction (#770).** Staging now reads its own host through the same SSH gateway as production, at 127.0.0.1, because the old sudo path could never run inside the Platform services' sandbox. Platform refuses any other loopback destination, checks every resolved address on each connection, and logs a failure category instead of failing silently. Native deploys now keep the gateway account's SSH restriction on an adopted host. The gateway key is pinned to the helper, so it cannot run anything else even without that restriction, and client locale variables no longer reach the root helper. Hosts must be requalified once (see the CrowdSec operations guide). Migration `security.0005` refuses to run while a live staging source still uses the removed local transport.
 
