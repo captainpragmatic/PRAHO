@@ -68,7 +68,7 @@
     {% if can_decide %}
       {% if network_ready %}
       {# nosemgrep: django-no-csrf-token — literal csrf_token immediately inside; Django middleware rejects tokenless POST #}
-      <form method="post" class="space-y-4" hx-confirm="{% trans 'Apply every listed access and service change, including interruption and removal of affected packages?' %}">
+      <form method="post" class="space-y-4">
         {% csrf_token %}
         <input type="hidden" name="action" value="apply">
         {{ apply_form.non_field_errors }}{{ apply_form.review_id }}{{ apply_form.review_id.errors }}
@@ -80,11 +80,11 @@
           {{ apply_form.acknowledged }}<span>{{ apply_form.acknowledged.label }}</span>
         </label>
         {{ apply_form.acknowledged.errors }}
-        {% trans "Apply reviewed hardening" as apply_label %}{% button apply_label type="submit" variant="danger" %}
+        {% trans "Apply reviewed hardening" as apply_label %}{% trans 'Apply every listed access and service change, including interruption and removal of affected packages?' as apply_confirm %}{% button apply_label type="submit" variant="danger" data_action="confirm-submit" data_confirm=apply_confirm %}
       </form>
       {% endif %}
       {# nosemgrep: django-no-csrf-token — literal csrf_token immediately inside; Django middleware rejects tokenless POST #}
-      <form method="post" class="space-y-4" hx-confirm="{% trans 'Keep existing access and services without applying hardening?' %}">
+      <form method="post" class="space-y-4">
         {% csrf_token %}
         <input type="hidden" name="action" value="acknowledge">
         {{ form.non_field_errors }}{{ form.review_id }}{{ form.review_id.errors }}
@@ -96,7 +96,7 @@
           {{ form.acknowledged }}<span>{{ form.acknowledged.label }}</span>
         </label>
         {{ form.acknowledged.errors }}
-        {% trans "Keep as migration source" as acknowledge_label %}{% button acknowledge_label type="submit" variant="secondary" %}
+        {% trans "Keep as migration source" as acknowledge_label %}{% trans 'Keep existing access and services without applying hardening?' as acknowledge_confirm %}{% button acknowledge_label type="submit" variant="secondary" data_action="confirm-submit" data_confirm=acknowledge_confirm %}
       </form>
     {% endif %}
   {% else %}<p>{% trans "Import and existing services remain available. Inspect the node to review proposed hardening." %}</p>{% endif %}

@@ -66,7 +66,7 @@
         {% endif %}
         {% if migration.contract == "recovery" and not migration.cutover_committed_at %}
           {% trans "Remove the owned partial target after its operations stop, and keep the original node fenced?" as recovery_confirm %}
-          {% button resolve_label type="submit" variant="warning" hx_confirm=recovery_confirm %}
+          {% button resolve_label type="submit" variant="warning" data_action="confirm-submit" data_confirm=recovery_confirm %}
         {% else %}
           {% button resolve_label type="submit" variant="warning" %}
         {% endif %}

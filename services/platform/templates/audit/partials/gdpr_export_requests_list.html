@@ -105,7 +105,7 @@
                                     {% csrf_token %}
                                     <input type="hidden" name="action" value="delete_expired">
                                     {% trans "Delete this expired export?" as confirm_delete %}
-                                    {% trans "Delete Expired" as bt8 %}{% button bt8 variant="danger" size="xs" type="submit" hx_confirm=confirm_delete %}
+                                    {% trans "Delete Expired" as bt8 %}{% button bt8 variant="danger" size="xs" type="submit" data_action="confirm-submit" data_confirm=confirm_delete %}
                                 </form>
                             {% elif export_request.status == 'processing' %}
                                 <span class="text-blue-400 text-xs animate-pulse">{% icon "settings" %}</span>

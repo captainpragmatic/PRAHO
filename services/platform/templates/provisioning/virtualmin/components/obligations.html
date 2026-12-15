@@ -23,7 +23,7 @@
             {% endfor %}
             {% trans "Verify absence and record source resolution" as release_label %}
             {% trans "Verify that the original native domain and Unix owner services are absent, then record the independent backup handoff without deleting resources?" as release_confirmation %}
-            {% button release_label type="submit" variant="warning" hx_confirm=release_confirmation %}
+            {% button release_label type="submit" variant="warning" data_action="confirm-submit" data_confirm=release_confirmation %}
           </form>
         {% endif %}
       </div>

@@ -25,7 +25,7 @@
       <form method="post" action="{% url 'billing:efactura_retry' pk=document.pk %}">
         {% csrf_token %}
         {% trans "Retry this e-Factura submission?" as confirm_retry %}
-        {% trans "Retry Submission" as retry_btn %}{% button retry_btn variant="warning" icon="refresh" type="submit" hx_confirm=confirm_retry size="sm" %}
+        {% trans "Retry Submission" as retry_btn %}{% button retry_btn variant="warning" icon="refresh" type="submit" data_action="confirm-submit" data_confirm=confirm_retry size="sm" %}
       </form>
       {% endif %}
     </div>

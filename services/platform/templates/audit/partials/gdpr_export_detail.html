@@ -176,7 +176,7 @@
                     {% csrf_token %}
                     <input type="hidden" name="action" value="delete_expired">
                     {% trans "Are you sure you want to delete this expired export? This action cannot be undone." as confirm_delete %}
-                    {% trans "Delete Expired" as bt8 %}{% button bt8 variant="danger" size="sm" type="submit" hx_confirm=confirm_delete %}
+                    {% trans "Delete Expired" as bt8 %}{% button bt8 variant="danger" size="sm" type="submit" data_action="confirm-submit" data_confirm=confirm_delete %}
                 </form>
             {% endif %}
         </div>

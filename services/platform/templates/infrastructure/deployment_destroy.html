@@ -69,7 +69,7 @@
             {% endif %}
             <p class="text-slate-400 mt-4">{% trans "Unknown, shared and base images remain preserved unless exclusive ownership is proven. Any required manual preparation is completed before VM deletion." %}</p>
         </section>
-        <form method="post" action="{{ form_action }}" hx-confirm="{% trans 'Destroy this VM using the reviewed provider retention choice?' %}">
+        <form method="post" action="{{ form_action }}">
             {% csrf_token %}
             {{ form.resource_digest }}
             {{ form.non_field_errors }}
@@ -99,7 +99,7 @@
                 <a href="{{ cancel_url }}" class="px-6 py-2 bg-slate-600 hover:bg-slate-500 text-white rounded-lg transition-colors">
                     {% trans "Cancel" %}
                 </a>
-                {% if inventory_ready %}{% trans "Destroy Node" as destroy_label %}{% button destroy_label type="submit" variant="danger" %}{% endif %}
+                {% if inventory_ready %}{% trans "Destroy Node" as destroy_label %}{% trans 'Destroy this VM using the reviewed provider retention choice?' as destroy_confirm %}{% button destroy_label type="submit" variant="danger" data_action="confirm-submit" data_confirm=destroy_confirm %}{% endif %}
             </div>
         </form>
     </div>
