@@ -173,6 +173,7 @@ def setup_warning_pipeline() -> dict[str, str]:
             "schedule_type": "I",
             "minutes": 5,
             "repeats": -1,
+            "cluster": None,  # Named here so a row relabelled to another cluster is put back on the default.
         },
     )
     return {"hosting_warnings": "created" if created else "updated"}

@@ -17,6 +17,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
+from apps.infrastructure.native_lab import native_authority
 from apps.infrastructure.native_smtp import NativeSMTPCapture, accepted_messages, validate_capture, verify_email_logs
 from apps.notifications.models import EmailLog
 from apps.notifications.services import compose_message, stored_message
@@ -38,6 +39,30 @@ class NativeSMTPTests(SimpleTestCase):
         self.root = Path(directory.name)
         self.authority = make_authority(self.root)
         self.path = self.root / "smtp.json"
+
+    def manifest_expiring_in(self, hours: int) -> None:
+        manifest = json.loads(self.authority.path.read_text())
+        manifest["expires_at"] = (datetime.now(UTC) + timedelta(hours=hours)).isoformat()
+        self.authority.path.write_text(json.dumps(manifest))
+        self.authority = native_authority(self.authority.path)
+
+    def test_a_long_lab_run_keeps_its_capture_up_to_72_hours_and_never_past_the_vm(self):
+        self.manifest_expiring_in(30)
+        capture = NativeSMTPCapture(self.authority, self.path, lifetime_seconds=72 * 3600)
+        self.assertEqual(capture.expiry, datetime.fromisoformat(self.authority.manifest["expires_at"]))
+        self.manifest_expiring_in(80)
+        long = NativeSMTPCapture(self.authority, self.path, lifetime_seconds=72 * 3600)
+        self.assertLessEqual(abs(long.expiry - datetime.now(UTC) - timedelta(hours=72)), timedelta(minutes=1))
+        with self.assertRaisesRegex(ValueError, "72 hours"):
+            NativeSMTPCapture(self.authority, self.path, lifetime_seconds=72 * 3600 + 1)
+
+    def test_a_long_lived_authority_still_refuses_once_it_has_expired(self):
+        manifest = json.loads(self.authority.path.read_text())
+        manifest["lifetime_hours"] = 72
+        manifest["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        self.authority.path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "expired"):
+            native_authority(self.authority.path)
 
     def test_default_is_file_capture_and_does_not_depend_on_any_smtp_listener(self):
         config = native_settings(self.authority)

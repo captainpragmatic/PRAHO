@@ -11,6 +11,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -103,6 +104,22 @@ def client() -> Any:
     return result
 
 
+DEFAULT_LIFETIME_HOURS = 6
+MAX_LIFETIME_HOURS = 72
+
+
+def lifetime_hours(value: str | None) -> int:
+    """The run's fixed lifetime, chosen once at creation and never renewed: 6 hours unless a long run opts in."""
+    if not value:
+        return DEFAULT_LIFETIME_HOURS
+    if re.fullmatch(r"[0-9]{1,2}", value) is None or not 1 <= int(value) <= MAX_LIFETIME_HOURS:
+        raise ValueError(
+            f"NATIVE_LAB_LIFETIME_HOURS must be a whole number of hours from 1 to {MAX_LIFETIME_HOURS}; "
+            "it is fixed when the run is created and never renewed"
+        )
+    return int(value)
+
+
 def paths(path: Path, manifest: dict[str, Any]) -> tuple[Path, Path]:
     return path.parent / (manifest["run"] + ".key"), path.parent / (manifest["run"] + ".known_hosts")
 
@@ -118,6 +135,7 @@ def fresh_intent(path: Path) -> None:
     location, size = os.environ.get("PRAHO_NATIVE_LOCATION"), os.environ.get("PRAHO_NATIVE_SERVER_TYPE")
     if not location or not size:
         raise ValueError("Set the approved disposable location and server type explicitly")
+    hours = lifetime_hours(os.environ.get("NATIVE_LAB_LIFETIME_HOURS"))
     manifest = {
         "schema": 1,
         "owner": OWNER,
@@ -125,7 +143,8 @@ def fresh_intent(path: Path) -> None:
         "origin": "platform_fresh",
         "run": str(uuid4()),
         "phase": "fresh-intent",
-        "expires_at": (datetime.now(UTC) + timedelta(hours=6)).isoformat(),
+        "lifetime_hours": hours,
+        "expires_at": (datetime.now(UTC) + timedelta(hours=hours)).isoformat(),
         "server_id": None,
         "ssh_key_id": None,
         "firewall_id": None,
@@ -164,6 +183,7 @@ def create(path: Path) -> None:
     location, size = os.environ.get("PRAHO_NATIVE_LOCATION"), os.environ.get("PRAHO_NATIVE_SERVER_TYPE")
     if not location or not size:
         raise ValueError("Set the approved disposable location and server type explicitly")
+    hours = lifetime_hours(os.environ.get("NATIVE_LAB_LIFETIME_HOURS"))
     cloud = client()
     manifest = {
         "schema": 1,
@@ -171,7 +191,8 @@ def create(path: Path) -> None:
         "provider": "hetzner",
         "run": str(uuid4()),
         "phase": "creating",
-        "expires_at": (datetime.now(UTC) + timedelta(hours=6)).isoformat(),
+        "lifetime_hours": hours,
+        "expires_at": (datetime.now(UTC) + timedelta(hours=hours)).isoformat(),
         "server_id": None,
         "ssh_key_id": None,
         "firewall_id": None,
