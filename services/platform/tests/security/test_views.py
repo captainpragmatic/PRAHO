@@ -265,7 +265,7 @@ class SecuritySummaryTileTests(TestCase):
             source_created_at=self.now,
             expires_at=fields.pop("expires_at", self.now + timedelta(hours=1)),
             scenario="crowdsecurity/ssh-bf",
-            type="ban",
+            type=fields.pop("type", "ban"),
             scope="ip",
             value=value,
             origin="crowdsec",
@@ -301,6 +301,14 @@ class SecuritySummaryTileTests(TestCase):
         self.assertEqual((summary["active_bans"], summary["simulated_decisions"]), (2, 1))
         self.assertEqual(response.context["security_page"].paginator.count, 3)
         self.assertContains(response, "Active bans (recorded)")
+
+    def test_only_ban_decisions_count_as_bans_or_would_bans(self) -> None:
+        self.decision(1)
+        self.decision(2, simulated=True)
+        self.decision(3, type="captcha")
+        self.decision(4, simulated=True, type="captcha")
+        summary = self.summary()
+        self.assertEqual((summary["active_bans"], summary["simulated_decisions"]), (1, 1))
 
     def test_simulated_alert_window_includes_exactly_24_hours_and_excludes_the_future(self) -> None:
         self.alert(1, self.now - timedelta(hours=24))

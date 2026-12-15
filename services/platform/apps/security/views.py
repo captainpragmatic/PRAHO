@@ -38,7 +38,8 @@ def active_decisions(now: datetime) -> Q:
 
 def _summary(now: datetime, source_statuses: list[SourceStatus]) -> dict[str, object]:
     """Global recorded totals for one frozen instant, independent of the table filters."""
-    decisions = SecurityDecision.objects.filter(active_decisions(now)).aggregate(
+    # Only ban decisions count; another remediation type (e.g. captcha) is neither a ban nor a would-ban.
+    decisions = SecurityDecision.objects.filter(active_decisions(now), type="ban").aggregate(
         bans=Count("pk", filter=Q(simulated=False)), simulated=Count("pk", filter=Q(simulated=True))
     )
     return {
