@@ -551,7 +551,7 @@ coverage-portal-union:
 coverage: coverage-platform coverage-platform-packages coverage-portal
 	@echo "✅ Coverage measured for both services."
 
-.PHONY: test-deploy test-deploy-docker test-ssh test-ssh-docker test-crowdsec test-crowdsec-platform test-crowdsec-docker test-crowdsec-patch build-crowdsec-patched crowdsec-ssh crowdsec-adopt format-python ssh-harden
+.PHONY: test-deploy test-deploy-docker test-terraform-legacy test-ssh test-ssh-docker test-crowdsec test-crowdsec-platform test-crowdsec-docker test-crowdsec-patch build-crowdsec-patched crowdsec-ssh crowdsec-adopt format-python ssh-harden
 export CROWDSEC_INVENTORY CROWDSEC_LIMIT CROWDSEC_POLICY
 
 crowdsec-ssh crowdsec-adopt:
@@ -608,7 +608,15 @@ deploy-caddy:
 	@$(PYTHON_SHARED) deploy/scripts/native_env.py run --env "$(ENV)" --caddy-only
 
 test-deploy:
-	@PYTHONPATH=$(PWD)/services/platform DJANGO_SETTINGS_MODULE=config.settings.test $(PYTHON_SHARED) -m pytest -o addopts= $(if $(FILE),$(FILE),tests/deploy/ tests/integration/test_deploy_scripts.py tests/integration/test_media_root.py tests/integration/test_restore_safety.py) --ignore=tests/deploy/test_native_acceptance.py -m 'not docker' -q
+	@PYTHONPATH=$(PWD)/services/platform DJANGO_SETTINGS_MODULE=config.settings.test $(PYTHON_SHARED) -m pytest -o addopts= $(if $(FILE),$(FILE),tests/deploy/ tests/integration/test_deploy_scripts.py tests/integration/test_media_root.py tests/integration/test_restore_safety.py) --ignore=tests/deploy/test_native_acceptance.py -m 'not docker and not terraform' -q
+
+# ADR-0076: the legacy Hetzner module's panel/image precondition and teardown safety, with the real Terraform binary.
+# test-native-infra runs it where CI installs Terraform (nightly combined-prod, release candidate); test-deploy and
+# test-integration leave the marker out.
+# Offline with TERRAFORM_PROVIDER_MIRROR=<unpacked provider mirror>; the hcloud provider is verified against
+# deploy/terraform/.terraform.lock.hcl either way.
+test-terraform-legacy:
+	@PYTHONPATH=$(PWD)/services/platform $(PYTHON_SHARED) -m pytest -o addopts= tests/deploy/test_legacy_terraform_node_images.py -m terraform -q
 
 test-deploy-docker:
 	@PYTHONPATH=$(PWD)/services/platform DJANGO_SETTINGS_MODULE=config.settings.test $(PYTHON_SHARED) -m pytest -o addopts= $(if $(FILE),$(FILE),tests/deploy/test_caddy_routing.py tests/deploy/test_native_edge_policy.py) -m docker -q
@@ -631,6 +639,7 @@ test-native-infra:
 	@terraform -chdir=deploy/terraform validate
 	@terraform -chdir=deploy/terraform test
 	@$(PYTHON_SHARED) scripts/check_native_destroy_protection.py
+	@$(MAKE) --no-print-directory test-terraform-legacy
 
 # CROWDSEC_DOCKER=0 (the merge queue, integration.yml) neither builds the patched CrowdSec bouncer nor
 # collects its Docker suites; they run nightly and in a release candidate (ADR-0036). Anything else,
@@ -657,7 +666,8 @@ test-integration: $(INTEGRATION_PREREQUISITES)
 	# DID break here, silently. The Makefile auto-merged with no conflict, so git gave no warning and
 	# only running the suite on the merged tree found the target pointing at a deleted file.
 	@PYTHONPATH=$(PWD)/services/platform $(PWD)/$(VENV_DIR)/bin/python -m pytest \
-		tests/integration/ tests/deploy/ --ignore=tests/deploy/test_native_acceptance.py $(INTEGRATION_PYTEST_IGNORE) -v
+		tests/integration/ tests/deploy/ --ignore=tests/deploy/test_native_acceptance.py $(INTEGRATION_PYTEST_IGNORE) \
+		-m 'not terraform' -v
 	@echo "✅ Integration tests completed!"
 
 test-cache:

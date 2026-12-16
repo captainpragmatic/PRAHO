@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from apps.common.types import Err, Ok, Result
+from apps.infrastructure.node_images import node_image_for_panel
 from apps.infrastructure.provider_config import (
     get_provider_config,
 )
@@ -165,7 +166,14 @@ class TerraformService:
         api_token_var = tf_vars.get("api_token_var", "api_token")
         server_type_var = tf_vars.get("server_type_var", "server_type")
         region_var = tf_vars.get("region_var", "region")
-        image_default = tf_vars.get("image_default", "ubuntu-26.04")
+        # ADR-0076: the panel decides the image; the module's precondition refuses any other pair.
+        panel = deployment.panel_type.panel_type
+        image_result = node_image_for_panel(panel)
+        if image_result.is_err():
+            raise ValueError(image_result.unwrap_err())
+        server_image = image_result.unwrap()
+        # Only the Hetzner module binds the panel; the other legacy modules are unsupported for nodes (ADR-0076).
+        panel_line = f'  panel              = "{panel}"\n' if module_name == "hetzner" else ""
 
         # Get terraform provider block (deprecated — SDK-based provisioning replaces Terraform per ADR-0027)
         config = get_provider_config(deployment.provider.provider_type)
@@ -198,7 +206,7 @@ module "{module_name}_node" {{
   environment        = "{deployment.environment}"
   node_type          = "{deployment.node_type}"
   {server_type_var}  = "{deployment.node_size.provider_type_id if deployment.node_size else ""}"
-  server_image       = "{image_default}"
+{panel_line}  server_image       = "{server_image}"
   {region_var}       = "{deployment.region.provider_region_id if deployment.region else ""}"
   ssh_public_key     = var.ssh_public_key
 }}

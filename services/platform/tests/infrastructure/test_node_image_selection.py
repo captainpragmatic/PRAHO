@@ -150,3 +150,22 @@ class PanelImageSelectionTests(TestCase):
         get_gateway.assert_not_called()
         deployment.refresh_from_db()
         self.assertEqual(deployment.status, "failed")
+
+
+class LegacyTerraformConfigTests(TestCase):
+    """The deprecated Terraform path binds the panel to its image too (the module's precondition checks the pair)."""
+
+    def test_generated_module_call_carries_the_panel_and_its_image(self) -> None:
+        from apps.infrastructure.terraform_service import TerraformService  # noqa: PLC0415 -- deprecated path
+
+        for panel, image in (("virtualmin", "ubuntu-26.04"), ("blesta", "ubuntu-24.04")):
+            with self.subTest(panel=panel):
+                deployment = _with_panel(pipeline._create_deployment("pending"), panel)
+                # Text generation only: the binary is make test-terraform-legacy's concern, not this suite's.
+                with patch.object(TerraformService, "_find_terraform", return_value="/nonexistent/terraform"):
+                    service = TerraformService()
+                main_tf = service._generate_main_tf(
+                    deployment, "ssh-ed25519 AAAA", "test.example.com", "zone", {"terraform_module": "hetzner"}
+                )
+                self.assertRegex(main_tf, rf'\n  panel += "{panel}"\n')
+                self.assertRegex(main_tf, rf'\n  server_image += "{image}"\n')

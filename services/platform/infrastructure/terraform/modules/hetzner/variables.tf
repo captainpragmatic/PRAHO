@@ -51,8 +51,14 @@ variable "server_type" {
   default     = "cpx21"
 }
 
+variable "panel" {
+  description = "Control panel the node runs (virtualmin or blesta); it decides the qualified image (ADR-0076)"
+  type        = string
+  default     = "virtualmin"
+}
+
 variable "server_image" {
-  description = "Server OS image"
+  description = "Server OS image; must be the panel's qualified image (ADR-0076), checked when the server is planned"
   type        = string
   default     = "ubuntu-26.04"
 }
