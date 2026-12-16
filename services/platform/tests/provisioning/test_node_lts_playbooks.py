@@ -133,15 +133,27 @@ class BlestaPanelHostTests(SimpleTestCase):
         self.variables = self.play["vars"]
         self.task = self.play["tasks"][0]
 
-    def _facts(self, version: str, php: str) -> dict[str, Any]:
-        return {"ansible_distribution": "Ubuntu", "ansible_distribution_version": version, "php_version": php}
+    def _facts(self, version: str, php: str, architecture: str = "x86_64") -> dict[str, Any]:
+        return {
+            "ansible_distribution": "Ubuntu",
+            "ansible_distribution_version": version,
+            "php_version": php,
+            "ansible_architecture": architecture,
+        }
 
     def test_first_task_refuses_anything_but_ubuntu_24_04_with_php_8_3(self) -> None:
         self.assertEqual(self.task["name"], "Require the Blesta panel host baseline")
         self.assertTrue(evaluate_assert(self.task, self._facts("24.04", "8.3"))[0])
-        for version, php in (("26.04", "8.3"), ("22.04", "8.3"), ("24.04", "8.2"), ("24.04", "8.5")):
-            with self.subTest(version=version, php=php):
-                passed, message = evaluate_assert(self.task, self._facts(version, php))
+        for version, php, architecture in (
+            ("26.04", "8.3", "x86_64"),
+            ("22.04", "8.3", "x86_64"),
+            ("24.04", "8.2", "x86_64"),
+            ("24.04", "8.5", "x86_64"),
+            # The ionCube archive pinned for Blesta is the x86-64 one; an ARM (cax) server is refused first.
+            ("24.04", "8.3", "aarch64"),
+        ):
+            with self.subTest(version=version, php=php, architecture=architecture):
+                passed, message = evaluate_assert(self.task, self._facts(version, php, architecture))
                 self.assertFalse(passed)
                 self.assertIn("Ubuntu 24.04", message)
                 self.assertIn("PHP 8.3", message)
@@ -181,3 +193,78 @@ class BlestaPanelHostTests(SimpleTestCase):
         ):
             with self.subTest(title):
                 self.assertEqual(task_named("blesta.yml", title)[module]["login_unix_socket"], "/run/mysqld/mysqld.sock")
+
+
+class BlestaIoncubeTests(SimpleTestCase):
+    """ADR-0076: the ionCube Loader Blesta needs is pinned by an operator-reviewed sha256 and refused without one."""
+
+    REVIEWED = "0" * 63 + "1"
+
+    def setUp(self) -> None:
+        self.play = load("blesta.yml")[0]
+        self.variables = self.play["vars"]
+        self.names = [task.get("name") for task in self.play["tasks"]]
+
+    def test_the_url_is_the_official_one_and_the_checksum_has_no_default(self) -> None:
+        self.assertEqual(
+            self.variables["blesta_ioncube_url"],
+            "https://downloads.ioncube.com/loader_downloads/ioncube_loaders_lin_x86-64.tar.gz",
+        )
+        self.assertNotIn("blesta_ioncube_sha256", self.variables)
+
+    def test_a_missing_or_malformed_checksum_fails_closed_before_anything_is_installed(self) -> None:
+        task = task_named("blesta.yml", "Require the reviewed ionCube loader checksum")
+        self.assertEqual(self.names.index(task["name"]), 1)
+        self.assertTrue(evaluate_assert(task, {"blesta_ioncube_sha256": self.REVIEWED})[0])
+        for facts in ({}, {"blesta_ioncube_sha256": ""}, {"blesta_ioncube_sha256": "abc"}, {"blesta_ioncube_sha256": "A" * 64}):
+            with self.subTest(facts=facts):
+                passed, message = evaluate_assert(task, facts)
+                self.assertFalse(passed)
+                self.assertIn("set blesta_ioncube_sha256 to the sha256 of the reviewed loader tarball", message)
+                self.assertIn("ADR-0076", message)
+
+    def test_the_download_is_verified_against_the_pinned_checksum(self) -> None:
+        download = task_named("blesta.yml", "Download the reviewed ionCube loaders")["ansible.builtin.get_url"]
+        self.assertEqual(download["url"], "{{ blesta_ioncube_url }}")
+        self.assertEqual(download["checksum"], "sha256:{{ blesta_ioncube_sha256 }}")
+        unpack = task_named("blesta.yml", "Unpack the ionCube loaders")
+        extract = unpack["ansible.builtin.unarchive"]
+        self.assertEqual((extract["src"], extract["remote_src"]), (download["dest"], True))
+        # A refreshed pin unpacks beside the loader Apache has mapped, never over it.
+        variables = {**self.variables, "blesta_ioncube_sha256": self.REVIEWED}
+        self.assertEqual(_render(extract["dest"], variables), f"/opt/ioncube-{self.REVIEWED}")
+        # No `creates`: an interrupted extraction is compared and completed on the next run, not skipped for good.
+        self.assertNotIn("creates", extract)
+        directory = task_named("blesta.yml", "Create the pinned ionCube directory")["ansible.builtin.file"]
+        self.assertEqual(_render(directory["path"], variables), f"/opt/ioncube-{self.REVIEWED}")
+
+    def test_the_php_8_3_loader_is_enabled_for_apache_and_the_cli(self) -> None:
+        enable = task_named("blesta.yml", "Enable the ionCube loader for Apache and the CLI")
+        variables = {**self.variables, "blesta_ioncube_sha256": self.REVIEWED}
+        rendered = {
+            _render(enable["ansible.builtin.copy"]["dest"], {**variables, "item": sapi}): _render(
+                enable["ansible.builtin.copy"]["content"], {**variables, "item": sapi}
+            ).strip()
+            for sapi in enable["loop"]
+        }
+        line = f"zend_extension=/opt/ioncube-{self.REVIEWED}/ioncube/ioncube_loader_lin_8.3.so"
+        self.assertEqual(
+            rendered,
+            {"/etc/php/8.3/apache2/conf.d/00-ioncube.ini": line, "/etc/php/8.3/cli/conf.d/00-ioncube.ini": line},
+        )
+        self.assertEqual(enable["notify"], "Restart Apache")
+
+    def test_the_cli_proves_the_loader_before_blesta_is_configured(self) -> None:
+        proof = task_named("blesta.yml", "Require the ionCube loader in PHP")
+        self.assertEqual(proof["ansible.builtin.command"]["argv"][:2], ["php", "-r"])
+        self.assertIn('extension_loaded("ionCube Loader")', proof["ansible.builtin.command"]["argv"][2])
+        for earlier, later in (
+            # A stale pin is refused before anything is installed on the host.
+            ("Require the reviewed ionCube loader checksum", "Download the reviewed ionCube loaders"),
+            ("Download the reviewed ionCube loaders", "Install Apache and PHP"),
+            ("Install Apache and PHP", "Unpack the ionCube loaders"),
+            ("Enable the ionCube loader for Apache and the CLI", "Require the ionCube loader in PHP"),
+            ("Require the ionCube loader in PHP", "Configure Blesta cron job"),
+        ):
+            with self.subTest(earlier=earlier):
+                self.assertLess(self.names.index(earlier), self.names.index(later))

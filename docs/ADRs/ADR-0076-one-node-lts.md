@@ -37,6 +37,15 @@ Blesta is the exception. Blesta 6.x supports PHP 8.2 to 8.4, recommends 8.3 and 
 - **The hosts check themselves.** `virtualmin.yml` asserts Ubuntu 26.04 and PHP 8.5 before installing, and requires
   the pinned Virtualmin installer's own support text and Ubuntu version case to name 26.04 before it runs (fail closed
   on any other shape). `blesta.yml` asserts Ubuntu 24.04 and PHP 8.3 as its first task.
+- **Blesta's ionCube Loader is pinned by the operator.** ionCube's loaders page (checked 2026-12-16) offers the Linux
+  x86-64 loaders only as the rolling `ioncube_loaders_lin_x86-64.tar.gz` and publishes no checksum or signature, so
+  the repository cannot pin a vendor-verified artifact. `blesta.yml` downloads that official URL
+  (`blesta_ioncube_url`) only against `blesta_ioncube_sha256`, which has no default: unset or malformed, the play
+  stops before installing anything, and an archive that no longer matches (a silent upstream update) is refused. It
+  unpacks each reviewed archive into its own `/opt/ioncube-<sha256>` (a refresh never overwrites a loaded library),
+  enables `ioncube_loader_lin_8.3.so` for Apache and the CLI (Blesta's cron) and checks PHP loads it. The archive is
+  x86-64 only, so the play refuses an ARM host (a Hetzner `cax` size) in its first task; Platform does not yet refuse
+  such a size before creating the VM.
 - **Automatic deployment is Hetzner-only.** Other providers are refused before any bookkeeping, as before. The AWS
   gateway no longer resolves an Ubuntu 22.04 AMI when given a non-AMI image; it refuses. The generic DigitalOcean,
   Vultr and AWS gateway create APIs still accept an explicit image; they are not used for nodes.
@@ -68,11 +77,22 @@ the backstop. A drift rollback rebuilds from the node's own snapshot, which is i
 ## Consequences
 
 - A Blesta panel host is a 24.04 host until Blesta is qualified on PHP 8.5.
-- **Known gap:** `blesta.yml` installs no ionCube Loader. ionCube publishes only a rolling, unversioned Linux archive
-  with no checksum or signature, so no verified artifact can be pinned; installing it is an operator step until one
-  can be.
+- Every Blesta deploy needs a reviewed `blesta_ioncube_sha256`; without one it stops at the play's second task, after
+  the VM exists. An ionCube release changes the archive, so the pin is refreshed by the procedure below.
 - Not done here, tracked on #781: the PHP 8.5 screen for migration intake (no intake app exists yet), non-Hetzner
   26.04 image identifiers, Blesta on PHP 8.5, and the nightly provider-VM acceptance with the WordPress proof.
+
+## ionCube pinning procedure
+
+1. Download `https://downloads.ioncube.com/loader_downloads/ioncube_loaders_lin_x86-64.tar.gz` on an operator
+   machine (never on a node).
+2. Review it: unpack it, read the loader version (`ioncube/LICENSE.txt` and the `ioncube_loader_lin_8.3.so`
+   banner, or `php -d zend_extension=... -v` in a disposable PHP 8.3 container), and require v15 or later.
+3. Record `sha256sum ioncube_loaders_lin_x86-64.tar.gz`, the loader version and the date.
+4. Set `blesta_ioncube_sha256` in `services/platform/infrastructure/ansible/group_vars/all.yml` (Platform passes that
+   file to every playbook), with a comment holding the version and date, and land it through review.
+
+When ionCube publishes a new archive, the next Blesta deploy refuses it until the pin is refreshed the same way.
 
 ## Numbering
 
