@@ -31,7 +31,8 @@ terraform/
 ## Hetzner Module
 
 Provisions a Hetzner Cloud VPS with:
-- Ubuntu 22.04 image (default)
+- The panel's qualified image (ADR-0076): `panel = "virtualmin"` with `ubuntu-26.04` (default), or
+  `panel = "blesta"` with `ubuntu-24.04`; any other pair is refused at plan time, and a destroy never is
 - Cloud firewall with hosting ports
 - SSH key authentication
 - IPv4 and IPv6 addresses
@@ -64,6 +65,19 @@ Creates DNS records for deployed nodes:
 - A record for IPv4
 - AAAA record for IPv6 (optional)
 - 5-minute TTL (configurable)
+
+## Unsupported Modules: DigitalOcean, Linode, Vultr
+
+These modules are **unsupported for nodes** (ADR-0076). Node images are qualified on Hetzner only, and their defaults
+(`ubuntu-22-04-x64`, `linode/ubuntu22.04`, Vultr `os_id = 1743`) are Ubuntu 22.04 selectors, not an approved image.
+They are left unchanged so that existing state can still be destroyed.
+
+## Tests
+
+`make test-terraform-legacy` runs the Hetzner module with the real Terraform binary: each panel plans with its image,
+every other pair is refused, and a destroy of existing state is never refused. Set `TERRAFORM_PROVIDER_MIRROR` to an
+unpacked provider mirror (for example `deploy/terraform/.terraform/providers` after `terraform init` there) to run
+offline; the hcloud provider is checked against `deploy/terraform/.terraform.lock.hcl` either way.
 
 ## Usage
 

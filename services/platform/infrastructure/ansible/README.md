@@ -92,8 +92,8 @@ system_swap_size_mb: 2048
 ssh_permit_root_login: "prohibit-password"
 ssh_password_authentication: false
 
-# PHP
-php_default_version: "8.2"
+# PHP: the distribution PHP of Ubuntu 26.04 (ADR-0076)
+php_default_version: "8.5"
 php_memory_limit: "256M"
 ```
 

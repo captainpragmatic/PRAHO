@@ -3,7 +3,8 @@
 # ===============================================================================
 # Builds the two vanilla lab images in deploy/virtualmin-lab/ for linux/amd64 and linux/arm64:
 #   ghcr.io/<owner>/praho-virtualmin-lab:<virtual-server version>  (Virtualmin GPL, minimal LAMP)
-#   ghcr.io/<owner>/praho-debian-node:12                            (bare Debian, for node deploys)
+#   ghcr.io/<owner>/praho-debian-node:12                            (bare Debian, a diagnostic image; real
+#                                                                   nodes are Ubuntu 26.04, ADR-0076)
 # Each carries an SBOM and build provenance. Nothing PRAHO-specific and no credential is in any
 # layer: the Dockerfiles verify the Virtualmin signing keys by fingerprint and pin every package,
 # and every secret is injected at boot (see deploy/virtualmin-lab/README.md).

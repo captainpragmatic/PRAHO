@@ -407,7 +407,7 @@ Deploy PRAHO directly on the host with PostgreSQL + Gunicorn + systemd + Caddy. 
 
 #### Prerequisites
 
-1. **Ubuntu 26.04 LTS** server (24.04 remains supported for existing hosts)
+1. **Ubuntu 26.04 LTS** server (24.04 remains supported for existing Platform/Portal hosts; customer hosting nodes are Ubuntu 26.04 only, ADR-0076)
 2. **Ansible** installed on your local machine
 3. **Two DNS A records** pointing to the server IP — both must resolve before deploying (Caddy ACME will fail without them)
 4. **Root SSH key access**, approved operator public keys and a pinned server host key
@@ -741,7 +741,7 @@ Access lines go to stdout on every deploy path. Each line is gunicorn's default 
    - Docker: `PRAHO_ENV_FILE=$PWD/.env.prod docker compose --env-file .env.prod -f deploy/docker-compose.single-server.yml logs portal | grep "Using worker"`.
 
 **Caveats:**
-- Ubuntu 26.04 LTS is the new-server baseline; existing Ubuntu 24.04 hosts remain supported
+- Ubuntu 26.04 LTS is the new-server baseline; existing Ubuntu 24.04 Platform/Portal hosts remain supported. Customer hosting nodes: Ubuntu 26.04 only; Blesta panel hosts: Ubuntu 24.04 (ADR-0076)
 - Single-server only — no built-in horizontal scaling
 
 ---

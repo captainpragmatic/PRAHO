@@ -98,6 +98,8 @@ Given a Hetzner key, `deploy_node` produces an **active, credentialed** `Virtual
      with the vault credential, the exact production path.
    - The lab already proves the helper: `make test-virtualmin-lab` (check 5) on Virtualmin 8.3.0, and
      `make test-virtualmin-node-deploy` from scratch on `praho-debian-node` (deploy/virtualmin-lab/README.md).
+     The lab is Debian 12 and proves the Virtualmin contract only; the node OS (Ubuntu 26.04, PHP 8.5) is
+     qualified by this drill and the native acceptance run on a real VM (ADR-0076).
 4. **Confirm PRAHO activated the node.** The `VirtualminServer` row should be `status=active`
    (i.e. `verify_and_activate` succeeded). If still `disabled`, the deployment log carries the
    "Node registered but left disabled: …" reason — that reason IS the handshake failure from step 3.

@@ -36,6 +36,7 @@ providing a historical record of why the system is built the way it is.
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [ADR-0076](ADR-0076-one-node-lts.md) | One node LTS: Ubuntu 26.04 with the distribution PHP | Accepted | 2026-12-16 |
 | [ADR-0075](ADR-0075-database-files-outside-the-kernel-quota.md) | Database files stay outside the kernel quota | Accepted | 2026-11-10 |
 | [ADR-0074](ADR-0074-paid-hosting-plan-changes.md) | Paid hosting plan changes | Proposed | 2026-11-04 |
 | [ADR-0067](ADR-0067-crowdsec-independent-host-protection.md) | CrowdSec independent host protection and Platform pull | Accepted design; simulation qualification | 2026-11-03 |
@@ -218,6 +219,7 @@ Billing Ownership
 - [ADR-0056](ADR-0056-portal-serves-requests-on-threads.md) — gunicorn gthread, 2 processes × 4 threads, so one customer waiting on Platform does not make the others wait; sync is the rollback
 - [ADR-0057](ADR-0057-media-storage-filesystem-or-private-bucket.md) — `MEDIA_STORAGE=s3` puts media in a private bucket for container platforms; filesystem stays the default; reads only through Django, fails closed
 - [ADR-0061](ADR-0061-account-hostnames-follow-the-account.md) — every hosting account gets an opaque provider hostname that follows it across nodes; customer domains point at it (our nameservers, ALIAS, or a www redirect), never at a node IP; mail follows the same name (proposed; phase 1 built behind a flag that stays off until phase 2)
+- [ADR-0076](ADR-0076-one-node-lts.md) — customer nodes run Ubuntu 26.04 with distribution PHP 8.5, chosen by panel before any provider call; Blesta panel hosts are the one exception (Ubuntu 24.04, PHP 8.3); legacy Terraform binds image to panel without blocking teardown
 - [ADR-0062](ADR-0062-deployment-branding-layer.md) — a deployment is env + settings + a brand folder: brand (`company.brand_name`, `BRAND_DIR`), public company identity, the env-only fiscal seller that production requires, and legal documents staff publish as immutable releases
 
 ### 💰 Business & Domain
@@ -237,8 +239,8 @@ Billing Ownership
 
 ## Statistics
 
-- **Total ADRs**: 70 (ADR-0001 through ADR-0068, ADR-0074 and ADR-0075)
-- **Active**: 64 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
+- **Total ADRs**: 71 (ADR-0001 through ADR-0068, ADR-0074 to ADR-0076)
+- **Active**: 65 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
 - **Partially Superseded**: 1
 - **Superseded / Historical**: 5
-- **Next available**: ADR-0069
+- **Next available**: ADR-0077 (ADR-0069 to ADR-0073 are reserved by #784/#785, #786, #778, #779 and #787)
