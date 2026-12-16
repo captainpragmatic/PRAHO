@@ -1,0 +1,26 @@
+# Excerpt of the pinned Virtualmin installer, vendored for the playbook's OS-support check (#781).
+# Source: https://raw.githubusercontent.com/virtualmin/virtualmin-install/232a23d6aebf3ff9ad43d4d2823773ad14770509/virtualmin-install.sh
+# sha256 of the whole file: 996d32a9a2b7e64cc9dc4af7b6d001297fdee867ce34dffae31a7197f230d5ae (virtualmin.yml's checksum)
+# Lines 1333-1342 (supported-OS text) and 2013-2023 (the Ubuntu version case), verbatim:
+install_msg() {
+  supported="    ${CYANBG}${BLACK}${BOLD}Enterprise Linux and derivatives${NORMAL}${CYAN}
+      - Red Hat Enterprise Linux 8, 9, and 10 on x86_64 and aarch64
+      - AlmaLinux and Rocky Linux 8, 9, and 10 on x86_64 and aarch64
+      UNSTABLERHEL${NORMAL}
+    ${CYANBG}${BLACK}${BOLD}Debian Linux and derivatives${NORMAL}${CYAN}
+      - Debian 12 and 13 on i386, amd64, and arm64
+      - Ubuntu 24.04 LTS, and 26.04 LTS on i386, amd64, and arm64${NORMAL}
+      UNSTABLEDEB${NORMAL}"
+
+# ...
+  # Debian-based systems handling
+  debian | ubuntu | kali)
+    case "$os_type" in
+    ubuntu)
+      case "$os_version:$unstable" in
+        18.04:*|20.04:*|22.04:*|24.04:*|26.04:*|*\.10:unstable|*[13579].04:unstable)
+          : ;; # Do nothing for supported or allowed unstable versions
+        *)
+          printf "${RED}${os_real} ${os_version} is not supported by this installer.${NORMAL}\\n"
+          exit 1
+          ;;
