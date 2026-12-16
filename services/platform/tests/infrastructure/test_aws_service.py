@@ -67,10 +67,6 @@ class TestAWSServiceCreateServer(TestCase):
         mock_ec2 = MagicMock()
         mock_boto3.client.return_value = mock_ec2
 
-        # Mock AMI resolution
-        mock_ec2.describe_images.return_value = {
-            "Images": [{"ImageId": "ami-12345", "CreationDate": "2025-01-01"}],
-        }
         # Mock run_instances
         mock_ec2.run_instances.return_value = {
             "Instances": [{"InstanceId": "i-abc123"}],
@@ -90,6 +86,7 @@ class TestAWSServiceCreateServer(TestCase):
             location="us-east-1a",
             ssh_keys=["my-key"],
             labels={"praho-deployment": "dep-123"},
+            image="ami-12345",
         )
         result = svc.create_server(request)
 
@@ -109,7 +106,6 @@ class TestAWSServiceCreateServer(TestCase):
 
         mock_ec2 = MagicMock()
         mock_boto3.client.return_value = mock_ec2
-        mock_ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2025-01-01"}]}
         mock_ec2.run_instances.return_value = {"Instances": [{"InstanceId": "i-x"}]}
         mock_ec2.get_waiter.return_value = MagicMock()
         mock_ec2.describe_instances.return_value = {"Reservations": [{"Instances": [{"InstanceId": "i-x"}]}]}
@@ -118,7 +114,7 @@ class TestAWSServiceCreateServer(TestCase):
         # Using 'praho-deployment' — the correct key
         request = ServerCreateRequest(
             name="s", server_type="t3.micro", location="us-east-1a",
-            ssh_keys=[], labels={"praho-deployment": "unique-dep-id"},
+            ssh_keys=[], labels={"praho-deployment": "unique-dep-id"}, image="ami-1",
         )
         svc.create_server(request)
 
@@ -131,13 +127,14 @@ class TestAWSServiceCreateServer(TestCase):
 
         mock_ec2 = MagicMock()
         mock_boto3.client.return_value = mock_ec2
-        mock_ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2025-01-01"}]}
         mock_ec2.run_instances.return_value = {"Instances": [{"InstanceId": "i-x"}]}
         mock_ec2.get_waiter.return_value = MagicMock()
         mock_ec2.describe_instances.return_value = {"Reservations": [{"Instances": [{"InstanceId": "i-x"}]}]}
 
         svc = AWSService(token=AWS_CREDS)
-        request = ServerCreateRequest(name="s", server_type="t3.micro", location="us-east-1a", ssh_keys=[])
+        request = ServerCreateRequest(
+            name="s", server_type="t3.micro", location="us-east-1a", ssh_keys=[], image="ami-1"
+        )
         svc.create_server(request)
 
         call_kwargs = mock_ec2.run_instances.call_args[1]
@@ -394,7 +391,6 @@ class TestAWSServiceWaiterTimeout(TestCase):
 
         mock_ec2 = MagicMock()
         mock_boto3.client.return_value = mock_ec2
-        mock_ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2025-01-01"}]}
         mock_ec2.run_instances.return_value = {"Instances": [{"InstanceId": "i-x"}]}
 
         mock_waiter = MagicMock()
@@ -402,7 +398,9 @@ class TestAWSServiceWaiterTimeout(TestCase):
         mock_ec2.get_waiter.return_value = mock_waiter
 
         svc = AWSService(token=AWS_CREDS)
-        request = ServerCreateRequest(name="s", server_type="t3.micro", location="us-east-1a", ssh_keys=[])
+        request = ServerCreateRequest(
+            name="s", server_type="t3.micro", location="us-east-1a", ssh_keys=[], image="ami-1"
+        )
         result = svc.create_server(request)
 
         assert result.is_err()
@@ -525,3 +523,26 @@ class TestAWSServiceStatusNormalization(TestCase):
         info = result.unwrap()
         assert info is not None
         assert info.status == "initializing"  # 'pending' → 'initializing'
+
+
+class TestAWSServiceRefusesUnresolvedImages(TestCase):
+    """ADR-0076: no Ubuntu 22.04 (jammy) fallback; a non-AMI image is refused before any EC2 call."""
+
+    @patch("apps.infrastructure.aws_service.boto3")
+    def test_non_ami_image_is_refused_without_resolution(self, mock_boto3: MagicMock) -> None:
+        from apps.infrastructure.aws_service import AWSService  # noqa: PLC0415 -- this file imports per test
+
+        mock_ec2 = MagicMock()
+        mock_boto3.client.return_value = mock_ec2
+        svc = AWSService(token=AWS_CREDS)
+        for image in ("ubuntu-26.04", "ubuntu-22.04", ""):
+            with self.subTest(image=image):
+                request = ServerCreateRequest(
+                    name="s", server_type="t3.micro", location="us-east-1a", ssh_keys=[], image=image
+                )
+                result = svc.create_server(request)
+                assert result.is_err()
+                assert "ADR-0076" in result.unwrap_err()
+        mock_ec2.describe_images.assert_not_called()
+        mock_ec2.run_instances.assert_not_called()
+        assert not hasattr(AWSService, "_resolve_ubuntu_ami")
