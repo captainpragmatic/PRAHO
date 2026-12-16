@@ -169,3 +169,19 @@ class LegacyTerraformConfigTests(TestCase):
                 )
                 self.assertRegex(main_tf, rf'\n  panel += "{panel}"\n')
                 self.assertRegex(main_tf, rf'\n  server_image += "{image}"\n')
+
+
+class BlestaMaintenanceTests(TestCase):
+    """Existing Blesta hosts keep their maintenance: it never goes through the deployment preflight."""
+
+    def test_security_maintenance_runs_blesta_harden_without_the_preflight(self) -> None:
+        deployment = _with_panel(pipeline._create_deployment("completed"), "blesta")
+        service = pipeline._make_service()
+        service._ansible.run_playbook.return_value = Ok(MagicMock(success=True))
+        with patch.object(service, "_deployment_preflight") as preflight:
+            result = service.run_maintenance(deployment=deployment, playbooks=["security"])
+        self.assertTrue(result.is_ok(), result)
+        service._ansible.run_playbook.assert_called_once_with(
+            deployment=deployment, playbook="blesta_harden.yml", extra_vars=None
+        )
+        preflight.assert_not_called()

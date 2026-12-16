@@ -9,13 +9,24 @@
   vars:
     blesta_install_dir: "/var/www/blesta"
     blesta_web_root: "/var/www/blesta/public_html"
-    php_version: "8.2"
+    # ADR-0076: Blesta 6.x supports PHP 8.2-8.4 (8.3 recommended); Ubuntu 26.04 ships only 8.5, so Blesta panel
+    # hosts are the one exception to the node LTS and run Ubuntu 24.04 with its distribution PHP 8.3.
+    php_version: "8.3"
     mysql_root_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
     blesta_db_name: "blesta"
     blesta_db_user: "blesta"
     blesta_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
 
   tasks:
+    # The Platform deploys Blesta on ubuntu-24.04 (node_images.py); refuse any other host, or an overridden PHP.
+    - name: Require the Blesta panel host baseline
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Ubuntu'
+          - ansible_distribution_version == '24.04'
+          - php_version == '8.3'
+        fail_msg: Blesta panel hosts require Ubuntu 24.04 with distribution PHP 8.3 (ADR-0076).
+
     # Web server setup
     - name: Install Apache and PHP
       ansible.builtin.apt:
@@ -23,6 +34,7 @@
           - "apache2"
           - "libapache2-mod-php{{ php_version }}"
           - "php{{ php_version }}"
+          - "php{{ php_version }}-cli"
           - "php{{ php_version }}-mysql"
           - "php{{ php_version }}-curl"
           - "php{{ php_version }}-gd"
@@ -64,7 +76,7 @@
       community.mysql.mysql_db:
         name: "{{ blesta_db_name }}"
         state: present
-        login_unix_socket: /var/run/mysqld/mysqld.sock
+        login_unix_socket: /run/mysqld/mysqld.sock
 
     - name: Create Blesta database user
       community.mysql.mysql_user:
@@ -72,7 +84,7 @@
         password: "{{ blesta_db_password }}"
         priv: "{{ blesta_db_name }}.*:ALL"
         state: present
-        login_unix_socket: /var/run/mysqld/mysqld.sock
+        login_unix_socket: /run/mysqld/mysqld.sock
 
     # Blesta installation directory
     - name: Create Blesta directory

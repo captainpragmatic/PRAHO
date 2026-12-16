@@ -123,3 +123,61 @@ class VirtualminInstallerSupportTests(SimpleTestCase):
         self.assertLess(names.index("Read the qualified installer before preserving the host firewall"), names.index(INSTALLER_CHECK))
         self.assertLess(names.index(INSTALLER_CHECK), names.index("Run Virtualmin installation"))
         self.assertEqual(self.task["when"], "not virtualmin_installed.stat.exists")
+
+
+class BlestaPanelHostTests(SimpleTestCase):
+    """ADR-0076's one exception: Blesta 6.x supports PHP 8.2-8.4, so its hosts run Ubuntu 24.04 with PHP 8.3."""
+
+    def setUp(self) -> None:
+        self.play = load("blesta.yml")[0]
+        self.variables = self.play["vars"]
+        self.task = self.play["tasks"][0]
+
+    def _facts(self, version: str, php: str) -> dict[str, Any]:
+        return {"ansible_distribution": "Ubuntu", "ansible_distribution_version": version, "php_version": php}
+
+    def test_first_task_refuses_anything_but_ubuntu_24_04_with_php_8_3(self) -> None:
+        self.assertEqual(self.task["name"], "Require the Blesta panel host baseline")
+        self.assertTrue(evaluate_assert(self.task, self._facts("24.04", "8.3"))[0])
+        for version, php in (("26.04", "8.3"), ("22.04", "8.3"), ("24.04", "8.2"), ("24.04", "8.5")):
+            with self.subTest(version=version, php=php):
+                passed, message = evaluate_assert(self.task, self._facts(version, php))
+                self.assertFalse(passed)
+                self.assertIn("Ubuntu 24.04", message)
+                self.assertIn("PHP 8.3", message)
+                self.assertIn("ADR-0076", message)
+
+    def test_installs_the_php_8_3_stack_of_ubuntu_24_04(self) -> None:
+        self.assertEqual(self.variables["php_version"], "8.3")
+        install = task_named("blesta.yml", "Install Apache and PHP")
+        packages = [_render(name, self.variables) for name in install["ansible.builtin.apt"]["name"]]
+        # Each exists in noble (packages.ubuntu.com/noble, 8.3.6-0ubuntu0.24.04.x, checked 2026-12-16).
+        self.assertEqual(
+            packages,
+            [
+                "apache2",
+                "libapache2-mod-php8.3",
+                "php8.3",
+                "php8.3-cli",
+                "php8.3-mysql",
+                "php8.3-curl",
+                "php8.3-gd",
+                "php8.3-mbstring",
+                "php8.3-xml",
+                "php8.3-zip",
+                "php8.3-imap",
+                "php8.3-intl",
+                "php8.3-soap",
+                "php8.3-bcmath",
+            ],
+        )
+
+    def test_php_and_database_paths_are_the_ubuntu_24_04_ones(self) -> None:
+        php_ini = task_named("blesta.yml", "Configure PHP for Blesta")["ansible.builtin.lineinfile"]["path"]
+        self.assertEqual(_render(php_ini, self.variables), "/etc/php/8.3/apache2/php.ini")
+        for title, module in (
+            ("Create Blesta database", "community.mysql.mysql_db"),
+            ("Create Blesta database user", "community.mysql.mysql_user"),
+        ):
+            with self.subTest(title):
+                self.assertEqual(task_named("blesta.yml", title)[module]["login_unix_socket"], "/run/mysqld/mysqld.sock")
