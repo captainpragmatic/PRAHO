@@ -68,14 +68,19 @@ Creates DNS records for deployed nodes:
 
 ## Unsupported Modules: DigitalOcean, Linode, Vultr
 
-These modules are **unsupported for nodes** (ADR-0076). Node images are qualified on Hetzner only, and their defaults
-(`ubuntu-22-04-x64`, `linode/ubuntu22.04`, Vultr `os_id = 1743`) are Ubuntu 22.04 selectors, not an approved image.
-They are left unchanged so that existing state can still be destroyed.
+These modules are **unsupported for nodes** (ADR-0076): node images are qualified on Hetzner only. Each server
+resource (`digitalocean_droplet`, `linode_instance`, `vultr_instance`) has a lifecycle precondition that refuses
+creating or changing a server with "node images: Hetzner only (ADR-0076)", whatever `server_image` or Vultr's
+`os_id` says. A destroy never evaluates it, and the variable defaults (`ubuntu-22-04-x64`, `linode/ubuntu22.04`,
+`os_id = 1743`) are unchanged, so existing state is still torn down with the inputs it was created with.
 
 ## Tests
 
-`make test-terraform-legacy` runs the Hetzner module with the real Terraform binary: each panel plans with its image,
-every other pair is refused, and a destroy of existing state is never refused. Set `TERRAFORM_PROVIDER_MIRROR` to an
+`make test-terraform-legacy` runs the modules with the real Terraform binary: each Hetzner panel plans with its image
+and every other pair is refused; the other three refuse every server; a destroy of existing state is never refused.
+`make test-native-infra` runs it in CI (nightly and release candidate, where Terraform is installed). Plans never
+reach a cloud API; the DigitalOcean, Linode and Vultr providers are checked against
+`tests/deploy/legacy_terraform_providers.lock.hcl`. Set `TERRAFORM_PROVIDER_MIRROR` to an
 unpacked provider mirror (for example `deploy/terraform/.terraform/providers` after `terraform init` there) to run
 offline; the hcloud provider is checked against `deploy/terraform/.terraform.lock.hcl` either way.
 

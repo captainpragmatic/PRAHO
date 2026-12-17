@@ -23,6 +23,11 @@ resource "linode_sshkey" "node" {
 }
 
 # Create the instance
+# ADR-0076: no node image is qualified on this provider, so a server is never created here.
+locals {
+  qualified_node_images = []
+}
+
 resource "linode_instance" "node" {
   label           = var.hostname
   image           = var.server_image
@@ -34,5 +39,12 @@ resource "linode_instance" "node" {
 
   lifecycle {
     prevent_destroy = false
+
+    # ADR-0076: node images are qualified on Hetzner only. Refuses creating (and changing) a server here;
+    # a destroy never evaluates it, so existing state can still be torn down. Covers var.server_image too.
+    precondition {
+      condition     = contains(local.qualified_node_images, var.server_image)
+      error_message = "node images: Hetzner only (ADR-0076)"
+    }
   }
 }

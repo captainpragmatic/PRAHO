@@ -122,8 +122,9 @@ retry provisioning to perform an OS upgrade.
 Legacy direct Terraform is outside the SDK deployment guard. The Hetzner module
 refuses at plan time any `panel`/`server_image` pair other than Virtualmin with
 `ubuntu-26.04` or Blesta with `ubuntu-24.04`, and never blocks a destroy. The
-DigitalOcean, Linode and Vultr modules are unsupported for nodes (ADR-0076): their
-defaults (Vultr's `os_id` included) are not an approved image selection.
+DigitalOcean, Linode and Vultr modules are unsupported for nodes (ADR-0076): each
+refuses creating a server at plan time, whatever image or Vultr `os_id` it is
+given, and still destroys existing state.
 
 ## Container operator keys
 

@@ -51,9 +51,10 @@ Blesta is the exception. Blesta 6.x supports PHP 8.2 to 8.4, recommends 8.3 and 
   Vultr and AWS gateway create APIs still accept an explicit image; they are not used for nodes.
 - **Legacy Terraform.** The Hetzner module takes a `panel` variable and a lifecycle precondition on the server binds
   it to the same images. It is a precondition, not a variable validation, so destroying existing state is never
-  refused (`make test-terraform-legacy` proves both with Terraform 1.5.7). The DigitalOcean, Linode and Vultr modules
-  are unsupported for nodes and left unchanged, so their existing state can still be destroyed; their defaults are not
-  an approved image selection.
+  refused. The DigitalOcean, Linode and Vultr modules are unsupported for nodes: a precondition on each server
+  resource refuses creating or changing one ("node images: Hetzner only (ADR-0076)"), covering Vultr's `os_id` too,
+  while their defaults stay unchanged so existing state can still be destroyed. `make test-terraform-legacy` proves
+  the refusals and the teardowns with the real Terraform binary; CI runs it in `make test-native-infra`.
 
 ### Change together at the next LTS
 
