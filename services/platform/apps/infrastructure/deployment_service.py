@@ -61,6 +61,7 @@ from apps.infrastructure.deployment_lifecycle import (
 from apps.infrastructure.deployment_preflight import validate_deployment_fqdn
 from apps.infrastructure.dns_gateway import DnsRecordSpec, ExpectedDnsRecord, get_dns_gateway
 from apps.infrastructure.maintenance import resolve_maintenance_playbooks
+from apps.infrastructure.node_images import node_image_for_panel
 from apps.infrastructure.node_maintenance_execution import (
     NodeOperationGuard,
     current_stop_token,
@@ -115,6 +116,15 @@ class DeploymentProgress:
     started_at: datetime = field(default_factory=timezone.now)
     completed_at: datetime | None = None
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class DeploymentPreflight:
+    """What the pre-claim checks resolved, reused by the whole run so it can't drift from what was checked."""
+
+    operator_public_keys: tuple[str, ...]
+    panel_type: str
+    image: str
 
 
 @dataclass
@@ -173,20 +183,28 @@ class NodeDeploymentService:
         self._validation = get_validation_service()
         self._registration = get_registration_service()
 
-    def _deployment_preflight(self, deployment: NodeDeployment) -> Result[tuple[str, ...], str]:
-        """Reject unverified cloud image selectors before any deployment side effects."""
+    def _deployment_preflight(self, deployment: NodeDeployment) -> Result[DeploymentPreflight, str]:
+        """Reject unverified cloud image selectors before any deployment side effects.
+
+        The panel is resolved here, once, before any provider call: it picks the node image (ADR-0076) and the
+        Ansible playbooks, so an unknown panel is refused instead of falling back to Virtualmin's.
+        """
         from apps.infrastructure.models import CloudProvider  # noqa: PLC0415 -- Deferred app model import.
 
+        panel_type = deployment.panel_type.panel_type
+        image_result = node_image_for_panel(panel_type)
+        if image_result.is_err():
+            return Err(image_result.unwrap_err())
         provider_type = CloudProvider.objects.values_list("provider_type", flat=True).get(pk=deployment.provider_id)
         if provider_type != "hetzner":
             return Err(
                 gettext(
-                    "Automatic node deployment currently supports Hetzner Ubuntu 26.04 only. "
-                    "Other provider image selectors require Ubuntu 24.04/26.04 verification before deployment or retry."
+                    "Automatic node deployment currently supports Hetzner only: Ubuntu 26.04 nodes, and Ubuntu 24.04 "
+                    "for Blesta panel hosts (ADR-0076). Other providers need a qualified image before deployment or retry."
                 )
             )
         try:
-            return Ok(self._ansible.operator_public_keys())
+            operator_public_keys = self._ansible.operator_public_keys()
         except (OSError, ValueError):
             return Err(
                 gettext(
@@ -194,6 +212,7 @@ class NodeDeploymentService:
                     "Configure PRAHO_SSH_OPERATOR_PUBLIC_KEYS_FILE before deployment or retry."
                 )
             )
+        return Ok(DeploymentPreflight(operator_public_keys, panel_type, image_result.unwrap()))
 
     @staticmethod
     def _provenance_refusal(deployment: NodeDeployment, api_token: str) -> str:
@@ -221,10 +240,14 @@ class NodeDeploymentService:
 
     @staticmethod
     def _claim_deploy(
-        deployment: NodeDeployment, expected_token: uuid.UUID | None, kind: str
+        deployment: NodeDeployment, expected_token: uuid.UUID | None, kind: str, panel_type: str
     ) -> Result[tuple[OperationLease, str], str]:
-        """Claim a pending row for the pipeline together with its provider, under both row locks."""
-        from apps.infrastructure.models import CloudProvider  # noqa: PLC0415 -- Claim the current provider too.
+        """Claim a pending row for the pipeline together with its provider and panel, under their row locks."""
+        from apps.infrastructure.models import (  # noqa: PLC0415 -- Claim the current provider and panel too.
+            CloudProvider,
+            NodeDeployment,
+            PanelType,
+        )
 
         with transaction.atomic():
             claim = claim_operation(
@@ -240,6 +263,13 @@ class NodeDeploymentService:
             if claimed_provider.provider_type != "hetzner":
                 transaction.set_rollback(True)
                 return Err(gettext("Provider image support changed before deployment claim; no VM was created."))
+            # The preflight chose the image and playbooks from this panel (ADR-0076); a later edit must not
+            # pair one panel's image with the other's playbooks.
+            claimed_panel_id = NodeDeployment.objects.values_list("panel_type_id", flat=True).get(pk=deployment.pk)
+            claimed_panel = PanelType.objects.select_for_update().get(pk=claimed_panel_id)
+            if claimed_panel.panel_type != panel_type:
+                transaction.set_rollback(True)
+                return Err(gettext("Panel type changed before deployment claim; no VM was created."))
         return Ok((claim.unwrap(), claimed_provider.provider_type))
 
     @staticmethod
@@ -380,6 +410,8 @@ class NodeDeploymentService:
         provider_result = self._deployment_preflight(deployment)
         if provider_result.is_err():
             return Err(provider_result.unwrap_err())
+        preflight = provider_result.unwrap()
+        panel_type = preflight.panel_type
         fqdn_result = validate_deployment_fqdn(deployment.hostname, deployment.dns_zone)
         if fqdn_result.is_err():
             return Err(fqdn_result.unwrap_err())
@@ -432,7 +464,7 @@ class NodeDeploymentService:
                     return Err(orderable_result.unwrap_err())
 
             # One locked claim: only a pending row starts, and a retry only with the token it reserved.
-            claim = self._claim_deploy(deployment, expected_token, operation_kind)
+            claim = self._claim_deploy(deployment, expected_token, operation_kind, panel_type)
             if claim.is_err():
                 return Err(claim.unwrap_err())
             lease, claimed_provider_type = claim.unwrap()
@@ -639,7 +671,7 @@ class NodeDeploymentService:
                 log_deployment("info", f"SSH key '{ssh_key_name}' uploaded to provider")
 
                 # Create firewall before server — attach during provisioning
-                provider_firewall = bool(deployment.panel_type and deployment.panel_type.panel_type != "virtualmin")
+                provider_firewall = panel_type != "virtualmin"
                 log_deployment(
                     "info",
                     f"Creating firewall '{firewall_name}'"
@@ -708,6 +740,7 @@ class NodeDeploymentService:
                     server_type=deployment.node_size.provider_type_id if deployment.node_size else "",
                     location=deployment.region.provider_region_id if deployment.region else "",
                     ssh_keys=[ssh_key_name],
+                    image=preflight.image,
                     firewall_ids=[firewall_id] if firewall_id else [],
                     labels={
                         "managed-by": "praho",
@@ -809,14 +842,7 @@ class NodeDeploymentService:
             # Transition to panel installation phase
             owned_transition(lease, deployment, "installing_panel")
 
-            # Stage 7-10: Run Ansible playbooks (panel-aware)
-            panel_type = "virtualmin"
-            if hasattr(deployment, "panel_type") and deployment.panel_type:
-                panel_type = (
-                    deployment.panel_type.panel_type
-                    if hasattr(deployment.panel_type, "panel_type")
-                    else str(deployment.panel_type)
-                )
+            # Stage 7-10: Run Ansible playbooks (panel-aware; panel_type was resolved by the preflight)
 
             # #347: resolve the dedicated Virtualmin API credential BEFORE the Ansible stages so the
             # panel playbook can provision it ON the node (create the ACL user with this password).
@@ -895,7 +921,7 @@ class NodeDeploymentService:
                     deployment=deployment,
                     playbook=playbook,
                     extra_vars=stage_extra_vars,
-                    operator_public_keys=provider_result.unwrap(),
+                    operator_public_keys=preflight.operator_public_keys,
                 )
 
                 if playbook_result.is_err():

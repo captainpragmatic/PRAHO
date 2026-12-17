@@ -134,6 +134,24 @@
       register: qualified_installer
       when: not virtualmin_installed.stat.exists
 
+    # ADR-0076: the installer's own support list must name the node LTS, or it would refuse (or half-install)
+    # forty minutes in. Fail closed when the pinned text changes shape: exactly one supported-Ubuntu line and
+    # one Ubuntu version case, each naming 26.04 as a whole version.
+    - name: Require the pinned installer to support Ubuntu 26.04
+      vars:
+        installer_ubuntu_support: "{{ qualified_installer.content | b64decode | regex_findall('(?m)^ +- Ubuntu [0-9][0-9.]* LTS.* on .*$') }}"
+        installer_ubuntu_case: "{{ qualified_installer.content | b64decode | regex_findall('(?m)^ +[0-9][0-9][.][0-9][0-9]:[*][|].*[)]$') }}"
+      ansible.builtin.assert:
+        that:
+          - installer_ubuntu_support | length == 1
+          - installer_ubuntu_support | first is search('(?<![0-9.])26[.]04 LTS')
+          - installer_ubuntu_case | length == 1
+          - installer_ubuntu_case | first is search('(?:^ *|[|])26[.]04:[*][|)]')
+        fail_msg: >-
+          The pinned Virtualmin installer does not list Ubuntu 26.04 as supported (ADR-0076).
+          It reports: {{ (installer_ubuntu_support + installer_ubuntu_case) | map('trim') | join(' / ') or 'no recognisable Ubuntu support list' }}
+      when: not virtualmin_installed.stat.exists
+
     - name: Require the exact reviewed firewall purge before patching
       ansible.builtin.assert:
         that:
@@ -204,7 +222,11 @@
 
     - name: Install distribution PHP and classic quota tools
       ansible.builtin.apt:
-        name: [php8.5-fpm, php8.5-cli, php8.5-mysql, quota]
+        name:
+          - "php{{ php_default_version }}-fpm"
+          - "php{{ php_default_version }}-cli"
+          - "php{{ php_default_version }}-mysql"
+          - quota
         state: present
 
     - name: Install protected hosting policy adapters

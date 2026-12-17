@@ -101,12 +101,6 @@ class Command(BaseCommand):
             help="Control panel type (default: virtualmin)",
         )
         parser.add_argument(
-            "--image",
-            type=str,
-            default="ubuntu-26.04",
-            help="OS image (default: ubuntu-26.04)",
-        )
-        parser.add_argument(
             "--hostname",
             type=str,
             default=None,

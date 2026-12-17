@@ -122,3 +122,33 @@ def test_general_integration_installs_the_pinned_transport_collection_before_tes
         if "ansible-galaxy" in command and "ansible.posix:2.2.0" in command
     ]
     assert len(install) == 1 and install[0] < tests, "A fresh runner has ansible-core but no transport collection"
+
+
+def _recipe(target: str) -> str:
+    lines = (ROOT / "Makefile").read_text().splitlines()
+    start = lines.index(f"{target}:") if f"{target}:" in lines else next(
+        i for i, line in enumerate(lines) if line.startswith(f"{target}:")
+    )
+    recipe = []
+    for line in lines[start + 1 :]:
+        if not line.startswith("\t"):
+            break
+        recipe.append(line)
+    return "\n".join(recipe)
+
+
+def test_the_legacy_terraform_tests_run_where_terraform_is_installed_and_nowhere_else() -> None:
+    """ADR-0014: excluded from the suites whose runners lack Terraform, so they must run in the one that has it."""
+    assert "test-terraform-legacy" in _recipe("test-native-infra"), "the nightly and release candidate run them"
+    assert "-m terraform" in _recipe("test-terraform-legacy")
+    assert "not terraform" in _recipe("test-integration"), "integration runners have no Terraform"
+    assert "not terraform" in _recipe("test-deploy")
+    for workflow, job in (("nightly.yml", None), ("release-candidate.yml", "rc-native")):
+        jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+        candidates = [jobs[job]] if job else list(jobs.values())
+        steps = next(
+            j["steps"] for j in candidates if any(s.get("run") == "make test-native-infra" for s in j.get("steps", []))
+        )
+        names = [s.get("run") or s.get("uses", "") for s in steps]
+        setup = next(i for i, name in enumerate(names) if name.startswith("hashicorp/setup-terraform@"))
+        assert setup < names.index("make test-native-infra"), workflow

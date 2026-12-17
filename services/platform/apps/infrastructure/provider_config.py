@@ -65,7 +65,6 @@ PROVIDER_CONFIG: dict[str, dict[str, Any]] = {
     },
     "digitalocean": {
         # Provisioning: uses pydo Python SDK (see digitalocean_service.py)
-        "image_default": "ubuntu-22-04-x64",
         # Credentials
         "credential_key": "do_token",
         "token_env_var": "DIGITALOCEAN_TOKEN",
@@ -87,7 +86,6 @@ PROVIDER_CONFIG: dict[str, dict[str, Any]] = {
     },
     "vultr": {
         # Provisioning: uses Vultr REST API v2 (see vultr_service.py)
-        "image_default": "ubuntu-22-04-x64",
         # Credentials
         "credential_key": "vultr_api_key",
         "token_env_var": "VULTR_API_KEY",

@@ -34,8 +34,6 @@ logger = logging.getLogger(__name__)
 # Instance type families relevant for hosting workloads
 AWS_HOSTING_FAMILIES = ["t3.*", "m5.*", "c5.*"]
 
-# Canonical's AWS account ID for official Ubuntu AMIs
-CANONICAL_OWNER_ID = "099720109477"
 
 # Max wait attempts for instance state transitions (~5 min at default polling)
 AWS_WAITER_MAX_ATTEMPTS = 60
@@ -71,13 +69,12 @@ class AWSService(CloudProviderGateway):
         logger.info(f"🚀 [AWS] Creating server: {request.name} ({request.server_type} @ {request.location})")
 
         try:
-            # Resolve AMI if using default image name
+            # ADR-0076: no Ubuntu 26.04 AMI pattern is qualified, and resolving an older release is not a fallback.
             ami_id = request.image
             if not ami_id.startswith("ami-"):
-                ami_result = self._resolve_ubuntu_ami()
-                if ami_result.is_err():
-                    return Err(ami_result.unwrap_err())
-                ami_id = ami_result.unwrap()
+                return Err(
+                    f"AWS needs an explicit AMI ID, got {ami_id!r}: node images are Hetzner ubuntu-26.04 only (ADR-0076)"
+                )
 
             # Build tag specifications
             tags = [{"Key": k, "Value": v} for k, v in request.labels.items()]
@@ -387,28 +384,6 @@ class AWSService(CloudProviderGateway):
     # =========================================================================
     # Internal helpers
     # =========================================================================
-
-    def _resolve_ubuntu_ami(self) -> Result[str, str]:
-        """Find the latest Ubuntu 22.04 AMI for the current region."""
-        try:
-            response = self.ec2.describe_images(
-                Filters=[
-                    {"Name": "name", "Values": ["ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*"]},
-                    {"Name": "state", "Values": ["available"]},
-                ],
-                Owners=[CANONICAL_OWNER_ID],
-            )
-            images = response.get("Images", [])
-            if not images:
-                return Err(f"No Ubuntu 22.04 AMI found in region {self.region}")
-
-            # Sort by creation date, newest first
-            images.sort(key=lambda x: x.get("CreationDate", ""), reverse=True)
-            ami_id: str = images[0]["ImageId"]
-            logger.info(f"✅ [AWS] Resolved Ubuntu AMI: {ami_id}")
-            return Ok(ami_id)
-        except ClientError as e:
-            return Err(f"AMI resolution failed: {e}")
 
     @staticmethod
     def _instance_to_server_info(inst: dict[str, Any]) -> ServerInfo:

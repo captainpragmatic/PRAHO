@@ -29,6 +29,15 @@ resource "hcloud_ssh_key" "node" {
   }
 }
 
+# ADR-0076: Virtualmin nodes run Ubuntu 26.04 (distribution PHP 8.5); Blesta panel hosts run Ubuntu 24.04 (PHP 8.3).
+# Checked as a precondition, not a variable validation, so destroying existing state is never refused.
+locals {
+  panel_images = {
+    virtualmin = "ubuntu-26.04"
+    blesta     = "ubuntu-24.04"
+  }
+}
+
 # Create the server
 resource "hcloud_server" "node" {
   name        = var.hostname
@@ -61,6 +70,11 @@ resource "hcloud_server" "node" {
   lifecycle {
     # Prevent accidental destruction
     prevent_destroy = false
+
+    precondition {
+      condition     = lookup(local.panel_images, var.panel, "") == var.server_image
+      error_message = "Node images: Virtualmin needs ubuntu-26.04 and Blesta ubuntu-24.04 (ADR-0076); got panel \"${var.panel}\" with image \"${var.server_image}\"."
+    }
   }
 }
 

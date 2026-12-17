@@ -92,10 +92,17 @@ system_swap_size_mb: 2048
 ssh_permit_root_login: "prohibit-password"
 ssh_password_authentication: false
 
-# PHP
-php_default_version: "8.2"
+# PHP: the distribution PHP of Ubuntu 26.04 (ADR-0076)
+php_default_version: "8.5"
 php_memory_limit: "256M"
 ```
+
+### Blesta panel hosts
+
+`blesta.yml` runs on Ubuntu 24.04 with PHP 8.3 (ADR-0076) and needs `blesta_ioncube_sha256`, the sha256 of the
+ionCube loader archive an operator reviewed. It has no default; set it in `group_vars/all.yml` following the pinning
+procedure in ADR-0076. Without it, or when the downloaded archive no longer matches, the play stops before installing
+anything.
 
 ## Installation
 

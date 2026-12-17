@@ -106,11 +106,12 @@ Ubuntu 24.04/26.04 container drills and the staging host rollout.
    trust, concurrency and migration findings before a hosting-node rollout.
 # Supported node images
 
-Automatic node deployment and retry currently support Hetzner with the Ubuntu
-26.04 image only. AWS, DigitalOcean and Vultr provisioning is refused before
-bookkeeping, key generation or cloud mutations until their image selectors are
-verified against the supported Ubuntu 24.04/26.04 releases. Catalog refresh and
-credential storage remain available for those providers.
+Automatic node deployment, retry and redeploy currently support Hetzner only, with
+the image chosen by panel (ADR-0076): Ubuntu 26.04 for Virtualmin nodes, Ubuntu
+24.04 for Blesta panel hosts. AWS, DigitalOcean and Vultr provisioning is refused
+before bookkeeping, key generation or cloud mutations until a node image is
+qualified for them. Catalog refresh and credential storage remain available for
+those providers.
 
 Existing Ubuntu 22.04 nodes must be upgraded or migrated by the operator before
 running the mandatory SSH transition or panel maintenance. The SSH role rejects
@@ -118,10 +119,12 @@ unsupported distributions in its first task, before changing SSH configuration.
 Keep the existing port and verified keys for the operator's OS migration. Do not
 retry provisioning to perform an OS upgrade.
 
-Legacy direct Terraform is outside the SDK deployment guard. Operators must
-explicitly select and verify an Ubuntu 24.04/26.04 image before applying it. Vultr
-uses `os_id`, not `server_image`; verify that effective OS identifier. The legacy
-defaults are not an approved supported-image selection.
+Legacy direct Terraform is outside the SDK deployment guard. The Hetzner module
+refuses at plan time any `panel`/`server_image` pair other than Virtualmin with
+`ubuntu-26.04` or Blesta with `ubuntu-24.04`, and never blocks a destroy. The
+DigitalOcean, Linode and Vultr modules are unsupported for nodes (ADR-0076): each
+refuses creating a server at plan time, whatever image or Vultr `os_id` it is
+given, and still destroys existing state.
 
 ## Container operator keys
 

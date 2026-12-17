@@ -6675,8 +6675,8 @@ msgid "Node deployment fully-qualified hostname is invalid: %(error)s."
 msgstr "Numele de gazdă complet calificat al nodului de instalare nu este valid: %(error)s."
 
 #: apps/infrastructure/deployment_service.py:178
-msgid "Automatic node deployment currently supports Hetzner Ubuntu 26.04 only. Other provider image selectors require Ubuntu 24.04/26.04 verification before deployment or retry."
-msgstr "Instalarea automată a nodurilor acceptă în prezent doar Hetzner Ubuntu 26.04. Selectoarele de imagini ale altor furnizori necesită verificarea Ubuntu 24.04/26.04 înainte de instalare sau reîncercare."
+msgid "Automatic node deployment currently supports Hetzner only: Ubuntu 26.04 nodes, and Ubuntu 24.04 for Blesta panel hosts (ADR-0076). Other providers need a qualified image before deployment or retry."
+msgstr "Instalarea automată a nodurilor acceptă în prezent doar Hetzner: noduri Ubuntu 26.04 și Ubuntu 24.04 pentru gazdele panoului Blesta (ADR-0076). Ceilalți furnizori au nevoie de o imagine calificată înainte de instalare sau reîncercare."
 
 #: apps/infrastructure/deployment_service.py:187
 msgid "Approved operator public keys are missing or invalid. Configure PRAHO_SSH_OPERATOR_PUBLIC_KEYS_FILE before deployment or retry."
@@ -6685,6 +6685,15 @@ msgstr "Cheile publice aprobate ale operatorilor lipsesc sau sunt invalide. Conf
 #: apps/infrastructure/deployment_service.py:236
 msgid "Provider image support changed before deployment claim; no VM was created."
 msgstr "Suportul pentru imaginea furnizorului s-a schimbat înainte de preluarea instalării; nu s-a creat nicio mașină virtuală."
+
+#: apps/infrastructure/deployment_service.py:252
+msgid "Panel type changed before deployment claim; no VM was created."
+msgstr "Tipul panoului s-a schimbat înainte de preluarea instalării; nu s-a creat nicio mașină virtuală."
+
+#: apps/infrastructure/node_images.py:27
+#, python-format
+msgid "Panel type '%(panel)s' has no qualified node image. Nodes deploy Virtualmin on Ubuntu 26.04 or Blesta on Ubuntu 24.04 only (ADR-0076)."
+msgstr "Tipul de panou „%(panel)s” nu are o imagine de nod calificată. Nodurile instalează Virtualmin doar pe Ubuntu 26.04 sau Blesta doar pe Ubuntu 24.04 (ADR-0076)."
 
 #: apps/infrastructure/forms.py:108
 msgid "Selected region does not belong to the selected provider"

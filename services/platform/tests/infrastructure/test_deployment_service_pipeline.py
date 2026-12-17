@@ -459,6 +459,8 @@ class TestDeployNodeReachesCompletedThroughFSM(TestCase):
         self.assertTrue(result.is_ok(), result)
         gateway.create_firewall.assert_called_once()
         self.assertEqual(gateway.create_server.call_args.args[0].firewall_ids, ["fw-1"])
+        # ADR-0076: Blesta panel hosts are the one exception to the node LTS.
+        self.assertEqual(gateway.create_server.call_args.args[0].image, "ubuntu-24.04")
 
 
 # ===========================================================================

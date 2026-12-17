@@ -9,13 +9,46 @@
   vars:
     blesta_install_dir: "/var/www/blesta"
     blesta_web_root: "/var/www/blesta/public_html"
-    php_version: "8.2"
+    # ADR-0076: Blesta 6.x supports PHP 8.2-8.4 (8.3 recommended); Ubuntu 26.04 ships only 8.5, so Blesta panel
+    # hosts are the one exception to the node LTS and run Ubuntu 24.04 with its distribution PHP 8.3.
+    php_version: "8.3"
+    # Blesta needs the ionCube Loader v15+. ionCube publishes only this rolling archive, with no checksum or
+    # signature, so the operator reviews a copy and pins it: blesta_ioncube_sha256 has no default (ADR-0076).
+    blesta_ioncube_url: "https://downloads.ioncube.com/loader_downloads/ioncube_loaders_lin_x86-64.tar.gz"
     mysql_root_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
     blesta_db_name: "blesta"
     blesta_db_user: "blesta"
     blesta_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
 
   tasks:
+    # The Platform deploys Blesta on ubuntu-24.04 (node_images.py); refuse any other host, or an overridden PHP.
+    - name: Require the Blesta panel host baseline
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Ubuntu'
+          - ansible_distribution_version == '24.04'
+          - php_version == '8.3'
+          # The pinned ionCube archive holds x86-64 loaders only.
+          - ansible_architecture == 'x86_64'
+        fail_msg: Blesta panel hosts require x86-64 Ubuntu 24.04 with distribution PHP 8.3 (ADR-0076).
+
+    - name: Require the reviewed ionCube loader checksum
+      ansible.builtin.assert:
+        that:
+          - blesta_ioncube_sha256 is defined
+          - blesta_ioncube_sha256 is string
+          - blesta_ioncube_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: set blesta_ioncube_sha256 to the sha256 of the reviewed loader tarball (see ADR-0076)
+
+    # ionCube: a changed upstream archive no longer matches the pinned checksum and is refused,
+    # before any package is installed.
+    - name: Download the reviewed ionCube loaders
+      ansible.builtin.get_url:
+        url: "{{ blesta_ioncube_url }}"
+        dest: /root/ioncube_loaders_lin_x86-64.tar.gz
+        checksum: "sha256:{{ blesta_ioncube_sha256 }}"
+        mode: '0600'
+
     # Web server setup
     - name: Install Apache and PHP
       ansible.builtin.apt:
@@ -23,6 +56,7 @@
           - "apache2"
           - "libapache2-mod-php{{ php_version }}"
           - "php{{ php_version }}"
+          - "php{{ php_version }}-cli"
           - "php{{ php_version }}-mysql"
           - "php{{ php_version }}-curl"
           - "php{{ php_version }}-gd"
@@ -35,6 +69,42 @@
           - "php{{ php_version }}-bcmath"
         state: present
         update_cache: true
+
+    # One directory per reviewed archive: a refreshed pin unpacks beside the loader Apache has mapped, never over it.
+    # unarchive compares before writing, so a rerun leaves complete files alone and finishes an interrupted extraction.
+    - name: Create the pinned ionCube directory
+      ansible.builtin.file:
+        path: "/opt/ioncube-{{ blesta_ioncube_sha256 }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Unpack the ionCube loaders
+      ansible.builtin.unarchive:
+        src: /root/ioncube_loaders_lin_x86-64.tar.gz
+        dest: "/opt/ioncube-{{ blesta_ioncube_sha256 }}"
+        remote_src: true
+        owner: root
+        group: root
+
+    # 00- so it loads before any other Zend extension, as ionCube requires; Blesta's cron runs on the CLI.
+    - name: Enable the ionCube loader for Apache and the CLI
+      ansible.builtin.copy:
+        content: "zend_extension=/opt/ioncube-{{ blesta_ioncube_sha256 }}/ioncube/ioncube_loader_lin_{{ php_version }}.so\n"
+        dest: "/etc/php/{{ php_version }}/{{ item }}/conf.d/00-ioncube.ini"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - apache2
+        - cli
+      notify: Restart Apache
+
+    - name: Require the ionCube loader in PHP
+      ansible.builtin.command:
+        argv: [php, -r, 'exit(extension_loaded("ionCube Loader") ? 0 : 1);']
+      changed_when: false
 
     - name: Enable Apache modules
       ansible.builtin.command: "a2enmod {{ item }}"
@@ -64,7 +134,7 @@
       community.mysql.mysql_db:
         name: "{{ blesta_db_name }}"
         state: present
-        login_unix_socket: /var/run/mysqld/mysqld.sock
+        login_unix_socket: /run/mysqld/mysqld.sock
 
     - name: Create Blesta database user
       community.mysql.mysql_user:
@@ -72,7 +142,7 @@
         password: "{{ blesta_db_password }}"
         priv: "{{ blesta_db_name }}.*:ALL"
         state: present
-        login_unix_socket: /var/run/mysqld/mysqld.sock
+        login_unix_socket: /run/mysqld/mysqld.sock
 
     # Blesta installation directory
     - name: Create Blesta directory

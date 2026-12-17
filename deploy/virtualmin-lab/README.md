@@ -39,6 +39,8 @@ If a pull hangs on the `docker-credential-desktop` helper, point `LAB_DOCKER_CON
 | MinIO API / console | `vmlab-minio` | `19000` / `19001` | – |
 | Legacy Debian diagnostic image (profile `debian-node`, `lab.sh node-up`; no managed-node qualification) | `vmlab-debian-node` | SSH `2722` | `node-c.praho.test` |
 
+The lab nodes run Debian 12 on purpose: they prove Virtualmin's API contract, not the node OS. Real customer nodes are Ubuntu 26.04 with PHP 8.5 (ADR-0076), qualified by a native acceptance run on a provider VM; moving vmlab-a/b to Ubuntu means re-making the contract recordings.
+
 The ports can be overridden with `LAB_A_SSH_PORT`, `LAB_A_WEBMIN_PORT`, and so on (see `compose.yml`). If you change one, change the matching `LabNode` in `virtualmin_lab_bootstrap.py` too.
 
 The nodes run with `privileged`, `cgroup: host`, the host's `/sys/fs/cgroup` mounted rw, and tmpfs on `/run` and `/run/lock`. That is what systemd needs as PID 1 under Docker Desktop.
