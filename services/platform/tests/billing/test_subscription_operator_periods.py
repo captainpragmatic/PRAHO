@@ -226,6 +226,25 @@ class ResumeMovesTheUnpreparedCycleTests(_SubscriptionFixture):
         )
         self.assertEqual(cycle.charge_scheduled_at, subscription.next_charge_at)
 
+    def test_resume_uses_the_committed_subscription_not_a_stale_instance(self) -> None:
+        subscription, cycle = self._paused_with_cycle(prepared=False)
+        committed_end = subscription.current_period_end + timedelta(days=2)
+        # Another transaction changed the paused subscription after this instance was loaded.
+        Subscription.objects.filter(pk=subscription.pk).update(billing_anchor_day=12, current_period_end=committed_end)
+        BillingCycle.objects.filter(pk=cycle.pk).update(
+            period_start=committed_end, period_end=next_billing_period_end(committed_end, "monthly", anchor_day=12)
+        )
+        with freeze_time(local(2027, 2, 4, 10, 0)):  # paused for three days
+            subscription.resume()
+
+        fresh = Subscription.objects.get(pk=subscription.pk)
+        cycle.refresh_from_db()
+        self.assertEqual(fresh.billing_anchor_day, 12)
+        self.assertEqual(fresh.current_period_end, committed_end + timedelta(days=3))
+        self.assertEqual(cycle.period_start, fresh.current_period_end)
+        self.assertEqual(cycle.period_end, next_billing_period_end(fresh.current_period_end, "monthly", anchor_day=12))
+        self.assertEqual((subscription.status, subscription.current_period_end), ("active", fresh.current_period_end))
+
     def test_resume_leaves_a_cycle_with_frozen_terms_where_it_is(self) -> None:
         subscription, cycle = self._paused_with_cycle(prepared=False)
         BillingCycle.objects.filter(pk=cycle.pk).update(terms_frozen_at=local(2027, 1, 20))
@@ -364,6 +383,62 @@ class OperatorAnchorMigrationTests(_SubscriptionFixture):
         from django.apps import apps  # noqa: PLC0415
 
         migration.set_operator_billing_anchors(apps, SimpleNamespace(connection=connection))
+
+    def _contiguous(self, *, second_prepared: bool) -> tuple[Subscription, BillingCycle, BillingCycle]:
+        start = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)  # 13:00 EEST
+        middle = datetime(2026, 11, 15, 10, 0, tzinfo=UTC)  # the UTC wall clock kept 10:00Z (12:00 EET)
+        end = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+        subscription = self._row(
+            started_at=datetime(2026, 9, 15, 10, 0, tzinfo=UTC), current_period_start=datetime(2026, 9, 15, 10, 0, tzinfo=UTC),
+            current_period_end=start, next_billing_date=start, billing_anchor_day=15,
+        )
+        first = BillingCycle.objects.create(
+            subscription=subscription, period_start=start, period_end=middle, status="upcoming",
+            collection_status="unbilled", base_charge_cents=2999,
+        )
+        extra: dict[str, object] = {}
+        if second_prepared:
+            extra = {
+                "collection_status": "scheduled",
+                "proforma": ProformaInvoice.objects.create(
+                    customer=self.customer, currency=self.currency, number=f"PRO-{uuid.uuid4().hex[:6]}",
+                    subtotal_cents=2999, total_cents=2999, valid_until=end,
+                ),
+            }
+        second = BillingCycle.objects.create(
+            subscription=subscription, period_start=middle, period_end=end, status="upcoming",
+            **{"collection_status": "unbilled", "base_charge_cents": 2999, **extra},
+        )
+        return subscription, first, second
+
+    def test_contiguous_movable_cycles_stay_contiguous_across_dst(self) -> None:
+        _subscription, first, second = self._contiguous(second_prepared=False)
+
+        self._forward()
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.period_end, datetime(2026, 11, 15, 11, 0, tzinfo=UTC))  # 13:00 EET
+        self.assertEqual(second.period_start, first.period_end)
+        self.assertEqual(second.period_end, datetime(2026, 12, 15, 11, 0, tzinfo=UTC))
+
+    def test_a_subscription_whose_move_would_overlap_a_prepared_cycle_is_left_unchanged(self) -> None:
+        subscription, first, second = self._contiguous(second_prepared=True)
+        before = (
+            Subscription.objects.filter(pk=subscription.pk).values().get(),
+            BillingCycle.objects.filter(pk=first.pk).values().get(),
+            BillingCycle.objects.filter(pk=second.pk).values().get(),
+        )
+
+        with self.assertLogs("apps.billing.migrations", level="WARNING"):
+            self._forward()
+
+        after = (
+            Subscription.objects.filter(pk=subscription.pk).values().get(),
+            BillingCycle.objects.filter(pk=first.pk).values().get(),
+            BillingCycle.objects.filter(pk=second.pk).values().get(),
+        )
+        self.assertEqual(after, before)
 
     def test_old_shape_rows_become_canonical_and_a_second_run_changes_nothing(self) -> None:
         utc_evening = datetime(2027, 1, 31, 22, 30, tzinfo=UTC)  # 1 February local

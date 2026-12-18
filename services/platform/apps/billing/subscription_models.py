@@ -749,33 +749,52 @@ class Subscription(ConcurrentTransitionMixin, models.Model):
             )
 
     def resume(self, user: Any = None) -> None:
-        """Resume a paused subscription."""
+        """Resume a paused subscription.
+
+        The row is reloaded under its lock and the resume is computed and written from that committed
+        state: an instance loaded earlier may hold a period or anchor another transaction has since
+        changed, and saving it would both move the renewal from the wrong boundary and overwrite them.
+        """
         if self.status != "paused":
             raise ValidationError(_("Can only resume paused subscriptions"))
 
         with transaction.atomic():
             # Subscription before BillingCycle, the order payment convergence and failure handling use,
             # so moving the renewal cycle below cannot deadlock against them.
-            Subscription.objects.select_for_update(of=("self",)).filter(pk=self.pk).values_list("pk").first()
-            self._resume_now()
+            fresh = Subscription.objects.select_for_update(of=("self",)).get(pk=self.pk)
+            if fresh.status != "paused":
+                raise ValidationError(_("Can only resume paused subscriptions"))
+            fresh._resume_now()
 
             # Extend period by paused duration (must happen before clearing paused_at)
-            if self.paused_at:
-                paused_duration = timezone.now() - self.paused_at
-                paused_period_end = self.current_period_end
-                self.current_period_end += paused_duration
-                self.next_billing_date += paused_duration
-                if self.next_proforma_at is not None:
-                    self.next_proforma_at += paused_duration
-                if self.next_charge_at is not None:
-                    self.next_charge_at += paused_duration
+            if fresh.paused_at:
+                paused_duration = timezone.now() - fresh.paused_at
+                paused_period_end = fresh.current_period_end
+                fresh.current_period_end += paused_duration
+                fresh.next_billing_date += paused_duration
+                if fresh.next_proforma_at is not None:
+                    fresh.next_proforma_at += paused_duration
+                if fresh.next_charge_at is not None:
+                    fresh.next_charge_at += paused_duration
 
-                self._follow_resumed_boundary(paused_period_end)
+                fresh._follow_resumed_boundary(paused_period_end)
 
-            self.paused_at = None
-            self.resume_at = None
+            fresh.paused_at = None
+            fresh.resume_at = None
 
-            self.save()
+            fresh.save(
+                update_fields=[
+                    "status",
+                    "current_period_end",
+                    "next_billing_date",
+                    "next_proforma_at",
+                    "next_charge_at",
+                    "paused_at",
+                    "resume_at",
+                    "updated_at",
+                ]
+            )
+            self.refresh_from_db()
 
             log_security_event(
                 event_type="subscription_resumed",

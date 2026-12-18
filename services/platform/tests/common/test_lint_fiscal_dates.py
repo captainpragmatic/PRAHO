@@ -161,6 +161,17 @@ class ClassScopeTests(SimpleTestCase):
         """
         self.assertEqual(_rules(source), [(9, "now-date")])
 
+    def test_the_first_iterable_of_a_comprehension_is_read_in_the_enclosing_scope(self) -> None:
+        source = """
+            from django.utils import timezone
+
+            a = [timezone for timezone in [timezone.now().date()]]
+            b = {timezone for timezone in [timezone.now().date()]}
+            c = {timezone: 1 for timezone in [timezone.now().date()]}
+            d = list(timezone for timezone in [timezone.now().date()])
+        """
+        self.assertEqual(_rules(source), [(4, "now-date"), (5, "now-date"), (6, "now-date"), (7, "now-date")])
+
     def test_a_comprehension_variable_is_local_inside_it(self) -> None:
         source = """
             from django.utils import timezone

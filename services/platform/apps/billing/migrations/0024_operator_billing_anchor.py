@@ -13,7 +13,9 @@ have stored:
   arithmetic put it a day off), the anchor is the period end's operator day instead, so the next
   renewal is a full cycle from the boundary the customer paid for, not a one-day period;
 - the next notice, billing and charge times, unless the renewal they schedule is already prepared;
-- the period end and charge time of every upcoming cycle that is unprepared and has no frozen terms.
+- the period end and charge time of every upcoming cycle that is unprepared and has no frozen terms,
+  in order, each starting where the previous one now ends if they were contiguous. A subscription
+  whose moved cycles would overlap a prepared one is left wholly unchanged and logged.
 
 Never touched: current_period_start/current_period_end (paid for); any cycle with a proforma,
 invoice or usage invoice or that has left "unbilled" (a prepared commitment); an active cycle (it
@@ -28,6 +30,7 @@ restore the UTC-day anchors, which were the bug.
 from __future__ import annotations
 
 import calendar
+import logging
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -40,6 +43,8 @@ _COLLECTION_LEAD_DAYS = 7  # FIXED_RENEWAL_COLLECTION_LEAD_DAYS
 _LEAD_DAYS_KEY = "billing.invoice_generation_lead_days"
 _LEAD_DAYS_DEFAULT, _LEAD_DAYS_MIN, _LEAD_DAYS_MAX = 14, 7, 30  # billing/config.py
 _ENDED = ("expired",)
+
+logger = logging.getLogger("apps.billing.migrations")
 
 
 def _zone() -> ZoneInfo:
@@ -122,8 +127,17 @@ def set_operator_billing_anchors(apps, schema_editor) -> None:
         anchor = _anchor(
             row["status"], row["trial_end"], row["started_at"], row["current_period_end"], row["billing_anchor_day"]
         )
-        updates: dict[str, object] = {"billing_anchor_day": anchor}
         cycles = BillingCycle.objects.using(alias).filter(subscription_id=row["pk"])
+        cycle_moves = _cycle_moves(cycles, row, anchor)
+        if cycle_moves is None:
+            logger.warning(
+                "⚠️ [Billing] Migration 0024 left subscription %s unchanged: moving its upcoming cycles onto the "
+                "operator calendar would overlap a prepared cycle; reconcile it by hand (ADR-0071)",
+                row["pk"],
+            )
+            continue
+
+        updates: dict[str, object] = {"billing_anchor_day": anchor}
         end = row["current_period_end"]
         renewal_prepared = (
             cycles.filter(period_start=end)
@@ -135,21 +149,47 @@ def set_operator_billing_anchors(apps, schema_editor) -> None:
             updates.update(next_proforma_at=notice, next_billing_date=notice, next_charge_at=_shift_days(end, -_COLLECTION_LEAD_DAYS))
         Subscription.objects.using(alias).filter(pk=row["pk"]).update(**updates)
 
-        movable = cycles.filter(
-            proforma__isnull=True,
-            invoice__isnull=True,
-            usage_invoice__isnull=True,
-            collection_status="unbilled",
-            status="upcoming",
-            terms_frozen_at__isnull=True,
-        ).values("pk", "period_start")
-        for cycle in movable:
-            period_end = _next_end(cycle["period_start"], row["billing_cycle"], anchor, row["custom_cycle_days"])
-            if period_end is None:
-                continue
-            BillingCycle.objects.using(alias).filter(pk=cycle["pk"]).update(
-                period_end=period_end, charge_scheduled_at=_shift_days(cycle["period_start"], -_COLLECTION_LEAD_DAYS)
+        # Latest first, so a moved start never collides with a later cycle's not-yet-moved start.
+        for pk, period_start, period_end in sorted(cycle_moves, key=lambda move: move[1], reverse=True):
+            BillingCycle.objects.using(alias).filter(pk=pk).update(
+                period_start=period_start,
+                period_end=period_end,
+                charge_scheduled_at=_shift_days(period_start, -_COLLECTION_LEAD_DAYS),
             )
+
+
+def _cycle_moves(cycles, row, anchor: int | None) -> list[tuple[object, datetime, datetime]] | None:
+    """The new (pk, start, end) of every movable cycle, or None if they would overlap a prepared one.
+
+    Movable cycles are taken in order. A cycle that started where the previous movable one ended
+    starts where that one now ends, so contiguous periods stay contiguous; `.update()` skips the
+    model's overlap check, so the check is made here, against the cycles that may not move.
+    """
+    movable_filter = {
+        "proforma__isnull": True,
+        "invoice__isnull": True,
+        "usage_invoice__isnull": True,
+        "collection_status": "unbilled",
+        "status": "upcoming",
+        "terms_frozen_at__isnull": True,
+    }
+    movable = list(cycles.filter(**movable_filter).order_by("period_start").values("pk", "period_start", "period_end"))
+    fixed = list(cycles.exclude(pk__in=[cycle["pk"] for cycle in movable]).values("period_start", "period_end"))
+
+    moves: list[tuple[object, datetime, datetime]] = []
+    previous: tuple[datetime, datetime] | None = None  # (old end, new end) of the previous movable cycle
+    for cycle in movable:
+        start = cycle["period_start"]
+        if previous is not None and start == previous[0]:
+            start = previous[1]
+        end = _next_end(start, row["billing_cycle"], anchor, row["custom_cycle_days"])
+        if end is None:
+            end = cycle["period_end"]
+        if any(start < other["period_end"] and other["period_start"] < end for other in fixed):
+            return None
+        moves.append((cycle["pk"], start, end))
+        previous = (cycle["period_end"], end)
+    return moves
 
 
 class Migration(migrations.Migration):

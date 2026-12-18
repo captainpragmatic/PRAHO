@@ -213,11 +213,21 @@ class _Scanner(ast.NodeVisitor):
         self._visit_scope(node, "<lambda>")
 
     def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        """The first iterable is evaluated in the enclosing scope; everything else in the comprehension's."""
+        first, *rest = node.generators
+        self.visit(first.iter)
         targets: dict[str, str | None] = {
             name: None for generator in node.generators for name in _target_names(generator.target)
         }
         self.scopes.append((targets, False))
-        self.generic_visit(node)
+        self.visit(first.target)
+        for condition in first.ifs:
+            self.visit(condition)
+        for generator in rest:
+            self.visit(generator)
+        results = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        for result in results:
+            self.visit(result)
         self.scopes.pop()
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
