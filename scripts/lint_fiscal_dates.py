@@ -17,11 +17,18 @@ functions, and a name rebound locally (a parameter, an assignment) is not mistak
 import. Function bodies are scanned: that is where the clock is read. An assignment's value is
 read before its own targets bind (`date = date.today()` reads the import).
 
-Known limit: binding is per scope, not per statement. A scope that imports a name and also
-assigns it (a function doing `from django.utils import timezone` and later `timezone = clock`)
-resolves every read to the import, so `timezone.now().date()` there is flagged even after the
-rebinding. That false positive fails loudly; rename the variable. Flow-sensitive binding is out
-of scope for this lint.
+Known limits: bindings are tracked per scope in statement order, not per control-flow path.
+
+- A scope that imports a name and also assigns it (a function doing `from django.utils import
+  timezone` and later `timezone = clock`) resolves every read to the import, so
+  `timezone.now().date()` there is flagged even after the rebinding. That false positive fails
+  loudly; rename the variable.
+- A binding on a path that never runs still counts: `for date in []:` or an untaken `if` branch
+  that assigns `date` hides a later `date.today()`.
+- Unbinding is not tracked: after `del date`, or after an `except ... as date:` block clears the
+  alias, a later `date.today()` is still read as the local.
+
+The last two are known misses; flow-sensitive binding is out of scope for this lint.
 
 The allowlist names a qualified function, a rule and the exact number of calls it excuses, so a
 second unsafe call in an excused function still fails, and an entry that no longer matches fails
