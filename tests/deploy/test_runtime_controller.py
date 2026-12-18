@@ -30,7 +30,11 @@ def test_runtime_images_and_native_units_provide_controller_paths() -> None:
         assert f"RuntimeDirectory={name}" in unit and "RuntimeDirectoryMode=0700" in unit
         assert "ProtectHome=yes" in unit and "ProtectSystem=strict" in unit
     requirements = yaml.safe_load((ROOT / "services/platform/infrastructure/ansible/requirements.yml").read_text())
-    assert {item["name"] for item in requirements["collections"]} == {"community.general", "ansible.posix"}
+    assert {item["name"] for item in requirements["collections"]} == {
+        "community.general",
+        "ansible.posix",
+        "community.mysql",
+    }
     assert all(item["version"][0].isdigit() for item in requirements["collections"])
 
 
@@ -75,3 +79,39 @@ def test_runtime_image_carries_every_role_the_node_playbooks_use() -> None:
         assert f"!deploy/ansible/roles/{role}" in ignored[ignored.index("deploy/ansible") :], role
         assert (roles / role / "tasks/main.yml").is_file(), role
         assert f"COPY deploy/ansible/roles/{role}/ /app/deploy/ansible/roles/{role}/" in runtime, role
+
+
+def _collections(node: object) -> set[str]:
+    """Collections named by fully qualified module keys, e.g. community.mysql.mysql_db -> community.mysql."""
+    found: set[str] = set()
+    if isinstance(node, list):
+        for item in node:
+            found |= _collections(item)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            parts = str(key).split(".")
+            if len(parts) == 3 and all(part.isidentifier() for part in parts):
+                found.add(".".join(parts[:2]))
+            found |= _collections(value)
+    return found - {"ansible.builtin", "ansible.legacy"}
+
+
+def test_runtime_image_installs_every_collection_the_node_playbooks_use() -> None:
+    """The image installs only requirements.yml's collections; blesta.yml needs community.mysql (#777)."""
+    playbooks = ROOT / "services/platform/infrastructure/ansible/playbooks"
+    roles = ROOT / "deploy/ansible/roles"
+    needed: set[str] = set()
+    used_roles: set[str] = set()
+    for path in playbooks.glob("*.yml"):
+        document = yaml.safe_load(path.read_text())
+        needed |= _collections(document)
+        used_roles |= _role_names(document)
+    for role in used_roles:
+        for tasks in (roles / role / "tasks").glob("*.yml"):
+            needed |= _collections(yaml.safe_load(tasks.read_text()))
+    assert {"community.general", "ansible.posix", "community.mysql"} <= needed
+    requirements = yaml.safe_load((ROOT / "services/platform/infrastructure/ansible/requirements.yml").read_text())
+    pinned = {item["name"]: item["version"] for item in requirements["collections"]}
+    for collection in sorted(needed):
+        assert collection in pinned, collection
+        assert pinned[collection][0].isdigit() and pinned[collection].count(".") == 2, collection
