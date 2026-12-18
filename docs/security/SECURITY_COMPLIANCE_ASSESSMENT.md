@@ -317,6 +317,20 @@ database and in media). Anyone holding a backup file can read that data.
 python manage.py run_integrity_check --type all --period 24h
 ```
 
+### 5.2.1 Host configuration history
+
+**Status: Implemented on hosts; Platform display pending (#775).** See
+[ADR-0077](../ADRs/ADR-0077-etckeeper-configuration-history.md).
+
+| Feature | Status |
+|---------|--------|
+| `/etc` change history on every PRAHO host | Implemented — etckeeper, apt pre/post and daily commits |
+| Attribution of PRAHO playbook runs | Implemented — before/after commits with the Platform run id, plus a node journal of run boundaries |
+| Private keys kept out of history | Implemented — ignore rules proven before the first commit, plus a commit guard |
+| Repository access | Root-only, `-perm /077` empty, checked by the play |
+| Panel-operation attribution | Pending — Virtualmin post-change hook (#772) |
+| Platform view and drift annotation | Pending — #775, #771 |
+
 ### 5.3 SIEM Integration
 
 **Status: Framework ready, not operationally deployed.**
@@ -461,6 +475,9 @@ retired (ADR-0054).
 | Management Command | Implemented | `manage.py drift_scan` |
 | Severity Classification | Implemented | CRITICAL / HIGH / MODERATE / LOW / INFO |
 | Scheduled Scanning | Proposed | 15-minute polling via Django-Q2 (ADR-0029) |
+
+Host configuration drift can now be explained on the host: the `/etc` history labels apt, PRAHO-run and other
+changes (ADR-0077). Annotating drift findings with it remains #771.
 
 ### 7.3 Infrastructure Management
 

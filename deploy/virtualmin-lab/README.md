@@ -268,6 +268,17 @@ Both services load one freshly generated private authority file after developmen
 
 A failed scheduled run opens or updates the `virtualmin-lab-failure` issue. The setup action checks cgroup v2 and a privileged systemd container before anything starts. Every step is a make target, so it runs locally the same way. `RECORD=none` (run_contract.sh) is the no-recording mode the drift run uses; the unpinned build is `VIRTUALMIN_LAB_UNPINNED=1 VIRTUALMIN_LAB_TAG=latest lab.sh build`.
 
+### /etc history (ADR-0077)
+
+The lab images run Debian 12, and the lab drives playbooks through `AnsibleService`, so each run carries a Platform
+run id. The bracket tasks are no-ops on a lab node until `common_base.yml` has installed etckeeper. The lab spike for
+#777 used `praho-virtualmin-lab:8.3.0` to fix the ignore list:
+- private keys sit in `ssl.key`, `ssl.everything`, `webmin/miniserv.pem`, `ssl/private/` and the SSH host keys;
+- `ssl.combined` holds none;
+- the rest of Virtualmin's churn sits in tracked files and goes to the daily commit.
+
+The role itself is tested on Ubuntu by `make test-deploy-docker FILE=tests/deploy/test_etckeeper_role_docker.py`.
+
 ## Limits
 
 The lab is not a production node. It does not provide:

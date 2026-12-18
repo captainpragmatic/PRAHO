@@ -117,6 +117,15 @@ Given a Hetzner key, `deploy_node` produces an **active, credentialed** `Virtual
    Record the tested playbook SHA and installed versions. Repeat the capability drill when that contract changes.
 6. Record RTO (deploy start → active) and note any manual step you had to take — the goal is **zero**.
 
+7. **Check the /etc history (ADR-0077).** On the node:
+   - `git -C /etc log --oneline` shows the package's `Initial commit`, then
+     `praho: common_base.yml <run id> (before etckeeper existed)`, then one commit per later playbook that changed
+     `/etc`. The run ids match Platform's `Running: … (run <id>)` log lines.
+   - `find /etc/.git /etc/.etckeeper -perm /077` prints nothing.
+   - `git -C /etc status` is clean, and `ls /var/lib/praho-etckeeper/runs` is empty after a successful deploy.
+   - Re-running `common_base.yml` makes no new commit.
+   - For a manual `ansible-playbook` run, pass `-e praho_run_id=$(uuidgen)`.
+
 ## Debugging aids
 - Hidden API-user error → do NOT flip `no_log: false` (it logs the plaintext password). Re-run the helper
   on the node with a dummy login and password on stdin to read its error.

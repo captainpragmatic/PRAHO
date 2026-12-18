@@ -121,7 +121,10 @@ ENV PATH="/app/.venv/bin:$PATH"
 # Copy platform service code (includes assets/ and static/)
 COPY services/platform/ /app/services/platform/
 COPY shared/ /app/shared/
+# Every role the node playbooks use (roles_path is the shared deploy/ansible/roles); the runtime test lists them.
+COPY deploy/ansible/roles/etckeeper/ /app/deploy/ansible/roles/etckeeper/
 COPY deploy/ansible/roles/ssh-hardening/ /app/deploy/ansible/roles/ssh-hardening/
+COPY deploy/ansible/roles/virtualmin-web-only/ /app/deploy/ansible/roles/virtualmin-web-only/
 
 # Copy entrypoint script
 COPY deploy/platform/entrypoint.sh /app/deploy/platform/entrypoint.sh

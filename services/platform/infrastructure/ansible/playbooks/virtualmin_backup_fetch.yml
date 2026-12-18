@@ -52,6 +52,26 @@
           - backup_archive.stat.checksum is match('^[0-9a-f]{64}$')
         fail_msg: "Backup archive is absent, unsafe, empty, or exceeds the spool budget"
 
+    # One id per run, fixed now: a generated cli id must be the same in the before and after steps.
+    - name: Choose this run's etckeeper id
+      ansible.builtin.set_fact:
+        praho_etckeeper_run_id: "{{ praho_run_id | default('cli-' ~ lookup('ansible.builtin.password', '/dev/null length=16 chars=ascii_lowercase,digits')) }}"
+        praho_etckeeper_run_generated: "{{ praho_run_id is not defined }}"
+
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - before
+          - virtualmin_backup_fetch.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     # Generated inventory connects as root. Do not enable become here:
     # fetch with become invokes slurp and doubles archive memory consumption.
     - name: Fetch archive directly to the private controller spool
@@ -80,3 +100,17 @@
     - name: Emit structured backup checksum
       ansible.builtin.debug:
         msg: "BACKUP_SHA256={{ backup_sha256 }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - after
+          - virtualmin_backup_fetch.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

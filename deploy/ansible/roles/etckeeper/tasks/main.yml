@@ -1,0 +1,276 @@
+---
+# etckeeper on every PRAHO host (#777, ADR-0077).
+# Order is the safety property: the package's postinst makes the first commit, so the ignore rules and the private-key
+# guard are in place, and proven, before it is installed. Nothing here rewrites history; a repository that already
+# holds a secret is refused for an operator to handle.
+
+- name: Install git for the /etc repository checks
+  ansible.builtin.apt:
+    name: git
+    state: present
+
+- name: Create the private etckeeper recording state
+  ansible.builtin.file:
+    path: /var/lib/praho-etckeeper
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the etckeeper recording and check helpers
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/sbin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - praho-etckeeper-commit
+    - praho-etckeeper-check
+
+- name: Write the secret patterns and the ignore samples the checks use
+  ansible.builtin.copy:
+    content: "{{ item.lines | join('\n') }}\n"
+    dest: "/var/lib/praho-etckeeper/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - { name: secret-patterns, lines: "{{ etckeeper_secret_patterns }}" }
+    - { name: must-ignore, lines: "{{ etckeeper_must_ignore_samples + etckeeper_must_ignore_churn_samples }}" }
+    - { name: must-keep, lines: "{{ etckeeper_must_keep_samples }}" }
+    - { name: nothing, lines: [] }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Read the existing /etc repository
+  ansible.builtin.stat:
+    path: /etc/.git
+  register: etckeeper_repository
+
+- name: Read the existing etckeeper configuration
+  ansible.builtin.slurp:
+    src: /etc/etckeeper/etckeeper.conf
+  register: etckeeper_existing_conf
+  when: etckeeper_repository.stat.exists
+
+- name: Require an existing /etc repository to be etckeeper's git repository
+  ansible.builtin.assert:
+    that:
+      - etckeeper_existing_conf.content | b64decode is search('(?m)^VCS="git"$')
+    fail_msg: /etc/.git exists but etckeeper is not configured for git; refusing to adopt an unknown repository.
+  when: etckeeper_repository.stat.exists
+
+- name: Refuse an existing /etc history or index that holds a secret path
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-check, history, /var/lib/praho-etckeeper/secret-patterns]
+  changed_when: false
+  when: etckeeper_repository.stat.exists and not ansible_check_mode
+
+- name: Keep private keys and Webmin churn out of /etc history before the first commit
+  ansible.builtin.blockinfile:
+    path: /etc/.gitignore
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+    marker: "# {mark} PRAHO ignores (head)"
+    insertbefore: BOF
+    block: "{{ (etckeeper_secret_patterns + etckeeper_churn_patterns) | join('\n') }}"
+
+- name: Prove the ignore rules before the package's first commit
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/praho-etckeeper-check
+      - ignored
+      - /etc/.gitignore
+      - /var/lib/praho-etckeeper/must-ignore
+      - /var/lib/praho-etckeeper/nothing
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Create the etckeeper commit hook directories
+  ansible.builtin.file:
+    path: "/etc/etckeeper/{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [commit.d, pre-commit.d]
+
+# commit.d covers every etckeeper commit between staging and committing; pre-commit.d runs from the git pre-commit
+# hook too, so a hand-run `git commit` in /etc keeps a key out as well.
+- name: Refuse private keys in every etckeeper commit
+  ansible.builtin.copy:
+    src: 40praho-private-key-guard
+    dest: "/etc/etckeeper/{{ item }}/40praho-private-key-guard"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [commit.d, pre-commit.d]
+
+- name: Install etckeeper
+  ansible.builtin.apt:
+    name: etckeeper
+    state: present
+
+- name: Configure etckeeper for git with apt pairs and a daily commit
+  ansible.builtin.lineinfile:
+    path: /etc/etckeeper/etckeeper.conf
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line | default(omit) }}"
+    state: "{{ item.state | default('present') }}"
+  loop:
+    - { regexp: '^#?\s*VCS=', line: 'VCS="git"' }
+    - { regexp: '^#?\s*AVOID_COMMIT_BEFORE_INSTALL=', line: "AVOID_COMMIT_BEFORE_INSTALL=0" }
+    - { regexp: '^AVOID_DAILY_AUTOCOMMITS=', state: absent }
+  loop_control:
+    label: "{{ item.regexp }}"
+  when: not ansible_check_mode
+
+- name: Initialise the /etc repository when the package left none
+  ansible.builtin.command:
+    argv: [etckeeper, init]
+    creates: /etc/.git
+  register: etckeeper_initialised
+  when: not ansible_check_mode
+
+# `etckeeper init` stages /etc without committing; committing at once runs the private-key guard over what it staged.
+- name: Commit the newly initialised repository through the private-key guard
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-commit, baseline, etckeeper-init, "{{ praho_etckeeper_run_id | default(praho_run_id | default('cli')) }}"]
+  when: not ansible_check_mode and etckeeper_initialised is changed
+
+- name: Track dpkg's kept conffiles and keep secrets ignored after etckeeper's own section
+  ansible.builtin.blockinfile:
+    path: /etc/.gitignore
+    marker: "# {mark} PRAHO ignores (tail)"
+    insertafter: EOF
+    block: "{{ (['!*.dpkg-old', '!*.dpkg-dist'] + etckeeper_churn_patterns + etckeeper_secret_patterns) | join('\n') }}"
+  when: not ansible_check_mode
+
+# Adopting an existing repository: a file it already tracks that the rules now ignore (Webmin's lock and in-flight
+# files) stops being tracked; the role's closing commit records that. Secrets never reach here: they were refused above.
+- name: Stop tracking files the ignore rules exclude
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-check, untrack-ignored]
+  register: etckeeper_untracked
+  changed_when: "etckeeper_untracked.stdout is search('untracked [1-9]')"
+  when: not ansible_check_mode
+
+- name: Read the repository's sharing mode
+  ansible.builtin.command:
+    argv: [git, -C, /etc, config, --get, core.sharedRepository]
+  register: etckeeper_shared_mode
+  changed_when: false
+  failed_when: etckeeper_shared_mode.rc not in [0, 1]
+  when: not ansible_check_mode
+
+- name: Create every new repository file root-only
+  ansible.builtin.command:
+    argv: [git, -C, /etc, config, core.sharedRepository, "0600"]
+  when: not ansible_check_mode and etckeeper_shared_mode.stdout != "0600"
+
+- name: Find repository files readable by anyone but root
+  ansible.builtin.command:
+    argv: [find, /etc/.git, /etc/.etckeeper, -perm, /077]
+  register: etckeeper_open_files
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Make the existing repository files root-only
+  ansible.builtin.command:
+    argv: [chmod, -R, go-rwx, /etc/.git, /etc/.etckeeper]
+  when: not ansible_check_mode and etckeeper_open_files.stdout | length > 0
+
+- name: Run the daily autocommit timer
+  ansible.builtin.systemd:
+    name: etckeeper.timer
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+- name: Record that this host's /etc repository is installed
+  ansible.builtin.copy:
+    content: "installed by the PRAHO etckeeper role\n"
+    dest: /var/lib/praho-etckeeper/installed
+    owner: root
+    group: root
+    mode: "0600"
+  when: not ansible_check_mode
+
+- name: Read the repository ownership and access
+  ansible.builtin.command:
+    argv: [find, /etc/.git, /etc/.etckeeper, -perm, /077, -o, "!", -user, root]
+  register: etckeeper_access
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Require a root-only /etc repository
+  ansible.builtin.assert:
+    that:
+      - etckeeper_access.stdout | length == 0
+    fail_msg: "Group/world-accessible or non-root paths in the /etc repository: {{ etckeeper_access.stdout_lines[:5] }}"
+  when: not ansible_check_mode
+
+- name: Prove the assembled ignore rules
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/praho-etckeeper-check
+      - ignored
+      - /etc/.gitignore
+      - /var/lib/praho-etckeeper/must-ignore
+      - /var/lib/praho-etckeeper/must-keep
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: List tracked files that the ignore rules exclude
+  ansible.builtin.command:
+    argv: [git, -C, /etc, ls-files, --cached, --ignored, --exclude-standard]
+  register: etckeeper_tracked_ignored
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Require that no ignored file is tracked
+  ansible.builtin.assert:
+    that:
+      - etckeeper_tracked_ignored.stdout | length == 0
+    fail_msg: "Tracked despite the ignore rules: {{ etckeeper_tracked_ignored.stdout_lines[:5] }}"
+  when: not ansible_check_mode
+
+- name: Require a history free of secret paths after the first commit
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-check, history, /var/lib/praho-etckeeper/secret-patterns]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Check for private keys the commit guard kept out of history
+  ansible.builtin.stat:
+    path: /var/lib/praho-etckeeper/refused-keys
+  register: etckeeper_refused_file
+
+- name: Read the private keys the commit guard kept out of history
+  ansible.builtin.slurp:
+    src: /var/lib/praho-etckeeper/refused-keys
+  register: etckeeper_refused_keys
+  when: etckeeper_refused_file.stat.exists and etckeeper_refused_file.stat.size > 0
+
+- name: Report the private keys the commit guard kept out of history
+  ansible.builtin.debug:
+    msg: >-
+      The etckeeper guard kept these private keys out of /etc history: add them to etckeeper_secret_patterns, then
+      clear /var/lib/praho-etckeeper/refused-keys. {{ etckeeper_refused_keys.content | b64decode }}
+  when: etckeeper_refused_keys.content is defined
+
+# Inside a bracketing playbook (common_base.yml) this opens that run's record, so its after-commit closes it. On a
+# host with no bracket (Platform and Portal) it commits the role's own changes, leaving a clean tree.
+- name: Record the role's configuration changes
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/praho-etckeeper-commit
+      - "{{ 'bootstrap' if etckeeper_bracket_playbook else 'baseline' }}"
+      - "{{ etckeeper_bracket_playbook or 'etckeeper-role' }}"
+      - "{{ praho_etckeeper_run_id | default(praho_run_id | default('cli')) }}"
+  register: etckeeper_recorded
+  changed_when: "etckeeper_recorded.stdout is search('^praho-etckeeper: committed')"
+  when: not ansible_check_mode

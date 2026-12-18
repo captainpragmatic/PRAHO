@@ -1,0 +1,132 @@
+#!/bin/sh
+# Checks for the etckeeper role (#777, ADR-0077). Both run git's own ignore matching in a throwaway repository, so they
+# test exactly what git will do, and both fail closed when git itself fails.
+#
+#   praho-etckeeper-check history <patterns file>
+#       Fails when any path ever recorded in the /etc history (every commit's diff against each parent, merges and
+#       the root commit included) or in the index matches a secret pattern, or when any blob reachable from a ref or
+#       the index holds a PEM private key, whatever its name.
+#   praho-etckeeper-check untrack-ignored
+#       Takes every tracked file the ignore rules now exclude out of the /etc index (working copies kept).
+#   praho-etckeeper-check ignored <gitignore file> <must-ignore list> <must-keep list>
+#       Fails unless every must-ignore sample path is ignored and no must-keep sample path is, under that file.
+#
+# PRAHO_ETCKEEPER_ETC exists for the tests; only root can set it here.
+set -eu
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
+ETC=${PRAHO_ETCKEEPER_ETC:-/etc}
+
+die() {
+	printf 'praho-etckeeper-check: %s\n' "$*" >&2
+	exit 2
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+git init -q "$work/match" || die "git init failed"
+
+# Writes the matching paths of a NUL-separated list to $work/matched, one per line; exit 0 when some match, 1 when
+# none. A git failure exits the script: it is never read as "nothing matched". Never call this in $(...).
+matches() {
+	# Empty entries (git log -z separates commits with them) are not paths; perl-base is on every Debian host.
+	perl -0 -ne 'print if length > 1' "$1" >"$work/list.z" || die "could not read the path list"
+	rc=0
+	[ -s "$work/list.z" ] || rc=1
+	[ "$rc" -eq 1 ] || git -C "$work/match" check-ignore --no-index --stdin -z <"$work/list.z" >"$work/matched.z" || rc=$?
+	[ "$rc" -ne 1 ] || : >"$work/matched.z"
+	case "$rc" in
+	0 | 1) tr '\0' '\n' <"$work/matched.z" >"$work/matched" ;;
+	*) die "git check-ignore failed ($rc)" ;;
+	esac
+	return "$rc"
+}
+
+[ "$#" -ge 1 ] || die "usage: history <patterns> | untrack-ignored | ignored <gitignore> <must-ignore> <must-keep>"
+case "$1" in
+history)
+	[ "$#" -eq 2 ] || die "usage: history <patterns file>"
+	cp "$2" "$work/match/.gitignore"
+	git -C "$ETC" log --all -m --name-only --format= -z >"$work/paths" || die "git log failed in $ETC"
+	git -C "$ETC" ls-files --cached -z >>"$work/paths" || die "git ls-files failed in $ETC"
+	if matches "$work/paths"; then
+		printf 'praho-etckeeper-check: secret paths are in the %s history or index:\n' "$ETC" >&2
+		cat "$work/matched" >&2
+		echo "Re-initialise the repository or rewrite its history (see the etckeeper role README); PRAHO never does." >&2
+		exit 1
+	fi
+	# Contents too: a key committed under any name, and since renamed or removed, is still in the history. Every blob
+	# reachable from any ref or the index is read once; perl runs git itself so a git failure is never "no key".
+	git -C "$ETC" rev-list --all --objects >"$work/objects" || die "git rev-list failed in $ETC"
+	git -C "$ETC" ls-files --cached -s >"$work/index" || die "git ls-files failed in $ETC"
+	{
+		cut -d' ' -f1 "$work/objects"
+		awk '{ print $2 }' "$work/index"
+	} | sort -u >"$work/ids"
+	rc=0
+	perl -e '
+		my ($etc, $ids) = @ARGV;
+		open(STDIN, "<", $ids) or die "cannot read the object list\n";
+		open(my $git, "-|", "git", "-C", $etc, "cat-file", "--batch") or die "cannot run git cat-file\n";
+		binmode $git;
+		my $found = 0;
+		while (my $header = <$git>) {
+			chomp $header;
+			my ($id, $type, $size) = split / /, $header;
+			die "object $id is missing\n" unless defined $size;
+			my $got = read($git, my $data, $size);
+			die "short read of $id\n" unless defined $got && $got == $size;
+			read($git, my $newline, 1);
+			if ($type eq "blob" && $data =~ /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|---- BEGIN SSH[2] ENCRYPTED PRIVATE KEY ----/) {
+				print "$id\n";
+				$found = 1;
+			}
+		}
+		close($git) or die "git cat-file failed\n";
+		exit($found ? 1 : 0);
+	' "$ETC" "$work/ids" >"$work/key-blobs" || rc=$?
+	case "$rc" in
+	0) ;;
+	1)
+		echo "praho-etckeeper-check: private keys are in the $ETC history or index, at:" >&2
+		awk 'NR == FNR { key[$1] = 1; next } ($1 in key) { $1 = ""; sub(/^ /, ""); print }' \
+			"$work/key-blobs" "$work/objects" >&2
+		# Staged but never committed (after `etckeeper init`): the index names them.
+		awk 'NR == FNR { key[$1] = 1; next } ($2 in key) { sub(/^[^\t]*\t/, ""); print "(index) " $0 }' \
+			"$work/key-blobs" "$work/index" >&2
+		echo "Re-initialise the repository or rewrite its history (see the etckeeper role README); PRAHO never does." >&2
+		exit 1
+		;;
+	*) die "could not read the $ETC history ($rc)" ;;
+	esac
+	echo "praho-etckeeper-check: history clean"
+	;;
+ignored)
+	[ "$#" -eq 4 ] || die "usage: ignored <gitignore file> <must-ignore list> <must-keep list>"
+	cp "$2" "$work/match/.gitignore"
+	tr '\n' '\0' <"$3" >"$work/ignore"
+	tr '\n' '\0' <"$4" >"$work/keep"
+	missed=""
+	while IFS= read -r sample; do
+		[ -n "$sample" ] || continue
+		printf '%s\0' "$sample" >"$work/one"
+		matches "$work/one" >/dev/null || missed="$missed $sample"
+	done <"$3"
+	[ -z "$missed" ] || die "not ignored:$missed"
+	if matches "$work/keep"; then
+		die "ignored but must stay tracked: $(tr '\n' ' ' <"$work/matched")"
+	fi
+	echo "praho-etckeeper-check: ignore rules hold"
+	;;
+untrack-ignored)
+	[ "$#" -eq 1 ] || die "usage: untrack-ignored"
+	git -C "$ETC" ls-files -z --cached --ignored --exclude-standard >"$work/tracked-ignored" ||
+		die "git ls-files failed in $ETC"
+	count=$(tr -cd '\0' <"$work/tracked-ignored" | wc -c | tr -d ' ')
+	if [ "$count" -gt 0 ]; then
+		xargs -0 git -C "$ETC" --literal-pathspecs rm --cached -q -- <"$work/tracked-ignored" || die "git rm --cached failed in $ETC"
+	fi
+	echo "praho-etckeeper-check: untracked $count"
+	;;
+*) die "unknown check $1" ;;
+esac
