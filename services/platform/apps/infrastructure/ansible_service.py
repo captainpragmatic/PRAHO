@@ -56,6 +56,16 @@ logger = logging.getLogger(__name__)
 # etckeeper commits and journal and the Platform log line, so a node commit can be matched to its run (#777,
 # ADR-0077). The transport sets it last: no caller or vars builder chooses it.
 _PLAYBOOK_RUN_ID: ContextVar[str | None] = ContextVar("praho_playbook_run_id", default=None)
+# Facts the node playbooks set themselves (their etckeeper id chooser). Passed as extra-vars they would outrank that
+# set_fact, so the transport drops them, as it sets praho_run_id, after every merge.
+_PLAYBOOK_OWNED_VARS = ("praho_etckeeper_run_id", "praho_etckeeper_run_generated")
+
+
+def _own_run_vars(vars_dict: dict[str, Any], run_id: str) -> None:
+    for name in _PLAYBOOK_OWNED_VARS:
+        vars_dict.pop(name, None)
+    vars_dict["praho_run_id"] = run_id
+
 
 # Path to ansible files
 ANSIBLE_BASE_PATH = Path(__file__).parent.parent.parent / "infrastructure" / "ansible"
@@ -683,7 +693,7 @@ class AnsibleService:
             if reviewed_policy is not None:
                 vars_dict.update(reviewed_policy)
             run_id = str(_PLAYBOOK_RUN_ID.get())
-            vars_dict["praho_run_id"] = run_id
+            _own_run_vars(vars_dict, run_id)
             # Pass vars via a 0600 temp file (`-e @file`), never `-e <json>` on the
             # command line: extra_vars can carry secrets (the Virtualmin API
             # password, #347) that would otherwise leak into the process list.
@@ -941,7 +951,7 @@ class AnsibleService:
         if policy is not None:
             trusted_lines += [identity.host + " " + line.split(" ", 1)[1] for line in identity.trusted_keys]
             vars_dict.update(self._imported_security_variables(trust, identity.key, policy or {}))
-        vars_dict["praho_run_id"] = run_id
+        _own_run_vars(vars_dict, run_id)
         trust.write_text("\n".join(trusted_lines) + "\n")
         variables.write_text(json.dumps(vars_dict))
 

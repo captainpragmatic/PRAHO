@@ -17,12 +17,14 @@ etckeeper_secret_patterns:
   - "letsencrypt/keys/"
   - "letsencrypt/accounts/"
 
-# Webmin's in-flight write files, and native.yml's operation lock directory on Platform hosts. Other panel churn (a
-# domain file's lastsave, Virtualmin's caches in its config) lives inside tracked files and the daily commit records it.
+# Webmin's in-flight write files, and native.yml's operation lock directory and hold markers on Platform and Portal
+# hosts (native.yml clears the last hold after its closing commit). Other panel churn (a domain file's lastsave,
+# Virtualmin's caches in its config) lives inside tracked files, and the daily commit records it.
 etckeeper_churn_patterns:
   - "webmin/**/*.lock"
   - "webmin/**/*.webmintmp.*"
   - "praho-native-operation/"
+  - "praho-native/hold-*"
 
 # Key sample paths the role proves against /etc/.gitignore before and after the package's first commit.
 etckeeper_must_ignore_samples:
@@ -46,6 +48,8 @@ etckeeper_must_ignore_churn_samples:
   - "webmin/virtual-server/domains/1.lock"
   - "webmin/virtual-server/domains/1.webmintmp.42.1"
   - "praho-native-operation/owner"
+  - "praho-native/hold-portal"
+  - "praho-native/hold-workers"
 etckeeper_must_keep_samples:
   - "ssl/virtualmin/1/ssl.cert"
   - "ssl/virtualmin/1/ssl.combined"

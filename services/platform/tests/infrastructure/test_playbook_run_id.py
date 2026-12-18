@@ -67,7 +67,18 @@ class ManagedRunIdTests(SimpleTestCase):
         self.enterContext(patch.object(AnsibleService, "_wait_for_ssh", return_value=Ok(True)))
         self.enterContext(patch.object(AnsibleService, "_generate_inventory", return_value=Path("praho-inventory")))
         # A caller's (or a vars builder's) praho_run_id never reaches the node: the transport owns it.
-        self.enterContext(patch.object(AnsibleService, "_build_vars", return_value={"praho_run_id": "caller-chosen"}))
+        self.enterContext(
+            patch.object(
+                AnsibleService,
+                "_build_vars",
+                return_value={
+                    "praho_run_id": "caller-chosen",
+                    # As extra-vars these would outrank the playbooks' own chooser set_fact (#910).
+                    "praho_etckeeper_run_id": "caller-chosen",
+                    "praho_etckeeper_run_generated": True,
+                },
+            )
+        )
 
     def test_a_run_and_its_nested_firewall_and_ssh_runs_share_one_fresh_id(self) -> None:
         with self.assertLogs(MODULE, "INFO") as logs:
@@ -76,6 +87,9 @@ class ManagedRunIdTests(SimpleTestCase):
         self.assertEqual([name for name, _ in self.runs], ["virtualmin_firewall.yml", "ssh-hardening.yml", "common_base.yml"])
         ids = {variables["praho_run_id"] for _, variables in self.runs}
         self.assertEqual(len(ids), 1)
+        for _, variables in self.runs:
+            self.assertNotIn("praho_etckeeper_run_id", variables)
+            self.assertNotIn("praho_etckeeper_run_generated", variables)
         run_id = ids.pop()
         self.assertRegex(run_id, RUN_ID)
         self.assertIn(f"Running: common_base.yml on 203.0.113.10 (run {run_id})", "\n".join(logs.output))
@@ -120,7 +134,14 @@ class ImportedRunIdTests(SimpleTestCase):
             self.assertLogs(MODULE, "INFO") as logs,
         ):
             first = self.service.run_server_playbook(
-                self.server, "virtualmin_backup_fetch.yml", {"archive_name": "fixture", "praho_run_id": "caller-chosen"}
+                self.server,
+                "virtualmin_backup_fetch.yml",
+                {
+                    "archive_name": "fixture",
+                    "praho_run_id": "caller-chosen",
+                    "praho_etckeeper_run_id": "caller-chosen",
+                    "praho_etckeeper_run_generated": True,
+                },
             )
             second = self.service.run_server_playbook(self.server, "virtualmin_backup_fetch.yml", {"archive_name": "fixture"})
         self.assertTrue(first.is_ok() and second.is_ok())
@@ -129,4 +150,7 @@ class ImportedRunIdTests(SimpleTestCase):
             self.assertRegex(run_id, RUN_ID)
         self.assertNotEqual(ids[0], ids[1])
         self.assertEqual(seen[0]["archive_name"], "fixture")
+        for variables in seen:
+            self.assertNotIn("praho_etckeeper_run_id", variables)
+            self.assertNotIn("praho_etckeeper_run_generated", variables)
         self.assertIn(f"Running: virtualmin_backup_fetch.yml on imported.example.test (run {ids[0]})", "\n".join(logs.output))

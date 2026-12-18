@@ -129,7 +129,8 @@ times out. The journal covers both.
 
 `AnsibleService` gives each top-level run a fresh `uuid4` hex id (`praho_run_id`), shared by the firewall and SSH runs
 it starts first. Imported-server runs get their own. It is set last, after every caller and policy merge, so no caller
-chooses it, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
+chooses it. The playbook-owned `praho_etckeeper_run_id`/`praho_etckeeper_run_generated` are dropped there too, because
+as extra-vars they would outrank the playbooks' own chooser, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
 `native_operation_token`, and its after-step runs before customer traffic reopens. A direct command-line run without
 `praho_run_id` gets `cli-<16 random characters>`. Each playbook chooses it once, with `set_fact` before its
 before-step, so the before and after steps share it and overlapping runs keep separate records. The chooser also records whether
@@ -156,6 +157,8 @@ are recorded truthfully as playbook changes:
 
 - The ssh-hardening rollback timer rewrites `sshd_config` after the play. That change shows as a change outside the
   run.
+- native.yml's hold markers (`praho-native/hold-*`) and its operation lock directory are ignored as churn: the last
+  hold is cleared after the closing commit, which would otherwise leave an unattributed deletion.
 - Virtualmin's own churn sits inside tracked files and lands in the daily commit: a domain file's
   `lastsave`/`lastsave_script`, and the IP and Let's Encrypt caches in `virtual-server/config`. Only Webmin's lock
   and in-flight write files are ignored.

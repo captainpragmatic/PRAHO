@@ -96,6 +96,10 @@ class Node:
         systemctl = bin_dir / "systemctl"
         systemctl.write_text('#!/bin/sh\necho "${FAKE_DAILY_STATE:-inactive}"\n')
         systemctl.chmod(0o755)
+        # mktemp that fails on request, as it does with a full or unwritable /tmp (TMPDIR alone is not enough on macOS).
+        mktemp = bin_dir / "mktemp"
+        mktemp.write_text('#!/bin/sh\n[ -z "${FAKE_MKTEMP_FAIL:-}" ] || exit 1\nexec /usr/bin/mktemp "$@"\n')
+        mktemp.chmod(0o755)
         self.env = {
             **os.environ,
             # The helper fixes its own PATH (system directories first), so the fakes go through its test-only seam;
@@ -852,3 +856,68 @@ def test_an_unknown_leading_flag_is_ignored_with_a_notice(node: Node) -> None:
     assert after.returncode == 0, after.stderr
     assert "ignoring unknown option --future-y=1" in after.stderr
     assert after.stdout.startswith("praho-etckeeper: clean after")
+
+
+def test_an_after_step_without_a_writable_tmpdir_still_records_and_never_fails(node: Node, tmp_path: Path) -> None:
+    """A full or unwritable /tmp must not abort native.yml before customers return (PR #910)."""
+    unwritable = tmp_path / "no-tmp"
+    unwritable.mkdir(mode=0o500)
+    assert node.record("before").returncode == 0
+    (node.etc / "x.conf").write_text("x\n")
+    after = node.record("after", TMPDIR=str(unwritable), FAKE_MKTEMP_FAIL="1")
+    assert after.returncode == 0, after.stderr
+    assert after.stdout.startswith(f"praho-etckeeper: committed after virtualmin_quota.yml {RUN}")
+
+    assert node.record("before", run="feedc0de").returncode == 0
+    (node.etc / ".git/index.lock").write_text("")
+    failed = node.record(
+        "after", run="feedc0de", TMPDIR=str(unwritable), FAKE_MKTEMP_FAIL="1", PRAHO_ETCKEEPER_INDEX_WAIT="1"
+    )
+    assert failed.returncode == 0, failed.stderr
+    assert failed.stdout.startswith("praho-etckeeper: error after virtualmin_quota.yml feedc0de")
+    assert node.journal()[-1].endswith("result=error")
+
+
+def _etc_writes(tasks: list[dict[str, Any]], playbooks: Path) -> set[str]:
+    """/etc paths a task list creates, changes or removes, following include_tasks into native/."""
+    written: set[str] = set()
+    for task in tasks:
+        for section in ("block", "rescue", "always"):
+            written |= _etc_writes(task.get(section, []), playbooks)
+        for module in ("include_tasks", "ansible.builtin.include_tasks", "import_tasks", "ansible.builtin.import_tasks"):
+            if module in task:
+                included = task[module] if isinstance(task[module], str) else task[module]["file"]
+                written |= _etc_writes(yaml.safe_load((playbooks / included).read_text()) or [], playbooks)
+        for module in ("file", "copy", "template", "lineinfile", "blockinfile"):
+            for name in (module, f"ansible.builtin.{module}"):
+                spec = task.get(name)
+                if isinstance(spec, dict):
+                    path = str(spec.get("path") or spec.get("dest") or "")
+                    if path.startswith("/etc/"):
+                        written.add(path)
+    return written
+
+
+def test_nothing_native_yml_changes_after_its_after_commit_is_left_unattributed(tmp_path: Path) -> None:
+    """The closing commit runs before customers return; what the last plays touch must be ignored churn (PR #910)."""
+    playbooks = NATIVE.parent
+    plays = yaml.safe_load(NATIVE.read_text())
+    after = [play["name"] for play in plays].index("Record this native operation's configuration changes")
+    written: set[str] = set()
+    for play in plays[after + 1 :]:
+        if "import_playbook" in play:
+            for imported in yaml.safe_load((playbooks / play["import_playbook"]).read_text()):
+                written |= _etc_writes(imported.get("tasks", []), playbooks)
+        else:
+            written |= _etc_writes(play.get("tasks", []), playbooks)
+    assert written == {"/etc/praho-native/hold-portal"}
+    values = defaults()
+    rules = samples(tmp_path, "rules", values["etckeeper_churn_patterns"])
+    result = check(
+        "ignored",
+        rules,
+        samples(tmp_path, "ignore", [path.removeprefix("/etc/") for path in sorted(written)]),
+        samples(tmp_path, "keep", []),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "praho-native/hold-portal" in values["etckeeper_must_ignore_churn_samples"]

@@ -296,23 +296,36 @@ fi
 
 # after: the operation it closes has already happened. Never fail it over the record: journal, log and print the
 # error, leave the run's record open (later commits name it), and exit 0.
-errors=$(mktemp)
-trap 'rm -f "$errors"' EXIT
+# Nothing on this path may exit under set -e before the handler: no temporary file (a full /tmp) means the errors go
+# straight to stderr and the reason is the exit status.
 set +e
-(
-	set -e
-	record_run
-) 2>"$errors"
-status=$?
-set -e
-cat "$errors" >&2
+errors=$(mktemp 2>/dev/null)
+[ -n "$errors" ] || echo "praho-etckeeper: no temporary file for the error text; continuing without it" >&2
+trap '[ -z "$errors" ] || rm -f "$errors"' EXIT
+if [ -n "$errors" ]; then
+	(
+		set -e
+		record_run
+	) 2>"$errors"
+	status=$?
+	cat "$errors" >&2
+	reason=$(sed -n 's/^praho-etckeeper: error: //p' "$errors" | tail -n 1)
+else
+	(
+		set -e
+		record_run
+	)
+	status=$?
+	reason=""
+fi
 [ "$status" -ne 0 ] || exit 0
-reason=$(sed -n 's/^praho-etckeeper: error: //p' "$errors" | tail -n 1)
 [ -n "$reason" ] || reason="exited $status"
-[ ! -d "$STATE" ] ||
+if [ -d "$STATE" ]; then
 	printf '%s after %s %s head=%s result=error\n' "$now" "$playbook" "$run" \
-		"$(git -C "$ETC" rev-parse --verify -q HEAD || echo none)" >>"$STATE/journal" || true
+		"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" 2>/dev/null ||
+		echo "praho-etckeeper: could not journal the error" >&2
+fi
 message="praho-etckeeper: error after $playbook $run, the play continues and its record stays open: $reason"
-command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message" || true
+command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message"
 echo "$message"
 exit 0
