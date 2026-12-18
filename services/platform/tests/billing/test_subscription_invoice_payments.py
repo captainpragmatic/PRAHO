@@ -131,7 +131,7 @@ class _SubscriptionInvoicePaymentFixture:
             activated_at=now - timedelta(days=30),
             expires_at=now,
         )
-        next_period_end = next_billing_period_end(now, "monthly", anchor_day=now.day)
+        next_period_end = next_billing_period_end(now, "monthly", anchor_day=operator_local_date(now).day)
         self.subscription = Subscription.objects.create(
             customer=self.customer,
             product=self.product,
