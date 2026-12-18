@@ -15,7 +15,7 @@ have stored:
 - the next notice, billing and charge times, unless the renewal they schedule is already prepared;
 - the period end and charge time of every upcoming cycle that is unprepared and has no frozen terms,
   in order, each starting where the previous one now ends if they were contiguous. A subscription
-  whose moved cycles would overlap a prepared one is left wholly unchanged and logged.
+  whose proposed cycles would overlap anywhere is left wholly unchanged and logged.
 
 Never touched: current_period_start/current_period_end (paid for); any cycle with a proforma,
 invoice or usage invoice or that has left "unbilled" (a prepared commitment); an active cycle (it
@@ -32,6 +32,7 @@ from __future__ import annotations
 import calendar
 import logging
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
@@ -132,7 +133,7 @@ def set_operator_billing_anchors(apps, schema_editor) -> None:
         if cycle_moves is None:
             logger.warning(
                 "⚠️ [Billing] Migration 0024 left subscription %s unchanged: moving its upcoming cycles onto the "
-                "operator calendar would overlap a prepared cycle; reconcile it by hand (ADR-0071)",
+                "operator calendar would make billing cycles overlap; reconcile it by hand (ADR-0071)",
                 row["pk"],
             )
             continue
@@ -159,11 +160,12 @@ def set_operator_billing_anchors(apps, schema_editor) -> None:
 
 
 def _cycle_moves(cycles, row, anchor: int | None) -> list[tuple[object, datetime, datetime]] | None:
-    """The new (pk, start, end) of every movable cycle, or None if they would overlap a prepared one.
+    """The new (pk, start, end) of every movable cycle, or None if the result would overlap anywhere.
 
     Movable cycles are taken in order. A cycle that started where the previous movable one ended
     starts where that one now ends, so contiguous periods stay contiguous; `.update()` skips the
-    model's overlap check, so the check is made here, against the cycles that may not move.
+    model's overlap check, so the whole proposed timeline (moved cycles and the ones that may not move)
+    is checked here before anything is written.
     """
     movable_filter = {
         "proforma__isnull": True,
@@ -185,10 +187,13 @@ def _cycle_moves(cycles, row, anchor: int | None) -> list[tuple[object, datetime
         end = _next_end(start, row["billing_cycle"], anchor, row["custom_cycle_days"])
         if end is None:
             end = cycle["period_end"]
-        if any(start < other["period_end"] and other["period_start"] < end for other in fixed):
-            return None
         moves.append((cycle["pk"], start, end))
         previous = (cycle["period_end"], end)
+
+    # The whole proposed timeline, moved and fixed cycles together, must be free of overlaps.
+    timeline = sorted([(start, end) for _pk, start, end in moves] + [(c["period_start"], c["period_end"]) for c in fixed])
+    if any(later_start < earlier_end for (_s, earlier_end), (later_start, _e) in pairwise(timeline)):
+        return None
     return moves
 
 

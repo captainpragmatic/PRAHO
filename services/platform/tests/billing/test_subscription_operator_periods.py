@@ -422,6 +422,27 @@ class OperatorAnchorMigrationTests(_SubscriptionFixture):
         self.assertEqual(second.period_start, first.period_end)
         self.assertEqual(second.period_end, datetime(2026, 12, 15, 11, 0, tzinfo=UTC))
 
+    def test_a_subscription_whose_moved_cycles_would_overlap_each_other_is_left_unchanged(self) -> None:
+        subscription, first, second = self._contiguous(second_prepared=False)
+        # A third movable cycle 30 minutes after the second: the second grows into it once moved.
+        third = BillingCycle.objects.create(
+            subscription=subscription, period_start=datetime(2026, 12, 15, 10, 30, tzinfo=UTC),
+            period_end=datetime(2027, 1, 15, 10, 30, tzinfo=UTC), status="upcoming",
+            collection_status="unbilled", base_charge_cents=2999,
+        )
+        rows = (
+            Subscription.objects.filter(pk=subscription.pk),
+            BillingCycle.objects.filter(pk=first.pk),
+            BillingCycle.objects.filter(pk=second.pk),
+            BillingCycle.objects.filter(pk=third.pk),
+        )
+        before = [queryset.values().get() for queryset in rows]
+
+        with self.assertLogs("apps.billing.migrations", level="WARNING"):
+            self._forward()
+
+        self.assertEqual([queryset.values().get() for queryset in rows], before)
+
     def test_a_subscription_whose_move_would_overlap_a_prepared_cycle_is_left_unchanged(self) -> None:
         subscription, first, second = self._contiguous(second_prepared=True)
         before = (
