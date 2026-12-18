@@ -14,7 +14,14 @@ of call get that wrong:
 
 Names are resolved through the module's imports, including aliases and imports inside
 functions, and a name rebound locally (a parameter, an assignment) is not mistaken for the
-import. Function bodies are scanned: that is where the clock is read.
+import. Function bodies are scanned: that is where the clock is read. An assignment's value is
+read before its own targets bind (`date = date.today()` reads the import).
+
+Known limit: binding is per scope, not per statement. A scope that imports a name and also
+assigns it (a function doing `from django.utils import timezone` and later `timezone = clock`)
+resolves every read to the import, so `timezone.now().date()` there is flagged even after the
+rebinding. That false positive fails loudly; rename the variable. Flow-sensitive binding is out
+of scope for this lint.
 
 The allowlist names a qualified function, a rule and the exact number of calls it excuses, so a
 second unsafe call in an excused function still fails, and an entry that no longer matches fails
@@ -241,6 +248,36 @@ class _Scanner(ast.NodeVisitor):
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
         self._visit_comprehension(node)
+
+    # -- assignments ---------------------------------------------------------------------------
+    def _visit_value_before_binding(self, targets: list[ast.expr], value: ast.expr) -> None:
+        """Visit an assignment's value as Python evaluates it: before this statement's targets bind.
+
+        `date = date.today()` reads the imported `date`, so the local binding the statement creates is
+        hidden while its value is scanned. Imports are never hidden: they are what the name refers to.
+        """
+        scope, _is_class = self.scopes[-1]
+        names = {name for target in targets for name in _target_names(target)}
+        hidden = {name: scope.pop(name) for name in names if name in scope and scope[name] is None}
+        try:
+            self.visit(value)
+        finally:
+            scope.update(hidden)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._visit_value_before_binding(node.targets, node.value)
+        for target in node.targets:
+            self.visit(target)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.annotation)
+        if node.value is not None:
+            self._visit_value_before_binding([node.target], node.value)
+        self.visit(node.target)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self._visit_value_before_binding([node.target], node.value)
+        self.visit(node.target)
 
     # -- resolution ----------------------------------------------------------------------------
     def _lookup(self, name: str) -> str | None:

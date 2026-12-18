@@ -190,6 +190,33 @@ class ClassScopeTests(SimpleTestCase):
         """
         self.assertEqual(_rules(source), [(5, "now-date"), (6, "now-calendar-attr")])
 
+    def test_an_assignment_value_is_read_before_its_own_target_binds(self) -> None:
+        """`date = date.today()` reads the imported date: Python evaluates the value first."""
+        source = """
+            from datetime import date
+
+            class Report:
+                date = date.today()
+
+            def build():
+                date = date.today()
+                return date
+
+            def annotated():
+                date: object = date.today()
+                return date
+
+            def augmented():
+                date += date.today()
+                return date
+
+            date = date.today()
+        """
+        self.assertEqual(
+            _rules(source),
+            [(5, "banned-clock"), (8, "banned-clock"), (12, "banned-clock"), (16, "banned-clock"), (19, "banned-clock")],
+        )
+
     def test_a_class_body_sees_its_own_names(self) -> None:
         source = """
             from django.utils import timezone

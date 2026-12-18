@@ -83,6 +83,11 @@ without a zone (or with `None`). Its allowlist names a qualified function, a rul
 call in an excused function still fails; the only entry is the ACME client, whose library compares naive local
 deadlines.
 
+Binding is resolved per scope, not per statement (an assignment's value is still read before its own targets bind, so
+`date = date.today()` is caught). A scope that imports a name and also rebinds it, such as a function importing Django's
+`timezone` and later assigning `timezone = clock`, resolves every read to the import and is flagged after the rebinding
+too. That false positive fails loudly and the fix is to rename the variable; flow-sensitive binding is out of scope.
+
 ## Consequences
 
 - An invoice issued at 00:30 Bucharest on 1 January is dated 1 January, priced with that day's VAT rule, and its order
