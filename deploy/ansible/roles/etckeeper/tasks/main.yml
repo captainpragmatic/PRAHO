@@ -132,7 +132,14 @@
   ansible.builtin.command:
     argv: [etckeeper, init]
     creates: /etc/.git
+  register: etckeeper_initialised
   when: not ansible_check_mode
+
+# `etckeeper init` stages /etc without committing; committing at once runs the private-key guard over what it staged.
+- name: Commit the newly initialised repository through the private-key guard
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-commit, baseline, etckeeper-init, "{{ praho_run_id | default('cli') }}"]
+  when: not ansible_check_mode and etckeeper_initialised is changed
 
 - name: Track dpkg's kept conffiles and keep secrets ignored after etckeeper's own section
   ansible.builtin.blockinfile:

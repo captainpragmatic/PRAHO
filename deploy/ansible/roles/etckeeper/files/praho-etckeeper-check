@@ -77,7 +77,7 @@ history)
 			my $got = read($git, my $data, $size);
 			die "short read of $id\n" unless defined $got && $got == $size;
 			read($git, my $newline, 1);
-			if ($type eq "blob" && $data =~ /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/) {
+			if ($type eq "blob" && $data =~ /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----/) {
 				print "$id\n";
 				$found = 1;
 			}
@@ -91,6 +91,9 @@ history)
 		echo "praho-etckeeper-check: private keys are in the $ETC history or index, at:" >&2
 		awk 'NR == FNR { key[$1] = 1; next } ($1 in key) { $1 = ""; sub(/^ /, ""); print }' \
 			"$work/key-blobs" "$work/objects" >&2
+		# Staged but never committed (after `etckeeper init`): the index names them.
+		awk 'NR == FNR { key[$1] = 1; next } ($2 in key) { sub(/^[^\t]*\t/, ""); print "(index) " $0 }' \
+			"$work/key-blobs" "$work/index" >&2
 		echo "Re-initialise the repository or rewrite its history (see the etckeeper role README); PRAHO never does." >&2
 		exit 1
 		;;

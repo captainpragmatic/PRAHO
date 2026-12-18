@@ -37,7 +37,7 @@ Imported servers never run `common_base` and get no history; the playbook bracke
 ### 2. Private keys never enter the history; passwords stay, documented
 
 The owner decided on 2026-12-17 to exclude key files and keep the rest. Every file that holds a private key is ignored:
-`*.key`, `*.p12`, `*.pfx`, `ssl/virtualmin/*/ssl.everything` (key, certificate and chain), certbot's
+`*.key`, `*.p12`, `*.pfx`, `*.ppk`, `ssl/virtualmin/*/ssl.everything` (key, certificate and chain), certbot's
 `letsencrypt/archive/`, `letsencrypt/keys/` and `letsencrypt/accounts/`, `ssl/private/`, the SSH host private keys,
 `webmin/miniserv.pem` and `usermin/miniserv.pem` (key and certificate), and `praho/keys/` on Platform hosts.
 `ssl.combined` holds no key (checked on the Virtualmin lab image) and stays tracked.
@@ -66,10 +66,18 @@ The owner decided on 2026-12-17 to exclude key files and keep the rest. Every fi
   exactly when an unlisted key appears, one writer could commit a file the other staged after its guard ran. Three
   things keep this unlikely: every key Virtualmin and PRAHO write is ignored by name, the helper skips while the
   daily autocommit or a package run is active, and the window is milliseconds.
+- **The pre-commit copy is bypassable by design.** `git commit --no-verify` or a changed `core.hooksPath` skips it. It
+  only covers a root operator's hand-run commit, and root can bypass anything here. The `commit.d` copy, which every
+  etckeeper writer runs, is the guard that matters.
+- **Refused blobs stay on disk until git prunes them.** A key the guard kept out was already written to `/etc/.git` as
+  an unreachable object by `git add`. It is in no commit, and it is root-only like the file itself. `git gc` prunes
+  it after two weeks, or at once with `git -C /etc prune --expire=now`.
 
 Kept and tracked, root-only, documented here as password history: `/etc/webmin/virtual-server/domains/*` (Virtualmin
-domain passwords), `/etc/shadow`, `/etc/mysql/debian.cnf`, `/etc/praho-blesta-config` (the Blesta database password)
-and the CrowdSec credential files. They never leave the host through PRAHO. They are, however, inside the provider's
+domain passwords), `/etc/shadow`, `/etc/gshadow`, `/etc/webmin/miniserv.users` (Webmin password hashes, the PRAHO API
+user's included), `/etc/webmin/mysql/config` (the MariaDB root password, when Webmin stores one: the lab image uses
+socket authentication and holds none), `/etc/mysql/debian.cnf`, `/etc/praho-blesta-config` (the Blesta database
+password) and the CrowdSec credential files. They never leave the host through PRAHO. They are, however, inside the provider's
 disk snapshots of the host, as is the rest of `/etc`: the history is exactly as sensitive as `/etc` itself.
 
 ### 3. PRAHO runs bracket their changes, and say when attribution is uncertain
@@ -103,6 +111,14 @@ Attribution is never asserted beyond what is known:
 - If another etckeeper writer commits the same changes first, the helper records `raced`, not a failure. A
   successful run is never failed by the daily timer.
 - A failed run has no after-commit. Its changes are committed by the next commit, whose body names the open record.
+- **The after-step never fails the play.** The operation it closes has already happened, so failing it would undo
+  nothing. In `native.yml` it would make the controller's recovery re-hold a site that deployed. An error there (no
+  record, a held `index.lock`, the lock timeout) is journalled as `result=error`, logged to syslog and printed, and
+  the step exits 0 with the record left open. A before-step may still fail: nothing has changed yet. It waits up to
+  10 seconds for a held `index.lock` and reports a stale one by its age.
+- **A record left by an earlier run with the same id is superseded.** This is most often a failed `cli` run. The next
+  `before` names the old record in its commit body, journals it as `superseded` and replaces it, so a re-run is never
+  blocked.
 
 This replaces a literal `always` around each playbook. That would mean re-indenting about 3,000 lines across 30
 playbooks and hiding their tasks from the playbook tests, and an `always` still never runs when the controller dies or
@@ -113,8 +129,9 @@ times out. The journal covers both.
 `AnsibleService` gives each top-level run a fresh `uuid4` hex id (`praho_run_id`), shared by the firewall and SSH runs
 it starts first. Imported-server runs get their own. It is set last, after every caller and policy merge, so no caller
 chooses it, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
-`native_operation_token`. Direct command-line runs default to `cli`; the helper refuses a second open `cli` run, so
-drills should pass `-e praho_run_id=$(uuidgen)`.
+`native_operation_token`, and its after-step runs before customer traffic reopens. Direct command-line runs default to
+`cli`, and a re-run supersedes a failed `cli` run's record. Drills should still pass `-e praho_run_id=$(uuidgen)`, so
+that two runs are told apart.
 
 ### 5. Repeat runs make no commit
 

@@ -166,32 +166,63 @@ def test_a_clean_run_commits_nothing_but_still_journals_its_boundaries(node: Nod
     assert [line.rsplit(" ", 1)[1] for line in node.journal()] == ["result=clean", "result=clean"]
 
 
-def test_after_without_its_own_record_refuses_before_committing(node: Node) -> None:
+def test_after_without_its_own_record_never_fails_the_play_and_commits_nothing(node: Node) -> None:
+    """The operation the after-step closes has already happened: failing the task would undo nothing and, in
+    native.yml, re-hold a deployed site. The error is journalled and printed, and the call exits 0."""
     (node.etc / "x.conf").write_text("x\n")
     result = node.record("after")
-    assert result.returncode != 0
-    assert "no open record" in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith(f"praho-etckeeper: error after virtualmin_quota.yml {RUN}")
+    assert "no open record" in result.stdout
+    assert "--start-at-task" in result.stdout
+    assert "-e praho_run_id=" in result.stdout
+    assert node.journal()[-1].endswith("result=error")
     assert node.subjects() == ["Initial commit"]
     other = node.record("before", playbook="virtualmin_harden.yml")
     assert other.returncode == 0
     mismatched = node.record("after")
-    assert mismatched.returncode != 0
+    assert mismatched.returncode == 0
+    assert mismatched.stdout.startswith("praho-etckeeper: error after")
     assert node.subjects() == [f"praho: before virtualmin_harden.yml {RUN}", "Initial commit"]
 
 
-def test_a_second_open_record_for_the_same_run_is_refused(node: Node) -> None:
+def test_a_held_index_lock_never_fails_the_after_step(node: Node) -> None:
     assert node.record("before").returncode == 0
-    again = node.record("before")
-    assert again.returncode != 0
-    assert "already open" in again.stderr
+    (node.etc / "x.conf").write_text("x\n")
+    (node.etc / ".git/index.lock").write_text("")
+    after = node.record("after", PRAHO_ETCKEEPER_INDEX_WAIT="1")
+    assert after.returncode == 0, after.stderr
+    assert after.stdout.startswith(f"praho-etckeeper: error after virtualmin_quota.yml {RUN}")
+    assert "index.lock has been held for" in after.stdout
+    assert node.journal()[-1].endswith("result=error")
+    assert (node.state / "runs" / f"{RUN}--virtualmin_quota.yml").exists(), "the run stays named for later commits"
 
 
-def test_a_stale_record_for_the_same_run_is_replaced(node: Node) -> None:
+def test_a_held_index_lock_is_waited_out_then_reported_by_age_before_the_run(node: Node) -> None:
+    (node.etc / "x.conf").write_text("x\n")
+    lock = node.etc / ".git/index.lock"
+    lock.write_text("")
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    before = node.record("before", PRAHO_ETCKEEPER_INDEX_WAIT="1")
+    assert before.returncode != 0
+    assert "index.lock has been held for 3" in before.stderr
+    lock.unlink()
+    assert node.record("before").stdout.startswith("praho-etckeeper: committed before")
+
+
+def test_a_record_left_by_a_failed_run_with_the_same_id_is_superseded_and_named(node: Node) -> None:
     assert node.record("before", run="cli").returncode == 0
-    record = node.state / "runs" / "cli--virtualmin_quota.yml"
-    old = time.time() - 2 * 86400
-    os.utime(record, (old, old))
-    assert node.record("before", run="cli").returncode == 0
+    (node.etc / "left-by-the-failed-run.conf").write_text("x\n")
+    again = node.record("before", run="cli")
+    assert again.returncode == 0, again.stderr
+    body = git(node.etc, "log", "-1", "--format=%B")
+    assert body.startswith("praho: before virtualmin_quota.yml cli")
+    assert "cli virtualmin_quota.yml since " in body
+    assert "(failed or interrupted; superseded by this run)" in body
+    assert any(line.split()[1] == "superseded" for line in node.journal())
+    assert sorted(path.name for path in (node.state / "runs").iterdir()) == ["cli--virtualmin_quota.yml"]
+    assert node.record("after", run="cli").stdout.startswith("praho-etckeeper: clean after")
 
 
 def test_other_open_runs_are_named_as_uncertain_in_the_commit(node: Node) -> None:
@@ -492,6 +523,17 @@ def test_adoption_stops_tracking_files_the_rules_now_ignore(tmp_path: Path) -> N
     assert check("untrack-ignored", etc=etc).stdout == "praho-etckeeper-check: untracked 0\n"
 
 
+def test_a_key_staged_but_never_committed_is_named_by_its_path(tmp_path: Path) -> None:
+    """After `etckeeper init` the index holds /etc without a commit; the refusal must say which file."""
+    etc = new_repository(tmp_path / "etc")
+    (etc / "service").mkdir()
+    (etc / "service/fresh.pem").write_text(PEM)
+    git(etc, "add", "-A")
+    result = check("history", patterns_file(tmp_path), etc=etc)
+    assert result.returncode == 1
+    assert "(index) service/fresh.pem" in result.stderr
+
+
 def test_an_unreadable_history_fails_closed(tmp_path: Path) -> None:
     result = check("history", patterns_file(tmp_path), etc=tmp_path / "not-a-repository")
     assert result.returncode == 2
@@ -541,6 +583,30 @@ def test_a_tracked_file_that_gains_a_key_leaves_the_index_and_its_history_stays_
     git(etc, "add", "-A")
     assert git(etc, "status", "--porcelain") == ""
     assert "-----BEGIN PRIVATE KEY-----" not in git(etc, "log", "--all", "-p")
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        (":colon.pem", PEM),
+        ("trailing space.pem ", PEM),
+        ("*glob[1].pem", PEM),
+        ("signing.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQ\n-----END PGP PRIVATE KEY BLOCK-----\n"),
+        ("legacy.key2", "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nAAAA\n---- END SSH2 ENCRYPTED PRIVATE KEY ----\n"),
+    ],
+)
+def test_the_guard_keeps_awkwardly_named_and_other_format_keys_out(tmp_path: Path, name: str, key: str) -> None:
+    etc = new_repository(tmp_path / "etc")
+    (etc / name).write_text(key)
+    (etc / "bar.conf").write_text("bar\n")
+    git(etc, "add", "-A")
+    result = execute([SH, str(GUARD)], cwd=etc)
+    assert result.returncode == 0, result.stderr
+    assert f"kept {name} out of /etc history" in result.stderr
+    assert "does not match it" not in result.stderr
+    assert git(etc, "diff", "--cached", "--name-only", "-z").split("\0")[:-1] == ["bar.conf"]
+    git(etc, "add", "-A")
+    assert git(etc, "diff", "--cached", "--name-only", "-z").split("\0")[:-1] == ["bar.conf"], "excluded from then on"
 
 
 def test_the_guard_reads_a_key_in_a_binary_file(tmp_path: Path) -> None:
@@ -604,15 +670,19 @@ NATIVE = ROOT / "deploy/ansible/playbooks/native.yml"
 COMMON = ROOT / "deploy/ansible/roles/common/tasks/main.yml"
 
 
-def test_native_operations_are_bracketed_after_the_lock_and_closed_last() -> None:
+def test_native_operations_are_bracketed_after_the_lock_and_closed_before_customers_return() -> None:
     plays = yaml.safe_load(NATIVE.read_text())
     names = [play["name"] for play in plays]
     before = names.index("Record configuration changes made before this native operation")
     assert before > names.index("Serialize native operations across independent controllers")
     assert before > names.index("Distinguish incomplete bootstrap from protected application state")
     assert before < names.index("Prepare verified SSH access independently on both hosts")
-    assert names[-1] == "Record this native operation's configuration changes"
-    for play, mode in ((plays[before], "before"), (plays[-1], "after")):
+    # Closed before the customer gate opens: nothing after the reopen may fail, or native_env's recovery would hold a
+    # site that deployed successfully (the after-step never fails, and this keeps it out of that path anyway).
+    after = names.index("Record this native operation's configuration changes")
+    assert after == names.index("Reopen customer traffic last") - 1
+    assert after > names.index("Restore provider ingress, workers and backup scheduling")
+    for play, mode in ((plays[before], "before"), (plays[after], "after")):
         assert play["hosts"] == "praho"
         assert play["any_errors_fatal"] is True
         (task,) = play["tasks"]

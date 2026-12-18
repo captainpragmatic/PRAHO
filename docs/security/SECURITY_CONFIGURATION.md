@@ -646,7 +646,7 @@ Platform responses standardize `429` handling with parseable error payloads and 
 Every PRAHO host keeps `/etc` in an etckeeper git history: `/etc/.git` and `/etc/.etckeeper` are root-only
 (`core.sharedRepository=0600`, checked by the play), with apt, daily and PRAHO-run commits.
 
-- **Ignored:** every private-key file (`*.key`, `*.p12`, `*.pfx`, `ssl/virtualmin/*/ssl.everything`, `ssl/private/`, the SSH host keys,
+- **Ignored:** every private-key file (`*.key`, `*.p12`, `*.pfx`, `*.ppk`, `ssl/virtualmin/*/ssl.everything`, `ssl/private/`, the SSH host keys,
   `webmin/miniserv.pem`, `usermin/miniserv.pem`, `praho/keys/`, certbot's `letsencrypt/archive/`, `keys/` and `accounts/`). The ignore rules are in place, and proven, before the
   package's first commit.
 - **Commit guard:** `40praho-private-key-guard`, in etckeeper's `commit.d` and `pre-commit.d`, keeps any other

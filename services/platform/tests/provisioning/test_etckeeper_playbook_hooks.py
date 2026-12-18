@@ -119,6 +119,8 @@ class PlaybookBracketTests(SimpleTestCase):
                 self.assertEqual(names(hooks), [BEFORE, AFTER])
 
     def test_the_hooks_call_the_helper_by_argv_and_never_hide_a_failure(self) -> None:
+        """No task-level failure suppression: the helper owns that decision. A before-step may fail the play (nothing
+        has changed yet); an after-step never does, and journals, logs and prints its error instead (#777)."""
         for playbook in ANCHORS:
             for task in every_task(playbook):
                 if task.get("name") not in (BEFORE, AFTER):

@@ -3,8 +3,11 @@
 #
 #   praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
 #
-# before     commits changes made before this run (anything not ours), then opens the run's record.
-# after      commits this run's changes and closes its record; refuses without the record.
+# before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
+#            earlier run with the same id (a failed `cli` run) is superseded: named in the commit and journalled.
+# after      commits this run's changes and closes its record. It never fails the play it closes: the operation has
+#            already happened, so an error (no record, a held lock) is journalled as result=error, logged and printed,
+#            and the call exits 0 with the record left open for later commits to name.
 # baseline   commits the etckeeper role's own changes on a host with no bracketing playbook.
 # bootstrap  on the run that installs etckeeper: commits the run's changes so far, then opens the record.
 #
@@ -17,10 +20,10 @@
 # here names it and then closes it.
 #
 # Exit 0 with one line "praho-etckeeper: <committed|clean|deferred|raced|absent|open> ..." on success; non-zero on
-# error. "raced" means nothing was left to commit: another etckeeper writer committed the changes first, or the
+# error, except in after mode, which prints "praho-etckeeper: error ..." and exits 0. "raced" means nothing was left to commit: another etckeeper writer committed the changes first, or the
 # private-key guard kept the only change out. "refused-keys=N" is appended while the guard has kept keys out.
 #
-# PRAHO_ETCKEEPER_ETC, _STATE, _PKGLOCK and _BIN_DIR exist for the tests; only root can set them here.
+# PRAHO_ETCKEEPER_ETC, _STATE, _PKGLOCK, _INDEX_WAIT and _BIN_DIR exist for the tests; only root can set them here.
 set -eu
 umask 077
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
@@ -33,6 +36,7 @@ fi
 ETC=${PRAHO_ETCKEEPER_ETC:-/etc}
 STATE=${PRAHO_ETCKEEPER_STATE:-/var/lib/praho-etckeeper}
 PKGLOCK=${PRAHO_ETCKEEPER_PKGLOCK:-/var/cache/etckeeper/packagelist.pre-install}
+INDEX_WAIT=${PRAHO_ETCKEEPER_INDEX_WAIT:-10}
 JOURNAL_LINES=5000
 
 die() {
@@ -57,6 +61,14 @@ case "$run" in
 esac
 [ "${#playbook}" -le 64 ] || die "invalid playbook name"
 [ "${#run}" -le 64 ] || die "invalid run id"
+case "$INDEX_WAIT" in
+'' | *[!0-9]*) die "invalid index wait" ;;
+esac
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+record="$STATE/runs/$run--$playbook"
+
+record_run() {
 
 # Not installed yet (first deploy, imported node): nothing to record. Installed and then gone: an error.
 if ! command -v etckeeper >/dev/null 2>&1 || [ ! -d "$ETC/.git" ]; then
@@ -69,9 +81,6 @@ fi
 mkdir -p "$STATE/runs"
 exec 9>>"$STATE/lock"
 flock -w 60 9 || die "another etckeeper recording held the lock for 60 seconds"
-
-now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-record="$STATE/runs/$run--$playbook"
 
 head_sha() {
 	git -C "$ETC" rev-parse --verify -q HEAD || echo none
@@ -100,8 +109,22 @@ writer_busy() {
 	esac
 }
 
+# Another git process holds the index (the daily autocommit, an apt hook, a hand-run git): wait a few seconds, then
+# report the lock by its age, so a stale one left by a killed git is recognisable.
+wait_for_index() {
+	waited=0
+	while [ -e "$ETC/.git/index.lock" ] && [ "$waited" -lt "$INDEX_WAIT" ]; do
+		sleep 1
+		waited=$((waited + 1))
+	done
+	[ -e "$ETC/.git/index.lock" ] || return 0
+	age=$(perl -e 'print int(time - (stat shift)[9])' "$ETC/.git/index.lock" 2>/dev/null) || age="?"
+	die "$ETC/.git/index.lock has been held for ${age}s: another git is committing, or it is stale and needs removing"
+}
+
 # Refresh etckeeper's metadata first: a change to mode or owner alone is invisible to git until then.
 dirty() {
+	wait_for_index
 	etckeeper pre-commit -d "$ETC" || die "etckeeper could not refresh the /etc metadata"
 	status=$(git -C "$ETC" status --porcelain) || die "git status failed in $ETC"
 	[ -n "$status" ]
@@ -117,6 +140,7 @@ open_runs() {
 		other_started=$(sed -n 's/^started=//p' "$other")
 		label=""
 		! grep -q '^deferred=' "$other" || label=" (its after-commit was deferred)"
+		! grep -q '^superseded=' "$other" || label=" (failed or interrupted; superseded by this run)"
 		[ -z "$(find "$other" -mmin +1440 2>/dev/null)" ] || label="$label (stale)"
 		printf '%s %s since %s%s\n' "$other_run" "$other_playbook" "$other_started" "$label"
 	done
@@ -164,9 +188,13 @@ find "$STATE/runs" -type f -mtime +7 -exec rm -f {} + 2>/dev/null || true
 result=clean
 case "$mode" in
 before)
+	# The same id is still open: a run that failed or was interrupted (most often `cli`). Keep it named in this
+	# commit, journal it, then replace it.
+	superseded=""
 	if [ -e "$record" ]; then
-		[ -n "$(find "$record" -mmin +1440 2>/dev/null)" ] || die "run $run of $playbook is already open"
-		rm -f "$record"
+		superseded="$record.superseded"
+		printf 'superseded=%s\n' "$now" >>"$record"
+		mv -f "$record" "$superseded"
 	fi
 	if writer_busy; then
 		result=deferred
@@ -175,10 +203,15 @@ before)
 	else
 		close_deferred
 	fi
+	if [ -n "$superseded" ]; then
+		printf '%s superseded %s %s head=%s result=superseded\n' "$now" "$playbook" "$run" "$(head_sha)" >>"$STATE/journal"
+		rm -f "$superseded"
+	fi
 	open_record
 	;;
 after)
-	[ -e "$record" ] || die "run $run of $playbook has no open record; nothing committed"
+	[ -e "$record" ] ||
+		die "no open record $record (its before step did not run here, e.g. --start-at-task); nothing committed. Pass -e praho_run_id=<a new id> to manual runs"
 	if writer_busy; then
 		result=deferred
 		printf 'deferred=%s\n' "$now" >>"$record"
@@ -220,3 +253,32 @@ if [ -s "$STATE/refused-keys" ]; then
 fi
 journal "$result$refused"
 printf 'praho-etckeeper: %s %s %s %s head=%s%s\n' "$result" "$mode" "$playbook" "$run" "$(head_sha)" "$refused"
+}
+
+if [ "$mode" != after ]; then
+	record_run
+	exit 0
+fi
+
+# after: the operation it closes has already happened. Never fail it over the record: journal, log and print the
+# error, leave the run's record open (later commits name it), and exit 0.
+errors=$(mktemp)
+trap 'rm -f "$errors"' EXIT
+set +e
+(
+	set -e
+	record_run
+) 2>"$errors"
+status=$?
+set -e
+cat "$errors" >&2
+[ "$status" -ne 0 ] || exit 0
+reason=$(sed -n 's/^praho-etckeeper: error: //p' "$errors" | tail -n 1)
+[ -n "$reason" ] || reason="exited $status"
+[ ! -d "$STATE" ] ||
+	printf '%s after %s %s head=%s result=error\n' "$now" "$playbook" "$run" \
+		"$(git -C "$ETC" rev-parse --verify -q HEAD || echo none)" >>"$STATE/journal" || true
+message="praho-etckeeper: error after $playbook $run, the play continues and its record stays open: $reason"
+command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message" || true
+echo "$message"
+exit 0

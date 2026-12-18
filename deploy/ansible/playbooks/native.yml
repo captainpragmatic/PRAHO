@@ -267,6 +267,21 @@
       include_tasks: native/release.yml
       when: native_operation in ['deploy', 'rollback']
 
+# etckeeper (#777, ADR-0077): record this operation's /etc changes, before customer traffic returns. The step never fails
+# the play; a failed operation leaves its record open, and later commits name it as uncertain.
+- name: Record this native operation's configuration changes
+  hosts: praho
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, native.yml, "{{ native_operation_token }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"
+
 - name: Reopen customer traffic last
   hosts: praho_portal
   become: true
@@ -285,18 +300,3 @@
 - name: Run an operator-requested Platform backup
   import_playbook: backup.yml
   when: native_operation == 'backup'
-
-# etckeeper (#777, ADR-0077): record this operation's /etc changes. A failed operation leaves its record open, and
-# later commits name it as uncertain; the node journal keeps the boundaries either way.
-- name: Record this native operation's configuration changes
-  hosts: praho
-  become: true
-  gather_facts: false
-  any_errors_fatal: true
-  tasks:
-    - name: Record this run's configuration changes
-      ansible.builtin.command:
-        argv: [/usr/local/sbin/praho-etckeeper-commit, after, native.yml, "{{ native_operation_token }}"]
-        removes: /usr/local/sbin/praho-etckeeper-commit
-      register: praho_etckeeper_after
-      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

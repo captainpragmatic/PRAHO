@@ -33,7 +33,7 @@ fails on one.
 ## What is kept out, and what is kept
 
 - **Ignored (private keys):**
-  - `*.key`, `*.p12`, `*.pfx`;
+  - `*.key`, `*.p12`, `*.pfx`, `*.ppk`;
   - `ssl/virtualmin/*/ssl.everything`;
   - `ssl/private/`;
   - `ssh/ssh_host_*_key`;
@@ -78,8 +78,12 @@ praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
   non-zero and fails the task.
 
 Platform's run id appears in its log line, `Running: <playbook> on <host> (run <id>)`, and `native.yml` uses its
-operation token. For a manual run, pass `-e praho_run_id=$(uuidgen)`; without one the run is `cli`, and a second open
-`cli` run is refused.
+operation token. For a manual run, pass `-e praho_run_id=$(uuidgen)`. Without one the run is `cli`, and a re-run
+supersedes a failed `cli` run's record (named in the commit, journalled as `superseded`).
+
+`after` never fails the play: the operation has happened. An error (no record after a `--start-at-task` run, a held
+`index.lock`) is journalled as `result=error`, logged to syslog and printed as `praho-etckeeper: error after …`, with
+the record left open. `before` waits up to 10 seconds for a held `index.lock`, then fails and reports the lock's age.
 
 ## Reading the history on a host
 
@@ -94,9 +98,14 @@ ls /var/lib/praho-etckeeper/runs/        # open runs; a dead one is stale after 
 
 The role refuses to adopt it. Choose one on the host, as root, with the key paths in hand:
 
-1. **Re-initialise.** Move `/etc/.git` aside, then run `etckeeper init` and let the role commit a fresh baseline.
-   History is lost.
+1. **Re-initialise.** Move `/etc/.git` aside and re-run the role: it initialises a fresh repository and commits it at
+   once through the private-key guard. History is lost. If you run `etckeeper init` by hand instead, follow it with
+   `etckeeper commit "re-initialised"` before re-running the role, so the guard keeps unlisted keys out. Otherwise the
+   role's history check finds them staged and names them as `(index) <path>`.
 2. **Rewrite the history** with `git filter-repo --invert-paths --path <key path>` on `/etc/.git`. Then run
    `git -C /etc gc --prune=now`.
 
 Re-run the role either way. PRAHO never rewrites a history itself.
+
+A key the guard kept out was already written into `/etc/.git` as an unreachable object (root-only, in no commit). `git
+gc` prunes it after two weeks, or prune it at once with `git -C /etc prune --expire=now`.
