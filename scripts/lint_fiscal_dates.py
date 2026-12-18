@@ -34,6 +34,7 @@ import argparse
 import ast
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -119,6 +120,12 @@ def _target_names(target: ast.AST) -> list[str]:
     return [node.id for node in ast.walk(target) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
 
 
+def _parameter_names(arguments: ast.arguments) -> list[str]:
+    names = [arg.arg for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]]
+    names.extend(arg.arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None)
+    return names
+
+
 def _scope_bindings(scope: ast.AST) -> dict[str, str | None]:
     """Names bound in `scope` itself (not in nested scopes): an import origin, or None (local)."""
     bindings: dict[str, str | None] = {}
@@ -181,13 +188,18 @@ class _Scanner(ast.NodeVisitor):
         self.fiscal = is_fiscal_path(file)
         # (bindings, is_class): a class body's names are visible in that body only, not in its methods.
         self.scopes: list[tuple[dict[str, str | None], bool]] = []
+        # Per scope, the names bound so far in statement order (parameters first). An assignment's
+        # value only looks past its own target when that name has no earlier binding in the scope.
+        self.seen: list[set[str]] = []
         self.names: list[str] = []
         self.violations: list[Violation] = []
 
     # -- scopes --------------------------------------------------------------------------------
     def visit_Module(self, node: ast.Module) -> None:
         self.scopes.append((_scope_bindings(node), False))
+        self.seen.append(set())
         self.generic_visit(node)
+        self.seen.pop()
         self.scopes.pop()
 
     def _visit_scope(self, node: ast.AST, name: str) -> None:
@@ -198,12 +210,16 @@ class _Scanner(ast.NodeVisitor):
             for default in [*arguments.defaults, *(d for d in arguments.kw_defaults if d is not None)]:
                 self.visit(default)
         self.scopes.append((_scope_bindings(node), isinstance(node, ast.ClassDef)))
+        self.seen.append(set(_parameter_names(arguments) if isinstance(arguments, ast.arguments) else ()))
         self.names.append(name)
         body = [node.body] if isinstance(node, ast.Lambda) else getattr(node, "body", [])
         for child in body:
             self.visit(child)
         self.names.pop()
+        self.seen.pop()
         self.scopes.pop()
+        if not isinstance(node, ast.Lambda):
+            self._mark([name])
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_scope(node, node.name)
@@ -227,6 +243,7 @@ class _Scanner(ast.NodeVisitor):
             name: None for generator in node.generators for name in _target_names(generator.target)
         }
         self.scopes.append((targets, False))
+        self.seen.append(set(targets))
         self.visit(first.target)
         for condition in first.ifs:
             self.visit(condition)
@@ -235,6 +252,7 @@ class _Scanner(ast.NodeVisitor):
         results = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
         for result in results:
             self.visit(result)
+        self.seen.pop()
         self.scopes.pop()
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -255,14 +273,22 @@ class _Scanner(ast.NodeVisitor):
 
         `date = date.today()` reads the imported `date`, so the local binding the statement creates is
         hidden while its value is scanned. Imports are never hidden: they are what the name refers to.
+        A name already bound earlier in the scope (a parameter, an earlier assignment, a loop or `with`
+        target) stays visible: that earlier local is what the value reads.
         """
         scope, _is_class = self.scopes[-1]
+        seen = self.seen[-1]
         names = {name for target in targets for name in _target_names(target)}
-        hidden = {name: scope.pop(name) for name in names if name in scope and scope[name] is None}
+        hidden = {name: scope.pop(name) for name in names if name in scope and scope[name] is None and name not in seen}
         try:
             self.visit(value)
         finally:
             scope.update(hidden)
+        self._mark(names)
+
+    def _mark(self, names: Iterable[str]) -> None:
+        if self.seen:
+            self.seen[-1].update(names)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self._visit_value_before_binding(node.targets, node.value)
@@ -278,6 +304,48 @@ class _Scanner(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self._visit_value_before_binding([node.target], node.value)
         self.visit(node.target)
+
+    def _visit_loop(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        self._mark(_target_names(node.target))
+        for child in [node.target, *node.body, *node.orelse]:
+            self.visit(child)
+
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_loop(node)
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self._visit_loop(node)
+
+    def _visit_with(self, node: ast.With | ast.AsyncWith) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self._mark(_target_names(item.optional_vars))
+                self.visit(item.optional_vars)
+        for child in node.body:
+            self.visit(child)
+
+    def visit_With(self, node: ast.With) -> None:
+        self._visit_with(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        self._visit_with(node)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self._mark([node.name])
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        self._mark([node.target.id])
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self._mark(alias.asname or alias.name.split(".")[0] for alias in node.names)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._mark(alias.asname or alias.name for alias in node.names)
 
     # -- resolution ----------------------------------------------------------------------------
     def _lookup(self, name: str) -> str | None:

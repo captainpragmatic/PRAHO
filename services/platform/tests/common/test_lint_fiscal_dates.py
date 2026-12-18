@@ -217,6 +217,35 @@ class ClassScopeTests(SimpleTestCase):
             [(5, "banned-clock"), (8, "banned-clock"), (12, "banned-clock"), (16, "banned-clock"), (19, "banned-clock")],
         )
 
+    def test_an_earlier_local_binding_stays_visible_to_an_assignment_value(self) -> None:
+        """A parameter, an earlier assignment, a loop or `with` target is what the value reads."""
+        source = """
+            from datetime import date
+
+            def parameter(date):
+                date = date.today()
+                return date
+
+            def earlier_local(clock):
+                date = clock
+                date = date.today()
+                return date
+
+            def augmented_local(clock):
+                date = clock
+                date += date.today()
+                return date
+
+            def loop_target(days):
+                for date in days:
+                    date = date.today()
+
+            def with_target(context):
+                with context() as date:
+                    date = date.today()
+        """
+        self.assertEqual(_rules(source), [])
+
     def test_a_class_body_sees_its_own_names(self) -> None:
         source = """
             from django.utils import timezone
