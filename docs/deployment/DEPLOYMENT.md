@@ -1056,6 +1056,17 @@ export RETENTION_DAYS=60
 ./deploy/scripts/backup.sh
 ```
 
+### Host /etc history is not a backup
+
+Every PRAHO host keeps `/etc` in a root-only etckeeper history ([ADR-0077](../ADRs/ADR-0077-etckeeper-configuration-history.md)).
+Neither the PRAHO backup scripts nor the Virtualmin backups copy it, and it is never pushed anywhere. It is forensics
+for a live or fenced host, and a rebuilt host starts a fresh history from the playbooks. Provider disk snapshots do
+contain it, with the password history it holds (the private keys are ignored).
+
+On deploy, `native.yml` commits `praho: before native.yml <operation token>` after it takes the operation lock, and
+`praho: native.yml <operation token>` at the end. A failed operation leaves its record open, and later commits name it
+as uncertain. Read the history on the host with `git -C /etc log --stat`.
+
 ### Scheduled Backups
 
 Ansible automatically sets up a cron job for daily backups at 2:00 AM. Manual setup:

@@ -131,6 +131,14 @@ Four new abstract methods on the existing ABC:
 - Existing deployment and destroy workflows are unchanged
 - Providers that don't support snapshots can skip remediation (detection still works)
 
+## Amendment (2026-12-18, ADR-0077): attribution of host configuration changes
+
+Every PRAHO-managed host now keeps `/etc` in an etckeeper git history, and PRAHO playbook runs bracket their changes
+(`praho: before <playbook> <run id>`, `praho: <playbook> <run id>`), with a node journal of each run's boundaries.
+Host-configuration drift found by check mode can therefore be explained as well as detected: an apt run, a PRAHO run
+or a change outside any run. Reading that history from Platform (#775) and annotating drift findings with it (#771)
+remain to be built. Status unchanged.
+
 ## References
 
 - ADR-0027: hcloud SDK Infrastructure Provisioning

@@ -641,6 +641,24 @@ Platform responses standardize `429` handling with parseable error payloads and 
 
 ---
 
+## Host /etc history (ADR-0077)
+
+Every PRAHO host keeps `/etc` in an etckeeper git history: `/etc/.git` and `/etc/.etckeeper` are root-only
+(`core.sharedRepository=0600`, checked by the play), with apt, daily and PRAHO-run commits.
+
+- **Ignored:** every private-key file (`*.key`, `*.p12`, `*.pfx`, `ssl/virtualmin/*/ssl.everything`, `ssl/private/`, the SSH host keys,
+  `webmin/miniserv.pem`, `usermin/miniserv.pem`, `praho/keys/`, certbot's `letsencrypt/archive/`, `keys/` and `accounts/`). The ignore rules are in place, and proven, before the
+  package's first commit.
+- **Commit guard:** `40praho-private-key-guard`, in etckeeper's `commit.d` and `pre-commit.d`, keeps any other
+  staged PEM private key, text or binary, out of every commit (apt, daily, PRAHO, or a hand-run `git commit`). It
+  excludes the file and reports it in syslog and in `/var/lib/praho-etckeeper/refused-keys`, without failing apt or
+  the run.
+- **Tracked, root-only:** password-bearing files (Virtualmin domain files, `shadow`, `mysql/debian.cnf`,
+  `/etc/praho-blesta-config`, the CrowdSec credentials). Their history is password history.
+- **Never pushed off the host.** It is inside provider disk snapshots like the rest of `/etc`.
+- **Existing repositories:** the role refuses one whose history or index already holds a secret path or any blob with
+  a PEM private key, and it never rewrites history.
+
 ## Related Documents
 
 - [ADR-0033: Encryption Architecture Consolidation](../ADRs/ADR-0033-encryption-architecture-consolidation.md) — standards compliance mapping

@@ -74,6 +74,12 @@ transfer playbooks. No passwords, ambient agent, bootstrap scan, managed-key fal
 key generation or SSH port changes occur in this adapter. Managed nodes retain their
 existing enrolled identity and trust path.
 
+## Amendment (2026-12-18, ADR-0077): host configuration history
+
+Hosts now keep an etckeeper history of `/etc`. When the Node status card reads it (#775), it reads bounded commit
+metadata (counts by kind, subjects and file names, never diffs, which may contain secrets) over the node SSH path.
+That check is unavailable without SSH and says so, so API monitoring still works without SSH. Status unchanged.
+
 ## Consequences
 
 Storage stays around 720 aggregate rows per node over a normal 30-day window, plus

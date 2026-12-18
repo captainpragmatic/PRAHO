@@ -1,0 +1,154 @@
+# ADR-0077: /etc Configuration History with etckeeper
+
+## Status
+
+**Accepted** — 2026-12-18 (#777, the buildable half). The Virtualmin post-change commit, the Node status card reading
+the history and the drift annotation stay open in #777 (see "Not yet built").
+
+## Date
+
+2026-12-18
+
+## Authors
+
+PRAHO maintainers
+
+## Context
+
+During an incident the first question about a node is what changed, and when. Before #777 nothing recorded `/etc` as a
+whole: apt keeps a package history, and Virtualmin keeps revisions of its own files only. A Virtualmin update that
+rewrote a template, a hand edit, an apt default and a playbook change all looked the same afterwards.
+
+etckeeper keeps `/etc` in a git repository on the host. It commits before and after every apt run and once a day, and
+`.etckeeper` records the modes and owners git does not.
+
+## Decision
+
+### 1. Every PRAHO-managed host keeps its `/etc` history
+
+The shared role `deploy/ansible/roles/etckeeper` runs from `common_base.yml` (Virtualmin and Blesta nodes) and from
+the `common` role (Platform and Portal hosts). It installs git and etckeeper, keeps the daily timer and the apt
+pre/post commits (`AVOID_COMMIT_BEFORE_INSTALL=0`), and leaves `/etc/.git` and `/etc/.etckeeper` root-only:
+`core.sharedRepository=0600`, plus a one-time `chmod -R go-rwx` (the package alone leaves hundreds of group- and
+world-readable objects under a 0700 directory). The play proves `find /etc/.git /etc/.etckeeper -perm /077` is empty.
+
+Imported servers never run `common_base` and get no history; the playbook brackets are no-ops there.
+
+### 2. Private keys never enter the history; passwords stay, documented
+
+The owner decided on 2026-12-17 to exclude key files and keep the rest. Every file that holds a private key is ignored:
+`*.key`, `*.p12`, `*.pfx`, `ssl/virtualmin/*/ssl.everything` (key, certificate and chain), certbot's
+`letsencrypt/archive/`, `letsencrypt/keys/` and `letsencrypt/accounts/`, `ssl/private/`, the SSH host private keys,
+`webmin/miniserv.pem` and `usermin/miniserv.pem` (key and certificate), and `praho/keys/` on Platform hosts.
+`ssl.combined` holds no key (checked on the Virtualmin lab image) and stays tracked.
+
+- **Order is the safety property.** The package's postinst makes the first commit, so the role writes the ignore
+  rules and proves them with git's own matcher before it installs the package. It writes them again after
+  etckeeper's generated section, because the last matching rule wins.
+- **The rules live in the root `/etc/.gitignore` only.** A nested `.gitignore` in
+  `/etc/webmin/virtual-server/domains` would break the component inventory, which refuses non-decimal names there.
+- **A commit guard is the backstop.** `40praho-private-key-guard` is installed in `commit.d`, where it runs between
+  staging and committing for every writer (apt hook, daily timer, PRAHO run). It is also in `pre-commit.d`, which the
+  repository's git pre-commit hook runs, so a hand-run `git commit` is covered too. It unstages any file holding a PEM
+  private key, text or binary, adds it to the root-only `.git/info/exclude`, and lets the rest of the commit go
+  ahead. Failing the commit would fail apt itself (its hooks commit) and every PRAHO operation on the host over one
+  stray key. The refusal is loud: stderr, syslog (`praho-etckeeper`, `auth.warning`) and
+  `/var/lib/praho-etckeeper/refused-keys`. Every helper call then reports `refused-keys=N`, and every role run prints
+  the paths. Keys in other encodings (DER, PKCS#12 or JWK under an unlisted name) are not detected, so the name rules
+  are the defence there: certbot's JWK account keys are ignored as `letsencrypt/accounts/`.
+- **An existing repository that already holds a secret is refused.** The role checks paths in every commit's diff
+  against each parent (merges included) and in the index. It also reads every blob reachable from a ref or the
+  index, so a key committed under any name, and since removed, is still found. It never rewrites history; that is
+  an operator decision.
+- **Residual race, accepted.** etckeeper's writers share no lock. If the daily timer and a PRAHO commit overlap
+  exactly when an unlisted key appears, one writer could commit a file the other staged after its guard ran. Three
+  things keep this unlikely: every key Virtualmin and PRAHO write is ignored by name, the helper skips while the
+  daily autocommit or a package run is active, and the window is milliseconds.
+
+Kept and tracked, root-only, documented here as password history: `/etc/webmin/virtual-server/domains/*` (Virtualmin
+domain passwords), `/etc/shadow`, `/etc/mysql/debian.cnf`, `/etc/praho-blesta-config` (the Blesta database password)
+and the CrowdSec credential files. They never leave the host through PRAHO. They are, however, inside the provider's
+disk snapshots of the host, as is the rest of `/etc`: the history is exactly as sensitive as `/etc` itself.
+
+### 3. PRAHO runs bracket their changes, and say when attribution is uncertain
+
+Every mutating node playbook (`ALLOWED_PLAYBOOKS` minus the three read-only ones) and `native.yml` call
+`/usr/local/sbin/praho-etckeeper-commit` twice:
+
+- **`before`, right after the playbook's preflight refusals.** Changes made since the last commit (by hand, or by
+  anything else) are committed as `praho: before <playbook> <run id>`, and the run's record is opened.
+- **`after`, as the play's last task** (or last in the playbook's existing `always`). The run's changes are committed
+  as `praho: <playbook> <run id>` and its record is closed. Without its own record it refuses before committing.
+
+`ssh-hardening.yml` and `virtualmin_firewall.yml` only wrap a role shared with Platform hosts. There the bracket is
+`pre_tasks`/`post_tasks`, so the before-commit runs ahead of the role's own validation: a refused run can commit only
+drift that predates it, under that label.
+
+Every call appends its boundary, `head=<sha> result=<committed|clean|deferred|open>`, to
+`/var/lib/praho-etckeeper/journal`. A run's change set is `<before head>..<after head>`. That span includes the apt
+pre/post commits and any daily commit made during the run, which carry their own messages.
+
+Attribution is never asserted beyond what is known:
+
+- When other PRAHO runs are open (a concurrent run, or one that died), each commit's body lists them as "Open PRAHO
+  runs, whose changes may be in this commit". A run that died is marked stale after a day, and its record is pruned
+  after a week.
+- While a package run (etckeeper's `packagelist.pre-install` lock) or the daily autocommit is in progress, the
+  helper records `deferred` and does not commit. It never waits, so it never stretches the caller's deadline (quota
+  and hosting-policy calls allow 90 to 180 seconds). A deferred `after` keeps its record open. The next commit made by
+  the helper names that run as deferred and closes it, with a `closed … result=deferred-closed` journal line that ends
+  its span.
+- If another etckeeper writer commits the same changes first, the helper records `raced`, not a failure. A
+  successful run is never failed by the daily timer.
+- A failed run has no after-commit. Its changes are committed by the next commit, whose body names the open record.
+
+This replaces a literal `always` around each playbook. That would mean re-indenting about 3,000 lines across 30
+playbooks and hiding their tasks from the playbook tests, and an `always` still never runs when the controller dies or
+times out. The journal covers both.
+
+### 4. One run id from Platform
+
+`AnsibleService` gives each top-level run a fresh `uuid4` hex id (`praho_run_id`), shared by the firewall and SSH runs
+it starts first. Imported-server runs get their own. It is set last, after every caller and policy merge, so no caller
+chooses it, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
+`native_operation_token`. Direct command-line runs default to `cli`; the helper refuses a second open `cli` run, so
+drills should pass `-e praho_run_id=$(uuidgen)`.
+
+### 5. Repeat runs make no commit
+
+Marker files no longer carry the run's timestamp: `CONFIG_DATE` is gone from the backup, Blesta and hardening
+markers, and `INSTALL_DATE` keeps the first installation's date. These writers still change `/etc` on every run and
+are recorded truthfully as playbook changes:
+
+- the PRAHO API user's password is re-encrypted with a fresh salt (`miniserv.users`);
+- `virtualmin_backup.yml` deletes and recreates its schedule;
+- `blesta.yml` generates a new database password.
+
+### Known gaps
+
+- The ssh-hardening rollback timer rewrites `sshd_config` after the play. That change shows as a change outside the
+  run.
+- Virtualmin's own churn sits inside tracked files and lands in the daily commit: a domain file's
+  `lastsave`/`lastsave_script`, and the IP and Let's Encrypt caches in `virtual-server/config`. Only Webmin's lock
+  and in-flight write files are ignored.
+
+## Not yet built (stays in #777)
+
+- **The Virtualmin post-change commit** (`virtualmin: <program> <domain>`). The post-change hook slot is held by
+  `praho-usage-hook`, whose guard (`WRAPPER_SHA256`, refusing another `post_command` or a `previous-hook`) must be
+  redesigned with #772.
+- **The #775 Node status card reading the history over SSH.** Until it exists, the configuration history is read on
+  the host and is unavailable without SSH, which keeps "API monitoring works without SSH" (ADR-0064).
+- **The #771 drift annotation**: commits that touched a drifted file since the last clean run.
+
+## Consequences
+
+- Incident forensics on a host is `git -C /etc log -p --since=…`, and the journal maps a Platform run id to its span.
+- A key file Virtualmin or an operator adds outside the known paths is kept out of history and reported on every run
+  until it is added to the role's ignore rules. Commits, apt and PRAHO operations carry on.
+- No repository is pushed off a host (pushing would need its own design and encryption). A rebuilt host starts a fresh
+  history from the playbooks.
+
+## Related
+
+ADR-0029 (drift detection, amended for attribution), ADR-0064 (bounded system status, amended), ADR-0060, ADR-0076.
