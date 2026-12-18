@@ -923,7 +923,7 @@ class PaymentCollectionRun(models.Model):
         if self.completed_at:
             duration = f" ({(self.completed_at - self.started_at).total_seconds():.0f}s)"
         # Romanian wall clock, not the stored UTC one (#286).
-        started_local = timezone.localtime(self.started_at)
+        started_local = timezone.localtime(self.started_at, timezone.get_default_timezone())
         return f"{self.run_type} Collection Run {started_local.strftime('%Y-%m-%d %H:%M')} - {self.status}{duration}"
 
     @property

@@ -1030,12 +1030,18 @@ else
 	@$(MAKE) audit-dark-mode
 	@echo "📋 Phase 14: Runtime media tracking check"
 	@$(MAKE) lint-runtime-media
+	@echo "📋 Phase 15: Wrong-calendar clock lint (ADR-0071)"
+	@$(MAKE) lint-fiscal-dates
 	@echo "🎉 All services linting complete!"
 endif
 
 .PHONY: lint-runtime-media
 lint-runtime-media:
 	@$(PYTHON_SHARED) scripts/lint_runtime_media.py
+
+.PHONY: lint-fiscal-dates
+lint-fiscal-dates:
+	@$(PYTHON_SHARED) scripts/lint_fiscal_dates.py
 
 lint-fix:
 ifdef FILE

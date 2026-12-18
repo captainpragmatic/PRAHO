@@ -17,6 +17,8 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
+from apps.common.utils import operator_today
+
 from .currency_service import (
     CurrencyNotIssuableError,
     assert_currency_issuable,
@@ -86,7 +88,7 @@ def currency_switch_blockers(currency_code: str) -> list[str]:
     code = normalize_currency_code(currency_code)
     blockers: list[str] = []
     try:
-        assert_currency_issuable(code, timezone.localdate())
+        assert_currency_issuable(code, operator_today())
     except CurrencyNotIssuableError as exc:
         blockers.append(str(exc))
     products = Product.objects.filter(

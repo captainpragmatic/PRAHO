@@ -487,7 +487,7 @@ class RefundNote(models.Model):
     def __str__(self) -> str:
         # Romanian wall clock, not the stored UTC one — this string surfaces in the admin,
         # logs and audit trails, where a UTC time read as local is misleading (#286).
-        created_local = timezone.localtime(self.created_at)
+        created_local = timezone.localtime(self.created_at, timezone.get_default_timezone())
         return f"Note on {self.refund.reference_number} - {self.note_type} - {created_local.strftime('%Y-%m-%d %H:%M')}"
 
     def clean(self) -> None:

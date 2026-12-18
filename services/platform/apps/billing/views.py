@@ -64,7 +64,7 @@ from apps.common.operator import operator_country, operator_is_romanian
 from apps.common.pagination import pagination_query
 from apps.common.tax_service import TaxService
 from apps.common.types import Err
-from apps.common.utils import json_error, json_success, operator_local_date
+from apps.common.utils import json_error, json_success, operator_local_date, operator_start_of_day, operator_today
 from apps.customers.models import Customer
 from apps.tickets.models import SupportCategory, Ticket
 from apps.ui.table_helpers import prepare_billing_table_data
@@ -921,7 +921,7 @@ def _handle_proforma_create_post(request: HttpRequest) -> HttpResponse:  # noqa:
             return redirect("billing:proforma_list")
         with transaction.atomic():
             require_current_selling_policy(currency_code, revision)
-            assert_currency_issuable(currency_code, timezone.localdate())
+            assert_currency_issuable(currency_code, operator_today())
             currency = Currency.objects.get(code=currency_code)
             proforma = _create_proforma_with_sequence(customer, valid_until, currency)
 
@@ -1159,7 +1159,7 @@ def _process_valid_until_date(request_data: dict[str, Any] | None) -> tuple[date
         try:
             # Parse date from form (YYYY-MM-DD format)
             valid_until_date = datetime.strptime(valid_until_str, "%Y-%m-%d").date()
-            valid_until = timezone.make_aware(datetime.combine(valid_until_date, datetime.min.time()))
+            valid_until = operator_start_of_day(valid_until_date)
         except ValueError:
             # Invalid date format, use default
             valid_until = timezone.now() + timezone.timedelta(days=validity_days)
@@ -1515,7 +1515,7 @@ def invoice_edit(request: HttpRequest, pk: int) -> HttpResponse:
     values: DraftInvoiceData = {
         "customer": str(invoice.customer_id),
         "currency": invoice.currency_id,
-        "due_at": timezone.localtime(invoice.due_at).date().isoformat() if invoice.due_at else "",
+        "due_at": operator_local_date(invoice.due_at).isoformat() if invoice.due_at else "",
         "public_notes": str(invoice.meta.get("public_notes", "")),
         "internal_notes": str(invoice.meta.get("internal_notes", "")),
         "lines": rows,
@@ -2104,7 +2104,7 @@ def vat_report(request: HttpRequest) -> HttpResponse:
     #
     # ONE `today` rather than two `localdate()` calls: two calls can straddle midnight and put
     # start_date in the previous month.
-    today = timezone.localdate()
+    today = operator_today()
     start_date = _requested_date(request.GET.get("start_date"), default=today.replace(day=1))
     end_date = _requested_date(request.GET.get("end_date"), default=today)
 
@@ -2310,7 +2310,7 @@ REFUND REQUEST DETAILS
 Invoice Number: {invoice.number}
 Invoice Total: {invoice.total_cents / 100:.2f} {invoice.currency}
 Invoice Status: {invoice.get_status_display()}
-Issue Date: {timezone.localtime(invoice.issued_at).strftime("%Y-%m-%d") if invoice.issued_at else "Draft"}
+Issue Date: {timezone.localtime(invoice.issued_at, timezone.get_default_timezone()).strftime("%Y-%m-%d") if invoice.issued_at else "Draft"}
 
 Refund Reason: {reason_title}
 

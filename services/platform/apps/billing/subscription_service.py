@@ -21,6 +21,7 @@ from django.utils import timezone
 from django_fsm import ConcurrentTransition, TransitionNotAllowed
 
 from apps.common.types import Err, Ok, Result
+from apps.common.utils import operator_today
 
 if TYPE_CHECKING:
     from apps.customers.models import Customer
@@ -250,7 +251,7 @@ class SubscriptionService:
                 )
 
                 try:
-                    assert_currency_issuable(currency.code, timezone.localdate())
+                    assert_currency_issuable(currency.code, operator_today())
                 except CurrencyNotIssuableError as exc:
                     raise _SubscriptionCreationError(str(exc)) from exc
 
@@ -464,10 +465,7 @@ class SubscriptionService:
         """
         try:
             with transaction.atomic():
-                locked_subscription = (
-                    Subscription.objects.select_for_update(of=("self",))
-                    .get(pk=subscription.pk)
-                )
+                locked_subscription = Subscription.objects.select_for_update(of=("self",)).get(pk=subscription.pk)
                 if locked_subscription.status != "cancelled" and not locked_subscription.cancel_at_period_end:
                     return Err("Subscription is not cancelled")
                 if locked_subscription.current_period_end <= timezone.now():

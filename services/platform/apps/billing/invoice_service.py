@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, time
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
 from typing import TYPE_CHECKING, Any, Required, TypedDict
 
@@ -21,6 +21,7 @@ from django.utils.translation import gettext as _
 
 from apps.billing.document_adjustments import UnsupportedDocumentAdjustmentError, validate_no_unsupported_adjustments
 from apps.common.types import Err, Ok, Result
+from apps.common.utils import operator_start_of_day
 
 if TYPE_CHECKING:
     from apps.customers.models import Customer
@@ -238,7 +239,7 @@ def _update_draft_fields(invoice: Invoice, data: DraftInvoiceData, user: User) -
             due_date = parse_date(data["due_at"])
             if due_date is None:
                 raise ValidationError(_("Enter a valid due date."))
-            invoice.due_at = timezone.make_aware(datetime.combine(due_date, time.min))
+            invoice.due_at = operator_start_of_day(due_date)
     invoice.meta = dict(invoice.meta)
     if "public_notes" in data:
         invoice.meta["public_notes"] = data["public_notes"]

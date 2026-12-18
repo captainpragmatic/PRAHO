@@ -18,6 +18,7 @@ from django.utils import timezone
 from django_q.tasks import async_task
 
 from apps.audit.services import AuditService
+from apps.common.utils import operator_local_date, operator_today
 from apps.customers.services import get_customer_locale as _get_customer_locale
 
 if TYPE_CHECKING:
@@ -276,7 +277,7 @@ def update_customer_analytics(customer_id: str) -> dict[str, Any]:
         revenue_result = Invoice.objects.filter(customer=customer, status="paid").aggregate(total=Sum("total_cents"))
         total_revenue = revenue_result["total"] or 0
 
-        account_age_days = (timezone.now().date() - customer.created_at.date()).days
+        account_age_days = (operator_today() - operator_local_date(customer.created_at)).days
 
         engagement_score = _calculate_engagement_score(customer, total_orders, account_age_days)
 
@@ -370,7 +371,7 @@ def _process_inactive_candidate(customer: Customer, reactivation_cooldown: datet
             "customer_name": customer.get_display_name(),
             "last_seen": last_login.isoformat() if last_login else None,
             "email_sent": email_sent,
-            "account_age_days": (timezone.now().date() - customer.created_at.date()).days,
+            "account_age_days": (operator_today() - operator_local_date(customer.created_at)).days,
         }
     )
 

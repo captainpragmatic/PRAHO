@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from apps.common.row_locks import lock_many_and_load
 from apps.common.types import Err, Ok, Result
-from apps.common.utils import operator_local_date
+from apps.common.utils import operator_local_date, operator_today
 from apps.settings.services import SettingsService
 
 from .config import FIXED_RENEWAL_COLLECTION_LEAD_DAYS, get_invoice_generation_lead_days
@@ -469,7 +469,7 @@ class RecurringBillingOrchestrator:
                                 assert_currency_issuable,
                             )
 
-                            assert_currency_issuable(first_terms.currency.code, timezone.localdate())
+                            assert_currency_issuable(first_terms.currency.code, operator_today())
                             customer = first_subscription.customer
                             billing_address = customer.get_billing_address()
                             bill_to_country = billing_country_code(getattr(billing_address, "country", ""))

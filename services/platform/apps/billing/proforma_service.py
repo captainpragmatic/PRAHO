@@ -18,7 +18,7 @@ from django.utils.translation import gettext, override
 from apps.audit.actor_context import bind_current_actor
 from apps.billing.tax_evidence import capture_vat_evidence, derive_tax_category
 from apps.common.types import Err, Ok, Result
-from apps.common.utils import operator_local_date
+from apps.common.utils import operator_local_date, operator_today
 from apps.common.validators import log_security_event
 
 # ---------------------------------------------------------------------------
@@ -210,7 +210,7 @@ class ProformaService:
             currency = order.currency
             # #103: fail closed BEFORE writing — a non-RON order with no resolvable FX
             # rate must not create a proforma that could later strand a payment.
-            assert_currency_issuable(order.currency.code, timezone.localdate())
+            assert_currency_issuable(order.currency.code, operator_today())
 
             # Calculate VAT using the same engine as invoices for consistency.
             # H5 fix: Subtract discount_cents from subtotal before VAT calculation so

@@ -365,7 +365,7 @@ def contract_number_format(value: str) -> str:
 
     # If it looks like a simple number, format it nicely
     if contract_num.isdigit():
-        year = timezone.now().year
+        year = timezone.localdate(timezone=timezone.get_default_timezone()).year  # the operator's year
         return f"CRM-{year}-{contract_num.zfill(6)}"
 
     return contract_num

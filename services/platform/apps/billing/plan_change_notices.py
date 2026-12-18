@@ -118,7 +118,7 @@ def plan_change_notice_context(change: PlanChange, customer: Customer) -> dict[s
         "next_recurring_total": f"{Decimal(recurring['total_cents']) / 100:.2f}",
         "next_recurring_tax": f"{Decimal(recurring['tax_cents']) / 100:.2f}",
         "currency": change.currency_id,
-        "effective_date": timezone.localtime(change.effective_at).isoformat(),
+        "effective_date": timezone.localtime(change.effective_at, timezone.get_default_timezone()).isoformat(),
         "plan_change_status": change.status,
     }
 

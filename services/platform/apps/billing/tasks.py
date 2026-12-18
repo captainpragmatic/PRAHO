@@ -28,6 +28,7 @@ from apps.audit.services import AuditService
 from apps.billing.models import Invoice
 from apps.common.operator import operator_is_romanian
 from apps.common.performance.async_tasks import DistributedLock
+from apps.common.utils import operator_local_date, operator_today
 
 logger = logging.getLogger(__name__)
 
@@ -356,7 +357,7 @@ def start_dunning_process(invoice_id: str) -> dict[str, Any]:  # noqa: PLR0912  
                 "invoice_id": str(invoice.id),
                 "invoice_number": invoice.number,
                 "customer_id": str(invoice.customer.id),
-                "days_overdue": max(0, (timezone.localdate() - timezone.localtime(invoice.due_at).date()).days),
+                "days_overdue": max(0, (operator_today() - operator_local_date(invoice.due_at)).days),
                 "source_app": "billing",
             },
         )
@@ -1845,7 +1846,7 @@ def _replay_unbound_recurring_submission(
     # unresolvable non-RON rate before charging — the raise is caught by the batch loop,
     # which releases the claim for retry / operator recovery (it does NOT cancel the
     # submission, so the charge is deferred, never lost). RON short-circuits in the guard.
-    assert_currency_issuable(submission.payment.currency.code, timezone.localdate())
+    assert_currency_issuable(submission.payment.currency.code, operator_today())
 
     submission = record_recurring_submission_replay_started(submission.id, claim_token)
     payment = submission.payment

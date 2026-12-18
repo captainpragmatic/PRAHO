@@ -39,6 +39,7 @@ from django.utils.translation import gettext as _
 
 from apps.common import counters, validators
 from apps.common.encryption import EncryptionError
+from apps.common.utils import operator_today
 from apps.notifications.attachments import AttachmentInput, ResolvedAttachment, resolve_attachments
 from apps.notifications.models import (
     EmailAttachment,
@@ -951,7 +952,7 @@ class EmailService:
                     "company_website": settings.COMPANY_WEBSITE,
                     "brand_name": get_brand_name(),
                     "support_email": get_support_email(),
-                    "current_year": timezone.now().year,
+                    "current_year": operator_today().year,
                     "unsubscribe_url": cls._generate_unsubscribe_url(recipient, template_key),
                 }
             )

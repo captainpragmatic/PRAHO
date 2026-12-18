@@ -33,6 +33,7 @@ from apps.billing.validators import (
 from apps.common.cnp_validator import validate_cnp
 from apps.common.fields import EncryptedTextField
 from apps.common.financial_arithmetic import HasLineTotals, calculate_document_totals, calculate_line_totals
+from apps.common.utils import operator_local_date, operator_today
 from apps.common.validators import log_security_event
 
 from .currency_models import Currency
@@ -640,7 +641,7 @@ class Invoice(ConcurrentTransitionMixin, models.Model):
         if not isinstance(due, datetime):
             due = datetime.combine(due, datetime.min.time(), tzinfo=now.tzinfo)
         elif timezone.is_naive(due):
-            due = timezone.make_aware(due)
+            due = timezone.make_aware(due, timezone.get_default_timezone())
         return now > due
 
     def get_remaining_amount(self) -> int:
@@ -666,8 +667,8 @@ class Invoice(ConcurrentTransitionMixin, models.Model):
             issued_at = self.issued_at
             assert issued_at is not None  # Set immediately above for a draft invoice.
             if timezone.is_naive(issued_at):
-                issued_at = timezone.make_aware(issued_at)
-            self.tax_point_date = timezone.localdate(issued_at)
+                issued_at = timezone.make_aware(issued_at, timezone.get_default_timezone())
+            self.tax_point_date = operator_local_date(issued_at)
 
         # #103: freeze the FX snapshot to the home currency, or CONSUME one already frozen at
         # the reversible conversion moment (freeze_fx_snapshot) so a later FXRate row can
@@ -747,7 +748,7 @@ class Invoice(ConcurrentTransitionMixin, models.Model):
         if tax_point_date is not None:
             self.tax_point_date = tax_point_date
         elif self.tax_point_date is None:
-            self.tax_point_date = timezone.localdate()
+            self.tax_point_date = operator_today()
         self._freeze_fx()
 
     def _is_collectable(self) -> bool:

@@ -16,6 +16,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.common.tax_service import TaxService
+from apps.common.utils import operator_today
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +132,7 @@ class TaxRule(models.Model):
     def is_active(self, date: date | None = None) -> bool:
         """Check if tax rule is active on given date"""
         if date is None:
-            date = timezone.localdate()  # the Romanian calendar date, not the UTC one
+            date = operator_today()  # the operator's calendar date, not UTC's or an activated zone's
 
         if date < self.valid_from:
             return False
@@ -142,7 +143,7 @@ class TaxRule(models.Model):
     def get_active_rate(cls, country_code: str, tax_type: str = "vat", date: date | None = None) -> Decimal:
         """Get active tax rate for country and date"""
         if date is None:
-            date = timezone.localdate()  # the Romanian calendar date, not the UTC one
+            date = operator_today()  # the operator's calendar date, not UTC's or an activated zone's
 
         try:
             rule = (
