@@ -192,6 +192,10 @@ before)
 	# commit, journal it, then replace it.
 	superseded=""
 	if [ -e "$record" ]; then
+		# Playbooks generate cli-<random> once per run when no id is given: a clash is a live run, not a re-run.
+		case "$run" in
+		cli-*) die "run $run of $playbook is already open ($record); generated ids are never superseded" ;;
+		esac
 		superseded="$record.superseded"
 		printf 'superseded=%s\n' "$now" >>"$record"
 		mv -f "$record" "$superseded"

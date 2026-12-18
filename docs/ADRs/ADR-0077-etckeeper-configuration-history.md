@@ -116,9 +116,10 @@ Attribution is never asserted beyond what is known:
   record, a held `index.lock`, the lock timeout) is journalled as `result=error`, logged to syslog and printed, and
   the step exits 0 with the record left open. A before-step may still fail: nothing has changed yet. It waits up to
   10 seconds for a held `index.lock` and reports a stale one by its age.
-- **A record left by an earlier run with the same id is superseded.** This is most often a failed `cli` run. The next
-  `before` names the old record in its commit body, journals it as `superseded` and replaces it, so a re-run is never
-  blocked.
+- **A record left by an earlier run with the same explicit id is superseded.** A manual re-run with the same
+  `-e praho_run_id` is the usual case. The next `before` names the old record in its commit body, journals it as
+  `superseded` and replaces it, so a re-run is never blocked. A generated id (`cli-…`) is never superseded: a clash
+  there would be a live run.
 
 This replaces a literal `always` around each playbook. That would mean re-indenting about 3,000 lines across 30
 playbooks and hiding their tasks from the playbook tests, and an `always` still never runs when the controller dies or
@@ -129,9 +130,10 @@ times out. The journal covers both.
 `AnsibleService` gives each top-level run a fresh `uuid4` hex id (`praho_run_id`), shared by the firewall and SSH runs
 it starts first. Imported-server runs get their own. It is set last, after every caller and policy merge, so no caller
 chooses it, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
-`native_operation_token`, and its after-step runs before customer traffic reopens. Direct command-line runs default to
-`cli`, and a re-run supersedes a failed `cli` run's record. Drills should still pass `-e praho_run_id=$(uuidgen)`, so
-that two runs are told apart.
+`native_operation_token`, and its after-step runs before customer traffic reopens. A direct command-line run without
+`praho_run_id` gets `cli-<16 random characters>`. Each playbook chooses it once, with `set_fact` before its
+before-step, so the before and after steps share it and overlapping runs keep separate records. Drills may pass
+`-e praho_run_id=$(uuidgen)` to label a run themselves.
 
 ### 5. Repeat runs make no commit
 

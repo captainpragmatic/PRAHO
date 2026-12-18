@@ -15,6 +15,11 @@ from tests.provisioning.test_virtualmin_transfer_playbooks import PLAYBOOKS, loa
 
 READ_ONLY = frozenset({"virtualmin_usage_read.yml", "virtualmin_security_read.yml", "virtualmin_hosting_read.yml"})
 BEFORE = "Record configuration changes made before this run"
+CHOOSE = "Choose this run's etckeeper id"
+RUN_ID = (
+    "{{ praho_run_id | default('cli-' ~ lookup('ansible.builtin.password', "
+    "'/dev/null length=16 chars=ascii_lowercase,digits')) }}"
+)
 AFTER = "Record this run's configuration changes"
 HELPER = "/usr/local/sbin/praho-etckeeper-commit"
 FIRST = "first task"
@@ -98,22 +103,22 @@ class PlaybookBracketTests(SimpleTestCase):
                 play = load(playbook)[0]
                 tasks = play.get("tasks", [])
                 if anchor == ROLES:
-                    self.assertEqual(names(play["pre_tasks"]), [BEFORE])
+                    self.assertEqual(names(play["pre_tasks"]), [CHOOSE, BEFORE])
                     self.assertEqual(names(play["post_tasks"]), [AFTER])
                     self.assertNotIn("tasks", play)
                 elif anchor == BLOCK:
                     blocks = [task for task in tasks if "block" in task]
                     self.assertEqual(len(blocks), 1)
-                    self.assertEqual(blocks[0]["block"][0]["name"], BEFORE)
+                    self.assertEqual(names(blocks[0]["block"][:2]), [CHOOSE, BEFORE])
                     self.assertEqual(blocks[0]["always"][-1]["name"], AFTER)
                     # Preflight validation stays outside, first.
                     self.assertIn("ansible.builtin.assert", tasks[0])
                 elif anchor == FIRST:
-                    self.assertEqual(tasks[0]["name"], BEFORE)
+                    self.assertEqual(names(tasks[:2]), [CHOOSE, BEFORE])
                     self.assertEqual(closing(playbook, tasks), AFTER)
                 else:
                     position = names(tasks).index(anchor)
-                    self.assertEqual(tasks[position + 1]["name"], BEFORE)
+                    self.assertEqual(names(tasks[position + 1 : position + 3]), [CHOOSE, BEFORE])
                     self.assertEqual(closing(playbook, tasks), AFTER)
                 hooks = [task for task in every_task(playbook) if task.get("name") in (BEFORE, AFTER)]
                 self.assertEqual(names(hooks), [BEFORE, AFTER])
@@ -128,9 +133,8 @@ class PlaybookBracketTests(SimpleTestCase):
                 with self.subTest(playbook=playbook, task=task["name"]):
                     mode = "before" if task["name"] == BEFORE else "after"
                     command = task["ansible.builtin.command"]
-                    self.assertEqual(
-                        command["argv"], [HELPER, mode, playbook, "{{ praho_run_id | default('cli') }}"]
-                    )
+                    # The id is a fact fixed once per run: a lazily evaluated generated id would differ between steps.
+                    self.assertEqual(command["argv"], [HELPER, mode, playbook, "{{ praho_etckeeper_run_id }}"])
                     # Absent until the etckeeper role installs it (first deploy, imported nodes): a no-op, not a failure.
                     self.assertEqual(command["removes"], HELPER)
                     self.assertEqual(task["register"], f"praho_etckeeper_{mode}")
@@ -138,6 +142,12 @@ class PlaybookBracketTests(SimpleTestCase):
                     self.assertIn("| default('')", task["changed_when"])
                     for hidden in ("failed_when", "ignore_errors", "no_log", "when"):
                         self.assertNotIn(hidden, task)
+
+    def test_the_run_id_is_chosen_once_per_run(self) -> None:
+        for playbook in ANCHORS:
+            with self.subTest(playbook=playbook):
+                (choose,) = [task for task in every_task(playbook) if task.get("name") == CHOOSE]
+                self.assertEqual(choose["ansible.builtin.set_fact"], {"praho_etckeeper_run_id": RUN_ID})
 
     def test_read_only_playbooks_never_commit(self) -> None:
         for playbook in READ_ONLY:

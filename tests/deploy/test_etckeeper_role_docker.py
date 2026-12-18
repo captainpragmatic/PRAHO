@@ -13,6 +13,7 @@ __all__ = ["ssh_target"]
 pytestmark = pytest.mark.docker
 
 COMMON_BASE = ROOT / "services/platform/infrastructure/ansible/playbooks/common_base.yml"
+CHOOSE = "Choose this run's etckeeper id"
 BEFORE = "Record configuration changes made before this run"
 AFTER = "Record this run's configuration changes"
 INCLUDE = "Keep /etc under version control"
@@ -172,7 +173,7 @@ def test_the_role_keeps_every_private_key_out_and_converges(ssh_target: str) -> 
     # Check mode (the #771 drift runs) never commits: neither the brackets nor the installed role.
     sh(container, "echo check-mode > /etc/praho-check-mode-test")
     commits = len(subjects(container))
-    brackets = play(container, [common_base_task(BEFORE), common_base_task(AFTER)], "r4", check_mode=True)
+    brackets = play(container, [common_base_task(CHOOSE), common_base_task(BEFORE), common_base_task(AFTER)], "r4", check_mode=True)
     assert brackets.returncode == 0, brackets.stdout[-6000:]
     installed = play(container, role(), "r5", check_mode=True)
     assert installed.returncode == 0, installed.stdout[-6000:]
@@ -184,7 +185,7 @@ def test_the_first_deploy_closes_the_run_that_installs_etckeeper(ssh_target: str
     container = ssh_target
     prepare(container)
     include = common_base_task(INCLUDE)
-    tasks = [common_base_task(BEFORE), include, common_base_task(AFTER)]
+    tasks = [common_base_task(CHOOSE), common_base_task(BEFORE), include, common_base_task(AFTER)]
     assert include["ansible.builtin.include_role"]["name"] == "etckeeper"
     first = play(container, tasks, "first")
     assert first.returncode == 0, first.stdout[-6000:]
@@ -252,6 +253,9 @@ def test_the_fast_helper_tests_hold_on_ubuntu_with_the_real_tools_installed(ssh_
     docker("cp", str(ROOT / "deploy/ansible"), f"{container}:/work/repo/deploy/ansible")
     for name in ("test_etckeeper_role.py", "etckeeper_1_18_23_gitignore_section.txt"):
         docker("cp", str(ROOT / "tests/deploy" / name), f"{container}:/work/repo/tests/deploy/{name}")
+    playbooks = "services/platform/infrastructure/ansible/playbooks"
+    sh(container, f"mkdir -p /work/repo/{playbooks}")
+    docker("cp", str(ROOT / playbooks / "virtualmin_quota.yml"), f"{container}:/work/repo/{playbooks}/virtualmin_quota.yml")
     sh(container, "/opt/controller/bin/pip install -q 'pytest==9.0.2'")
     result = docker(
         "exec", "-w", "/work/repo", container, "/opt/controller/bin/python", "-m", "pytest", "-q", "-p",

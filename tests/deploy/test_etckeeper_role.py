@@ -7,9 +7,11 @@ package runs in test_etckeeper_role_docker.py.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -223,6 +225,18 @@ def test_a_record_left_by_a_failed_run_with_the_same_id_is_superseded_and_named(
     assert any(line.split()[1] == "superseded" for line in node.journal())
     assert sorted(path.name for path in (node.state / "runs").iterdir()) == ["cli--virtualmin_quota.yml"]
     assert node.record("after", run="cli").stdout.startswith("praho-etckeeper: clean after")
+
+
+def test_a_generated_cli_id_is_never_superseded(node: Node) -> None:
+    """Ids the playbooks generate (cli-<random>) are unique per run; a clash means a live run, never a re-run."""
+    assert node.record("before", run="cli-aaaa1111").returncode == 0
+    assert node.record("before", run="cli-bbbb2222").returncode == 0
+    runs = sorted(path.name for path in (node.state / "runs").iterdir())
+    assert runs == ["cli-aaaa1111--virtualmin_quota.yml", "cli-bbbb2222--virtualmin_quota.yml"]
+    clash = node.record("before", run="cli-aaaa1111")
+    assert clash.returncode != 0
+    assert "already open" in clash.stderr
+    assert (node.state / "runs" / "cli-aaaa1111--virtualmin_quota.yml").exists()
 
 
 def test_other_open_runs_are_named_as_uncertain_in_the_commit(node: Node) -> None:
@@ -534,6 +548,31 @@ def test_a_key_staged_but_never_committed_is_named_by_its_path(tmp_path: Path) -
     assert "(index) service/fresh.pem" in result.stderr
 
 
+def test_adoption_untracks_an_ignored_file_whose_name_looks_like_pathspec_magic(tmp_path: Path) -> None:
+    etc = new_repository(tmp_path / "etc")
+    (etc / ":colon.old").write_text("x\n")
+    (etc / "kept.conf").write_text("y\n")
+    git(etc, "add", "-A")
+    git(etc, "commit", "-q", "-m", "tracked before the rules")
+    (etc / ".gitignore").write_text("*.old\n")
+    result = check("untrack-ignored", etc=etc)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "praho-etckeeper-check: untracked 1\n"
+    tracked = git(etc, "ls-files").split()
+    assert ":colon.old" not in tracked
+    assert "kept.conf" in tracked
+
+
+def test_the_history_check_reads_names_that_look_like_pathspec_magic(tmp_path: Path) -> None:
+    etc = new_repository(tmp_path / "etc")
+    (etc / ":colon.key").write_text("not even a key\n")
+    git(etc, "add", "-f", ":(literal):colon.key")
+    git(etc, "commit", "-q", "-m", "an odd name")
+    result = check("history", patterns_file(tmp_path), etc=etc)
+    assert result.returncode == 1, result.stderr
+    assert ":colon.key" in result.stderr
+
+
 def test_an_unreadable_history_fails_closed(tmp_path: Path) -> None:
     result = check("history", patterns_file(tmp_path), etc=tmp_path / "not-a-repository")
     assert result.returncode == 2
@@ -607,6 +646,27 @@ def test_the_guard_keeps_awkwardly_named_and_other_format_keys_out(tmp_path: Pat
     assert git(etc, "diff", "--cached", "--name-only", "-z").split("\0")[:-1] == ["bar.conf"]
     git(etc, "add", "-A")
     assert git(etc, "diff", "--cached", "--name-only", "-z").split("\0")[:-1] == ["bar.conf"], "excluded from then on"
+
+
+def test_the_guard_and_the_check_never_mistake_themselves_for_keys(tmp_path: Path) -> None:
+    """The role installs the guard into /etc/etckeeper/{commit.d,pre-commit.d}; its own key pattern must not match."""
+    etc = new_repository(tmp_path / "etc")
+    for directory in ("commit.d", "pre-commit.d"):
+        (etc / "etckeeper" / directory).mkdir(parents=True)
+        (etc / "etckeeper" / directory / GUARD.name).write_bytes(GUARD.read_bytes())
+    (etc / "copied-check").write_bytes(CHECK.read_bytes())
+    (etc / "copied-helper").write_bytes(HELPER.read_bytes())
+    git(etc, "add", "-A")
+    result = execute([SH, str(GUARD)], cwd=etc)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    staged = git(etc, "diff", "--cached", "--name-only").split()
+    assert f"etckeeper/commit.d/{GUARD.name}" in staged
+    assert f"etckeeper/pre-commit.d/{GUARD.name}" in staged
+    assert not (etc / ".git/info/exclude").exists() or GUARD.name not in (etc / ".git/info/exclude").read_text()
+    git(etc, "commit", "-q", "-m", "the role's own scripts")
+    history = check("history", patterns_file(tmp_path), etc=etc)
+    assert history.returncode == 0, history.stderr
 
 
 def test_the_guard_reads_a_key_in_a_binary_file(tmp_path: Path) -> None:
@@ -707,3 +767,36 @@ def test_platform_and_portal_hosts_install_etckeeper_inside_the_native_bracket()
         "etckeeper_bracket_playbook": "{{ 'native.yml' if native_operation_token is defined else '' }}",
         "praho_run_id": "{{ native_operation_token | default('cli') }}",
     }
+
+
+def run_id_trace(tmp_path: Path, *extra: str) -> list[str]:
+    """Run the node playbooks' own id task, then read the fact twice, as the before and after steps do."""
+    playbook = yaml.safe_load((ROOT / "services/platform/infrastructure/ansible/playbooks/virtualmin_quota.yml").read_text())
+    (choose,) = [task for task in playbook[0]["tasks"] if task.get("name") == "Choose this run's etckeeper id"]
+    reads = [{"ansible.builtin.debug": {"msg": "ID={{ praho_etckeeper_run_id }}"}} for _ in range(2)]
+    play = [{"hosts": "localhost", "connection": "local", "gather_facts": False, "tasks": [choose, *reads]}]
+    path = tmp_path / f"trace-{len(list(tmp_path.glob('trace-*')))}.yml"
+    path.write_text(yaml.safe_dump(play))
+    controller = Path(sys.executable).with_name("ansible-playbook")
+    result = execute(
+        [str(controller), "-i", "localhost,", str(path), *extra],
+        env={**os.environ, "ANSIBLE_STDOUT_CALLBACK": "json", "ANSIBLE_LOCALHOST_WARNING": "False"},
+    )
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    tasks = json.loads(result.stdout)["plays"][0]["tasks"]
+    return [task["hosts"]["localhost"]["msg"].removeprefix("ID=") for task in tasks[1:]]
+
+
+def test_a_generated_run_id_is_fixed_for_the_run_and_unique_across_runs(tmp_path: Path) -> None:
+    first = run_id_trace(tmp_path)
+    second = run_id_trace(tmp_path)
+    assert first[0] == first[1], "the before and after steps must see the same id"
+    assert second[0] == second[1]
+    assert first[0] != second[0], "two runs without praho_run_id must not share a record"
+    for run_id in (first[0], second[0]):
+        assert len(run_id) == len("cli-") + 16
+        assert run_id.startswith("cli-") and run_id[4:].isalnum() and run_id[4:] == run_id[4:].lower()
+
+
+def test_an_explicit_run_id_is_used_as_given(tmp_path: Path) -> None:
+    assert run_id_trace(tmp_path, "-e", "praho_run_id=0123abcd") == ["0123abcd", "0123abcd"]

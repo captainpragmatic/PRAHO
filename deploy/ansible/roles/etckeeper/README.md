@@ -78,8 +78,9 @@ praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
   non-zero and fails the task.
 
 Platform's run id appears in its log line, `Running: <playbook> on <host> (run <id>)`, and `native.yml` uses its
-operation token. For a manual run, pass `-e praho_run_id=$(uuidgen)`. Without one the run is `cli`, and a re-run
-supersedes a failed `cli` run's record (named in the commit, journalled as `superseded`).
+operation token. A manual run without `-e praho_run_id=…` gets a `cli-<random>` id, chosen once per run with
+`set_fact`. Re-running with the same explicit id supersedes the failed run's record (named in the commit, journalled
+as `superseded`). Generated ids are never superseded.
 
 `after` never fails the play: the operation has happened. An error (no record after a `--start-at-task` run, a held
 `index.lock`) is journalled as `result=error`, logged to syslog and printed as `praho-etckeeper: error after …`, with

@@ -16,8 +16,9 @@ set -eu
 found=$(mktemp)
 trap 'rm -f "$found" "$found.lines"' EXIT
 
-# PEM and OpenSSH keys (BEGIN ... PRIVATE KEY, PGP's PRIVATE KEY BLOCK) and the SSH2/SECSH form.
-KEY='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----'
+# PEM and OpenSSH keys (BEGIN ... PRIVATE KEY, PGP's PRIVATE KEY BLOCK) and the SSH2/SECSH form. Written so the pattern
+# never matches its own text: this file and the check are committed into /etc/etckeeper themselves.
+KEY='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----|---- BEGIN SSH[2] ENCRYPTED PRIVATE KEY ----'
 
 # Writes the staged files holding a key to $found. git grep: 0 = matches, 1 = none, anything else = it could not
 # search, which must not pass as "no key". Paths are literal: a name like ":colon.pem" is not pathspec magic.

@@ -77,7 +77,7 @@ history)
 			my $got = read($git, my $data, $size);
 			die "short read of $id\n" unless defined $got && $got == $size;
 			read($git, my $newline, 1);
-			if ($type eq "blob" && $data =~ /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----/) {
+			if ($type eq "blob" && $data =~ /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|---- BEGIN SSH[2] ENCRYPTED PRIVATE KEY ----/) {
 				print "$id\n";
 				$found = 1;
 			}
@@ -124,7 +124,7 @@ untrack-ignored)
 		die "git ls-files failed in $ETC"
 	count=$(tr -cd '\0' <"$work/tracked-ignored" | wc -c | tr -d ' ')
 	if [ "$count" -gt 0 ]; then
-		xargs -0 git -C "$ETC" rm --cached -q -- <"$work/tracked-ignored" || die "git rm --cached failed in $ETC"
+		xargs -0 git -C "$ETC" --literal-pathspecs rm --cached -q -- <"$work/tracked-ignored" || die "git rm --cached failed in $ETC"
 	fi
 	echo "praho-etckeeper-check: untracked $count"
 	;;
