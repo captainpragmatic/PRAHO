@@ -839,3 +839,16 @@ def test_a_generated_id_clash_is_refused_by_provenance(node: Node) -> None:
     clash = execute(generated, env=node.env)
     assert clash.returncode != 0
     assert "generated ids are never superseded" in clash.stderr
+
+
+def test_an_unknown_leading_flag_is_ignored_with_a_notice(node: Node) -> None:
+    """The hook argv contract is append-only: a newer playbook's flag must not abort an older helper."""
+    (node.etc / "x.conf").write_text("x\n")
+    before = execute([SH, str(HELPER), "--future-x", "--generated", "before", "virtualmin_quota.yml", RUN], env=node.env)
+    assert before.returncode == 0, before.stderr
+    assert "ignoring unknown option --future-x" in before.stderr
+    assert before.stdout.startswith(f"praho-etckeeper: committed before virtualmin_quota.yml {RUN}")
+    after = execute([SH, str(HELPER), "--future-y=1", "after", "virtualmin_quota.yml", RUN], env=node.env)
+    assert after.returncode == 0, after.stderr
+    assert "ignoring unknown option --future-y=1" in after.stderr
+    assert after.stdout.startswith("praho-etckeeper: clean after")

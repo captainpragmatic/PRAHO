@@ -138,6 +138,10 @@ supersede an earlier record. A run resumed past the chooser (`--start-at-task`) 
 records an error and continues, and its before-step refuses without an id. Drills may pass
 `-e praho_run_id=$(uuidgen)` to label a run themselves.
 
+**The hook argv contract is append-only.** New flags must be optional, and the helper ignores an unknown leading
+`--option` with a notice on stderr. This release is the installed base: a later playbook that adds a flag must still
+run against this helper until `common_base` upgrades it. `before` and `after` keep their positional validation.
+
 ### 5. Repeat runs make no commit
 
 Marker files no longer carry the run's timestamp: `CONFIG_DATE` is gone from the backup, Blesta and hardening

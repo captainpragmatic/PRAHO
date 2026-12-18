@@ -1,7 +1,7 @@
 #!/bin/sh
 # Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
 #
-#   praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>
+#   praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
 #
 # --generated says the playbook made the id up (no praho_run_id was given); --explicit (the default) says it was given.
 # before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
@@ -46,14 +46,18 @@ die() {
 	exit 2
 }
 
+# Leading options. The hook argv contract is append-only: new flags are optional, and an unknown one (from a newer
+# playbook than this helper) is ignored with a notice, never an abort.
 provenance=explicit
-case "${1:-}" in
---generated)
-	provenance=generated
+while :; do
+	case "${1:-}" in
+	--generated) provenance=generated ;;
+	--explicit) provenance=explicit ;;
+	--?*) printf 'praho-etckeeper: ignoring unknown option %s\n' "$1" >&2 ;;
+	*) break ;;
+	esac
 	shift
-	;;
---explicit) shift ;;
-esac
+done
 [ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>"
 mode=$1
 playbook=$2

@@ -61,8 +61,11 @@ The history is as sensitive as `/etc` itself.
 ## Recording PRAHO runs
 
 ```
-praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>
+praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
 ```
+
+The argv contract is append-only: new flags must be optional, and the helper ignores an unknown leading `--option`
+with a notice. A newer playbook therefore never aborts on an older installed helper.
 
 - `before`: commits earlier changes as `praho: before <playbook> <run id>` and opens the run's record in
   `/var/lib/praho-etckeeper/runs/`.
