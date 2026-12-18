@@ -16,6 +16,14 @@
           - account_name_fqdn is match('^[a-z0-9]{8}\\.[a-z0-9][a-z0-9.-]+$')
           - (account_name_guard_action == 'retire' and customer_user == '') or customer_user is match('^[A-Za-z_][A-Za-z0-9_-]{0,31}$')
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_account_name_neutral.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Install the root-private shared Apache binding library
       ansible.builtin.script:
         cmd: files/praho-apache-bindings.py
@@ -45,3 +53,11 @@
     - name: Emit the account-name neutral receipt
       ansible.builtin.debug:
         msg: "{{ neutral_step.stdout_lines | select('match', '^NEUTRAL_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_account_name_neutral.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

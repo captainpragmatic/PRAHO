@@ -51,6 +51,14 @@
           - migration_archive.stat.checksum is match('^[0-9a-f]{64}$')
         fail_msg: "Migration archive is absent, unsafe, empty, or exceeds the spool budget"
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_migrate_fetch.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     # Generated inventory connects as root. Do not enable become here:
     # fetch with become invokes slurp and doubles archive memory consumption.
     - name: Fetch archive directly to the private controller spool
@@ -78,3 +86,11 @@
     - name: Emit structured migration checksum
       ansible.builtin.debug:
         msg: "MIGRATE_SHA256={{ migration_sha256 }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_migrate_fetch.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

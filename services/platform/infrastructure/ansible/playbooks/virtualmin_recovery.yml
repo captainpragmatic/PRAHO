@@ -9,6 +9,14 @@
         that:
           - ansible_play_hosts_all | length == 1
           - recovery_action in ['capture-owner', 'stage', 'verify-held', 'activate', 'cleanup', 'reconcile_policy']
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_recovery.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Keep recovery artifacts private on the target
       ansible.builtin.file:
         path: /var/lib/praho/recovery
@@ -58,3 +66,11 @@
       when: recovery_action == 'reconcile_policy'
       ansible.builtin.debug:
         msg: "{{ recovery_step.stdout_lines | select('match', '^PRAHO_POLICY_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_recovery.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

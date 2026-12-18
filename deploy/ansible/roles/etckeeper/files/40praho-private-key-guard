@@ -1,0 +1,44 @@
+#!/bin/sh
+# etckeeper private-key guard (#777, ADR-0077): no writer (apt hook, daily timer, PRAHO run, a hand-run git commit)
+# commits a private key. Installed twice: in commit.d it runs after the files are staged (30git-add) and before the
+# commit (50vcs-commit); in pre-commit.d it runs from the repository's git pre-commit hook, which also covers a plain
+# `git commit` in /etc. Known key files are ignored by /etc/.gitignore; this catches the ones nobody listed.
+#
+# Each staged file holding a PEM private key, binary or not, is unstaged and excluded from then on through the
+# root-only .git/info/exclude, and the rest of the commit goes ahead. Failing the commit instead would fail apt itself
+# (its hooks commit) and every PRAHO operation on the host over one stray key. The refusal is loud: stderr, syslog and
+# /var/lib/praho-etckeeper/refused-keys, which the role reports. A guard that cannot search fails the commit.
+set -eu
+
+[ "${VCS:-git}" = git ] || exit 0
+[ -d .git ] || exit 0
+
+found=$(mktemp)
+trap 'rm -f "$found" "$found.lines"' EXIT
+
+# git grep: 0 = matches, 1 = none, anything else = it could not search, which must not pass as "no key".
+rc=0
+git grep --cached -l -a -z -E -e '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' >"$found" || rc=$?
+[ "$rc" -ne 1 ] || exit 0
+[ "$rc" -eq 0 ] || {
+	echo "praho private-key guard: git grep failed ($rc); refusing the commit" >&2
+	exit 1
+}
+
+xargs -0 git reset -q -- <"$found" || {
+	echo "praho private-key guard: could not unstage a private key; refusing the commit" >&2
+	exit 1
+}
+tr '\0' '\n' <"$found" >"$found.lines"
+mkdir -p .git/info
+while IFS= read -r path; do
+	# An exclude line is a pattern: anchor it and escape the pattern characters, so it names this file only.
+	pattern=$(printf '/%s\n' "$path" | sed 's/[][*?!#\\]/\\&/g')
+	grep -qxF -- "$pattern" .git/info/exclude 2>/dev/null || printf '%s\n' "$pattern" >>.git/info/exclude
+	message="praho private-key guard: kept $path out of /etc history (now excluded); add it to the etckeeper role's ignore rules"
+	echo "$message" >&2
+	command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p auth.warning -- "$message" || true
+	[ ! -d /var/lib/praho-etckeeper ] ||
+		printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$path" >>/var/lib/praho-etckeeper/refused-keys
+done <"$found.lines"
+exit 0

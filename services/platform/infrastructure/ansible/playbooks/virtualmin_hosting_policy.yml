@@ -10,6 +10,14 @@
           - hosting_action in ['handover', 'fence', 'quota_policy', 'quota_fence', 'requalify', 'requalify_fence']
           - hosting_request is mapping
           - hosting_request.token is defined
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_hosting_policy.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Run synchronous token-fenced node policy adapter
       ansible.builtin.command:
         argv: [/usr/bin/python3, /usr/local/lib/praho/praho_hosting_node.py, "{{ hosting_action }}"]
@@ -21,3 +29,11 @@
     - name: Return native handover evidence
       ansible.builtin.debug:
         msg: "PRAHO_HOSTING_RESULT={{ hosting_result.stdout | trim | b64encode }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_hosting_policy.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

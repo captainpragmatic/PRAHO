@@ -28,6 +28,15 @@
       - util-linux-extra
     state: present
 
+# /etc history on Platform and Portal hosts (#777, ADR-0077). Inside a native.yml operation the role opens that
+# operation's record, so the playbook's closing commit records the rest of the run; elsewhere it commits a baseline.
+- name: Keep /etc under version control
+  ansible.builtin.include_role:
+    name: etckeeper
+  vars:
+    etckeeper_bracket_playbook: "{{ 'native.yml' if native_operation_token is defined else '' }}"
+    praho_run_id: "{{ native_operation_token | default('cli') }}"
+
 - name: Configure the staging and production swap buffer
   ansible.builtin.include_tasks: swap.yml
   when: native_manage_swap | default(true) | bool

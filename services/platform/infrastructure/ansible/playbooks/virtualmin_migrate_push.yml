@@ -15,6 +15,14 @@
           - spool_dir is match('^/')
           - expected_sha256 is match('^[0-9a-f]{64}$')
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_migrate_push.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Ensure the private staging directory
       ansible.builtin.file:
         path: "{{ remote_archive_dir }}"
@@ -46,3 +54,11 @@
           - not (migration_archive.stat.islnk | default(false))
           - migration_archive.stat.checksum | default('') == expected_sha256
         fail_msg: "Migration archive SHA-256 mismatch on target; restore is forbidden"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_migrate_push.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

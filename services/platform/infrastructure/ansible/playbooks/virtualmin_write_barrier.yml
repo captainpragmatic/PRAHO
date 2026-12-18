@@ -43,6 +43,14 @@
           - barrier_has_crontab | string is match('^[01]?$')
           - barrier_crontab_active_sha == '' or barrier_crontab_active_sha is match('^[0-9a-f]{64}$')
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_write_barrier.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Keep cancellation and completed release evidence across node reboots
       ansible.builtin.file:
         path: /var/lib/praho/migration
@@ -88,3 +96,11 @@
     - name: Emit the structured barrier result
       ansible.builtin.debug:
         msg: "{{ barrier_step.stdout_lines | select('match', '^BARRIER_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_write_barrier.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

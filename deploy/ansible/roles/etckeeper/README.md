@@ -1,0 +1,96 @@
+# etckeeper role
+
+Keeps `/etc` in a root-only git history on every PRAHO host (#777,
+[ADR-0077](../../../../docs/ADRs/ADR-0077-etckeeper-configuration-history.md)).
+
+- **Included from:** `services/platform/infrastructure/ansible/playbooks/common_base.yml` (Virtualmin and Blesta
+  nodes) and `deploy/ansible/roles/common` (Platform and Portal hosts).
+- **Not covered:** imported servers, which never run `common_base`.
+
+## What it does, in order
+
+1. **Refuses an existing `/etc/.git` it can't trust:** one that isn't etckeeper's git repository, or whose history
+   or index holds a secret. That means a secret path in any commit's diff against each parent (merges included), or
+   a PEM private key in any reachable blob, whatever its name.
+2. **Writes the head ignore block** to the root `/etc/.gitignore` and proves it with git's own matcher, before the
+   package's postinst makes the first commit.
+3. **Installs the commit guard** `/etc/etckeeper/commit.d/40praho-private-key-guard`, then the package.
+4. **Configures etckeeper:** `VCS="git"`, `AVOID_COMMIT_BEFORE_INSTALL=0`, the daily timer on.
+5. **Writes the tail ignore block** after etckeeper's own section: keep `*.dpkg-old`/`*.dpkg-dist` tracked, ignore
+   Webmin lock and in-flight files, and repeat the secret rules so they win.
+6. **Makes the repository root-only** (`core.sharedRepository=0600`, `chmod -R go-rwx`) and proves it.
+7. **Commits its own changes.** It does this as a `baseline`, or, inside `common_base.yml` / `native.yml`, it opens
+   that run's record (`bootstrap`) so the playbook's after-commit closes it.
+
+Never use a nested `.gitignore`. Webmin's domain directory refuses non-decimal names, and the component inventory
+fails on one.
+
+## What is kept out, and what is kept
+
+- **Ignored (private keys):**
+  - `*.key`, `*.p12`, `*.pfx`;
+  - `ssl/virtualmin/*/ssl.everything`;
+  - `ssl/private/`;
+  - `ssh/ssh_host_*_key`;
+  - `webmin/miniserv.pem` and `usermin/miniserv.pem`;
+  - `praho/keys/`;
+  - certbot's `letsencrypt/archive/`, `letsencrypt/keys/` and `letsencrypt/accounts/` (JWK account keys, which the
+    PEM guard cannot see).
+- **The guard:** it keeps any other staged PEM private key, text or binary, out of every commit, whether from apt, the
+  daily timer, PRAHO or a hand-run `git commit`. It is installed in `commit.d` and `pre-commit.d`. It unstages the
+  file, excludes it in `.git/info/exclude` and lets the rest commit, so apt and PRAHO runs carry on. It reports the
+  path on stderr, in syslog and in `/var/lib/praho-etckeeper/refused-keys`. Helper calls then print
+  `refused-keys=N` and role runs list the paths. Add the path to `etckeeper_secret_patterns`, then clear that file.
+- **Tracked, root-only (passwords):**
+  - Virtualmin domain files;
+  - `shadow`;
+  - `mysql/debian.cnf`;
+  - `/etc/praho-blesta-config`;
+  - the CrowdSec credentials.
+
+The history is as sensitive as `/etc` itself.
+
+**Never pushed off the host.** It is still inside the provider's disk snapshots of the host, like the rest of `/etc`.
+
+## Recording PRAHO runs
+
+```
+praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
+```
+
+- `before`: commits earlier changes as `praho: before <playbook> <run id>` and opens the run's record in
+  `/var/lib/praho-etckeeper/runs/`.
+- `after`: commits the run's changes as `praho: <playbook> <run id>`. Without its own record it refuses before
+  committing.
+- **Open runs:** commits made while other runs are open list them in the body as possibly included.
+- **The journal:** every call appends `head=<sha> result=…` to `/var/lib/praho-etckeeper/journal`, so a run's change
+  set is `<before head>..<after head>`, including the apt and daily commits made during it.
+- **Other writers:** while a package run or the daily autocommit is in progress, the helper records `deferred` and
+  doesn't commit. It never waits. A deferred `after` keeps its record, and the next commit made here names it, then
+  closes it. When another writer commits the same changes first, the result is `raced`, not an error.
+- **Exit status:** exit 0 prints one line, `praho-etckeeper: <committed|clean|deferred|raced|absent|open> …`. Any error is
+  non-zero and fails the task.
+
+Platform's run id appears in its log line, `Running: <playbook> on <host> (run <id>)`, and `native.yml` uses its
+operation token. For a manual run, pass `-e praho_run_id=$(uuidgen)`; without one the run is `cli`, and a second open
+`cli` run is refused.
+
+## Reading the history on a host
+
+```
+git -C /etc log --stat --since='2 days ago'
+grep ' <run id> ' /var/lib/praho-etckeeper/journal
+git -C /etc log <before head>..<after head> --stat
+ls /var/lib/praho-etckeeper/runs/        # open runs; a dead one is stale after a day
+```
+
+## A host whose history already holds a key
+
+The role refuses to adopt it. Choose one on the host, as root, with the key paths in hand:
+
+1. **Re-initialise.** Move `/etc/.git` aside, then run `etckeeper init` and let the role commit a fresh baseline.
+   History is lost.
+2. **Rewrite the history** with `git filter-repo --invert-paths --path <key path>` on `/etc/.git`. Then run
+   `git -C /etc gc --prune=now`.
+
+Re-run the role either way. PRAHO never rewrites a history itself.

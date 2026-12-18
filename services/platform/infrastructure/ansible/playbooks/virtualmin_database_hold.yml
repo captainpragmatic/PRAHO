@@ -18,6 +18,14 @@
 
     - name: Run the hold helper from a root-private directory
       block:
+        # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+        - name: Record configuration changes made before this run
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_database_hold.yml, "{{ praho_run_id | default('cli') }}"]
+            removes: /usr/local/sbin/praho-etckeeper-commit
+          register: praho_etckeeper_before
+          changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
         - name: Allocate the private helper directory
           ansible.builtin.tempfile:
             state: directory
@@ -55,3 +63,10 @@
             path: "{{ hold_directory.path }}"
             state: absent
           when: hold_directory.path is defined
+        # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+        - name: Record this run's configuration changes
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_database_hold.yml, "{{ praho_run_id | default('cli') }}"]
+            removes: /usr/local/sbin/praho-etckeeper-commit
+          register: praho_etckeeper_after
+          changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

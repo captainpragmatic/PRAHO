@@ -21,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -49,6 +51,11 @@ if TYPE_CHECKING:
     from apps.provisioning.virtualmin_models import VirtualminServer
 
 logger = logging.getLogger(__name__)
+
+# One id per top-level playbook run, shared by the firewall and SSH runs it starts first. It labels the node's
+# etckeeper commits and journal and the Platform log line, so a node commit can be matched to its run (#777,
+# ADR-0077). The transport sets it last: no caller or vars builder chooses it.
+_PLAYBOOK_RUN_ID: ContextVar[str | None] = ContextVar("praho_playbook_run_id", default=None)
 
 # Path to ansible files
 ANSIBLE_BASE_PATH = Path(__file__).parent.parent.parent / "infrastructure" / "ansible"
@@ -481,7 +488,31 @@ class AnsibleService:
             parse_ssh_host_keys(" ".join(parts[:PUBLIC_KEY_FIELDS]))
         return tuple(" ".join(line.split()) for line in keys)
 
-    def run_playbook(  # noqa: PLR0911, PLR0912, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
+    def run_playbook(
+        self,
+        deployment: NodeDeployment,
+        playbook: str,
+        extra_vars: dict[str, Any] | None = None,
+        timeout_seconds: int | None = None,
+        *,
+        operator_public_keys: tuple[str, ...] | None = None,
+        _verified_connection_port: int | None = None,
+    ) -> Result[AnsibleResult, str]:
+        """Run a single Ansible playbook under this run's id (a new one unless a parent run is in progress)."""
+        token = _PLAYBOOK_RUN_ID.set(_PLAYBOOK_RUN_ID.get() or uuid.uuid4().hex)
+        try:
+            return self._run_playbook(
+                deployment,
+                playbook,
+                extra_vars,
+                timeout_seconds,
+                operator_public_keys=operator_public_keys,
+                _verified_connection_port=_verified_connection_port,
+            )
+        finally:
+            _PLAYBOOK_RUN_ID.reset(token)
+
+    def _run_playbook(  # noqa: PLR0911, PLR0912, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
         self,
         deployment: NodeDeployment,
         playbook: str,
@@ -651,6 +682,8 @@ class AnsibleService:
                 )
             if reviewed_policy is not None:
                 vars_dict.update(reviewed_policy)
+            run_id = str(_PLAYBOOK_RUN_ID.get())
+            vars_dict["praho_run_id"] = run_id
             # Pass vars via a 0600 temp file (`-e @file`), never `-e <json>` on the
             # command line: extra_vars can carry secrets (the Virtualmin API
             # password, #347) that would otherwise leak into the process list.
@@ -680,7 +713,7 @@ class AnsibleService:
                 str(playbook_path),
             ]
 
-            logger.info(f"📜 [Ansible] Running: {playbook} on {deployment.ipv4_address}")
+            logger.info(f"📜 [Ansible] Running: {playbook} on {deployment.ipv4_address} (run {run_id})")
 
             ansible_env = self._build_ansible_env(known_hosts_file=known_hosts_file)
             ansible_env["ANSIBLE_SSH_COMMON_ARGS"] += f" -o HostKeyAlias={deployment.ipv4_address}"
@@ -894,19 +927,21 @@ class AnsibleService:
             **policy,
         }
 
-    def _write_imported_inputs(
+    def _write_imported_inputs(  # noqa: PLR0913 -- the run id is written last, after every caller and policy merge
         self,
         identity: ImportedIdentity,
         trust: Path,
         variables: Path,
         extra_vars: dict[str, Any] | None,
         policy: dict[str, object] | None,
+        run_id: str,
     ) -> None:
         trusted_lines = list(identity.trusted_keys)
         vars_dict = dict(extra_vars or {})
         if policy is not None:
             trusted_lines += [identity.host + " " + line.split(" ", 1)[1] for line in identity.trusted_keys]
             vars_dict.update(self._imported_security_variables(trust, identity.key, policy or {}))
+        vars_dict["praho_run_id"] = run_id
         trust.write_text("\n".join(trusted_lines) + "\n")
         variables.write_text(json.dumps(vars_dict))
 
@@ -987,7 +1022,8 @@ class AnsibleService:
                     }
                 )
             )
-            self._write_imported_inputs(identity, trust, variables, extra_vars, policy)
+            run_id = uuid.uuid4().hex
+            self._write_imported_inputs(identity, trust, variables, extra_vars, policy, run_id)
             for artifact in (inventory, trust, variables):
                 artifact.chmod(0o600)
             environment = self._build_ansible_env(known_hosts_file=trust)
@@ -1020,7 +1056,7 @@ class AnsibleService:
                 str(PLAYBOOKS_PATH / playbook),
             ]
             # Log like a managed run: a component source node has no deployment, and its runs were invisible (#880).
-            logger.info(f"📜 [Ansible] Running: {playbook} on {identity.host}")
+            logger.info(f"📜 [Ansible] Running: {playbook} on {identity.host} (run {run_id})")
             try:
                 result = self._execute_process(command, environment, timeout)
                 self._log_imported_outcome(playbook, result)

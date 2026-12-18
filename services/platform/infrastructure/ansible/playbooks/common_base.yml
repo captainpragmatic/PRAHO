@@ -23,6 +23,14 @@
       - software-properties-common
 
   tasks:
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, common_base.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Wait for apt lock release
       ansible.builtin.shell: |
         while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
@@ -56,6 +64,13 @@
       ansible.builtin.apt:
         name: "{{ required_packages }}"
         state: present
+
+    # Installs etckeeper on the first run; its last step opens this run's record, so the after-commit below closes it.
+    - name: Keep /etc under version control
+      ansible.builtin.include_role:
+        name: etckeeper
+      vars:
+        etckeeper_bracket_playbook: common_base.yml
 
     - name: Set timezone
       community.general.timezone:
@@ -127,3 +142,11 @@
         state: touch
         mode: '0644'
       when: praho_managed | default(true)
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, common_base.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

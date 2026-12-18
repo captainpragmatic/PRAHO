@@ -1,0 +1,217 @@
+#!/bin/sh
+# Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
+#
+#   praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
+#
+# before     commits changes made before this run (anything not ours), then opens the run's record.
+# after      commits this run's changes and closes its record; refuses without the record.
+# baseline   commits the etckeeper role's own changes on a host with no bracketing playbook.
+# bootstrap  on the run that installs etckeeper: commits the run's changes so far, then opens the record.
+#
+# Every call appends a boundary (HEAD and result) to the journal, committed or not, so a run's change set is
+# <before head>..<after head> even when apt hooks or the daily timer made the commits in between. Other open runs are
+# named in the commit body: their changes may be in it. Nothing is attributed to another run as a fact.
+#
+# While a package run or the daily autocommit is in progress the call records "deferred" and commits nothing; it never
+# waits, so it never stretches a caller's deadline. A deferred after keeps its record open, and the next commit made
+# here names it and then closes it.
+#
+# Exit 0 with one line "praho-etckeeper: <committed|clean|deferred|raced|absent|open> ..." on success; non-zero on
+# error. "raced" means nothing was left to commit: another etckeeper writer committed the changes first, or the
+# private-key guard kept the only change out. "refused-keys=N" is appended while the guard has kept keys out.
+#
+# PRAHO_ETCKEEPER_ETC, _STATE and _PKGLOCK exist for the tests; only root can set them here.
+set -eu
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
+
+ETC=${PRAHO_ETCKEEPER_ETC:-/etc}
+STATE=${PRAHO_ETCKEEPER_STATE:-/var/lib/praho-etckeeper}
+PKGLOCK=${PRAHO_ETCKEEPER_PKGLOCK:-/var/cache/etckeeper/packagelist.pre-install}
+JOURNAL_LINES=5000
+
+die() {
+	printf 'praho-etckeeper: error: %s\n' "$*" >&2
+	exit 2
+}
+
+[ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>"
+mode=$1
+playbook=$2
+run=$3
+
+case "$mode" in
+before | after | baseline | bootstrap) ;;
+*) die "unknown mode" ;;
+esac
+case "$playbook" in
+'' | .* | *[!a-z0-9_.-]*) die "invalid playbook name" ;;
+esac
+case "$run" in
+'' | *[!A-Za-z0-9-]*) die "invalid run id" ;;
+esac
+[ "${#playbook}" -le 64 ] || die "invalid playbook name"
+[ "${#run}" -le 64 ] || die "invalid run id"
+
+# Not installed yet (first deploy, imported node): nothing to record. Installed and then gone: an error.
+if ! command -v etckeeper >/dev/null 2>&1 || [ ! -d "$ETC/.git" ]; then
+	[ ! -e "$STATE/installed" ] || die "the /etc repository was installed and is now missing"
+	echo "praho-etckeeper: absent"
+	exit 0
+fi
+
+[ -d "$STATE" ] || die "state directory $STATE is missing"
+mkdir -p "$STATE/runs"
+exec 9>>"$STATE/lock"
+flock -w 60 9 || die "another etckeeper recording held the lock for 60 seconds"
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+record="$STATE/runs/$run--$playbook"
+
+head_sha() {
+	git -C "$ETC" rev-parse --verify -q HEAD || echo none
+}
+
+journal() {
+	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$STATE/journal"
+	count=$(wc -l <"$STATE/journal")
+	if [ "$count" -gt "$JOURNAL_LINES" ]; then
+		tail -n "$JOURNAL_LINES" "$STATE/journal" >"$STATE/journal.tmp"
+		mv -f "$STATE/journal.tmp" "$STATE/journal"
+	fi
+}
+
+# Another etckeeper writer is at work: a package run owns its own pre/post commits (the daily autocommit waits for it
+# the same way), and the daily autocommit may be committing right now.
+writer_busy() {
+	if [ -e "$PKGLOCK" ] && [ -z "$(find "$PKGLOCK" -mtime +1 2>/dev/null)" ]; then
+		return 0
+	fi
+	# etckeeper.service is a oneshot: while it runs it is "activating", which is-active does not count as active.
+	command -v systemctl >/dev/null 2>&1 || return 1
+	case "$(systemctl show -p ActiveState --value etckeeper.service 2>/dev/null)" in
+	activating | active | deactivating | reloading) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Refresh etckeeper's metadata first: a change to mode or owner alone is invisible to git until then.
+dirty() {
+	etckeeper pre-commit -d "$ETC" || die "etckeeper could not refresh the /etc metadata"
+	status=$(git -C "$ETC" status --porcelain) || die "git status failed in $ETC"
+	[ -n "$status" ]
+}
+
+# Records of other runs still open: a concurrent run, one that died before its after-commit, or a deferred one.
+open_runs() {
+	for other in "$STATE"/runs/*; do
+		[ -f "$other" ] || continue
+		[ "$other" != "$record" ] || continue
+		other_playbook=$(sed -n 's/^playbook=//p' "$other")
+		other_run=$(sed -n 's/^run=//p' "$other")
+		other_started=$(sed -n 's/^started=//p' "$other")
+		label=""
+		! grep -q '^deferred=' "$other" || label=" (its after-commit was deferred)"
+		[ -z "$(find "$other" -mmin +1440 2>/dev/null)" ] || label="$label (stale)"
+		printf '%s %s since %s%s\n' "$other_run" "$other_playbook" "$other_started" "$label"
+	done
+}
+
+# Deferred after-commits are named in the commit (or clean check) that follows them here, which ends their wait. Each
+# closes with its own journal line, so the deferred run's span ends at this HEAD.
+close_deferred() {
+	for other in "$STATE"/runs/*; do
+		[ -f "$other" ] || continue
+		grep -q '^deferred=' "$other" || continue
+		printf '%s closed %s %s head=%s result=deferred-closed\n' "$now" \
+			"$(sed -n 's/^playbook=//p' "$other")" "$(sed -n 's/^run=//p' "$other")" "$(head_sha)" >>"$STATE/journal"
+		rm -f "$other"
+	done
+}
+
+# Prints committed or raced. A refused commit with changes still pending is an error.
+commit() {
+	others=$(open_runs)
+	if [ -n "$others" ]; then
+		message=$(printf '%s\n\nOpen PRAHO runs, whose changes may be in this commit:\n%s' "$1" "$others")
+	else
+		message=$1
+	fi
+	if etckeeper commit -d "$ETC" "$message" >/dev/null; then
+		close_deferred
+		echo committed
+	elif ! dirty; then
+		close_deferred
+		echo raced
+	else
+		die "etckeeper refused the commit: $1"
+	fi
+}
+
+open_record() {
+	printf 'playbook=%s\nrun=%s\nstarted=%s\nhead=%s\n' "$playbook" "$run" "$now" "$(head_sha)" >"$record.tmp"
+	mv -f "$record.tmp" "$record"
+}
+
+# Records older than a week belong to runs that died; they are named as stale until then.
+find "$STATE/runs" -type f -mtime +7 -exec rm -f {} + 2>/dev/null || true
+
+result=clean
+case "$mode" in
+before)
+	if [ -e "$record" ]; then
+		[ -n "$(find "$record" -mmin +1440 2>/dev/null)" ] || die "run $run of $playbook is already open"
+		rm -f "$record"
+	fi
+	if writer_busy; then
+		result=deferred
+	elif dirty; then
+		result=$(commit "praho: before $playbook $run")
+	else
+		close_deferred
+	fi
+	open_record
+	;;
+after)
+	[ -e "$record" ] || die "run $run of $playbook has no open record; nothing committed"
+	if writer_busy; then
+		result=deferred
+		printf 'deferred=%s\n' "$now" >>"$record"
+	else
+		if dirty; then
+			result=$(commit "praho: $playbook $run")
+		else
+			close_deferred
+		fi
+		rm -f "$record"
+	fi
+	;;
+baseline)
+	if writer_busy; then
+		result=deferred
+	elif dirty; then
+		result=$(commit "praho: $playbook $run")
+	fi
+	;;
+bootstrap)
+	if [ -e "$record" ]; then
+		result=open
+	else
+		if writer_busy; then
+			result=deferred
+		elif dirty; then
+			result=$(commit "praho: $playbook $run (before etckeeper existed)")
+		fi
+		open_record
+	fi
+	;;
+esac
+
+# Private keys the guard kept out of history stay reported on every call until an operator lists them in the role's
+# ignore rules and clears the file.
+refused=""
+if [ -s "$STATE/refused-keys" ]; then
+	refused=" refused-keys=$(wc -l <"$STATE/refused-keys" | tr -d ' ')"
+fi
+journal "$result$refused"
+printf 'praho-etckeeper: %s %s %s %s head=%s%s\n' "$result" "$mode" "$playbook" "$run" "$(head_sha)" "$refused"

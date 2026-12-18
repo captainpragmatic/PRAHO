@@ -43,6 +43,14 @@
           - pair_action == 'release' or pair_base_sha is match('^[0-9a-f]{64}$')
           - pair_action == 'release' or (pair_single | bool and pair_diff_sha == '') or (pair_recovery | bool and pair_diff_archive == '' and pair_diff_sha == '') or pair_diff_sha is match('^[0-9a-f]{64}$')
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_pair_restore.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Keep the recovery certificate adapter private
       ansible.builtin.file:
         path: /var/lib/praho/recovery
@@ -108,3 +116,11 @@
     - name: Emit the structured pair result
       ansible.builtin.debug:
         msg: "{{ pair_step.stdout_lines | select('match', '^PAIR_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_pair_restore.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

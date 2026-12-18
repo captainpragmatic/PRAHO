@@ -158,6 +158,14 @@
           - (qualified_installer.content | b64decode | regex_findall('(?m)^  /usr/bin/apt-get --quiet --assume-yes purge ufw firewalld.*$')) | length == 1
       when: not virtualmin_installed.stat.exists
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Preserve the already verified host firewall during installation
       ansible.builtin.replace:
         path: /root/virtualmin-install.sh
@@ -552,6 +560,18 @@
       register: virtualmin_features_after
       changed_when: false
 
+    # The first installation date survives later runs, so a repeat run leaves the file, and /etc history, unchanged.
+    - name: Check for an earlier PRAHO tracking file
+      ansible.builtin.stat:
+        path: /etc/praho-virtualmin-install
+      register: praho_install_record_file
+
+    - name: Read the recorded first installation date
+      ansible.builtin.slurp:
+        src: /etc/praho-virtualmin-install
+      register: praho_install_record
+      when: praho_install_record_file.stat.exists
+
     - name: Require every PRAHO feature to be enabled
       ansible.builtin.assert:
         that:
@@ -581,7 +601,7 @@
         content: |
           PRAHO_MANAGED=true
           DEPLOYMENT_ID={{ deployment_id | default('unknown') }}
-          INSTALL_DATE={{ ansible_date_time.iso8601 }}
+          INSTALL_DATE={{ (praho_install_record.get('content', '') | b64decode | regex_findall('(?m)^INSTALL_DATE=(\S+)$') + [ansible_date_time.iso8601]) | first }}
           VIRTUALMIN_VERSION={{ virtualmin_version }}
           WEBMIN_VERSION={{ webmin_version }}
         dest: /etc/praho-virtualmin-install
@@ -605,6 +625,14 @@
       retries: 15
       delay: 1
       changed_when: false
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"
 
   handlers:
     - name: Restart webmin

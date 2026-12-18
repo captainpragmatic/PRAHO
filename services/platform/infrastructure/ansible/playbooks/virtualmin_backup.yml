@@ -24,6 +24,14 @@
     backup_schedule_dest: "{{ backup_local_path }}/%Y-%m-%d"
 
   tasks:
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_backup.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Create backup directory
       ansible.builtin.file:
         path: "{{ backup_local_path }}"
@@ -184,6 +192,13 @@
           BACKUP_PATH={{ backup_schedule_dest }}
           BACKUP_RETENTION_DAYS={{ backup_retention_days }}
           BACKUP_SCHEDULE={{ backup_schedule }}
-          CONFIG_DATE={{ ansible_date_time.iso8601 }}
         dest: /etc/praho-backup-config
         mode: '0644'
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_backup.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

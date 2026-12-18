@@ -7,6 +7,14 @@
   gather_facts: true
 
   tasks:
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, blesta_harden.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     # Firewall configuration
     - name: Install UFW
       ansible.builtin.apt:
@@ -126,9 +134,16 @@
           FAIL2BAN=true
           AUTO_UPDATES=true
           SSH_HARDENED=true
-          CONFIG_DATE={{ ansible_date_time.iso8601 }}
         dest: /etc/praho-harden-config
         mode: '0644'
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, blesta_harden.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"
 
   handlers:
     - name: Restart fail2ban

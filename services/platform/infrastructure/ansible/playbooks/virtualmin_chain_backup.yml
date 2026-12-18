@@ -38,6 +38,14 @@
           - chain_action == 'cancel' or chain_archive is match('^virtualmin_backup_[0-9a-f]{32}\.tar\.gz$')
           - chain_mode != 'differential' or chain_expected_fp is match('^[0-9a-f]{64}:[0-9]+$')
 
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, virtualmin_chain_backup.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Ensure the private staging directory
       ansible.builtin.file:
         path: "{{ remote_archive_dir }}"
@@ -92,3 +100,11 @@
     - name: Emit the structured chain result
       ansible.builtin.debug:
         msg: "{{ chain_step.stdout_lines | select('match', '^CHAIN_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, virtualmin_chain_backup.yml, "{{ praho_run_id | default('cli') }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"
