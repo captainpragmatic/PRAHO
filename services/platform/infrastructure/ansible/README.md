@@ -63,6 +63,17 @@ For a new node deployment, playbooks are executed in this order:
    - Removes the `sched` file and `backup_*` keys earlier versions wrote
    - Cleanup cron job for retention
 
+### /etc history (etckeeper, ADR-0077)
+
+`common_base.yml` installs the shared `etckeeper` role (`deploy/ansible/roles/etckeeper`). The role keeps `/etc` in a
+root-only git history with apt pre/post and daily commits, ignores every private-key file, and keeps any other key
+out through a commit guard that reports it. Every mutating playbook in `AnsibleService.ALLOWED_PLAYBOOKS` brackets its run: it commits
+`praho: before <playbook> <run id>` after its preflight refusals, and `praho: <playbook> <run id>` at the end. The
+three read-only playbooks never commit. Platform logs the run id with each run (`Running: … (run <id>)`), and
+`/var/lib/praho-etckeeper/journal` on the node maps it to the run's commit span. The brackets are no-ops until the
+role has run (the first deploy's firewall and SSH runs, imported servers) and in check mode. A new mutating playbook
+must add both tasks: `tests/provisioning/test_etckeeper_playbook_hooks.py` fails until it does.
+
 ## Variables
 
 ### Required Variables
@@ -150,6 +161,8 @@ Update these when upgrading to new versions. Test thoroughly before deploying.
 - UFW provides host-level firewall (backup to cloud firewall)
 - Automatic security updates enabled
 - Let's Encrypt certificate for Webmin HTTPS
+- `/etc` history is root-only and never leaves the node through PRAHO. It holds password history (Virtualmin domain
+  files, `shadow`) but no private keys; provider disk snapshots contain it like the rest of `/etc` (ADR-0077)
 
 ## TODO
 

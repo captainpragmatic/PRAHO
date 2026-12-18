@@ -64,6 +64,14 @@ contribute once to each slot's hourly sum/count/peak. No raw samples or per-poll
 stored. Hourly rows are retained for 30 days and pruned in bounded batches. Security and backup-job
 audits remain intact. See [ADR-0064](../ADRs/ADR-0064-setup-and-bounded-system-status.md).
 
+## Host configuration history (ADR-0077)
+
+Every PRAHO host keeps an etckeeper history of `/etc`, and PRAHO runs label their commits with the run id Platform
+logs. The System Status page does not read that history yet: the Node status card (#775) will read bounded commit
+metadata (counts by kind, subjects and file names, never diffs) over the node SSH path. That check will report itself
+unavailable without SSH, so API monitoring keeps working without SSH. Until then, read it on the host with
+`git -C /etc log --stat` and `/var/lib/praho-etckeeper/journal`.
+
 ## Backup deployment
 
 Configure private off-server S3 settings under **Backup Storage**, then enable

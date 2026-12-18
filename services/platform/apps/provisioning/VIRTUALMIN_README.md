@@ -291,6 +291,19 @@ GET /api/provisioning/virtualmin/servers/{id}/health/
 GET /api/provisioning/virtualmin/jobs/?status=failed
 ```
 
+### Node /etc history (ADR-0077)
+Every PRAHO-deployed node keeps `/etc` in an etckeeper history. Commit messages separate the sources of a change:
+- `committing changes in /etc made by "apt …"` for apt runs;
+- `praho: before <playbook> <run id>` and `praho: <playbook> <run id>` for PRAHO runs;
+- `daily autocommit` for everything else;
+- `Initial commit` when etckeeper is installed.
+
+The run id is the one in Platform's `Running: … (run <id>)` log line, and `/var/lib/praho-etckeeper/journal` maps it to
+the run's commit span. Panel operations aren't labelled yet: the Virtualmin post-change commit waits on #772's
+redesign of the hook slot, so they show in the next daily or PRAHO commit. Private-key files are ignored, and
+password-bearing files (domain files, `shadow`) are kept root-only. The history is never copied off the node: the
+Virtualmin backups don't include `/etc`, but provider disk snapshots do.
+
 ## 🔄 Migration Strategy
 
 ### From Manual Virtualmin

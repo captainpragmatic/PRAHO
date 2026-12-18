@@ -43,6 +43,26 @@
           - barrier_has_crontab | string is match('^[01]?$')
           - barrier_crontab_active_sha == '' or barrier_crontab_active_sha is match('^[0-9a-f]{64}$')
 
+    # One id per run, fixed now: a generated cli id must be the same in the before and after steps.
+    - name: Choose this run's etckeeper id
+      ansible.builtin.set_fact:
+        praho_etckeeper_run_id: "{{ praho_run_id | default('cli-' ~ lookup('ansible.builtin.password', '/dev/null length=16 chars=ascii_lowercase,digits')) }}"
+        praho_etckeeper_run_generated: "{{ praho_run_id is not defined }}"
+
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - before
+          - virtualmin_write_barrier.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Keep cancellation and completed release evidence across node reboots
       ansible.builtin.file:
         path: /var/lib/praho/migration
@@ -88,3 +108,17 @@
     - name: Emit the structured barrier result
       ansible.builtin.debug:
         msg: "{{ barrier_step.stdout_lines | select('match', '^BARRIER_RESULT=[A-Za-z0-9+/=]+$') | first }}"
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - after
+          - virtualmin_write_barrier.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

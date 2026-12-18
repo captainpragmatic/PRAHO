@@ -23,6 +23,26 @@
       - software-properties-common
 
   tasks:
+    # One id per run, fixed now: a generated cli id must be the same in the before and after steps.
+    - name: Choose this run's etckeeper id
+      ansible.builtin.set_fact:
+        praho_etckeeper_run_id: "{{ praho_run_id | default('cli-' ~ lookup('ansible.builtin.password', '/dev/null length=16 chars=ascii_lowercase,digits')) }}"
+        praho_etckeeper_run_generated: "{{ praho_run_id is not defined }}"
+
+    # etckeeper (#777, ADR-0077): attribute earlier /etc changes, once the preflight refusals have passed.
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - before
+          - common_base.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
     - name: Wait for apt lock release
       ansible.builtin.shell: |
         while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
@@ -56,6 +76,13 @@
       ansible.builtin.apt:
         name: "{{ required_packages }}"
         state: present
+
+    # Installs etckeeper on the first run; its last step opens this run's record, so the after-commit below closes it.
+    - name: Keep /etc under version control
+      ansible.builtin.include_role:
+        name: etckeeper
+      vars:
+        etckeeper_bracket_playbook: common_base.yml
 
     - name: Set timezone
       community.general.timezone:
@@ -127,3 +154,17 @@
         state: touch
         mode: '0644'
       when: praho_managed | default(true)
+
+    # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/praho-etckeeper-commit
+          - "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}"
+          - after
+          - common_base.yml
+          # A run resumed past the chooser (--start-at-task) has no fact; the helper handles an empty id.
+          - "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}"
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"

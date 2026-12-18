@@ -1,0 +1,65 @@
+---
+# Private-key files never enter /etc history (#777, ADR-0077). One gitignore pattern per line, never an inline
+# comment: git reads "pattern  # note" as one literal pattern. The commit guard keeps any other PEM private key out;
+# certbot's account keys are JWK, not PEM, so they are only kept out by name (letsencrypt/accounts/).
+etckeeper_secret_patterns:
+  - "*.key"
+  - "*.p12"
+  - "*.pfx"
+  - "*.ppk"
+  - "ssl/virtualmin/*/ssl.everything"
+  - "ssl/private/"
+  - "ssh/ssh_host_*_key"
+  - "webmin/miniserv.pem"
+  - "usermin/miniserv.pem"
+  - "praho/keys/"
+  - "letsencrypt/archive/"
+  - "letsencrypt/keys/"
+  - "letsencrypt/accounts/"
+
+# Webmin's in-flight write files, and native.yml's operation lock directory and hold markers on Platform and Portal
+# hosts (native.yml clears the last hold after its closing commit). Other panel churn (a domain file's lastsave,
+# Virtualmin's caches in its config) lives inside tracked files, and the daily commit records it.
+etckeeper_churn_patterns:
+  - "webmin/**/*.lock"
+  - "webmin/**/*.webmintmp.*"
+  - "praho-native-operation/"
+  - "praho-native/hold-*"
+
+# Key sample paths the role proves against /etc/.gitignore before and after the package's first commit.
+etckeeper_must_ignore_samples:
+  - "ssl/virtualmin/1/ssl.key"
+  - "ssl/virtualmin/1/ssl.everything"
+  - "ssl/virtualmin/1/extra.key"
+  - "ssl/private/client.p12"
+  - "postfix/client.pfx"
+  - "ssh/operator.ppk"
+  - "ssl/private/ssl-cert-snakeoil.key"
+  - "ssh/ssh_host_ed25519_key"
+  - "ssh/ssh_host_rsa_key"
+  - "webmin/miniserv.pem"
+  - "usermin/miniserv.pem"
+  - "praho/keys/crowdsec"
+  - "letsencrypt/archive/node.example.test/privkey1.pem"
+  - "letsencrypt/keys/0000_key-certbot.pem"
+  - "letsencrypt/accounts/acme-v02.api.letsencrypt.org/directory/abc/private_key.json"
+# Proven once the tail block exists (after the package installs).
+etckeeper_must_ignore_churn_samples:
+  - "webmin/virtual-server/domains/1.lock"
+  - "webmin/virtual-server/domains/1.webmintmp.42.1"
+  - "praho-native-operation/owner"
+  - "praho-native/hold-portal"
+  - "praho-native/hold-workers"
+etckeeper_must_keep_samples:
+  - "ssl/virtualmin/1/ssl.cert"
+  - "ssl/virtualmin/1/ssl.combined"
+  - "ssh/ssh_host_ed25519_key.pub"
+  - "ssh/sshd_config"
+  - "webmin/virtual-server/domains/1"
+  - "webmin/miniserv.conf"
+  - "apache2/apache2.conf.dpkg-old"
+  - "apache2/apache2.conf.dpkg-dist"
+
+# Set by a playbook that includes this role inside its own bracket (common_base.yml): the role's last step opens that
+# run's record (bootstrap) instead of committing a standalone baseline.
+etckeeper_bracket_playbook: ""

@@ -90,6 +90,20 @@
       include_tasks: native/install-state.yml
       when: native_operation in ['deploy', 'rollback']
 
+# etckeeper (#777, ADR-0077): attribute earlier /etc changes once the preflight and the operation lock have passed.
+- name: Record configuration changes made before this native operation
+  hosts: praho
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Record configuration changes made before this run
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, before, native.yml, "{{ native_operation_token }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_before
+      changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
+
 - name: Prepare verified SSH access independently on both hosts
   hosts: praho
   become: true
@@ -252,6 +266,21 @@
     - name: Release Platform
       include_tasks: native/release.yml
       when: native_operation in ['deploy', 'rollback']
+
+# etckeeper (#777, ADR-0077): record this operation's /etc changes, before customer traffic returns. The step never fails
+# the play; a failed operation leaves its record open, and later commits name it as uncertain.
+- name: Record this native operation's configuration changes
+  hosts: praho
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Record this run's configuration changes
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/praho-etckeeper-commit, after, native.yml, "{{ native_operation_token }}"]
+        removes: /usr/local/sbin/praho-etckeeper-commit
+      register: praho_etckeeper_after
+      changed_when: "praho_etckeeper_after.stdout | default('') is search('^praho-etckeeper: committed')"
 
 - name: Reopen customer traffic last
   hosts: praho_portal
