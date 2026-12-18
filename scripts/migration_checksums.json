@@ -50,6 +50,7 @@
     "services/platform/apps/billing/migrations/0021_planchangenotice.py": "e94d1882138aa1f5ed6530f2b5e8e39090096ee47c455c1f76c031bf424e27cb",
     "services/platform/apps/billing/migrations/0022_planchange_next_reconcile_at.py": "09eec00fc32c601a4dfa8ecb07707a3df128f3e200cdbaa56da202bc96151102",
     "services/platform/apps/billing/migrations/0023_planchange_staff_escalated_at.py": "04b8fca656dfe6d7e40d1a72c99a399539056332b324613ba8f192a5f44d1f09",
+    "services/platform/apps/billing/migrations/0024_operator_billing_anchor.py": "7ddd6a3469bdc12d96eb1f15873b0cebc8e314432607fa3c5d7a86ec44be04a5",
     "services/platform/apps/common/migrations/0001_initial.py": "4c637c82a76c93162926421f5dad6338eda6bce639e45c59c34895307b8a8472",
     "services/platform/apps/common/migrations/0002_initial.py": "2b3873fa447e6988357ef366def05d3ee1260497fdb890d59be7f4c0eee550a8",
     "services/platform/apps/common/migrations/0003_legal_documents.py": "dc4190f899aab16be2cc084c1aa80c1718858910873094b21ff71ba249c795f3",

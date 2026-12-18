@@ -233,6 +233,7 @@ class SubscriptionService:
                 from .recurring_billing import (  # noqa: PLC0415  # Deferred: avoids circular import
                     fixed_renewal_schedule,
                     next_billing_period_end,
+                    operator_anchor_day,
                 )
 
                 if "payment_method_id" in data:
@@ -307,10 +308,11 @@ class SubscriptionService:
                 trial_days = data.get("trial_days", 0)
                 if trial_days < 0:
                     raise _SubscriptionCreationError("trial_days cannot be negative")
+                anchor_day = operator_anchor_day(now)  # the operator's day, not the UTC one (#778)
                 initial_period_end = next_billing_period_end(
                     now,
                     billing_cycle,
-                    anchor_day=now.day,
+                    anchor_day=anchor_day,
                     custom_cycle_days=custom_cycle_days,
                 )
 
@@ -328,7 +330,7 @@ class SubscriptionService:
                     current_period_start=now,
                     current_period_end=initial_period_end,
                     next_billing_date=initial_period_end,
-                    billing_anchor_day=now.day,
+                    billing_anchor_day=anchor_day,
                     custom_cycle_days=custom_cycle_days,
                     meta=data.get("metadata", {}),
                     status="pending",

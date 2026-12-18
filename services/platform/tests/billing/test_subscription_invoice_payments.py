@@ -527,8 +527,10 @@ class SubscriptionInvoicePaymentTestCase(_SubscriptionInvoicePaymentFixture, Tes
         now = timezone.now()
         first_subscription = self._create_aligned_subscription("FAILGROUP", now)
         second_subscription = self._create_aligned_subscription("GOODGROUP", now)
-        second_subscription.next_charge_at = now + timedelta(days=8)
-        second_subscription.save(update_fields=["next_charge_at", "updated_at"])
+        # A different charge time makes a separate collection group. The charge time follows the period end
+        # (reconciliation recomputes an unprepared schedule, #778), so the second period ends a day later.
+        second_subscription.current_period_end += timedelta(days=1)
+        second_subscription.save(update_fields=["current_period_end", "updated_at"])
         real_calculate_vat = TaxService.calculate_vat_for_document
         calls = 0
 

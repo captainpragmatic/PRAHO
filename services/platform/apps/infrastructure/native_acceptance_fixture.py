@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from dateutil.relativedelta import relativedelta
 from django.db import transaction
 from django.utils import timezone
 
@@ -40,7 +39,11 @@ def initialize_commercial_subscription(service: Service, product: Product, bound
     FSM transition is used before the first INSERT instead; no saved period or
     protected state is overwritten. This is fixture construction, not a sale.
     """
-    from apps.billing.recurring_billing import fixed_renewal_schedule  # noqa: PLC0415
+    from apps.billing.recurring_billing import (  # noqa: PLC0415
+        fixed_renewal_schedule,
+        operator_anchor_day,
+        operator_shift_months,
+    )
     from apps.billing.subscription_models import Subscription  # noqa: PLC0415
     from apps.customers.models import Customer  # noqa: PLC0415
     from apps.provisioning.service_models import Service  # noqa: PLC0415
@@ -55,7 +58,14 @@ def initialize_commercial_subscription(service: Service, product: Product, bound
         locked = Service.objects.select_for_update(of=("self",), no_key=True).get(pk=service.pk)
         if locked.customer_id != service.customer_id or product.default_service_plan_id != locked.service_plan_id:
             raise ValueError("The original service owner and exact base product are required")
-        initial_end = boundary - relativedelta(months=1)
+        # Operator-calendar months, as renewals advance (#778): one month after initial_end, on the
+        # boundary's operator day and wall time, is exactly the boundary looked up below.
+        anchor_day = operator_anchor_day(boundary)
+        initial_end = operator_shift_months(boundary, -1, anchor_day)
+        if operator_shift_months(initial_end, 1, anchor_day).timestamp() != boundary.timestamp():
+            # A month earlier the boundary's wall time fell in a DST gap and moved; the renewal would
+            # then end beside the boundary instead of on it.
+            raise ValueError("The synthetic boundary is not representable a month earlier; choose another time")
         proforma_at, charge_at = fixed_renewal_schedule(initial_end)
         subscription = Subscription(
             customer_id=locked.customer_id,
@@ -65,9 +75,9 @@ def initialize_commercial_subscription(service: Service, product: Product, bound
             quantity=1,
             billing_cycle="monthly",
             unit_price_cents=int(locked.price * 100),
-            current_period_start=initial_end - relativedelta(months=1),
+            current_period_start=operator_shift_months(initial_end, -1, anchor_day),
             current_period_end=initial_end,
-            billing_anchor_day=boundary.day,
+            billing_anchor_day=anchor_day,
             next_billing_date=proforma_at,
             next_proforma_at=proforma_at,
             next_charge_at=charge_at,
