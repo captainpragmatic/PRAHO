@@ -6,6 +6,8 @@
 #       Fails when any path ever recorded in the /etc history (every commit's diff against each parent, merges and
 #       the root commit included) or in the index matches a secret pattern, or when any blob reachable from a ref or
 #       the index holds a PEM private key, whatever its name.
+#   praho-etckeeper-check untrack-ignored
+#       Takes every tracked file the ignore rules now exclude out of the /etc index (working copies kept).
 #   praho-etckeeper-check ignored <gitignore file> <must-ignore list> <must-keep list>
 #       Fails unless every must-ignore sample path is ignored and no must-keep sample path is, under that file.
 #
@@ -40,7 +42,7 @@ matches() {
 	return "$rc"
 }
 
-[ "$#" -ge 1 ] || die "usage: history <patterns> | ignored <gitignore> <must-ignore> <must-keep>"
+[ "$#" -ge 1 ] || die "usage: history <patterns> | untrack-ignored | ignored <gitignore> <must-ignore> <must-keep>"
 case "$1" in
 history)
 	[ "$#" -eq 2 ] || die "usage: history <patterns file>"
@@ -112,6 +114,16 @@ ignored)
 		die "ignored but must stay tracked: $(tr '\n' ' ' <"$work/matched")"
 	fi
 	echo "praho-etckeeper-check: ignore rules hold"
+	;;
+untrack-ignored)
+	[ "$#" -eq 1 ] || die "usage: untrack-ignored"
+	git -C "$ETC" ls-files -z --cached --ignored --exclude-standard >"$work/tracked-ignored" ||
+		die "git ls-files failed in $ETC"
+	count=$(tr -cd '\0' <"$work/tracked-ignored" | wc -c | tr -d ' ')
+	if [ "$count" -gt 0 ]; then
+		xargs -0 git -C "$ETC" rm --cached -q -- <"$work/tracked-ignored" || die "git rm --cached failed in $ETC"
+	fi
+	echo "praho-etckeeper-check: untracked $count"
 	;;
 *) die "unknown check $1" ;;
 esac

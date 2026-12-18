@@ -117,6 +117,16 @@ def keys_stay_out_for_every_writer(container: str) -> None:
     assert "stray.pem" not in history(container)
     assert "stray.pem" in sh(container, "cat /var/lib/praho-etckeeper/refused-keys")
 
+    # A tracked certificate bundle that gains a key leaves the index; its history keeps only the key-free version.
+    sh(container, f"printf '%s' '{CERT}' > /etc/bundle.pem && etckeeper commit 'bundle' >/dev/null")
+    assert "bundle.pem" in sh(container, "git -C /etc ls-files")
+    sh(container, f"printf '%s' '{PEM}' >> /etc/bundle.pem")
+    gained = docker("exec", container, "etckeeper", "commit", "bundle gains a key", check=False)
+    assert gained.returncode == 0, gained.stderr
+    assert "bundle.pem" not in sh(container, "git -C /etc ls-files")
+    assert "bundle.pem" not in sh(container, "git -C /etc status --porcelain")
+    assert "-----BEGIN PRIVATE KEY-----" not in sh(container, "git -C /etc log --all -p")
+
 
 def test_the_role_keeps_every_private_key_out_and_converges(ssh_target: str) -> None:
     container = ssh_target
@@ -208,3 +218,44 @@ def test_check_mode_on_a_fresh_host_changes_nothing(ssh_target: str) -> None:
     assert checked.returncode == 0, checked.stdout[-6000:]
     assert sh(container, "test -e /etc/.git && echo present || echo absent").strip() == "absent"
     assert docker("exec", container, "dpkg", "-s", "etckeeper", check=False).returncode != 0
+
+
+def test_adoption_untracks_webmin_churn_an_older_install_tracked(ssh_target: str) -> None:
+    container = ssh_target
+    sh(container, "apt-get update -qq")
+    sh(container, "mkdir -p /etc/webmin/virtual-server/domains && echo 4242 > /etc/webmin/virtual-server/domains/1.lock")
+    # An older install that kept the SSH host keys out but tracked Webmin's lock files.
+    sh(container, "printf 'ssh/ssh_host_*_key\\n' > /etc/.gitignore")
+    sh(container, "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git etckeeper >/dev/null")
+    assert "webmin/virtual-server/domains/1.lock" in history(container)
+    adopted = play(container, role(), "r1")
+    assert adopted.returncode == 0, adopted.stdout[-6000:]
+    assert "webmin/virtual-server/domains/1.lock" not in sh(container, "git -C /etc ls-files")
+    assert sh(container, "git -C /etc status --porcelain") == ""
+
+
+def test_a_fresh_install_never_tracks_webmin_churn(ssh_target: str) -> None:
+    container = ssh_target
+    prepare(container)
+    sh(container, "mkdir -p /etc/webmin/virtual-server/domains && echo 4242 > /etc/webmin/virtual-server/domains/1.lock")
+    installed = play(container, role(), "r1")
+    assert installed.returncode == 0, installed.stdout[-6000:]
+    assert "webmin/virtual-server/domains/1.lock" not in history(container)
+
+
+def test_the_fast_helper_tests_hold_on_ubuntu_with_the_real_tools_installed(ssh_target: str) -> None:
+    """With a real etckeeper and systemctl on PATH, the fakes still win through the helper's test-only seam."""
+    container = ssh_target
+    prepare(container)
+    assert play(container, role(), "r1").returncode == 0
+    sh(container, "mkdir -p /work/repo/tests/deploy /work/repo/deploy")
+    docker("cp", str(ROOT / "deploy/ansible"), f"{container}:/work/repo/deploy/ansible")
+    for name in ("test_etckeeper_role.py", "etckeeper_1_18_23_gitignore_section.txt"):
+        docker("cp", str(ROOT / "tests/deploy" / name), f"{container}:/work/repo/tests/deploy/{name}")
+    sh(container, "/opt/controller/bin/pip install -q 'pytest==9.0.2'")
+    result = docker(
+        "exec", "-w", "/work/repo", container, "/opt/controller/bin/python", "-m", "pytest", "-q", "-p",
+        "no:cacheprovider", "-c", "/dev/null", "tests/deploy/test_etckeeper_role.py", check=False,
+    )
+    assert result.returncode == 0, result.stdout[-6000:]
+    assert " failed" not in result.stdout

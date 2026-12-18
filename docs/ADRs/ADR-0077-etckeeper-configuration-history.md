@@ -43,14 +43,16 @@ The owner decided on 2026-12-17 to exclude key files and keep the rest. Every fi
 `ssl.combined` holds no key (checked on the Virtualmin lab image) and stays tracked.
 
 - **Order is the safety property.** The package's postinst makes the first commit, so the role writes the ignore
-  rules and proves them with git's own matcher before it installs the package. It writes them again after
+  rules (the key rules, and Webmin's lock and in-flight files) and proves them with git's own matcher before it
+  installs the package. Adopting an older repository, it stops tracking any non-secret file the rules now ignore. It writes them again after
   etckeeper's generated section, because the last matching rule wins.
 - **The rules live in the root `/etc/.gitignore` only.** A nested `.gitignore` in
   `/etc/webmin/virtual-server/domains` would break the component inventory, which refuses non-decimal names there.
 - **A commit guard is the backstop.** `40praho-private-key-guard` is installed in `commit.d`, where it runs between
   staging and committing for every writer (apt hook, daily timer, PRAHO run). It is also in `pre-commit.d`, which the
-  repository's git pre-commit hook runs, so a hand-run `git commit` is covered too. It unstages any file holding a PEM
-  private key, text or binary, adds it to the root-only `.git/info/exclude`, and lets the rest of the commit go
+  repository's git pre-commit hook runs, so a hand-run `git commit` is covered too. It takes any file holding a PEM
+  private key, text or binary, out of the index (a tracked file that gained a key stops being tracked, and history
+  keeps only its key-free versions), adds it to the root-only `.git/info/exclude`, and lets the rest of the commit go
   ahead. Failing the commit would fail apt itself (its hooks commit) and every PRAHO operation on the host over one
   stray key. The refusal is loud: stderr, syslog (`praho-etckeeper`, `auth.warning`) and
   `/var/lib/praho-etckeeper/refused-keys`. Every helper call then reports `refused-keys=N`, and every role run prints

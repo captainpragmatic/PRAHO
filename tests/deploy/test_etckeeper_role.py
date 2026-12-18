@@ -96,7 +96,9 @@ class Node:
         systemctl.chmod(0o755)
         self.env = {
             **os.environ,
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            # The helper fixes its own PATH (system directories first), so the fakes go through its test-only seam;
+            # otherwise a real etckeeper or systemctl on an Ubuntu runner would win.
+            "PRAHO_ETCKEEPER_BIN_DIR": str(bin_dir),
             "PRAHO_ETCKEEPER_ETC": str(self.etc),
             "PRAHO_ETCKEEPER_STATE": str(self.state),
             "PRAHO_ETCKEEPER_PKGLOCK": str(self.pkglock),
@@ -311,7 +313,7 @@ def test_a_refused_commit_fails_the_task(node: Node) -> None:
 def assembled_gitignore(tmp_path: Path) -> Path:
     """The file as the role leaves it: head block, etckeeper's generated section, tail block."""
     values = defaults()
-    head = values["etckeeper_secret_patterns"]
+    head = [*values["etckeeper_secret_patterns"], *values["etckeeper_churn_patterns"]]
     tail = ["!*.dpkg-old", "!*.dpkg-dist", *values["etckeeper_churn_patterns"], *values["etckeeper_secret_patterns"]]
     text = "\n".join(
         [
@@ -355,11 +357,25 @@ def test_the_assembled_ignore_rules_hide_every_key_and_keep_dpkg_backups(tmp_pat
     assert result.returncode == 0, result.stderr
 
 
-def test_the_head_block_alone_hides_every_key_before_the_first_commit(tmp_path: Path) -> None:
+def role_rendered(task_name: str, module: str, key: str) -> str:
+    """A role task's argument as Ansible renders it with the role defaults."""
+    from ansible.parsing.dataloader import DataLoader  # noqa: PLC0415 -- only these tests need Ansible's templating
+    from ansible.template import Templar, trust_as_template  # noqa: PLC0415
+
+    task = next(task for task in role_tasks() if task["name"] == task_name)
+    return str(Templar(loader=DataLoader(), variables=defaults()).template(trust_as_template(task[module][key])))
+
+
+HEAD_TASK = "Keep private keys and Webmin churn out of /etc history before the first commit"
+
+
+def test_the_head_block_alone_hides_every_key_and_churn_file_before_the_first_commit(tmp_path: Path) -> None:
+    """The package's postinst commits whatever /etc holds; an existing Virtualmin node already has lock files."""
     values = defaults()
-    head = samples(tmp_path, "head", values["etckeeper_secret_patterns"])
-    keys = values["etckeeper_must_ignore_samples"]
-    result = check("ignored", head, samples(tmp_path, "ignore", keys), samples(tmp_path, "keep", []))
+    head = tmp_path / "head"
+    head.write_text(role_rendered(HEAD_TASK, "ansible.builtin.blockinfile", "block") + "\n")
+    ignore = values["etckeeper_must_ignore_samples"] + values["etckeeper_must_ignore_churn_samples"]
+    result = check("ignored", head, samples(tmp_path, "ignore", ignore), samples(tmp_path, "keep", []))
     assert result.returncode == 0, result.stderr
 
 
@@ -455,6 +471,27 @@ def test_a_key_once_committed_under_any_name_is_found_by_content(tmp_path: Path)
     assert "service/server.pem" in result.stderr
 
 
+def test_adoption_stops_tracking_files_the_rules_now_ignore(tmp_path: Path) -> None:
+    etc = new_repository(tmp_path / "etc")
+    domains = etc / "webmin/virtual-server/domains"
+    domains.mkdir(parents=True)
+    (domains / "1").write_text("dom=example.test\n")
+    (domains / "1.lock").write_text("12345\n")
+    git(etc, "add", "-A")
+    git(etc, "commit", "-q", "-m", "an older etckeeper install tracked the lock")
+    (etc / ".gitignore").write_text("\n".join(defaults()["etckeeper_churn_patterns"]) + "\n")
+    result = check("untrack-ignored", etc=etc)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "praho-etckeeper-check: untracked 1\n"
+    git(etc, "add", "-A")
+    git(etc, "commit", "-q", "-m", "baseline")
+    tracked = git(etc, "ls-files").split()
+    assert "webmin/virtual-server/domains/1" in tracked
+    assert "webmin/virtual-server/domains/1.lock" not in tracked
+    assert (domains / "1.lock").exists()
+    assert check("untrack-ignored", etc=etc).stdout == "praho-etckeeper-check: untracked 0\n"
+
+
 def test_an_unreadable_history_fails_closed(tmp_path: Path) -> None:
     result = check("history", patterns_file(tmp_path), etc=tmp_path / "not-a-repository")
     assert result.returncode == 2
@@ -483,6 +520,27 @@ def test_the_guard_keeps_a_private_key_out_and_lets_the_rest_commit(tmp_path: Pa
     assert again.returncode == 0
     assert again.stderr == ""
     assert exclude.count("/foo.pem") == 1
+
+
+def test_a_tracked_file_that_gains_a_key_leaves_the_index_and_its_history_stays_key_free(tmp_path: Path) -> None:
+    etc = new_repository(tmp_path / "etc")
+    bundle = etc / "ssl/bundle.pem"
+    bundle.parent.mkdir()
+    bundle.write_text("-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n")
+    git(etc, "add", "-A")
+    git(etc, "commit", "-q", "-m", "certificate bundle")
+    bundle.write_text(bundle.read_text() + PEM)
+    git(etc, "add", "-A")
+    result = execute([SH, str(GUARD)], cwd=etc)
+    assert result.returncode == 0, result.stderr
+    assert "kept ssl/bundle.pem out of /etc history" in result.stderr
+    git(etc, "commit", "-q", "-m", "the bundle leaves the history")
+    assert "ssl/bundle.pem" not in git(etc, "ls-files")
+    assert bundle.read_text().endswith(PEM), "the working copy is untouched"
+    # The next round stages nothing: the file is untracked and excluded, so the tree stays clean.
+    git(etc, "add", "-A")
+    assert git(etc, "status", "--porcelain") == ""
+    assert "-----BEGIN PRIVATE KEY-----" not in git(etc, "log", "--all", "-p")
 
 
 def test_the_guard_reads_a_key_in_a_binary_file(tmp_path: Path) -> None:
@@ -519,7 +577,7 @@ def test_ignore_rules_and_guard_are_proven_before_the_package_makes_its_first_co
     install = index("Install etckeeper")
     for name in (
         "Refuse an existing /etc history or index that holds a secret path",
-        "Keep private keys out of /etc history before the first commit",
+        HEAD_TASK,
         "Prove the ignore rules before the package's first commit",
         "Refuse private keys in every etckeeper commit",
     ):

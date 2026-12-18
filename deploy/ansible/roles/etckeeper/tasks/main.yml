@@ -37,8 +37,7 @@
     mode: "0600"
   loop:
     - { name: secret-patterns, lines: "{{ etckeeper_secret_patterns }}" }
-    - { name: must-ignore, lines: "{{ etckeeper_must_ignore_samples }}" }
-    - { name: must-ignore-all, lines: "{{ etckeeper_must_ignore_samples + etckeeper_must_ignore_churn_samples }}" }
+    - { name: must-ignore, lines: "{{ etckeeper_must_ignore_samples + etckeeper_must_ignore_churn_samples }}" }
     - { name: must-keep, lines: "{{ etckeeper_must_keep_samples }}" }
     - { name: nothing, lines: [] }
   loop_control:
@@ -68,16 +67,16 @@
   changed_when: false
   when: etckeeper_repository.stat.exists and not ansible_check_mode
 
-- name: Keep private keys out of /etc history before the first commit
+- name: Keep private keys and Webmin churn out of /etc history before the first commit
   ansible.builtin.blockinfile:
     path: /etc/.gitignore
     create: true
     owner: root
     group: root
     mode: "0644"
-    marker: "# {mark} PRAHO secret ignores (head)"
+    marker: "# {mark} PRAHO ignores (head)"
     insertbefore: BOF
-    block: "{{ etckeeper_secret_patterns | join('\n') }}"
+    block: "{{ (etckeeper_secret_patterns + etckeeper_churn_patterns) | join('\n') }}"
 
 - name: Prove the ignore rules before the package's first commit
   ansible.builtin.command:
@@ -143,6 +142,15 @@
     block: "{{ (['!*.dpkg-old', '!*.dpkg-dist'] + etckeeper_churn_patterns + etckeeper_secret_patterns) | join('\n') }}"
   when: not ansible_check_mode
 
+# Adopting an existing repository: a file it already tracks that the rules now ignore (Webmin's lock and in-flight
+# files) stops being tracked; the role's closing commit records that. Secrets never reach here: they were refused above.
+- name: Stop tracking files the ignore rules exclude
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/praho-etckeeper-check, untrack-ignored]
+  register: etckeeper_untracked
+  changed_when: "etckeeper_untracked.stdout is search('untracked [1-9]')"
+  when: not ansible_check_mode
+
 - name: Read the repository's sharing mode
   ansible.builtin.command:
     argv: [git, -C, /etc, config, --get, core.sharedRepository]
@@ -204,7 +212,7 @@
       - /usr/local/sbin/praho-etckeeper-check
       - ignored
       - /etc/.gitignore
-      - /var/lib/praho-etckeeper/must-ignore-all
+      - /var/lib/praho-etckeeper/must-ignore
       - /var/lib/praho-etckeeper/must-keep
   changed_when: false
   when: not ansible_check_mode

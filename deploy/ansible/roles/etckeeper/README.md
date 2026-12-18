@@ -5,6 +5,9 @@ Keeps `/etc` in a root-only git history on every PRAHO host (#777,
 
 - **Included from:** `services/platform/infrastructure/ansible/playbooks/common_base.yml` (Virtualmin and Blesta
   nodes) and `deploy/ansible/roles/common` (Platform and Portal hosts).
+- **Packaged:** the Platform image copies it (`deploy/platform/Dockerfile`, re-included in `.dockerignore`), because
+  Platform runs the node playbooks from its image. `tests/deploy/test_runtime_controller.py` checks every role the
+  node playbooks use.
 - **Not covered:** imported servers, which never run `common_base`.
 
 ## What it does, in order
@@ -12,14 +15,16 @@ Keeps `/etc` in a root-only git history on every PRAHO host (#777,
 1. **Refuses an existing `/etc/.git` it can't trust:** one that isn't etckeeper's git repository, or whose history
    or index holds a secret. That means a secret path in any commit's diff against each parent (merges included), or
    a PEM private key in any reachable blob, whatever its name.
-2. **Writes the head ignore block** to the root `/etc/.gitignore` and proves it with git's own matcher, before the
-   package's postinst makes the first commit.
+2. **Writes the head ignore block** (private keys and Webmin's lock and in-flight files) to the root
+   `/etc/.gitignore` and proves it with git's own matcher, before the package's postinst makes the first commit.
 3. **Installs the commit guard** `/etc/etckeeper/commit.d/40praho-private-key-guard`, then the package.
 4. **Configures etckeeper:** `VCS="git"`, `AVOID_COMMIT_BEFORE_INSTALL=0`, the daily timer on.
 5. **Writes the tail ignore block** after etckeeper's own section: keep `*.dpkg-old`/`*.dpkg-dist` tracked, ignore
    Webmin lock and in-flight files, and repeat the secret rules so they win.
-6. **Makes the repository root-only** (`core.sharedRepository=0600`, `chmod -R go-rwx`) and proves it.
-7. **Commits its own changes.** It does this as a `baseline`, or, inside `common_base.yml` / `native.yml`, it opens
+6. **Stops tracking anything the rules now ignore.** An older install may have tracked Webmin lock files; secrets
+   never get this far, because step 1 refused them.
+7. **Makes the repository root-only** (`core.sharedRepository=0600`, `chmod -R go-rwx`) and proves it.
+8. **Commits its own changes.** It does this as a `baseline`, or, inside `common_base.yml` / `native.yml`, it opens
    that run's record (`bootstrap`) so the playbook's after-commit closes it.
 
 Never use a nested `.gitignore`. Webmin's domain directory refuses non-decimal names, and the component inventory
@@ -37,8 +42,9 @@ fails on one.
   - certbot's `letsencrypt/archive/`, `letsencrypt/keys/` and `letsencrypt/accounts/` (JWK account keys, which the
     PEM guard cannot see).
 - **The guard:** it keeps any other staged PEM private key, text or binary, out of every commit, whether from apt, the
-  daily timer, PRAHO or a hand-run `git commit`. It is installed in `commit.d` and `pre-commit.d`. It unstages the
-  file, excludes it in `.git/info/exclude` and lets the rest commit, so apt and PRAHO runs carry on. It reports the
+  daily timer, PRAHO or a hand-run `git commit`. It is installed in `commit.d` and `pre-commit.d`. It takes the
+  file out of the index (a tracked file that gained a key stops being tracked, and history keeps only its key-free
+  versions), excludes it in `.git/info/exclude` and lets the rest commit, so apt and PRAHO runs carry on. It reports the
   path on stderr, in syslog and in `/var/lib/praho-etckeeper/refused-keys`. Helper calls then print
   `refused-keys=N` and role runs list the paths. Add the path to `etckeeper_secret_patterns`, then clear that file.
 - **Tracked, root-only (passwords):**

@@ -47,6 +47,10 @@ services/portal/tests
 # Deployment configs (not needed inside images)
 deploy/terraform
 deploy/ansible
+# Except the roles Platform's node playbooks use from its image (tests/deploy/test_runtime_controller.py).
+!deploy/ansible/roles/etckeeper
+!deploy/ansible/roles/ssh-hardening
+!deploy/ansible/roles/virtualmin-web-only
 docs
 
 # Project tooling

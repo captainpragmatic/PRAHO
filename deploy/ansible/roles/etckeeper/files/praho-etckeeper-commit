@@ -20,10 +20,15 @@
 # error. "raced" means nothing was left to commit: another etckeeper writer committed the changes first, or the
 # private-key guard kept the only change out. "refused-keys=N" is appended while the guard has kept keys out.
 #
-# PRAHO_ETCKEEPER_ETC, _STATE and _PKGLOCK exist for the tests; only root can set them here.
+# PRAHO_ETCKEEPER_ETC, _STATE, _PKGLOCK and _BIN_DIR exist for the tests; only root can set them here.
 set -eu
 umask 077
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
+# Test-only seam: the tests put fake etckeeper and systemctl first. Unset in production, where the fixed system path
+# above wins over anything inherited.
+if [ -n "${PRAHO_ETCKEEPER_BIN_DIR:-}" ]; then
+	PATH="$PRAHO_ETCKEEPER_BIN_DIR:$PATH"
+fi
 
 ETC=${PRAHO_ETCKEEPER_ETC:-/etc}
 STATE=${PRAHO_ETCKEEPER_STATE:-/var/lib/praho-etckeeper}
