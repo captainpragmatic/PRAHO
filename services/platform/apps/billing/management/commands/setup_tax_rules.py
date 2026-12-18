@@ -8,9 +8,9 @@ from decimal import Decimal
 from typing import Any
 
 from django.core.management.base import BaseCommand
-from django.utils import timezone
 
 from apps.billing.models import TaxRule
+from apps.common.utils import operator_today
 
 
 class Command(BaseCommand):
@@ -240,7 +240,7 @@ class Command(BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         """Set up tax rules for Romanian hosting provider"""
         force = options.get("force", False)
-        today = timezone.now().date()
+        today = operator_today()  # the operator's day: a rule set up at 00:30 starts today, not yesterday
 
         self.stdout.write("🏛️  Setting up Romanian and EU VAT tax rules...")
 

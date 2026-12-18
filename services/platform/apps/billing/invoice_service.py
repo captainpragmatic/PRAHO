@@ -21,7 +21,7 @@ from django.utils.translation import gettext as _
 
 from apps.billing.document_adjustments import UnsupportedDocumentAdjustmentError, validate_no_unsupported_adjustments
 from apps.common.types import Err, Ok, Result
-from apps.common.utils import operator_start_of_day
+from apps.common.utils import format_document_date, operator_start_of_day
 
 if TYPE_CHECKING:
     from apps.customers.models import Customer
@@ -619,7 +619,7 @@ Please find attached invoice {invoice.number}.
 Invoice Details:
 - Invoice Number: {invoice.number}
 - Amount: €{Decimal(invoice.total_cents) / 100:.2f}
-- Due Date: {invoice.due_at.strftime("%Y-%m-%d") if invoice.due_at else "N/A"}
+- Due Date: {format_document_date(invoice.due_at) if invoice.due_at else "N/A"}
 
 Thank you for your business.
 

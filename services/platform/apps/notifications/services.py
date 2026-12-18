@@ -39,7 +39,7 @@ from django.utils.translation import gettext as _
 
 from apps.common import counters, validators
 from apps.common.encryption import EncryptionError
-from apps.common.utils import operator_today
+from apps.common.utils import format_document_date, operator_today
 from apps.notifications.attachments import AttachmentInput, ResolvedAttachment, resolve_attachments
 from apps.notifications.models import (
     EmailAttachment,
@@ -1072,10 +1072,10 @@ class EmailService:
             # and the date filed with ANAF — not the UTC day (#286). The template presents this
             # as the issue date, so it must derive from issued_at — created_at is the draft
             # instant and can be an earlier day; it only stands in when never formally issued.
-            "invoice_date": timezone.localtime(invoice.issued_at or invoice.created_at).strftime("%Y-%m-%d"),
+            "invoice_date": format_document_date(invoice.issued_at or invoice.created_at),
             "total_amount": str(invoice.total),
             "currency": invoice.currency_id,
-            "due_date": timezone.localtime(invoice.due_at).strftime("%Y-%m-%d") if invoice.due_at else "N/A",
+            "due_date": format_document_date(invoice.due_at) if invoice.due_at else "N/A",
             "invoice_url": _portal_invoice_url(invoice),
         }
 
@@ -1102,9 +1102,7 @@ class EmailService:
             "invoice_number": invoice.number,
             "total_amount": str(invoice.total),
             "currency": invoice.currency_id,
-            "paid_date": timezone.localtime(invoice.paid_at).strftime("%Y-%m-%d")
-            if invoice.paid_at
-            else timezone.localtime(timezone.now()).strftime("%Y-%m-%d"),
+            "paid_date": format_document_date(invoice.paid_at or timezone.now()),
             "invoice_url": _portal_invoice_url(invoice),
         }
 
@@ -1135,7 +1133,7 @@ class EmailService:
             "invoice_number": invoice.number,
             "total_amount": str(invoice.total),
             "currency": invoice.currency_id,
-            "due_date": timezone.localtime(invoice.due_at).strftime("%Y-%m-%d") if invoice.due_at else "N/A",
+            "due_date": format_document_date(invoice.due_at) if invoice.due_at else "N/A",
             "days_until_due": max(0, days_until_due),
             "payment_url": _portal_invoice_url(invoice),  # The Portal invoice page carries the payment options
         }

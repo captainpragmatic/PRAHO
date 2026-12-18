@@ -142,6 +142,11 @@ def format_document_date(dt: datetime) -> str:
     return (operator_local_date(dt) if timezone.is_aware(dt) else dt).strftime("%d.%m.%Y")
 
 
+def format_document_datetime(dt: datetime) -> str:
+    """An instant as the operator's wall clock, DD.MM.YYYY HH:MM (customer mail that names a time, #778)."""
+    return timezone.localtime(dt, timezone.get_default_timezone()).strftime("%d.%m.%Y %H:%M")
+
+
 # ===============================================================================
 # BUSINESS LOGIC HELPERS
 # ===============================================================================

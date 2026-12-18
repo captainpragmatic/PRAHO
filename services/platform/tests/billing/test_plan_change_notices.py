@@ -1,15 +1,18 @@
 """One durable delivery identity per phase, using actual rendering and EmailLog storage."""
 
+from datetime import UTC, datetime
+
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.test import TransactionTestCase, override_settings
-from django.utils import translation
+from django.utils import timezone, translation
 
 from apps.audit.services import GDPRDeletionService
 from apps.billing.plan_change_notice_models import PlanChangeNotice
 from apps.billing.plan_change_notices import (
     dispatch_plan_change_notices,
+    plan_change_notice_context,
     process_plan_change_notice,
     publish_plan_change_notice,
 )
@@ -65,6 +68,17 @@ class PlanChangeNoticeTests(PlanOperationFixture, TransactionTestCase):
         self.assertNotIn(self.server.hostname, body)
         self.assertTrue(process_plan_change_notice(notice.pk))
         self.assertEqual(EmailLog.objects.filter(plan_change_notice=notice).count(), 1)
+
+    def test_the_scheduled_effective_date_is_the_operator_wall_clock(self):
+        """Mail shows the operator's date and time as DD.MM.YYYY HH:MM (#778), not an ISO instant in
+        whatever zone is active: 22:30 UTC on 31 December is 00:30 on 1 January in Bucharest."""
+        change = self.paid_change()
+        change.effective_at = datetime(2026, 12, 31, 22, 30, tzinfo=UTC)
+
+        with timezone.override("America/New_York"):
+            context = plan_change_notice_context(change, self.customer)
+
+        self.assertEqual(context["effective_date"], "01.01.2027 00:30")
 
     def test_deleting_a_linked_email_log_never_authorizes_another_phase_send(self):
         notice = self.completed_notice()

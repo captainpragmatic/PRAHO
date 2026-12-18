@@ -19,6 +19,7 @@ from apps.billing.invoice_models import ISSUER_BUILTIN, ISSUER_SMARTBILL, Invoic
 from apps.billing.issuers.policy import issuer_for_new_document
 from apps.billing.models import Payment
 from apps.billing.services import InvoiceService
+from apps.common.utils import format_document_date
 from apps.notifications.models import EmailLog, EmailTemplate
 from apps.notifications.services import EmailService, stored_message
 from apps.orders.models import Order, OrderItem
@@ -134,8 +135,8 @@ class InvoiceSignalEmailContentTests(TransactionTestCase):
         self._assert_content(message, invoice)
         html = stored_message(message).body_html or ""
         assert invoice.issued_at is not None
-        self.assertIn(timezone.localtime(invoice.issued_at).strftime("%Y-%m-%d"), html)
-        self.assertIn(timezone.localtime(invoice.due_at).strftime("%Y-%m-%d"), html)
+        self.assertIn(format_document_date(invoice.issued_at), html)  # DD.MM.YYYY on the operator day (#778)
+        self.assertIn(format_document_date(invoice.due_at), html)
         self.assertEqual(message.priority, "high")
 
     def test_public_payment_success_renders_the_invoice_receipt(self) -> None:

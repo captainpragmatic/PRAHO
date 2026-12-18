@@ -36,7 +36,7 @@ from apps.audit.services import (
 )
 from apps.audit.switches import audit_signals_disabled
 from apps.common.transactions import best_effort_atomic, swallow_application_errors
-from apps.common.utils import operator_local_date
+from apps.common.utils import format_document_date
 from apps.common.validators import log_security_event
 
 from .efactura.models import EFacturaDocument
@@ -1692,10 +1692,10 @@ def _invoice_email_context(invoice: Invoice) -> dict[str, object]:
         "customer": invoice.customer,
         "customer_name": invoice.bill_to_name,
         "invoice_number": invoice.display_number,
-        "invoice_date": operator_local_date(invoice.issued_at or invoice.created_at).isoformat(),
+        "invoice_date": format_document_date(invoice.issued_at or invoice.created_at),
         "total_amount": str(invoice.total),
         "currency": invoice.currency_id,
-        "due_date": operator_local_date(invoice.due_at).isoformat() if invoice.due_at else "N/A",
+        "due_date": format_document_date(invoice.due_at) if invoice.due_at else "N/A",
         "invoice_url": _portal_invoice_url(invoice) if invoice.number else "",
     }
 

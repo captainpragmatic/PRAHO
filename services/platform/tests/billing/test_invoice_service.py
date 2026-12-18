@@ -22,6 +22,7 @@ from apps.billing.invoice_service import (
     generate_invoice_pdf,
     send_invoice_email,
 )
+from apps.common.utils import format_document_date
 from apps.customers.models import Customer
 from tests.factories.billing_factories import (
     PaymentCreationRequest,
@@ -664,7 +665,7 @@ class SendInvoiceEmailTest(TestCase):
             send_invoice_email(self.invoice, recipient_email="test@test.com")
 
         body = mock_email_cls.call_args.kwargs["body"]
-        self.assertIn(self.invoice.due_at.strftime("%Y-%m-%d"), body)
+        self.assertIn(format_document_date(self.invoice.due_at), body)  # the operator day, as on the PDF (#778)
 
     @patch("apps.billing.invoice_service.generate_invoice_pdf", return_value=b"fake-pdf")
     def test_empty_primary_email_returns_false(self, mock_pdf: MagicMock) -> None:
