@@ -61,7 +61,7 @@ The history is as sensitive as `/etc` itself.
 ## Recording PRAHO runs
 
 ```
-praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
+praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>
 ```
 
 - `before`: commits earlier changes as `praho: before <playbook> <run id>` and opens the run's record in
@@ -80,7 +80,8 @@ praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
 Platform's run id appears in its log line, `Running: <playbook> on <host> (run <id>)`, and `native.yml` uses its
 operation token. A manual run without `-e praho_run_id=…` gets a `cli-<random>` id, chosen once per run with
 `set_fact`. Re-running with the same explicit id supersedes the failed run's record (named in the commit, journalled
-as `superseded`). Generated ids are never superseded.
+as `superseded`). Generated ids are never superseded: the hooks pass `--generated` or `--explicit`. A run resumed past
+the chooser has no id: its after-step warns and continues, and its before-step refuses.
 
 `after` never fails the play: the operation has happened. An error (no record after a `--start-at-task` run, a held
 `index.lock`) is journalled as `result=error`, logged to syslog and printed as `praho-etckeeper: error after …`, with

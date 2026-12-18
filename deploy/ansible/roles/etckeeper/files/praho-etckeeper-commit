@@ -1,10 +1,12 @@
 #!/bin/sh
 # Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
 #
-#   praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>
+#   praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>
 #
+# --generated says the playbook made the id up (no praho_run_id was given); --explicit (the default) says it was given.
 # before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
-#            earlier run with the same id (a failed `cli` run) is superseded: named in the commit and journalled.
+#            earlier run with the same explicit id (a re-run) is superseded: named in the commit and journalled. A
+#            generated id that clashes belongs to a live run and is refused.
 # after      commits this run's changes and closes its record. It never fails the play it closes: the operation has
 #            already happened, so an error (no record, a held lock) is journalled as result=error, logged and printed,
 #            and the call exits 0 with the record left open for later commits to name.
@@ -44,7 +46,15 @@ die() {
 	exit 2
 }
 
-[ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit before|after|baseline|bootstrap <playbook> <run id>"
+provenance=explicit
+case "${1:-}" in
+--generated)
+	provenance=generated
+	shift
+	;;
+--explicit) shift ;;
+esac
+[ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>"
 mode=$1
 playbook=$2
 run=$3
@@ -56,8 +66,25 @@ esac
 case "$playbook" in
 '' | .* | *[!a-z0-9_.-]*) die "invalid playbook name" ;;
 esac
+# No id at all: a run resumed past its id chooser (--start-at-task) has none to record under. Its after-step must not
+# fail the play; anything else refuses.
+if [ -z "$run" ]; then
+	case "$mode" in
+	after)
+		message="praho-etckeeper: error after $playbook (no run id: resumed past the id chooser), the play continues and nothing is recorded"
+		if [ -d "$STATE" ]; then
+			printf '%s after %s - head=%s result=error\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$playbook" \
+				"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" || true
+		fi
+		command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message" || true
+		echo "$message"
+		exit 0
+		;;
+	*) die "no run id for $mode $playbook: run the playbook from its start, or pass -e praho_run_id=<id>" ;;
+	esac
+fi
 case "$run" in
-'' | *[!A-Za-z0-9-]*) die "invalid run id" ;;
+*[!A-Za-z0-9-]*) die "invalid run id" ;;
 esac
 [ "${#playbook}" -le 64 ] || die "invalid playbook name"
 [ "${#run}" -le 64 ] || die "invalid run id"
@@ -192,10 +219,9 @@ before)
 	# commit, journal it, then replace it.
 	superseded=""
 	if [ -e "$record" ]; then
-		# Playbooks generate cli-<random> once per run when no id is given: a clash is a live run, not a re-run.
-		case "$run" in
-		cli-*) die "run $run of $playbook is already open ($record); generated ids are never superseded" ;;
-		esac
+		# A generated id is unique per run: a clash is a live run, not a re-run.
+		[ "$provenance" = explicit ] ||
+			die "run $run of $playbook is already open ($record); generated ids are never superseded"
 		superseded="$record.superseded"
 		printf 'superseded=%s\n' "$now" >>"$record"
 		mv -f "$record" "$superseded"

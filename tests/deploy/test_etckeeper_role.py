@@ -227,18 +227,6 @@ def test_a_record_left_by_a_failed_run_with_the_same_id_is_superseded_and_named(
     assert node.record("after", run="cli").stdout.startswith("praho-etckeeper: clean after")
 
 
-def test_a_generated_cli_id_is_never_superseded(node: Node) -> None:
-    """Ids the playbooks generate (cli-<random>) are unique per run; a clash means a live run, never a re-run."""
-    assert node.record("before", run="cli-aaaa1111").returncode == 0
-    assert node.record("before", run="cli-bbbb2222").returncode == 0
-    runs = sorted(path.name for path in (node.state / "runs").iterdir())
-    assert runs == ["cli-aaaa1111--virtualmin_quota.yml", "cli-bbbb2222--virtualmin_quota.yml"]
-    clash = node.record("before", run="cli-aaaa1111")
-    assert clash.returncode != 0
-    assert "already open" in clash.stderr
-    assert (node.state / "runs" / "cli-aaaa1111--virtualmin_quota.yml").exists()
-
-
 def test_other_open_runs_are_named_as_uncertain_in_the_commit(node: Node) -> None:
     assert node.record("before", playbook="virtualmin_harden.yml", run="feedc0de").returncode == 0
     assert node.record("before").returncode == 0
@@ -800,3 +788,54 @@ def test_a_generated_run_id_is_fixed_for_the_run_and_unique_across_runs(tmp_path
 
 def test_an_explicit_run_id_is_used_as_given(tmp_path: Path) -> None:
     assert run_id_trace(tmp_path, "-e", "praho_run_id=0123abcd") == ["0123abcd", "0123abcd"]
+
+
+def resumed_run(tmp_path: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    """A run resumed past the id chooser (--start-at-task): the hooks must still render."""
+    playbook = yaml.safe_load((ROOT / "services/platform/infrastructure/ansible/playbooks/virtualmin_quota.yml").read_text())
+    names = ("Choose this run's etckeeper id", "Record configuration changes made before this run", "Record this run's configuration changes")
+    hooks = [task for task in playbook[0]["tasks"] if task.get("name") in names]
+    assert [task["name"] for task in hooks] == list(names)
+    play = [{"hosts": "localhost", "connection": "local", "gather_facts": False, "tasks": hooks}]
+    path = tmp_path / "resumed.yml"
+    path.write_text(yaml.safe_dump(play))
+    controller = Path(sys.executable).with_name("ansible-playbook")
+    return execute(
+        [str(controller), "-i", "localhost,", str(path), "--start-at-task", names[2], *extra],
+        env={**os.environ, "ANSIBLE_LOCALHOST_WARNING": "False"},
+    )
+
+
+@pytest.mark.parametrize("extra", [(), ("-e", "praho_run_id=0123abcd")])
+def test_a_run_resumed_past_the_id_chooser_still_renders_its_hooks(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    result = resumed_run(tmp_path, *extra)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+
+
+def test_an_after_step_without_a_run_id_warns_and_exits_0(node: Node) -> None:
+    result = execute([SH, str(HELPER), "after", "virtualmin_quota.yml", ""], env=node.env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("praho-etckeeper: error after virtualmin_quota.yml (no run id")
+    assert node.journal()[-1].endswith("result=error")
+
+
+def test_a_before_step_without_a_run_id_refuses(node: Node) -> None:
+    result = execute([SH, str(HELPER), "before", "virtualmin_quota.yml", ""], env=node.env)
+    assert result.returncode != 0
+    assert "no run id" in result.stderr
+    assert not (node.state / "runs").exists() or not list((node.state / "runs").iterdir())
+
+
+def test_an_explicit_cli_looking_id_supersedes_an_interrupted_run(node: Node) -> None:
+    assert node.record("before", run="cli-manual").returncode == 0
+    again = node.record("before", run="cli-manual")
+    assert again.returncode == 0, again.stderr
+    assert any(line.split()[1] == "superseded" for line in node.journal())
+
+
+def test_a_generated_id_clash_is_refused_by_provenance(node: Node) -> None:
+    generated = [SH, str(HELPER), "--generated", "before", "virtualmin_quota.yml", "x7"]
+    assert execute(generated, env=node.env).returncode == 0
+    clash = execute(generated, env=node.env)
+    assert clash.returncode != 0
+    assert "generated ids are never superseded" in clash.stderr

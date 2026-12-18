@@ -133,8 +133,19 @@ class PlaybookBracketTests(SimpleTestCase):
                 with self.subTest(playbook=playbook, task=task["name"]):
                     mode = "before" if task["name"] == BEFORE else "after"
                     command = task["ansible.builtin.command"]
-                    # The id is a fact fixed once per run: a lazily evaluated generated id would differ between steps.
-                    self.assertEqual(command["argv"], [HELPER, mode, playbook, "{{ praho_etckeeper_run_id }}"])
+                    # The id is a fact fixed once per run (a lazily evaluated generated id would differ between steps),
+                    # with its provenance passed explicitly. A run resumed past the chooser has no fact: the argv
+                    # still renders, and the helper handles the empty id.
+                    self.assertEqual(
+                        command["argv"],
+                        [
+                            HELPER,
+                            "{{ '--generated' if praho_etckeeper_run_generated | default(false) | bool else '--explicit' }}",
+                            mode,
+                            playbook,
+                            "{{ praho_etckeeper_run_id | default(praho_run_id | default('')) }}",
+                        ],
+                    )
                     # Absent until the etckeeper role installs it (first deploy, imported nodes): a no-op, not a failure.
                     self.assertEqual(command["removes"], HELPER)
                     self.assertEqual(task["register"], f"praho_etckeeper_{mode}")
@@ -147,7 +158,13 @@ class PlaybookBracketTests(SimpleTestCase):
         for playbook in ANCHORS:
             with self.subTest(playbook=playbook):
                 (choose,) = [task for task in every_task(playbook) if task.get("name") == CHOOSE]
-                self.assertEqual(choose["ansible.builtin.set_fact"], {"praho_etckeeper_run_id": RUN_ID})
+                self.assertEqual(
+                    choose["ansible.builtin.set_fact"],
+                    {
+                        "praho_etckeeper_run_id": RUN_ID,
+                        "praho_etckeeper_run_generated": "{{ praho_run_id is not defined }}",
+                    },
+                )
 
     def test_read_only_playbooks_never_commit(self) -> None:
         for playbook in READ_ONLY:

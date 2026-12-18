@@ -132,7 +132,10 @@ it starts first. Imported-server runs get their own. It is set last, after every
 chooses it, and the Platform log line reads `Running: <playbook> on <host> (run <id>)`. `native.yml` uses its
 `native_operation_token`, and its after-step runs before customer traffic reopens. A direct command-line run without
 `praho_run_id` gets `cli-<16 random characters>`. Each playbook chooses it once, with `set_fact` before its
-before-step, so the before and after steps share it and overlapping runs keep separate records. Drills may pass
+before-step, so the before and after steps share it and overlapping runs keep separate records. The chooser also records whether
+it generated the id, and the hooks pass that to the helper (`--generated` or `--explicit`). Only an explicit id can
+supersede an earlier record. A run resumed past the chooser (`--start-at-task`) still renders its hooks: its after-step
+records an error and continues, and its before-step refuses without an id. Drills may pass
 `-e praho_run_id=$(uuidgen)` to label a run themselves.
 
 ### 5. Repeat runs make no commit
