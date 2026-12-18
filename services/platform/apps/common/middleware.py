@@ -279,23 +279,6 @@ class AuditMiddleware:
 
 
 # ===============================================================================
-# ROMANIAN TIMEZONE MIDDLEWARE
-# ===============================================================================
-
-
-class RomanianTimezoneMiddleware:
-    """Set Romanian timezone for all requests"""
-
-    def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]):
-        self.get_response = get_response
-
-    def __call__(self, request: HttpRequest) -> HttpResponse:
-        # Django's USE_TZ setting handles this in settings
-        # This middleware can be used for user-specific timezone handling later
-        return self.get_response(request)
-
-
-# ===============================================================================
 # API MIDDLEWARE
 # ===============================================================================
 

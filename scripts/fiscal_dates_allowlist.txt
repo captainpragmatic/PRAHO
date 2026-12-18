@@ -3,5 +3,3 @@
 # The count is exact: a further unsafe call in the same function fails, and an entry that
 # matches nothing fails as stale.
 services/platform/apps/provisioning/acme_client.py::LibraryAcmeClient.complete::naive-datetime-now::1  # the acme library compares this deadline with naive local datetimes
-services/platform/apps/audit/logging_formatters.py::SIEMJSONFormatter._build_base_entry::banned-clock::1  # #778: fixed in commit 4 (utcfromtimestamp)
-services/platform/apps/audit/logging_formatters.py::AuditLogFormatter.format::banned-clock::1  # #778: fixed in commit 4 (utcfromtimestamp)

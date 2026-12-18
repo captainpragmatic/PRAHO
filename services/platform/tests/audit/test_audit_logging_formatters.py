@@ -13,6 +13,7 @@ import json
 import logging
 import sys
 import threading
+import warnings
 from typing import Any
 from unittest.mock import patch
 
@@ -570,3 +571,33 @@ class TestAuditLogFormatterDetermineCategory(SimpleTestCase):
 
     def test_default_category(self) -> None:
         self.assertEqual(self._category("something unrelated happened"), "general")
+
+
+# =============================================================================
+# TIMESTAMPS (#778)
+# =============================================================================
+
+
+class TestFormatterTimestamps(SimpleTestCase):
+    """The audit timestamp feeds the integrity chain, so its text must never change shape."""
+
+    CREATED = 1767225600.123456  # 2026-01-01T00:00:00.123456Z
+    EXPECTED = "2026-01-01T00:00:00.123456Z"
+
+    def _record(self) -> logging.LogRecord:
+        record = make_record()
+        record.created = self.CREATED
+        return record
+
+    def test_siem_and_audit_timestamps_keep_their_exact_text(self) -> None:
+        siem = json.loads(SIEMJSONFormatter().format(self._record()))
+        audit = json.loads(AuditLogFormatter().format(self._record()))
+
+        self.assertEqual((siem["@timestamp"], siem["timestamp"], siem["event"]["created"]), (self.EXPECTED,) * 3)
+        self.assertEqual(audit["@timestamp"], self.EXPECTED)
+
+    def test_formatting_uses_no_deprecated_utc_clock(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            SIEMJSONFormatter().format(self._record())
+            AuditLogFormatter().format(self._record())
