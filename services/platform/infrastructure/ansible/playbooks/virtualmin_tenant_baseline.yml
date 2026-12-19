@@ -48,24 +48,28 @@
   loop: [cgi, cgid, fcgid, suexec, userdir]
   register: tenant_cgi_modules
 
+# Recorded before the change, so a run interrupted before Apache reloads still reloads on the next run.
+- name: Record that Apache must reload without the script modules
+  ansible.builtin.copy:
+    content: "modules\n"
+    dest: /var/lib/praho/tenant/apache-reload-pending
+    owner: root
+    group: root
+    mode: '0600'
+  when: tenant_cgi_modules.results | selectattr('stat.exists') | list | length > 0
+
 - name: Disable Apache modules that execute scripts or publish user directories
   ansible.builtin.command:
     argv: [a2dismod, -q, "{{ item.item }}"]
   loop: "{{ tenant_cgi_modules.results | selectattr('stat.exists') | list }}"
   loop_control:
     label: "{{ item.item }}"
-  register: tenant_cgi_disabled
 
-- name: Validate Apache without the script modules
-  ansible.builtin.command: apache2ctl configtest
-  changed_when: false
-  when: tenant_cgi_disabled.changed
-
-- name: Load Apache without the script modules
-  ansible.builtin.service:
-    name: apache2
-    state: reloaded
-  when: tenant_cgi_disabled.changed
+- name: Validate and reload Apache for any pending tenant change
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-reload]
+  register: tenant_reload
+  changed_when: "'reloaded=1' in tenant_reload.stdout"
 
 - name: Install the tenant repair service
   ansible.builtin.copy:

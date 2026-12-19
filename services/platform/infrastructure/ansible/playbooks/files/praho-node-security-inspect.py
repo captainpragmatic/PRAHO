@@ -191,6 +191,8 @@ def inspect(
         "Preserve loopback, DHCP and required ICMP/IPv6 control traffic; deny other inbound traffic.",
         "Stop public mail, DNS and FTP services after their dependencies have been evacuated.",
         "Remove fail2ban, ProFTPd and Usermin; disable Webmin UDP discovery.",
+        "Run no CGI: turn off every account's CGI and its fcgiwrap service, remove leftover cgi-bin aliases from vhosts, purge fcgiwrap and suexec, and disable the cgi, cgid, fcgid, suexec and userdir modules. CGI scripts stop working.",
+        "Give every account owner the /bin/false shell and a neutral description; a recovery seed in the description moves to a hidden root-only custom field.",
         "Disable Webmin access for all domain owners and remove it from defaults and templates.",
         "Remove ancillary features from new-domain defaults without deleting existing mail or DNS data.",
         "Persist and verify the dedicated API identity before restricting interactive administrators.",

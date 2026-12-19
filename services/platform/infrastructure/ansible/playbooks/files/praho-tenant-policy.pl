@@ -5,6 +5,7 @@
 #   converge ID       bring one top-level account to the baseline (PRAHO lifecycle steps, repair)
 #   converge-pending  converge every account the dispatcher marked dirty (path unit)
 #   converge-all      converge every top-level account (hardening runs)
+#   apply-reload      validate and reload Apache if an earlier change is still pending
 #   check             one JSON report for the inspector and the health poll; changes nothing
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
@@ -42,8 +43,11 @@ my $lock_seconds = 30;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
-my $apache_mods = '/etc/apache2/mods-enabled';
+my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
+# Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
+# is redone by the next run instead of leaving the old configuration serving.
+my $reload_pending = "$state_root/apache-reload-pending";
 my @controls = qw(templates shell gecos cgi htaccess php_pool files logs suid kernel update_safety dispatcher);
 
 die "Root required\n" unless $> == 0;
@@ -58,7 +62,7 @@ if ($mode eq 'mark-dirty') {
     exit(0);
 }
 die "Unsupported tenant operation\n"
-    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|check)\z/ && @ARGV == 1)
+    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
@@ -131,17 +135,21 @@ sub tenant_template_keys {
 
 # The Apache directives a template copies into every new vhost, without CGI: no ScriptAlias and no cgi-bin
 # directory block. Other lines, including the usage reconciler's CustomLog, are left exactly as they are.
+# A ScriptAlias whose URL is /cgi-bin, quoted or not, with or without its trailing slash.
+sub tenant_cgi_alias { my ($arguments) = @_; return $arguments =~ m{\A\s*(["']?)/cgi-bin/?\1(?:\s|\z)}i ? 1 : 0; }
+
+# undef when a cgi-bin block never closes: the template is refused rather than truncated.
 sub tenant_web_value {
     my ($value) = @_;
     return $value if !defined($value) || $value eq '' || $value eq 'none';
     my ($skipping, @output) = (0);
     for my $line (split(/\t/, $value, -1)) {
         if ($skipping) { $skipping = 0 if $line =~ m{\A\s*</Directory>\s*\z}i; next; }
-        if ($line =~ m{\A\s*<Directory\s+"?\$\{HOME\}/cgi-bin/?"?\s*>}i) { $skipping = 1; next; }
-        next if $line =~ m{\A\s*ScriptAlias\s+/cgi-bin/}i;
+        if ($line =~ m{\A\s*<Directory\s+(["']?)\$\{HOME\}/cgi-bin/?\1\s*>}i) { $skipping = 1; next; }
+        next if $line =~ m{\A\s*ScriptAlias\s+(.*)\z}i && tenant_cgi_alias($1);
         push @output, $line;
     }
-    return join("\t", @output);
+    return $skipping ? undef : join("\t", @output);
 }
 
 sub tenant_template_wanted {
@@ -166,7 +174,7 @@ sub tenant_template_drift {
         &read_file($path, \%values) or return ('unreadable template');
         my $wanted = tenant_template_wanted($path, \%values);
         for my $key (sort keys %$wanted) {
-            push @drift, "$path:$key" if ($values{$key} // '') ne $wanted->{$key};
+            push @drift, "$path:$key" if !defined($wanted->{$key}) || ($values{$key} // '') ne $wanted->{$key};
         }
     }
     my %main;
@@ -190,6 +198,7 @@ sub tenant_apply_templates {
             my %fresh;
             &read_file($path, \%fresh) or die "Native template unavailable\n";
             my $wanted = tenant_template_wanted($path, \%fresh);
+            die "Unsupported CGI block in template $path\n" if grep { !defined($wanted->{$_}) } keys %$wanted;
             my $edits = 0;
             for my $key (keys %$wanted) {
                 next if ($fresh{$key} // '') eq $wanted->{$key};
@@ -269,18 +278,20 @@ sub tenant_account_drift {
 # A top-level account and its own sub-servers share the owner, and each has its own vhosts.
 sub tenant_web_domains {
     my ($top) = @_;
-    return grep { ($_->{'id'} eq $top->{'id'} || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'} && $_->{'web'} }
-        &list_domains();
+    return grep {
+        ($_->{'id'} eq $top->{'id'} || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'} && ($_->{'web'} || $_->{'ssl'})
+    } &list_domains();
 }
 
+# Every expected HTTP and HTTPS vhost; a route that cannot be resolved can be neither verified nor repaired.
 sub tenant_vhosts {
     my ($domain) = @_;
     &require_apache();
     my @found;
     my %seen;
-    for my $port ($domain->{'web_port'} || 80, $domain->{'ssl'} ? ($domain->{'web_sslport'} || 443) : ()) {
+    for my $port ($domain->{'web'} ? ($domain->{'web_port'} || 80) : (), $domain->{'ssl'} ? ($domain->{'web_sslport'} || 443) : ()) {
         my ($virt, $vconf) = &get_apache_virtual($domain->{'dom'}, $port);
-        next unless $virt;
+        die "Missing hosting route for $domain->{'dom'}:$port\n" unless $virt;
         next if $seen{"$virt->{'file'}:$virt->{'line'}"}++;
         push @found, [$virt, $vconf];
     }
@@ -292,11 +303,13 @@ sub tenant_vhost_issues {
     my ($domain) = @_;
     my %issues;
     $issues{'cgi'}++ if &get_domain_cgi_mode($domain);
-    for my $pair (tenant_vhosts($domain)) {
+    my @vhosts = eval { tenant_vhosts($domain) };
+    return (cgi => 1) unless @vhosts || !$@;
+    for my $pair (@vhosts) {
         my ($virt, $vconf) = @$pair;
-        $issues{'cgi'}++ if grep { $_->{'words'}->[0] eq "$domain->{'home'}/cgi-bin" || $_->{'words'}->[0] eq "$domain->{'home'}/cgi-bin/" }
+        $issues{'cgi'}++ if grep { $_->{'words'}->[0] =~ m{\A\Q$domain->{'home'}\E/cgi-bin/?\z} }
             &apache::find_directive_struct('Directory', $vconf);
-        $issues{'cgi'}++ if grep { m{\A/cgi-bin/?\s} } &apache::find_directive('ScriptAlias', $vconf);
+        $issues{'cgi'}++ if grep { tenant_cgi_alias($_) } &apache::find_directive('ScriptAlias', $vconf);
     }
     return %issues;
 }
@@ -304,6 +317,7 @@ sub tenant_vhost_issues {
 sub tenant_snapshot {
     my ($snapshots, $path) = @_;
     return if exists $snapshots->{$path};
+    tenant_private_write($reload_pending, time()."\n");
     my $contents = &read_file_contents($path);
     die "Native configuration cannot be read\n" unless defined($contents);
     $snapshots->{$path} = $contents;
@@ -311,9 +325,15 @@ sub tenant_snapshot {
 
 # Repair one web domain's vhosts. Every edited file is restored if Apache would refuse the result.
 sub tenant_converge_vhosts {
-    my ($domain) = @_;
+    my ($site, $top) = @_;
     my $changes = 0;
+    # Re-read under no lock first: the site must still belong to this account before anything changes.
+    my $domain = &get_domain($site->{'id'}, undef, 1) or die "Site disappeared\n";
+    die "Site no longer belongs to the account\n"
+        unless ($domain->{'id'} eq $top->{'id'} || ($domain->{'parent'} // '') eq $top->{'id'}) && !$domain->{'alias'}
+            && ($domain->{'user'} // '') eq $top->{'user'};
     if (&get_domain_cgi_mode($domain)) {
+        tenant_private_write($reload_pending, time()."\n");
         # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
         my $error = &save_domain_cgi_mode($domain, '');
         die "CGI could not be turned off: $error\n" if $error;
@@ -334,7 +354,7 @@ sub tenant_converge_vhosts {
                 $edits++;
             }
             my @aliases = &apache::find_directive('ScriptAlias', $vconf);
-            my @kept = grep { !m{\A/cgi-bin/?\s} } @aliases;
+            my @kept = grep { !tenant_cgi_alias($_) } @aliases;
             if (@kept != @aliases) {
                 tenant_snapshot(\%snapshots, $virt->{'file'});
                 &apache::save_directive('ScriptAlias', \@kept, $vconf, $conf);
@@ -356,21 +376,42 @@ sub tenant_converge_vhosts {
     }
     &release_lock_web($domain);
     die $failure unless $ok;
-    &register_post_action(\&restart_apache) if %snapshots;
     return $changes;
 }
 
-sub tenant_installed_package {
+# Apply a pending Apache change: the marker goes only after Apache has reloaded.
+sub tenant_apply_reload {
+    return 0 unless -e $reload_pending;
+    my $error = &apache::test_config();
+    die "Apache refused the repaired configuration\n" if defined($error);
+    &restart_apache() or die "Apache reload failed\n";
+    unlink($reload_pending) or die "Apache reload state cannot be cleared\n";
+    return 1;
+}
+
+# Absent only when dpkg says so: an unknown package, or not-installed / config-files. Anything else counts.
+sub tenant_package_absent {
     my ($name) = @_;
     open(my $query, '-|', $dpkg_query, '-W', '-f=${Status}', $name) or return 0;
     my $status = do { local $/; <$query> } // '';
     close($query);
-    return $status eq 'install ok installed' ? 1 : 0;
+    my $exit = $? >> 8;
+    return 1 if $exit == 1 && $status eq '';
+    return 0 if $exit != 0;
+    my (undef, undef, $state) = split(/ /, $status);
+    return defined($state) && ($state eq 'not-installed' || $state eq 'config-files') ? 1 : 0;
 }
 
+# The modules Apache's effective configuration loads, wherever a LoadModule line lives.
 sub tenant_cgi_node_ok {
-    return 0 if grep { -e "$apache_mods/$_.load" } @cgi_modules;
-    return 0 if grep { tenant_installed_package($_) } @cgi_packages;
+    return 0 if -e $reload_pending;
+    open(my $modules, '-|', $apachectl, '-M') or return 0;
+    my $listing = do { local $/; <$modules> } // '';
+    close($modules);
+    return 0 if $? != 0 || $listing !~ /Loaded Modules:/;
+    my %loaded = map { $_ => 1 } $listing =~ /^\s*(\w+)_module\b/mg;
+    return 0 if grep { $loaded{$_} } @cgi_modules;
+    return 0 if grep { !tenant_package_absent($_) } @cgi_packages;
     return 1;
 }
 
@@ -382,9 +423,14 @@ sub tenant_run {
 sub tenant_converge_domain {
     my ($domain) = @_;
     my $changes = 0;
+    # Nothing changes for an account whose name no longer belongs to its own owner.
+    my $current = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
+    die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
+    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, tenant_user($current));
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
-    $changes += tenant_converge_vhosts($_) for tenant_web_domains($domain);
+    $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
     &run_post_actions();
+    tenant_apply_reload();
     &lock_domain($domain);
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
@@ -514,6 +560,14 @@ if ($mode eq 'check') {
     exit(0);
 }
 my @locks = tenant_locks();
+if ($mode eq 'apply-reload') {
+    &require_apache();
+    my $reloaded = tenant_apply_reload();
+    print "PRAHO_TENANT_RELOAD reloaded=$reloaded\n";
+    exit(0);
+}
+# A reload an earlier run could not finish comes first.
+eval { &require_apache(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
 if ($mode eq 'apply-templates') {
     my $changed = tenant_apply_templates();
     print "PRAHO_TENANT_TEMPLATES changed=$changed\n";

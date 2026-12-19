@@ -87,7 +87,10 @@ sub obtain_lock_web {}
 sub release_lock_web {}
 sub register_post_action { open(my $l, '>>', "$root/post-actions") or die; print $l "registered\n"; close $l; }
 sub run_post_actions {}
-sub restart_apache {}
+sub restart_apache {
+    open(my $l, '>>', "$root/reloads") or die; print $l "reload\n"; close $l;
+    return !-e "$root/reload-fails";
+}
 sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
 sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
 sub get_apache_virtual {
@@ -164,11 +167,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
         systemctl.chmod(0o755)
         dpkg_query = self.root / "dpkg-query"
         dpkg_query.write_text(
-            f'#!/bin/sh\nfor last; do :; done\nif [ -e "{self.root}/installed-$last" ]; then printf "install ok installed"; '
-            'else printf "unknown ok not-installed"; fi\n'
+            f'#!/bin/sh\nfor last; do :; done\n[ -e "{self.root}/dpkg-fails" ] && exit 2\n'
+            f'if [ -e "{self.root}/status-$last" ]; then cat "{self.root}/status-$last"; exit 0; fi\n'
+            f'[ "$last" = fcgiwrap ] && {{ printf "unknown ok not-installed"; exit 0; }}\nexit 1\n'
         )
         dpkg_query.chmod(0o755)
-        (self.root / "mods-enabled").mkdir()
+        apachectl = self.root / "apache2ctl"
+        apachectl.write_text(
+            f'#!/bin/sh\n[ -e "{self.root}/apachectl-fails" ] && exit 1\nprintf "Loaded Modules:\\n core_module (static)\\n"\n'
+            f'cat "{self.root}/extra-modules" 2>/dev/null\nexit 0\n'
+        )
+        apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
         source = SOURCE.read_text()
         replacements = {
@@ -181,7 +190,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/local/libexec/praho-usage-hook": str(self.hook),
             "/usr/sbin/usermod": str(usermod),
             "/usr/bin/systemctl": str(systemctl),
-            "/etc/apache2/mods-enabled": str(self.root / "mods-enabled"),
+            "/usr/sbin/apache2ctl": str(apachectl),
             "/usr/bin/dpkg-query": str(dpkg_query),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
@@ -450,7 +459,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "120", "nu", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account",
             web="1", ssl="1", home="/home/nu", fake_cgi="fcgiwrap",
         )
-        (self.native / "domains/121").write_text("id=121\ndom=sub.nu.test\nparent=120\nweb=1\nhome=/home/nu/domains/sub\n")
+        (self.native / "domains/121").write_text("id=121\ndom=sub.nu.test\nparent=120\nuser=nu\nweb=1\nhome=/home/nu/domains/sub\n")
         plain = self.vhost("120", dirs=["/home/nu/public_html", "/home/nu/cgi-bin"], scriptalias=["/cgi-bin/ /home/nu/cgi-bin/"])
         secure = self.vhost("120", 443, dirs=["/home/nu/cgi-bin/"], scriptalias=[])
         child = self.vhost("121", dirs=["/home/nu/domains/sub/cgi-bin"], scriptalias=[])
@@ -462,7 +471,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(json.loads(child.read_text())["dirs"], [])
         self.assertEqual(self.domain("120")["fake_cgi"], "")
         self.assertEqual(self.check()["accounts"]["drift"], [])
-        self.assertTrue((self.root / "post-actions").exists())
+        # Converge reloads Apache itself and clears the reload obligation only afterwards.
+        self.assertEqual((self.root / "reloads").read_text(), "reload\n")
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
 
     def test_a_vhost_apache_refuses_is_restored_and_the_failure_recorded(self) -> None:
         self.account("122", "xi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/xi")
@@ -473,13 +484,79 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(path.read_text(), original)
         self.assertEqual(self.check()["accounts"]["failed"], 1)
 
-    def test_an_enabled_script_module_or_installed_cgi_runner_fails_the_cgi_control(self) -> None:
+    def test_a_loaded_script_module_or_any_uncertain_runner_state_fails_the_cgi_control(self) -> None:
         self.assertEqual(self.check()["controls"]["cgi"], "pass")
-        (self.root / "mods-enabled/cgid.load").write_text("")
+        for name, setup in (
+            ("module loaded from any file", lambda: (self.root / "extra-modules").write_text(" cgid_module (shared)\n")),
+            ("module inventory unavailable", lambda: (self.root / "apachectl-fails").write_text("")),
+            ("installed runner", lambda: (self.root / "status-fcgiwrap").write_text("install ok installed")),
+            ("held runner", lambda: (self.root / "status-apache2-suexec-custom").write_text("hold ok installed")),
+            ("half-installed runner", lambda: (self.root / "status-fcgiwrap").write_text("install reinstreq half-installed")),
+            ("package query failure", lambda: (self.root / "dpkg-fails").write_text("")),
+            ("reload still pending", lambda: (self.root / "tenant").mkdir(exist_ok=True) or (self.root / "tenant/apache-reload-pending").write_text("x")),
+        ):
+            with self.subTest(name=name):
+                setup()
+                self.assertEqual(self.check()["controls"]["cgi"], "fail")
+                for leftover in ("extra-modules", "apachectl-fails", "status-fcgiwrap", "status-apache2-suexec-custom", "dpkg-fails", "tenant/apache-reload-pending"):
+                    (self.root / leftover).unlink(missing_ok=True)
+                self.assertEqual(self.check()["controls"]["cgi"], "pass")
+
+    def test_removed_runners_count_as_absent(self) -> None:
+        (self.root / "status-fcgiwrap").write_text("unknown ok config-files")
+        self.assertEqual(self.check()["controls"]["cgi"], "pass")
+
+    def test_a_failed_reload_keeps_the_obligation_until_a_later_run_reloads(self) -> None:
+        self.account("123", "omicron", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omicron")
+        self.vhost("123", dirs=["/home/omicron/cgi-bin"], scriptalias=[])
+        (self.root / "reload-fails").write_text("")
+        self.assertNotEqual(self.run_program("converge", "123").returncode, 0)
+        self.assertTrue((self.root / "tenant/apache-reload-pending").exists())
         self.assertEqual(self.check()["controls"]["cgi"], "fail")
-        (self.root / "mods-enabled/cgid.load").unlink()
-        (self.root / "installed-fcgiwrap").write_text("")
-        self.assertEqual(self.check()["controls"]["cgi"], "fail")
+        (self.root / "reload-fails").unlink()
+        result = self.run_program("apply-reload")
+        self.assertIn("reloaded=1", result.stdout)
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+        self.assertIn("reloaded=0", self.run_program("apply-reload").stdout)
+
+    def test_an_identity_mismatch_changes_no_web_state(self) -> None:
+        self.account("124", "pi", login_shell="/bin/bash", gecos="x", owner="x", uid=2002, web="1", home="/home/pi", fake_cgi="fcgiwrap")
+        path = self.vhost("124", dirs=["/home/pi/cgi-bin"], scriptalias=["/cgi-bin/ /home/pi/cgi-bin/"])
+        before = path.read_text()
+        self.assertNotEqual(self.run_program("converge", "124").returncode, 0)
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(self.domain("124")["fake_cgi"], "fcgiwrap")
+        self.assertFalse((self.root / "reloads").exists())
+
+    def test_a_missing_expected_vhost_cannot_pass_or_converge(self) -> None:
+        self.account("125", "rho", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", ssl="1", home="/home/rho")
+        self.vhost("125", dirs=["/home/rho/public_html"], scriptalias=[])
+        self.assertEqual(self.check()["accounts"]["drift"], ["125:cgi"])
+        refused = self.run_program("converge", "125")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Missing hosting route", refused.stderr)
+
+    def test_every_cgi_alias_spelling_leaves_templates_and_vhosts(self) -> None:
+        web = "\t".join(
+            ['ScriptAlias "/cgi-bin/" "${HOME}/cgi-bin/"', "ScriptAlias /cgi-bin ${HOME}/cgi-bin", "ScriptAlias /cgi-binary/ /x/", "ServerName ${DOM}"]
+        )
+        self.write_config({**self.config(), "apache_config": web})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual(self.config()["apache_config"].split("\t"), ["ScriptAlias /cgi-binary/ /x/", "ServerName ${DOM}"])
+        self.account("126", "sigma", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/sigma")
+        path = self.vhost("126", dirs=[], scriptalias=['"/cgi-bin" "/home/sigma/cgi-bin"', "/cgi-binary/ /x/"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["126:cgi"])
+        self.assertEqual(self.run_program("converge", "126").returncode, 0)
+        self.assertEqual(json.loads(path.read_text())["scriptalias"], ["/cgi-binary/ /x/"])
+
+    def test_an_unterminated_cgi_block_is_refused_not_truncated(self) -> None:
+        web = "\t".join(["<Directory ${HOME}/cgi-bin>", "Require all granted", 'CustomLog /var/log/praho/usage.log "v1"'])
+        self.write_config({**self.config(), "apache_config": web})
+        refused = self.run_program("apply-templates")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Unsupported CGI block", refused.stderr)
+        self.assertEqual(self.config()["apache_config"], web)
+        self.assertEqual(self.check()["controls"]["templates"], "fail")
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

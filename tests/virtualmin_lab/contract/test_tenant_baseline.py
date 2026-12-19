@@ -200,6 +200,10 @@ def test_cgi_runs_nothing_and_a_reenabled_cgi_path_is_repaired(lab: Lab) -> None
             assert weak["controls"]["cgi"] == "fail"
             assert f"{identity}:cgi" in weak["accounts"]["drift"]
             lab.exec("perl", POLICY, "converge", identity)
+            # The account's own repair already serves the result: no hardening run in between.
+            assert "cgi-bin" not in lab.exec("cat", vhost)
+            assert http_status(lab, domain, "/cgi-bin/probe.cgi") == "404"
+            assert f"{identity}:cgi" not in report(lab)["accounts"]["drift"]
         finally:
             harden_webmin(lab)
         assert "cgi-bin" not in lab.exec("cat", vhost)
