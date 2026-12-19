@@ -196,6 +196,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         source = SOURCE.read_text()
         replacements = {
             "unless $> == 0": "unless 1",
+            # The walk drops to the account owner on a node; the lab proves that. Here it keeps the test user.
+            "sub tenant_become_owner {": "sub tenant_become_owner { return;",
             # The dispatcher must be root-owned; the test's files belong to the test user.
             "$info[4] == 0": "$info[4] == $<",
             "/usr/share/webmin/virtual-server": str(self.native),
@@ -545,7 +547,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_a_missing_expected_vhost_cannot_pass_or_converge(self) -> None:
         self.account("125", "rho", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", ssl="1", home="/home/rho")
         self.vhost("125", dirs=["/home/rho/public_html"], scriptalias=[])
-        self.assertEqual(self.check()["accounts"]["drift"], ["125:cgi"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["125:cgi", "125:htaccess"])
         refused = self.run_program("converge", "125")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("Missing hosting route", refused.stderr)
@@ -639,6 +641,66 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.vhost("133", dirs=[f"{home}/public_html"], scriptalias=[])
         result = self.run_program("converge", "133")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_narrower_overrides_in_any_case_are_never_widened(self) -> None:
+        web = "\t".join(["AllowOverride none", "AllowOverride authconfig fileinfo", "AllowOverride AUTHCONFIG Options=multiviews"])
+        self.write_config({**self.config(), "apache_config": web})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual(self.config()["apache_config"], web)
+
+    def test_options_all_in_a_vhost_counts_as_following_symlinks(self) -> None:
+        self.account("134", "psi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/psi")
+        path = self.vhost("134", dirs=["/home/psi/public_html"], scriptalias=[], options={"/home/psi/public_html": ["All"]})
+        self.assertEqual(self.check()["accounts"]["drift"], ["134:htaccess"])
+        path.write_text(json.dumps({"dirs": ["/home/psi/public_html"], "scriptalias": [], "options": {"/home/psi/public_html": ["All -FollowSymLinks"]}}))
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+
+    def test_a_continued_options_line_is_read_as_apache_reads_it(self) -> None:
+        home = self.root / "homes/omega"
+        (home / "public_html").mkdir(parents=True)
+        self.account("135", "omega", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.vhost("135", dirs=[f"{home}/public_html"], scriptalias=[])
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\r\n  +Indexes\r\n")
+        refused = self.run_program("converge", "135")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(".htaccess", refused.stderr)
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -Indexes\n")
+        self.assertEqual(self.run_program("converge", "135").returncode, 0)
+
+    def test_an_unreadable_web_root_fails_the_repair_instead_of_passing(self) -> None:
+        home = self.root / "homes/alpha2"
+        (home / "public_html/locked").mkdir(parents=True)
+        self.account("136", "alphb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.vhost("136", dirs=[f"{home}/public_html"], scriptalias=[])
+        (home / "public_html/locked").chmod(0)
+        try:
+            refused = self.run_program("converge", "136")
+        finally:
+            (home / "public_html/locked").chmod(0o755)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("cannot be read", refused.stderr)
+
+    def test_a_refused_htaccess_still_gets_shell_and_gecos_repaired(self) -> None:
+        home = self.root / "homes/beta2"
+        (home / "public_html").mkdir(parents=True)
+        self.account("137", "betb", login_shell="/bin/bash", gecos="PRAHO=x|CID=1", owner="PRAHO=x|CID=1", web="1", home=str(home))
+        self.vhost("137", dirs=[f"{home}/public_html"], scriptalias=[])
+        (home / "public_html/.htaccess").write_text("Options +Includes\n")
+        self.assertNotEqual(self.run_program("converge", "137").returncode, 0)
+        self.assertEqual(self.passwd("betb")[6], "/bin/false")
+        self.assertEqual(self.passwd("betb")[4], "Hosting account")
+        self.assertEqual(self.domain("137")["field_praho_seed"], "PRAHO=x|CID=1")
+
+    def test_a_missing_route_or_pending_reload_also_fails_htaccess(self) -> None:
+        self.account("138", "gammb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", ssl="1", home="/home/gammb")
+        self.vhost("138", dirs=["/home/gammb/public_html"], scriptalias=[], allowoverride={"/home/gammb/public_html": ["All"]})
+        report = self.check()
+        self.assertEqual(report["accounts"]["drift"], ["138:cgi", "138:htaccess"])
+        (self.root / "vhosts/138-80.json").unlink()
+        (self.native / "domains/138").unlink()
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/apache-reload-pending").write_text("x")
+        self.assertEqual(self.check()["controls"]["htaccess"], "fail")
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

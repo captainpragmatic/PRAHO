@@ -125,4 +125,4 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, cgi, dispatcher]
+  loop: [templates, shell, gecos, cgi, htaccess, dispatcher]

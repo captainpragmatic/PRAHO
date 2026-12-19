@@ -254,3 +254,18 @@ def test_htaccess_keeps_permalinks_and_refuses_executable_or_listing_options(lab
         finally:
             lab.exec("rm", "-f", f"{web}/listing/.htaccess")
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+
+
+def test_the_htaccess_inspection_reads_only_what_the_owner_can_read(lab: Lab) -> None:
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-owner.praho.test", "contracttw") as domain:
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        private = "/home/contracttw/public_html/private"
+        # Root could read this directory; the owner cannot. Inspecting it as root would pass quietly.
+        lab.exec("sh", "-c", f"mkdir -p {private} && printf 'Options +Includes\\n' > {private}/.htaccess && chown -R root:root {private} && chmod 700 {private}")
+        try:
+            refused = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1 || true")
+            assert "cannot be read" in refused, refused
+        finally:
+            lab.exec("rm", "-rf", private)
+            lab.exec("perl", POLICY, "converge", identity)

@@ -45,10 +45,10 @@ my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
 # .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these two Options.
 my $allow_override = 'AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch';
-my %override_classes = map { $_ => 1 } qw(AuthConfig FileInfo Limit None);
-my %override_options = map { $_ => 1 } qw(MultiViews SymLinksIfOwnerMatch None);
-# An .htaccess that asks for more makes Apache answer 500; a restored or imported site is refused, not served broken.
-my $forbidden_options = qr/\b(?:All|ExecCGI|Includes|IncludesNOEXEC|Indexes|FollowSymLinks)\b/i;
+# Apache reads override names case-insensitively; so does this comparison.
+my %override_classes = map { lc($_) => 1 } qw(AuthConfig FileInfo Limit None);
+my %override_options = map { lc($_) => 1 } qw(MultiViews SymLinksIfOwnerMatch None);
+# An .htaccess that asks for more makes Apache answer 500; the site is flagged and the override still narrows.
 my $htaccess_limit_files = 20000;
 my $htaccess_limit_bytes = 65536;
 my $apachectl = '/usr/sbin/apache2ctl';
@@ -153,9 +153,9 @@ sub tenant_override_ok {
     return 0 unless @tokens;
     for my $token (@tokens) {
         if ($token =~ /\AOptions=(.*)\z/i) {
-            return 0 if grep { !$override_options{$_} } split(/,/, $1);
+            return 0 if grep { !$override_options{lc($_)} } split(/,/, $1);
         }
-        elsif (!$override_classes{$token}) { return 0; }
+        elsif (!$override_classes{lc($token)}) { return 0; }
     }
     return 1;
 }
@@ -327,7 +327,8 @@ sub tenant_vhost_issues {
     my %issues;
     $issues{'cgi'}++ if &get_domain_cgi_mode($domain);
     my @vhosts = eval { tenant_vhosts($domain) };
-    return (cgi => 1) unless @vhosts || !$@;
+    # A route that cannot be evaluated proves neither control.
+    return (cgi => 1, htaccess => 1) if $@;
     for my $pair (@vhosts) {
         my ($virt, $vconf) = @$pair;
         $issues{'cgi'}++ if grep { $_->{'words'}->[0] =~ m{\A\Q$domain->{'home'}\E/cgi-bin/?\z} }
@@ -335,7 +336,7 @@ sub tenant_vhost_issues {
         $issues{'cgi'}++ if grep { tenant_cgi_alias($_) } &apache::find_directive('ScriptAlias', $vconf);
         for my $dir (&apache::find_directive_struct('Directory', $vconf)) {
             $issues{'htaccess'}++ if grep { !tenant_override_ok($_) } &apache::find_directive('AllowOverride', $dir->{'members'});
-            $issues{'htaccess'}++ if grep { /\bFollowSymLinks\b/i && !/-FollowSymLinks\b/i } &apache::find_directive('Options', $dir->{'members'});
+            $issues{'htaccess'}++ if grep { tenant_options_follow($_) } &apache::find_directive('Options', $dir->{'members'});
         }
     }
     return %issues;
@@ -413,33 +414,119 @@ sub tenant_converge_vhosts {
     return $changes;
 }
 
-# Each .htaccess under a site's web root that asks for an option the narrowed override refuses. Root reads
-# customer files here: no symlink is followed, nothing outside the web root is opened, and the walk is bounded.
-sub tenant_htaccess_refusals {
-    my ($domain) = @_;
-    my $root = &public_html_dir($domain);
-    return () unless defined($root) && -d $root && !-l $root;
-    my (@refused, @pending) = ();
-    my ($files, @dirs) = (0, $root);
+# True when an Options line, read in order, grants an option the narrowed override refuses.
+sub tenant_options_forbidden {
+    my ($arguments) = @_;
+    for my $token (split(' ', $arguments)) {
+        next if $token =~ /\A-/;
+        (my $option = $token) =~ s/\A\+//;
+        return 1 if $option =~ /\A(?:All|ExecCGI|Includes|IncludesNOEXEC|Indexes|FollowSymLinks)\z/i;
+    }
+    return 0;
+}
+
+# True when an Options directive in a vhost turns FollowSymLinks on, directly or through All.
+sub tenant_options_follow {
+    my ($arguments) = @_;
+    my $follows = 0;
+    for my $token (split(' ', $arguments)) {
+        if ($token =~ /\A-(?:FollowSymLinks|All)\z/i) { $follows = 0; }
+        elsif ($token =~ /\A\+?(?:FollowSymLinks|All)\z/i) { $follows = 1; }
+    }
+    return $follows;
+}
+
+# Apache's logical lines: a trailing backslash continues the directive on the next physical line.
+sub tenant_logical_lines {
+    my ($contents) = @_;
+    my (@lines, $pending) = ();
+    for my $line (split(/\r?\n/, $contents, -1)) {
+        $line = ($pending // '') . $line;
+        if ($line =~ s/\\\z/ /) { $pending = $line; next; }
+        push @lines, $line;
+        $pending = undef;
+    }
+    push @lines, $pending if defined($pending);
+    return @lines;
+}
+
+# The walk itself, in a child that has become the account owner: a symlink or a directory swapped during
+# the walk can then only show what the owner could read anyway. Any inspection error fails the walk.
+sub tenant_htaccess_walk {
+    my ($root) = @_;
+    my @refused;
+    my @dirs = ($root);
+    my $entries = 0;
     while (defined(my $dir = shift @dirs)) {
-        opendir(my $handle, $dir) or next;
-        for my $name (readdir($handle)) {
+        opendir(my $handle, $dir) or die "Web root cannot be read: $dir\n";
+        while (defined(my $name = readdir($handle))) {
             next if $name eq '.' || $name eq '..';
+            die "Web root too large to inspect: $root\n" if ++$entries > $htaccess_limit_files;
             my $path = "$dir/$name";
-            my @info = lstat($path) or next;
-            die "Web root too large to inspect: $root\n" if ++$files > $htaccess_limit_files;
+            my @info = lstat($path);
+            unless (@info) { next if $!{ENOENT}; die "Web root entry cannot be read: $path\n"; }
             if (Fcntl::S_ISDIR($info[2])) { push @dirs, $path; next; }
             next unless $name eq '.htaccess' && Fcntl::S_ISREG($info[2]);
-            sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK()) or next;
-            my $read = sysread($file, my $contents, $htaccess_limit_bytes + 1) // 0;
+            my $file;
+            unless (sysopen($file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())) {
+                next if $!{ENOENT} || $!{ELOOP};
+                die "An .htaccess cannot be read: $path\n";
+            }
+            my @opened = stat($file);
+            die "An .htaccess changed type: $path\n" unless @opened && Fcntl::S_ISREG($opened[2]);
+            my ($contents, $total) = ('', 0);
+            while (1) {
+                my $read = sysread($file, my $chunk, 8192);
+                die "An .htaccess cannot be read: $path\n" unless defined($read);
+                last if $read == 0;
+                $total += $read;
+                die "Oversized .htaccess: $path\n" if $total > $htaccess_limit_bytes;
+                $contents .= $chunk;
+            }
             close($file);
-            die "Oversized .htaccess: $path\n" if $read > $htaccess_limit_bytes;
             push @refused, substr($path, length($root) + 1)
-                if grep { /\A\s*Options\s+(.*)\z/i && $1 =~ $forbidden_options } split(/\r?\n/, $contents);
+                if grep { /\A\s*Options\s+(.*)\z/i && tenant_options_forbidden($1) } tenant_logical_lines($contents);
         }
         closedir($handle);
     }
     return @refused;
+}
+
+sub tenant_become_owner {
+    my ($owner) = @_;
+    POSIX::setgid($owner->[3]) or die "setgid\n";
+    $) = "$owner->[3] $owner->[3]";
+    POSIX::setuid($owner->[2]) or die "setuid\n";
+    die "privileges kept\n" unless $< == $owner->[2] && $> == $owner->[2] && $( == $owner->[3];
+}
+
+# Each .htaccess under a site's web root that asks for an option the narrowed override refuses.
+sub tenant_htaccess_refusals {
+    my ($domain, $owner) = @_;
+    my $root = &public_html_dir($domain);
+    return () unless defined($root) && -d $root && !-l $root;
+    pipe(my $reader, my $writer) or die "Inspection pipe unavailable\n";
+    my $pid = fork();
+    die "Inspection process unavailable\n" unless defined($pid);
+    if (!$pid) {
+        close($reader);
+        my $ok = eval {
+            tenant_become_owner($owner);
+            print $writer JSON::PP->new->encode({refused => [tenant_htaccess_walk($root)]});
+            1;
+        };
+        print $writer JSON::PP->new->encode({error => substr($@, 0, 200)}) unless $ok;
+        close($writer);
+        POSIX::_exit(0);
+    }
+    close($writer);
+    my $output = do { local $/; <$reader> } // '';
+    close($reader);
+    waitpid($pid, 0);
+    my $result = eval { JSON::PP::decode_json($output) };
+    die "Web root inspection failed\n" unless ref($result) eq 'HASH';
+    die "Web root inspection failed: $result->{'error'}" if defined($result->{'error'});
+    return @{$result->{'refused'}};
 }
 
 # Apply a pending Apache change: the marker goes only after Apache has reloaded.
@@ -494,9 +581,11 @@ sub tenant_converge_domain {
     $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
+    # The narrowed override already applies; a site still asking for more is reported after the other repairs.
+    my @refusals;
     for my $site (tenant_web_domains($current)) {
-        my @refused = tenant_htaccess_refusals($site);
-        die "Refused .htaccess options in $site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]\n" if @refused;
+        my @refused = tenant_htaccess_refusals($site, tenant_user($current));
+        push @refusals, "$site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]" if @refused;
     }
     &lock_domain($domain);
     my $ok = eval {
@@ -541,6 +630,7 @@ sub tenant_converge_domain {
     my $failure = $@;
     &unlock_domain($domain);
     die $failure unless $ok;
+    die "Refused .htaccess options in @refusals\n" if @refusals;
     return $changes;
 }
 
@@ -602,6 +692,8 @@ sub tenant_check {
     }
     $verdict{$_} = $failing{$_} ? 'fail' : 'pass' for keys %account_controls;
     $verdict{'cgi'} = 'fail' unless tenant_cgi_node_ok();
+    # Apache still serves the old vhosts until a pending reload succeeds.
+    $verdict{'htaccess'} = 'fail' if -e $reload_pending;
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;
