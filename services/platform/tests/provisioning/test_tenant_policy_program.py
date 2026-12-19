@@ -253,6 +253,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
         )
         apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
+        # Repair state and units as hardening installs them.
+        for name in ("dirty", "processing", "failed"):
+            (self.root / "tenant" / name).mkdir(parents=True, exist_ok=True)
+            (self.root / "tenant" / name).chmod(0o700)
+        (self.root / "tenant").chmod(0o700)
+        for unit in ("repair.service", "retry.service"):
+            (self.root / unit).write_text("[Service]\n")
+        (self.root / "active-praho-tenant-retry.timer").write_text("")
         # The /home guard as hardening installs it.
         (self.root / "guard-available").write_bytes((FILES / "praho-home-symlinks.conf").read_bytes())
         (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
@@ -289,6 +297,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "my $proc_root = '/proc';": f"my $proc_root = '{self.root}/proc';",
+            "'/etc/systemd/system/praho-tenant-repair.service', '/etc/systemd/system/praho-tenant-retry.service'": (
+                f"'{self.root}/repair.service', '{self.root}/retry.service'"
+            ),
             "my $home_guard_available = '/etc/apache2/conf-available/praho-home-symlinks.conf';": (
                 f"my $home_guard_available = '{self.root}/guard-available';"
             ),
@@ -494,7 +505,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(report["accounts"]["drift"], [])
 
     def test_a_failure_for_a_deleted_account_no_longer_counts(self) -> None:
-        (self.root / "tenant/failed").mkdir(parents=True)
+        (self.root / "tenant/failed").mkdir(parents=True, exist_ok=True)
         (self.root / "tenant/failed/999").write_text("gone\n")
         self.assertEqual(self.check()["accounts"]["failed"], 0)
 
@@ -559,7 +570,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_an_interrupted_claim_is_redone_by_the_next_pending_run(self) -> None:
         self.account("111", "lambda", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
         self.account("112", "mu", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
-        (self.root / "tenant/processing").mkdir(parents=True)
+        (self.root / "tenant/processing").mkdir(parents=True, exist_ok=True)
         (self.root / "tenant/processing/all").write_text("claimed\n")
         self.assertEqual(self.check()["accounts"]["dirty"], 1)
         self.assertEqual(self.run_program("converge-pending").returncode, 0)
@@ -1513,6 +1524,35 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
         record.write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+
+    def test_unreadable_repair_state_or_a_stopped_trigger_blocks_the_report(self) -> None:
+        self.assertEqual(self.check()["controls"]["dispatcher"], "pass")
+        for breaks in ("file", "missing", "open", "timer", "service"):
+            with self.subTest(breaks=breaks):
+                processing = self.root / "tenant/processing"
+                if breaks == "file":
+                    processing.rmdir()
+                    processing.write_text("not a directory")
+                elif breaks == "missing":
+                    processing.rmdir()
+                elif breaks == "open":
+                    processing.chmod(0o755)
+                elif breaks == "timer":
+                    (self.root / "active-praho-tenant-retry.timer").unlink()
+                else:
+                    (self.root / "retry.service").unlink()
+                report = self.check()
+                if breaks in ("file", "missing", "open"):
+                    # Unknown state is never an empty queue: it counts as dirty and failed.
+                    self.assertGreaterEqual(report["accounts"]["dirty"], 1)
+                    self.assertGreaterEqual(report["accounts"]["failed"], 1)
+                self.assertEqual(report["controls"]["dispatcher"], "fail")
+                if processing.is_file():
+                    processing.unlink()
+                processing.mkdir(exist_ok=True)
+                processing.chmod(0o700)
+                (self.root / "active-praho-tenant-retry.timer").write_text("")
+                (self.root / "retry.service").write_text("[Service]\n")
 
     def test_htaccess_fails_without_the_home_guard_in_force(self) -> None:
         self.assertEqual(self.check()["controls"]["htaccess"], "pass")

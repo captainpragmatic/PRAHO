@@ -38,6 +38,9 @@ my %no_login_shells = map { $_ => 1 } ('/bin/false', '/dev/null', '/usr/sbin/nol
 # The exact dispatcher this program ships with (files/praho-usage-hook); tests bind the two.
 my $dispatcher_sha256 = 'b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc';
 my $repair_trigger = 'praho-tenant-repair.path';
+# Both triggers must run: the path unit for native changes, the timer for retries and recreated logs.
+my @repair_units = ('praho-tenant-repair.path', 'praho-tenant-retry.timer');
+my @repair_services = ('/etc/systemd/system/praho-tenant-repair.service', '/etc/systemd/system/praho-tenant-retry.service');
 my $systemctl = '/usr/bin/systemctl';
 my $neutral_description = 'Hosting account';
 my $seed_field = 'praho_seed';
@@ -1292,12 +1295,23 @@ sub tenant_claim {
     rename("$state_root/dirty/$marker", "$state_root/processing/$marker") or die "Tenant repair cannot be claimed\n";
 }
 
+# Repair state that cannot be read in full is never an empty queue: the caller fails instead.
 sub tenant_list_dir {
     my ($dir) = @_;
-    opendir(my $handle, $dir) or return ();
-    my @names = sort grep { /\A(?:[0-9]{1,20}|all)\z/ } readdir($handle);
-    closedir($handle);
-    return @names;
+    my @info = lstat($dir);
+    die "Repair state is missing: $dir\n" unless @info;
+    die "Repair state is not a private directory: $dir\n"
+        unless Fcntl::S_ISDIR($info[2]) && $info[4] == 0 && !($info[2] & 077);
+    opendir(my $handle, $dir) or die "Repair state cannot be read: $dir\n";
+    my @names;
+    while (1) {
+        $! = 0;
+        my $name = readdir($handle);
+        unless (defined($name)) { die "Repair state cannot be read: $dir\n" if $! != 0; last; }
+        push @names, $name if $name =~ /\A(?:[0-9]{1,20}|all)\z/;
+    }
+    closedir($handle) or die "Repair state cannot be read: $dir\n";
+    return sort @names;
 }
 
 sub tenant_dispatcher_ok {
@@ -1306,8 +1320,13 @@ sub tenant_dispatcher_ok {
     return 0 unless $info[4] == 0 && ($info[2] & 022) == 0 && ($info[2] & 0100);
     my $contents = &read_file_contents($dispatcher) // '';
     return 0 unless Digest::SHA::sha256_hex($contents) eq $dispatcher_sha256;
-    # A marked account is only repaired while the trigger runs.
-    return system($systemctl, 'is-active', '--quiet', $repair_trigger) == 0 ? 1 : 0;
+    # A marked account is only repaired while both triggers run and their services are installed.
+    for my $service (@repair_services) {
+        my @unit = lstat($service);
+        return 0 unless @unit && Fcntl::S_ISREG($unit[2]);
+    }
+    for my $unit (@repair_units) { return 0 unless system($systemctl, 'is-active', '--quiet', $unit) == 0; }
+    return 1;
 }
 
 sub tenant_check {
@@ -1335,10 +1354,19 @@ sub tenant_check {
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;
-    my %pending = map { $_ => 1 } (tenant_list_dir("$state_root/dirty"), tenant_list_dir("$state_root/processing"));
-    my @dirty = keys %pending;
-    # A failure recorded for an account since deleted no longer serves anyone.
-    my @failed = grep { $present{$_} } tenant_list_dir("$state_root/failed");
+    my (@dirty, @failed);
+    my $state_ok = eval {
+        my %pending = map { $_ => 1 } (tenant_list_dir("$state_root/dirty"), tenant_list_dir("$state_root/processing"));
+        @dirty = keys %pending;
+        # A failure recorded for an account since deleted no longer serves anyone.
+        @failed = grep { $present{$_} } tenant_list_dir("$state_root/failed");
+        1;
+    };
+    unless ($state_ok) {
+        # Unknown repair state: nothing can be shown to be repaired, so the report blocks admission.
+        $verdict{'dispatcher'} = 'fail';
+        @dirty = @failed = ('unknown');
+    }
     return {
         schema => 1,
         controls => \%verdict,

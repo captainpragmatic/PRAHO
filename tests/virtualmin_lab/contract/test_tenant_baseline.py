@@ -11,6 +11,8 @@ import json
 import time
 
 from apps.infrastructure.ansible_service import AnsibleService
+from apps.provisioning.node_security_profiles import TENANT_PROFILE
+from apps.provisioning.tenant_baseline_policy import tenant_findings
 from tests.virtualmin_lab.contract.harness import Lab
 from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
 
@@ -463,6 +465,12 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         )
         assert result.is_ok() and not result.unwrap().success
         assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
+        # The broken repair state is never an empty queue: the report blocks admission.
+        broken = report(lab)
+        assert broken["controls"]["dispatcher"] == "fail"
+        assert broken["accounts"]["dirty"] >= 1
+        row = "PRAHO_TENANT_V1 " + json.dumps(broken)
+        assert tenant_findings([row], TENANT_PROFILE)
         # While paused with a recorded, armed resume, update safety still holds.
         assert report(lab)["controls"]["update_safety"] == "pass"
         # A resume armed by an earlier pause never acts on this one.
