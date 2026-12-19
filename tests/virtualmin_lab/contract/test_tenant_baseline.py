@@ -95,6 +95,7 @@ def test_an_old_seed_in_gecos_and_a_login_shell_are_repaired_after_native_change
         assert domain_file(lab, domain).get("disabled_shell") == "/bin/false"
         lab.exec("virtualmin", "enable-domain", "--domain", domain)
         assert passwd(lab, user)[6] == "/bin/false"
+        assert passwd(lab, user)[4] == NEUTRAL
         assert report(lab)["accounts"]["drift"] == []
     finally:
         lab.remove_domain(domain)
@@ -528,3 +529,29 @@ def test_the_pause_program_survives_a_retry_and_restores_every_recorded_timer(la
         assert apt_timer_state(lab) == ("active active", "inactive", "")
     finally:
         lab.exec("sh", "-c", f"{pause} resume || true; systemctl enable --now apt-daily.timer apt-daily-upgrade.timer")
+
+
+def test_logs_stay_private_after_a_rename(lab: Lab) -> None:
+    harden_webmin(lab)
+    old, new, user = "contract-tenant-rename.praho.test", "contract-tenant-renamed.praho.test", "contracttn"
+    for name in (old, new):
+        lab.remove_domain(name)
+    try:
+        native_create(lab, old, user, login_shell="/bin/false", description=NEUTRAL)
+        wait_for_repair(lab, user)
+        lab.exec("virtualmin", "modify-domain", "--domain", old, "--newdomain", new)
+        # The rename moves the logs and Virtualmin resets them; the dispatcher, or at the latest the retry timer, hands
+        # them back.
+        deadline = time.monotonic() + 30
+        while log_modes(lab, new) != {f"0640 root:{user}"} and time.monotonic() < deadline:
+            time.sleep(1)
+        if log_modes(lab, new) != {f"0640 root:{user}"}:
+            lab.exec("perl", POLICY, "retry-failed")
+            deadline = time.monotonic() + 30
+            while log_modes(lab, new) != {f"0640 root:{user}"} and time.monotonic() < deadline:
+                time.sleep(1)
+        assert log_modes(lab, new) == {f"0640 root:{user}"}
+        assert report(lab)["accounts"]["drift"] == []
+    finally:
+        for name in (old, new):
+            lab.remove_domain(name)

@@ -61,6 +61,7 @@ class ComponentArchiveTests(SimpleTestCase):
         extra=None,
         web_directive="",
         logrotate=b"native logrotate policy",
+        link=None,
     ):
         inner = io.BytesIO()
         with tarfile.open(fileobj=inner, mode="w") as bundle:
@@ -69,6 +70,10 @@ class ComponentArchiveTests(SimpleTestCase):
             bundle.addfile(directory)
             self.add(bundle, path, b"selected website")
             self.add(bundle, "public_html/root-private", b"root secret", uid=0, mode=0o600)
+            if link is not None:
+                entry = tarfile.TarInfo(link[0])
+                entry.type, entry.linkname, entry.uid, entry.gid, entry.mode = tarfile.SYMTYPE, link[1], 1200, 1200, 0o777
+                bundle.addfile(entry)
         with tarfile.open(self.raw, "w:gz") as bundle:
             metadata = (
                 "id="
@@ -178,6 +183,19 @@ class ComponentArchiveTests(SimpleTestCase):
         for change in ({"path": "Maildir/message"}, {"alias": "mail.example.test"}):
             self.native_archive(**change)
             with self.subTest(change=change), self.assertRaises(ValueError):
+                self.sanitize()
+            self.assertFalse(self.output.exists())
+
+    def test_an_account_planted_link_out_of_the_website_never_crosses_the_node_boundary(self):
+        # A link is carried as a link, never followed; one that leads out of the approved roots refuses the archive.
+        self.entries = (*self.entries, "public_html/planted")
+        # The same link inside the website crosses as a link: the refusals below are about where a link leads.
+        self.native_archive(link=("public_html/planted", "index.php"))
+        self.sanitize()
+        self.output.unlink()
+        for target in ("/etc/shadow", "/home/customer/Maildir/message", "../../other/home/secret", "../Maildir/message"):
+            self.native_archive(link=("public_html/planted", target))
+            with self.subTest(target=target), self.assertRaises(ValueError):
                 self.sanitize()
             self.assertFalse(self.output.exists())
 
