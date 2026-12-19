@@ -498,7 +498,7 @@ class AnsibleService:
             parse_ssh_host_keys(" ".join(parts[:PUBLIC_KEY_FIELDS]))
         return tuple(" ".join(line.split()) for line in keys)
 
-    def run_playbook(
+    def run_playbook(  # noqa: PLR0913 -- keyword-only run options (keys, verified port, check mode)
         self,
         deployment: NodeDeployment,
         playbook: str,
@@ -507,8 +507,13 @@ class AnsibleService:
         *,
         operator_public_keys: tuple[str, ...] | None = None,
         _verified_connection_port: int | None = None,
+        check_mode: bool = False,
     ) -> Result[AnsibleResult, str]:
-        """Run a single Ansible playbook under this run's id (a new one unless a parent run is in progress)."""
+        """Run a single Ansible playbook under this run's id (a new one unless a parent run is in progress).
+
+        check_mode runs it with --check: a drift report that changes nothing (ADR-0029, ADR-0078). No --diff, so file
+        contents never reach the logs.
+        """
         token = _PLAYBOOK_RUN_ID.set(_PLAYBOOK_RUN_ID.get() or uuid.uuid4().hex)
         try:
             return self._run_playbook(
@@ -518,11 +523,12 @@ class AnsibleService:
                 timeout_seconds,
                 operator_public_keys=operator_public_keys,
                 _verified_connection_port=_verified_connection_port,
+                check_mode=check_mode,
             )
         finally:
             _PLAYBOOK_RUN_ID.reset(token)
 
-    def _run_playbook(  # noqa: PLR0911, PLR0912, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
+    def _run_playbook(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
         self,
         deployment: NodeDeployment,
         playbook: str,
@@ -531,6 +537,7 @@ class AnsibleService:
         *,
         operator_public_keys: tuple[str, ...] | None = None,
         _verified_connection_port: int | None = None,
+        check_mode: bool = False,
     ) -> Result[AnsibleResult, str]:
         """
         Run a single Ansible playbook.
@@ -722,6 +729,8 @@ class AnsibleService:
                 f"@{vars_file}",
                 str(playbook_path),
             ]
+            if check_mode:
+                cmd.append("--check")
 
             logger.info(f"📜 [Ansible] Running: {playbook} on {deployment.ipv4_address} (run {run_id})")
 

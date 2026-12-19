@@ -105,6 +105,7 @@
         argv: [postconf, -h, inet_interfaces]
       register: postfix_interfaces
       changed_when: false
+      check_mode: false
       when: postfix_tool.stat.exists
 
     - name: Restrict the local application mailer to loopback
@@ -132,6 +133,7 @@
         argv: [virtualmin, list-domains, --with-feature, webmin, --name-only]
       register: customer_webmin_domains
       changed_when: false
+      check_mode: false
 
     - name: Disable existing customer Webmin features before global removal
       ansible.builtin.command:
@@ -143,6 +145,7 @@
         argv: [virtualmin, list-features, --json]
       register: web_only_features
       changed_when: false
+      check_mode: false
 
     - name: Enable required web-only features that are currently off
       ansible.builtin.command:
@@ -181,6 +184,7 @@
         argv: [ss, -H, -uln, 'sport = :10000']
       register: webmin_discovery_socket
       changed_when: false
+      check_mode: false
 
     - name: Apply Webmin principal and listener changes to the running daemon
       ansible.builtin.systemd_service:
@@ -253,6 +257,7 @@
         argv: "{{ ['sysctl', '-n'] + (praho_network_sysctls | map('split', '=') | map('first') | list) }}"
       register: praho_network_live
       changed_when: false
+      check_mode: false
 
     - name: Apply the network sysctls
       ansible.builtin.command:
@@ -321,6 +326,7 @@
     - name: Validate the Apache configuration
       ansible.builtin.command: apache2ctl configtest
       changed_when: false
+      check_mode: false
 
     # The marker is written only after a reload succeeds, and dropped whenever the file or its enabling changes,
     # so a run that failed after either (or a guard someone disabled and this run re-enabled) still reloads,

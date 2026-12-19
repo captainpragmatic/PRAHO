@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import time
 
 from apps.infrastructure.ansible_service import AnsibleService
@@ -671,3 +672,34 @@ def test_the_pause_restores_each_timers_running_state_and_never_its_enablement(l
                     assert state() == expected, with_label
     finally:
         lab.exec("sh", "-c", f"{pause} resume || true; systemctl enable --now {timer}")
+
+
+def harden_check_mode(lab: Lab) -> tuple[bool, dict[str, int], str]:
+    result = AnsibleService().run_playbook(
+        lab.server.node_deployment,
+        "virtualmin_harden.yml",
+        {"security_hardening_approved": True, "praho_api_user": lab.server.api_username},
+        timeout_seconds=1200,
+        check_mode=True,
+    )
+    assert result.is_ok(), "check-mode transport failed"
+    out = result.unwrap()
+    return out.success, dict(out.stats or {}), out.stdout or ""
+
+
+def test_check_mode_reports_a_converged_node_unchanged_and_drift_without_repairing_it(lab: Lab) -> None:
+    harden_webmin(lab)
+    success, stats, stdout = harden_check_mode(lab)
+    changed = [line for line in stdout.splitlines() if line.startswith("changed:")]
+    assert success and stats.get("changed") == 0, (stats, changed)
+    guard = "/etc/apache2/conf-available/praho-home-symlinks.conf"
+    original = lab.exec("cat", guard)
+    try:
+        lab.exec("sh", "-c", f"echo '# local edit' >> {guard}")
+        success, stats, stdout = harden_check_mode(lab)
+        # Drift is reported, and the dry run changed nothing on the node.
+        assert stats.get("changed", 0) >= 1, stats
+        assert "# local edit" in lab.exec("cat", guard)
+    finally:
+        lab.exec("sh", "-c", f"printf '%s' {shlex.quote(original)} > {guard}")
+    harden_webmin(lab)

@@ -65,6 +65,7 @@
     awk '/^Umask:/ { print $2 }' "/proc/${pid}/status"
   register: apache_running_umask
   changed_when: false
+  check_mode: false
   failed_when: false
 
 - name: Restart Apache so its new umask applies
@@ -100,6 +101,7 @@
   when: item.stat.exists
   register: tenant_suid_overrides
   changed_when: false
+  check_mode: false
   failed_when: tenant_suid_overrides.rc not in [0, 1]
 
 - name: Drop a statoverride that still grants SUID or SGID
@@ -145,6 +147,7 @@
     argv: [systemd-detect-virt, --container]
   register: tenant_container
   changed_when: false
+  check_mode: false
   # Only two answers are trusted: a named container (0), or exactly "none" (1). Anything else stops the play.
   failed_when: >-
     not ((tenant_container.rc == 0 and (tenant_container.stdout | trim) not in ['', 'none'])
@@ -200,6 +203,7 @@
         argv: "{{ ['sysctl', '-n'] + (tenant_kernel_sysctls | map('split', '=') | map('first') | list) }}"
       register: tenant_kernel_live
       changed_when: false
+      check_mode: false
 
     - name: Apply the kernel sysctls
       ansible.builtin.command:
@@ -268,6 +272,7 @@
       loop: "{{ tenant_hidepid_units }}"
       register: tenant_hidepid_groups
       changed_when: false
+      check_mode: false
 
     # A run interrupted after the drop-in landed still restarts the service on the next run.
     - name: Restart each service that does not yet hold the proc group
@@ -295,6 +300,7 @@
         argv: [findmnt, -n, -o, OPTIONS, /proc]
       register: tenant_proc_options
       changed_when: false
+      check_mode: false
 
     # The live mount must exempt exactly the proc group, not whatever an earlier mount named.
     - name: Hide other accounts' processes now
@@ -415,6 +421,7 @@
     argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, check]
   register: tenant_report
   changed_when: false
+  check_mode: false
 
 - name: Require the tenant controls this play converges
   vars:
