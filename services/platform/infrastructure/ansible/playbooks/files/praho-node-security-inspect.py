@@ -236,9 +236,25 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return dict(pairs)
 
 
+def _qualified_checker() -> bool:
+    """The checker runs only when it is the reviewed program, in root-only ancestors, reached without any link.
+
+    Platform passes the reviewed program's sha256 (PRAHO_TENANT_POLICY_SHA256). A missing, stale, linked or
+    writable checker is never executed by this read-only inspection, and yields no row.
+    """
+    expected = os.environ.get("PRAHO_TENANT_POLICY_SHA256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return False
+    try:
+        content = _root_file(Path(TENANT_POLICY))
+    except (OSError, ValueError):
+        return False
+    return hashlib.sha256(content).hexdigest() == expected
+
+
 def inspect_tenant() -> list[str]:
-    """The node's own tenant baseline report; a missing or failing checker yields no row, so it cannot qualify."""
-    if not Path(TENANT_POLICY).is_file():
+    """The node's own tenant baseline report; a missing, unqualified or failing checker yields no row."""
+    if not _qualified_checker():
         return []
     try:
         report = json.loads(

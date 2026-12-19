@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -264,7 +265,7 @@ class InspectorTenantRowTests(UnitTestCase):
     def test_tenant_report_is_one_canonical_row_from_the_node_checker(self) -> None:
         report = tenant_report()
         with (
-            patch.object(self.module.Path, "is_file", return_value=True),
+            patch.object(self.module, "_qualified_checker", return_value=True),
             patch.object(self.module, "command", return_value=json.dumps(report) + "\n") as command,
         ):
             rows = self.module.inspect_tenant()
@@ -275,7 +276,7 @@ class InspectorTenantRowTests(UnitTestCase):
     def test_a_report_with_a_repeated_key_yields_no_row(self) -> None:
         raw = json.dumps(tenant_report(), sort_keys=True).replace('"kernel": "pass"', '"kernel": "fail", "kernel": "pass"')
         with (
-            patch.object(self.module.Path, "is_file", return_value=True),
+            patch.object(self.module, "_qualified_checker", return_value=True),
             patch.object(self.module, "command", return_value=raw),
         ):
             self.assertEqual(self.module.inspect_tenant(), [])
@@ -286,20 +287,53 @@ class InspectorTenantRowTests(UnitTestCase):
         self.assertLessEqual(self.module.TENANT_CHECK_TIMEOUT * 2, INSPECTION_TIMEOUT_SECONDS)
 
     def test_a_missing_failing_or_hung_checker_yields_no_row(self) -> None:
-        with patch.object(self.module.Path, "is_file", return_value=False):
+        with patch.object(self.module, "_qualified_checker", return_value=False):
             self.assertEqual(self.module.inspect_tenant(), [])
         for failure in (ValueError("Inspection command failed"), subprocess.TimeoutExpired("check", 1)):
             with (
                 self.subTest(failure=type(failure).__name__),
-                patch.object(self.module.Path, "is_file", return_value=True),
+                patch.object(self.module, "_qualified_checker", return_value=True),
                 patch.object(self.module, "command", side_effect=failure),
             ):
                 self.assertEqual(self.module.inspect_tenant(), [])
         with (
-            patch.object(self.module.Path, "is_file", return_value=True),
+            patch.object(self.module, "_qualified_checker", return_value=True),
             patch.object(self.module, "command", return_value="not json"),
         ):
             self.assertEqual(self.module.inspect_tenant(), [])
+
+    def test_only_the_reviewed_checker_in_root_only_ancestors_is_run(self) -> None:
+        program = (Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-tenant-policy.pl").read_bytes()
+        reviewed = hashlib.sha256(program).hexdigest()
+        for environment, root_file, qualified in (
+            ({"PRAHO_TENANT_POLICY_SHA256": reviewed}, program, True),
+            ({"PRAHO_TENANT_POLICY_SHA256": reviewed}, program + b"# changed\n", False),
+            ({}, program, False),
+            ({"PRAHO_TENANT_POLICY_SHA256": reviewed}, ValueError("Unreviewed file ownership"), False),
+            ({"PRAHO_TENANT_POLICY_SHA256": reviewed}, OSError("ELOOP"), False),
+        ):
+            with (
+                self.subTest(environment=bool(environment), root_file=type(root_file).__name__),
+                patch.dict(self.module.os.environ, environment, clear=True),
+                patch.object(
+                    self.module, "_root_file", **({"side_effect": root_file} if isinstance(root_file, Exception) else {"return_value": root_file})
+                ),
+            ):
+                self.assertIs(self.module._qualified_checker(), qualified)
+        # An unqualified checker is never executed.
+        with (
+            patch.object(self.module, "_qualified_checker", return_value=False),
+            patch.object(self.module, "command") as command,
+        ):
+            self.assertEqual(self.module.inspect_tenant(), [])
+        command.assert_not_called()
+
+    def test_the_inspection_passes_the_shipped_checker_digest(self) -> None:
+        from apps.provisioning import virtualmin_security_tasks as tasks  # noqa: PLC0415
+
+        self.assertEqual(tasks.tenant_policy_sha256(), hashlib.sha256(tasks.TENANT_POLICY_PROGRAM.read_bytes()).hexdigest())
+        read = (Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/virtualmin_security_read.yml").read_text()
+        self.assertIn('PRAHO_TENANT_POLICY_SHA256: "{{ security_tenant_policy_sha256', read)
 
     def test_only_tenant_profiles_run_the_checker(self) -> None:
         for profile in sorted(profiles.PROFILES):

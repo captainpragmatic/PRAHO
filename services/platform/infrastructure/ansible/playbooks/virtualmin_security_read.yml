@@ -12,6 +12,8 @@
           {{ security_crowdsec_helper_sha256 }} {{ security_crowdsec_lock_sha256 }}
           {% endif %}
         executable: /usr/bin/python3
+      environment:
+        PRAHO_TENANT_POLICY_SHA256: "{{ security_tenant_policy_sha256 | default('') }}"
       register: security_observations
       changed_when: false
       no_log: true
