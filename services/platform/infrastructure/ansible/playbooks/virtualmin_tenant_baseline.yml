@@ -74,6 +74,58 @@
     daemon_reload: true
   when: apache_umask is changed or (apache_running_umask.stdout | trim) != '0027'
 
+# The issue's named SUID/SGID list only. A dpkg statoverride, not chmod, so upgrades and reinstalls keep the bits off.
+- name: Find the binaries whose SUID or SGID bit PRAHO removes
+  vars:
+    tenant_suid_stripped:
+      - /usr/bin/chfn
+      - /usr/bin/chsh
+      - /usr/bin/newgrp
+      - /usr/bin/gpasswd
+      - /usr/bin/wall
+      - /usr/bin/at
+      - /usr/lib/apache2/suexec-custom
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ tenant_suid_stripped }}"
+  register: tenant_suid_files
+
+- name: Read the existing statoverrides for those binaries
+  ansible.builtin.command:
+    argv: [dpkg-statoverride, --list, "{{ item.item }}"]
+  loop: "{{ tenant_suid_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+  register: tenant_suid_overrides
+  changed_when: false
+  failed_when: tenant_suid_overrides.rc not in [0, 1]
+
+- name: Drop a statoverride that still grants SUID or SGID
+  ansible.builtin.command:
+    argv: [dpkg-statoverride, --remove, "{{ item.item.item }}"]
+  loop: "{{ tenant_suid_overrides.results | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+  when: item.rc == 0 and (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# The file keeps its own owner and group; only the mode changes, and dpkg applies it to the file at once.
+- name: Record each binary without its SUID and SGID bits
+  ansible.builtin.command:
+    argv:
+      - dpkg-statoverride
+      - --update
+      - --add
+      - "{{ item.item.stat.pw_name }}"
+      - "{{ item.item.stat.gr_name }}"
+      - '0755'
+      - "{{ item.item.item }}"
+  loop: "{{ tenant_suid_overrides.results | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+  when: (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
   ansible.builtin.copy:
@@ -215,4 +267,4 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, dispatcher]
+  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, dispatcher]

@@ -76,6 +76,11 @@ my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 
 my $account_logs = '/var/log/virtualmin';
 my $apache_umask_dropin = '/etc/systemd/system/apache2.service.d/praho-umask.conf';
 my $proc_root = '/proc';
+# The issue's named SUID/SGID list. Each present binary keeps a dpkg statoverride without the bits, so a package
+# upgrade or reinstall cannot bring them back.
+my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at
+    /usr/lib/apache2/suexec-custom);
+my $statoverride_db = '/var/lib/dpkg/statoverride';
 # One obligation per PHP-FPM service version, so reloading one service never discharges another's.
 sub tenant_fpm_marker { my ($conf) = @_; return "$state_root/fpm-reload-pending-$conf->{'shortversion'}"; }
 
@@ -893,6 +898,25 @@ sub tenant_converge_logs {
     return $changes;
 }
 
+sub tenant_suid_ok {
+    my %override;
+    open(my $db, '<', $statoverride_db) or return 0;
+    while (my $line = <$db>) {
+        my ($owner, $group, $mode, $path) = split(' ', $line, 4);
+        next unless defined($path);
+        chomp($path);
+        $override{$path} = $mode;
+    }
+    close($db) or return 0;
+    for my $path (@suid_stripped) {
+        my @info = lstat($path);
+        if (!@info) { return 0 unless $!{ENOENT}; next; }
+        return 0 unless Fcntl::S_ISREG($info[2]) && !($info[2] & 06000);
+        return 0 unless defined($override{$path}) && $override{$path} =~ /\A[0-7]{1,4}\z/ && !(oct($override{$path}) & 06000);
+    }
+    return 1;
+}
+
 sub tenant_files_node_ok {
     for my $path (sort keys %node_modes) {
         my @info = lstat($path);
@@ -1084,6 +1108,7 @@ sub tenant_check {
     # Apache still serves the old vhosts until a pending reload succeeds.
     $verdict{'htaccess'} = 'fail' if -e $reload_pending;
     $verdict{'files'} = tenant_files_node_ok() ? 'pass' : 'fail';
+    $verdict{'suid'} = tenant_suid_ok() ? 'pass' : 'fail';
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;

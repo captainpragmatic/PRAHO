@@ -392,3 +392,18 @@ def test_account_logs_stay_private_through_create_and_an_apache_recreation(lab: 
     finally:
         for name in (domain, other_domain):
             lab.remove_domain(name)
+
+
+def test_the_stripped_suid_bits_stay_off_through_a_package_reinstall(lab: Lab) -> None:
+    harden_webmin(lab)
+    assert report(lab)["controls"]["suid"] == "pass"
+    for path in ("/usr/bin/chfn", "/usr/bin/chsh", "/usr/bin/gpasswd", "/usr/bin/newgrp"):
+        assert lab.exec("stat", "-c", "%a", path).strip() == "755", path
+    # Kept on purpose: su, passwd and mount stay SUID.
+    assert lab.exec("stat", "-c", "%a", "/usr/bin/su").strip() == "4755"
+    lab.exec(
+        "env", "DEBIAN_FRONTEND=noninteractive", "timeout", "240", "apt-get", "install", "--reinstall", "-y",
+        "-o", "Dpkg::Options::=--force-confold", "passwd",
+    )
+    assert lab.exec("stat", "-c", "%a", "/usr/bin/chfn").strip() == "755"
+    assert report(lab)["controls"]["suid"] == "pass"

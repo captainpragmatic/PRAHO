@@ -256,6 +256,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "my $proc_root = '/proc';": f"my $proc_root = '{self.root}/proc';",
+            "my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at\n"
+            "    /usr/lib/apache2/suexec-custom);": f"my @suid_stripped = ('{self.root}/bin/chfn', '{self.root}/bin/at');",
+            "my $statoverride_db = '/var/lib/dpkg/statoverride';": f"my $statoverride_db = '{self.root}/statoverride';",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
                 f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/var-log' => 0755, '{self.root}/logs' => 0751);"
@@ -1177,9 +1180,29 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "fences/7.json").write_text('{"schema": 2, "phase": "released"}')
         self.assertEqual(self.run_program("converge", "165").returncode, 0)
 
+    def test_the_named_suid_binaries_pass_only_without_the_bits_and_with_a_statoverride(self) -> None:
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        chfn = bin_dir / "chfn"
+        chfn.write_text("")
+        db = self.root / "statoverride"
+        # No database at all cannot prove anything.
+        self.assertEqual(self.check()["controls"]["suid"], "fail")
+        db.write_text("root messagebus 4754 /usr/lib/dbus-1.0/dbus-daemon-launch-helper\n")
+        chfn.chmod(0o4755)
+        self.assertEqual(self.check()["controls"]["suid"], "fail")
+        # The bit is off, but nothing keeps a package upgrade from restoring it.
+        chfn.chmod(0o755)
+        self.assertEqual(self.check()["controls"]["suid"], "fail")
+        db.write_text(f"root root 4755 {chfn}\n")
+        self.assertEqual(self.check()["controls"]["suid"], "fail")
+        db.write_text(f"root messagebus 4754 /usr/lib/dbus-1.0/dbus-daemon-launch-helper\nroot root 755 {chfn}\n")
+        # The absent at binary needs nothing.
+        self.assertEqual(self.check()["controls"]["suid"], "pass")
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("suid", "kernel", "update_safety"):
+        for control in ("kernel", "update_safety"):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:
