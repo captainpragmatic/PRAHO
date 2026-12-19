@@ -1120,6 +1120,45 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("not named for its site", refused.stderr)
         self.assertEqual(foreign.stat().st_mode & 0o7777, 0o600)
 
+    def test_a_correctly_named_log_another_account_also_writes_is_never_handed_over(self) -> None:
+        for identity, user in (("166", "alfa"), ("167", "zulu")):
+            self.account(identity, user, login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=f"/home/{user}")
+        shared = self.root / "logs/alfa.test_access_log"
+        shared.write_text("")
+        shared.chmod(0o600)
+        self.vhost("166", dirs=[], scriptalias=[], **self.logs("alfa.test"))
+        self.vhost("167", dirs=[], scriptalias=[], customlog=[f"{shared} combined"])
+        drift = self.check()["accounts"]["drift"]
+        self.assertIn("166:logs", drift)
+        self.assertIn("167:logs", drift)
+        refused = self.run_program("converge", "166")
+        self.assertIn("shared with another account", refused.stderr)
+        self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+
+    def test_a_refused_log_never_stops_the_sites_other_logs(self) -> None:
+        self.account("168", "zeta", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/zeta")
+        foreign = self.root / "logs/aaa.test_access_log"
+        foreign.write_text("")
+        error = self.root / "logs/zeta.test_error_log"
+        error.write_text("")
+        error.chmod(0o644)
+        self.vhost("168", dirs=[], scriptalias=[], customlog=[f"{foreign} combined"], errorlog=[str(error)])
+        refused = self.run_program("converge", "168")
+        self.assertIn("not named for its site", refused.stderr)
+        self.assertEqual(error.stat().st_mode & 0o7777, 0o640)
+
+    def test_equivalent_spellings_of_a_log_path_are_managed(self) -> None:
+        self.account("169", "etab2", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/etab2")
+        log = self.root / "logs/etab2.test_access_log"
+        log.write_text("")
+        log.chmod(0o644)
+        self.vhost("169", dirs=[], scriptalias=[], transferlog=[f"{self.root}/logs/./etab2.test_access_log"], errorlog=[f"{self.root}/logs//etab2.test_error_log"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["169:logs"])
+        self.assertEqual(self.run_program("converge", "169").returncode, 0)
+        self.assertEqual(log.stat().st_mode & 0o7777, 0o640)
+        self.vhost("169", dirs=[], scriptalias=[], errorlog=[f"{self.root}/logs/sub/../etab2.test_error_log"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["169:logs"])
+
     def test_a_reload_pending_for_another_fpm_service_is_not_this_sites_drift(self) -> None:
         self.account("164", "chib2", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib2")
         self.vhost("164", dirs=[], scriptalias=[])

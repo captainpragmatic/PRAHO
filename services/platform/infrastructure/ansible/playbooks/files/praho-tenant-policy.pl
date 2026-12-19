@@ -376,7 +376,7 @@ sub tenant_account_drift {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
         $web{'php_pool'}++ if eval { tenant_pool_drift($site, $domain) } // 1;
-        $web{'logs'}++ if tenant_logs_drift($site, $user);
+        $web{'logs'}++ if tenant_logs_drift($site, $user, $domain->{'id'});
     }
     push @drift, grep { $web{$_} } qw(cgi htaccess php_pool logs);
     return @drift;
@@ -801,7 +801,12 @@ sub tenant_site_logs {
         for my $name (qw(CustomLog TransferLog ErrorLog)) {
             for my $value (&apache::find_directive($name, $pair->[1])) {
                 my ($path) = tenant_words($value);
-                $logs{$path}++ if defined($path) && $path =~ m{\A\Q$account_logs\E/[^/]+\z};
+                next unless defined($path);
+                # Apache opens /var/log/virtualmin//x and /var/log/virtualmin/./x as the same file.
+                $path =~ s{/(?:\.?/)+}{/}g;
+                next unless $path =~ m{\A\Q$account_logs\E/};
+                die "Ambiguous account log path: $path\n" unless $path =~ m{\A\Q$account_logs\E/[^/]+\z} && $path !~ m{/\.\.?\z};
+                $logs{$path}++;
             }
         }
     }
@@ -814,12 +819,21 @@ sub tenant_log_named_for {
     return File::Basename::basename($path) =~ /\A\Q$domain->{'dom'}\E_/ ? 1 : 0;
 }
 
-# Whether any of a site's logs is not as it must be (or cannot be evaluated).
+# Whether any of a site's logs is not as it must be (or cannot be evaluated). One node-wide claim map per run.
+my $log_claims;
 sub tenant_logs_drift {
-    my ($site, $owner) = @_;
+    my ($site, $owner, $account) = @_;
     my @logs = eval { tenant_site_logs($site) };
     return 1 if $@;
-    return grep { !tenant_log_named_for($site, $_) || !tenant_log_ok($_, tenant_log_gid($owner)) } @logs;
+    $log_claims //= tenant_log_claims();
+    for my $path (@logs) {
+        return 1 unless tenant_log_named_for($site, $path) && tenant_log_ok($path, tenant_log_gid($owner));
+        my @info = lstat($path);
+        for my $key ("path:$path", @info ? ("file:$info[0]:$info[1]") : ()) {
+            return 1 if grep { $_ ne $account } keys %{$log_claims->{$key} || {}};
+        }
+    }
+    return 0;
 }
 
 # The group an account's logs belong to: the owner's primary group.
@@ -834,22 +848,48 @@ sub tenant_log_ok {
     return $info[4] == 0 && $info[5] == $gid && ($info[2] & 07777) == 0640 ? 1 : 0;
 }
 
-sub tenant_converge_logs {
-    my ($domain, $owner) = @_;
-    my $changes = 0;
-    for my $path (tenant_site_logs($domain)) {
-        die "Log is not named for its site: $path\n" unless tenant_log_named_for($domain, $path);
-        next if tenant_log_ok($path, tenant_log_gid($owner));
-        # O_NOFOLLOW: a log path must never lead root to change another file.
-        sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())
-            or die "Account log cannot be opened safely: $path\n";
-        my @info = stat($file);
-        die "Account log is not a plain file: $path\n" unless @info && Fcntl::S_ISREG($info[2]);
-        chown(0, tenant_log_gid($owner), $file) or die "Account log ownership cannot be set: $path\n";
-        chmod(0640, $file) or die "Account log mode cannot be set: $path\n";
-        close($file);
-        $changes++;
+# Which accounts each log file is written for, node-wide, by path and by file identity: a log is handed to an
+# account only if no other account's site writes to it.
+sub tenant_log_claims {
+    my %claims;
+    for my $top (tenant_top_domains()) {
+        for my $site (tenant_web_domains($top)) {
+            for my $path (eval { tenant_site_logs($site) }) {
+                $claims{"path:$path"}{$top->{'id'}}++;
+                my @info = lstat($path);
+                $claims{"file:$info[0]:$info[1]"}{$top->{'id'}}++ if @info;
+            }
+        }
     }
+    return \%claims;
+}
+
+sub tenant_converge_logs {
+    my ($domain, $owner, $account, $claims) = @_;
+    my ($changes, @errors) = (0);
+    for my $path (tenant_site_logs($domain)) {
+        my @info = lstat($path);
+        my @keys = ("path:$path", @info ? ("file:$info[0]:$info[1]") : ());
+        my $ok = eval {
+            die "Log is not named for its site: $path\n" unless tenant_log_named_for($domain, $path);
+            die "Log is shared with another account: $path\n" if grep { grep { $_ ne $account } keys %{$claims->{$_} || {}} } @keys;
+            return 1 if tenant_log_ok($path, tenant_log_gid($owner));
+            # O_NOFOLLOW: a log path must never lead root to change another file.
+            sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())
+                or die "Account log cannot be opened safely: $path\n";
+            my @opened = stat($file);
+            die "Account log is not a plain file: $path\n" unless @opened && Fcntl::S_ISREG($opened[2]);
+            die "Account log changed while it was checked: $path\n" if @info && "$opened[0]:$opened[1]" ne "$info[0]:$info[1]";
+            chown(0, tenant_log_gid($owner), $file) or die "Account log ownership cannot be set: $path\n";
+            chmod(0640, $file) or die "Account log mode cannot be set: $path\n";
+            close($file);
+            $changes++;
+            1;
+        };
+        unless ($ok) { chomp(my $error = $@); push @errors, $error; }
+    }
+    # Every other log of the site is repaired before a refused one is reported.
+    die join('; ', @errors)."\n" if @errors;
     return $changes;
 }
 
@@ -913,8 +953,9 @@ sub tenant_converge_domain {
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
     my @deferred;
     my @log_errors;
+    my $claims = tenant_log_claims();
     for my $site (tenant_web_domains($current)) {
-        my $edits = eval { tenant_converge_logs($site, $owner) };
+        my $edits = eval { tenant_converge_logs($site, $owner, $current->{'id'}, $claims) };
         if (defined($edits)) { $changes += $edits; next; }
         chomp(my $error = $@);
         push @log_errors, "$site->{'dom'}: $error";
@@ -1075,7 +1116,7 @@ if ($mode eq 'retry-failed') {
         next if $queue{$domain->{'id'}};
         my $owner = eval { tenant_user($domain) } or next;
         next unless tenant_owner_matches($domain, $owner);
-        next unless grep { tenant_logs_drift($_, $owner) } tenant_web_domains($domain);
+        next unless grep { tenant_logs_drift($_, $owner, $domain->{'id'}) } tenant_web_domains($domain);
         $queue{$domain->{'id'}} = 1;
         $logs++;
     }
