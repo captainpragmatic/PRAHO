@@ -468,3 +468,29 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         lab.exec("sh", "-c", "/usr/local/libexec/praho-apt-resume || true")
     harden_webmin(lab)
     assert apt_timer_state(lab) == ("active active", "inactive", "")
+
+
+def test_root_repairs_never_follow_a_symlink_an_account_plants_in_its_home(lab: Lab) -> None:
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-plant.praho.test", "contracttp2") as domain, lab.domain(
+        "contract-tenant-victim.praho.test", "contracttv"
+    ):
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        web = "/home/contracttp2/public_html"
+        victim = "/home/contracttv/public_html/.htaccess"
+        lab.exec("sh", "-c", f"printf 'Options +ExecCGI\\n' > {victim} && chown contracttv: {victim} && chmod 0644 {victim}")
+        before = lab.exec("stat", "-c", "%U:%G %a", victim).strip()
+        # As the owner could: a .htaccess pointing at another account's file, and a directory pointing at /root.
+        lab.exec("runuser", "-u", "contracttp2", "--", "ln", "-s", victim, f"{web}/.htaccess")
+        lab.exec("runuser", "-u", "contracttp2", "--", "ln", "-s", "/root", f"{web}/escape")
+        try:
+            result = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1; echo rc=$?")
+            # The walk runs as the owner, who cannot read the other account's file: it refuses instead of passing.
+            assert "rc=0" not in result, result
+            assert "cannot be read" in result, result
+            # Nothing outside the account changed.
+            assert lab.exec("stat", "-c", "%U:%G %a", victim).strip() == before
+            assert lab.exec("stat", "-c", "%U:%G %a", "/root").strip() == "root:root 700"
+        finally:
+            lab.exec("rm", "-f", f"{web}/.htaccess", f"{web}/escape")
+            lab.exec("perl", POLICY, "converge", identity)

@@ -763,18 +763,31 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("blog/.htaccess", refused.stderr)
         self.assertEqual(self.check()["accounts"]["failed"], 1)
 
-    def test_the_htaccess_walk_never_follows_a_symlink_out_of_the_web_root(self) -> None:
+    def test_a_symlinked_htaccess_is_read_through_the_link_and_a_directory_link_is_not_descended(self) -> None:
         home = self.root / "homes/chi"
         (home / "public_html").mkdir(parents=True)
         outside = self.root / "outside"
         outside.mkdir()
         (outside / ".htaccess").write_text("Options +ExecCGI\n")
         (home / "public_html/link").symlink_to(outside)
-        (home / "public_html/.htaccess").symlink_to(outside / ".htaccess")
         self.account("133", "chi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
         self.vhost("133", dirs=[f"{home}/public_html"], scriptalias=[])
+        # A directory link is not walked; the narrowed override still governs whatever Apache finds there.
         result = self.run_program("converge", "133")
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Apache reads a symlinked .htaccess through the link, so the walk does too.
+        link = home / "public_html/.htaccess"
+        link.symlink_to(outside / ".htaccess")
+        refused = self.run_program("converge", "133")
+        self.assertIn("Refused .htaccess in", refused.stderr)
+        # A link the owner cannot follow is reported, never passed.
+        (outside / ".htaccess").chmod(0)
+        self.addCleanup((outside / ".htaccess").chmod, 0o644)
+        self.assertIn("cannot be read", self.run_program("converge", "133").stderr)
+        # A dangling link is an absent .htaccess to Apache, and to the walk.
+        link.unlink()
+        link.symlink_to(outside / "missing")
+        self.assertEqual(self.run_program("converge", "133").returncode, 0)
 
     def test_narrower_overrides_in_any_case_are_never_widened(self) -> None:
         web = "\t".join(

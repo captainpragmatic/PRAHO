@@ -589,10 +589,17 @@ sub tenant_htaccess_walk {
             my @info = lstat($path);
             unless (@info) { next if $!{ENOENT}; die "Web root entry cannot be read: $path\n"; }
             if (Fcntl::S_ISDIR($info[2])) { push @dirs, $path; next; }
-            next unless $name eq '.htaccess' && Fcntl::S_ISREG($info[2]);
+            next unless $name eq '.htaccess';
+            # Apache reads a symlinked .htaccess through the link, so it is read the same way here. This walk runs
+            # as the account owner, so a link can only lead to what the owner itself may read; anything else is
+            # reported as unreadable rather than passed.
+            my $linked = Fcntl::S_ISLNK($info[2]);
+            next unless $linked || Fcntl::S_ISREG($info[2]);
             my $file;
-            unless (sysopen($file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())) {
-                next if $!{ENOENT} || $!{ELOOP};
+            my $flags = Fcntl::O_RDONLY() | Fcntl::O_NONBLOCK() | ($linked ? 0 : Fcntl::O_NOFOLLOW());
+            unless (sysopen($file, $path, $flags)) {
+                # Apache skips an .htaccess that is not there, dangling link included.
+                next if $!{ENOENT};
                 die "An .htaccess cannot be read: $path\n";
             }
             my @opened = stat($file);
