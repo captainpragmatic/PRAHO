@@ -376,6 +376,27 @@ native_probe_endpoints() {
   python3 "$APACHE_BINDINGS_HELPER" endpoints --name "$1" 2>/dev/null
 }
 
+# owner_page_sha PAGE : the sha256 of the account's disabled page, read as the account owner. The page sits in the
+# account's own web root: opened without following a link and only as a regular file, a planted link cannot point
+# root at another file and a FIFO cannot hang the check.
+owner_page_sha() {
+  [[ -n $owner ]] || return 1
+  timeout 10 runuser -u "$owner" -- python3 -I -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    sys.exit(1)
+chunks, total = [], 0
+while chunk := os.read(fd, 65536):
+    total += len(chunk)
+    if total > 1048576:
+        sys.exit(1)
+    chunks.append(chunk)
+sys.stdout.buffer.write(b"".join(chunks))
+' "$1" 2>/dev/null | sha
+  return "${PIPESTATUS[0]}"
+}
+
 # barrier_broken : why the barrier does not hold, or nothing. Read-only.
 barrier_broken() {
   local name conf page page_sha body_sha response code user host locked live expected n now endpoints port address scheme
@@ -389,8 +410,8 @@ barrier_broken() {
     n=$(grep -cE '^[[:space:]]*<VirtualHost' "$conf" || true)
     [[ $(grep -cE '^[[:space:]]*AliasMatch \^/\.\*\$ .*/disabled_by_virtualmin\.html' "$conf" || true) -ge ${n:-1} ]] || { echo "vhost_open:$name"; return 0; }
     page=$(sed -nE 's/^[[:space:]]*AliasMatch \^\/\.\*\$ (.*disabled_by_virtualmin\.html).*/\1/p' "$conf" | head -n1)
-    [[ -r $page ]] || { echo "disabled_page_missing:$name"; return 0; }
-    page_sha=$(sha <"$page")
+    [[ -n $page ]] || { echo "disabled_page_missing:$name"; return 0; }
+    page_sha=$(owner_page_sha "$page") || { echo "disabled_page_missing:$name"; return 0; }
     # Legacy native disabled pages are HTTP 200. A transport failure, HTTP000 or a neutral404
     # cannot fall back to a tenant-controlled page that happens to have the same body (or is empty).
     endpoints=$(native_probe_endpoints "$name") || { echo "bindings_unknown:$name"; return 0; }

@@ -72,52 +72,100 @@ def _roots(home: Path, selected: tuple[str, ...]) -> tuple[Path, ...]:
     return tuple(roots)
 
 
-def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C901, PLR0912 -- bounded native filesystem qualification
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_below(home_descriptor: int, parts: tuple[str, ...]) -> int:
+    """A directory below the home, reached one component at a time and never through a link."""
+    descriptor = os.dup(home_descriptor)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            except OSError as error:
+                raise ValueError("Selected application changed during qualification") from error
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C901, PLR0915 -- bounded native filesystem qualification
+    """Qualify the selected trees descriptor-relatively.
+
+    Each directory is opened from its parent's descriptor without following links and listed from that descriptor,
+    and each entry is read relative to it. Swapping a directory for a link after it was seen cannot redirect the walk
+    outside the website: the open refuses the link, or the identity no longer matches what was recorded.
+    """
     roots = _roots(home, selected)
-    home_device = home.stat().st_dev
-    inodes: set[tuple[int, int]] = set()
-    file_links: Counter[tuple[int, int]] = Counter()
-    expected_links: dict[tuple[int, int], int] = {}
-    records: list[tuple[object, ...]] = []
-    files: list[str] = []
-    total = 0
-    pending = list(roots)
-    while pending:
-        path = pending.pop()
-        if len(records) >= MAX_ENTRIES:
-            raise ValueError("Selected application tree exceeds the qualification limit")
-        relative = path.relative_to(home).as_posix()
-        info = path.lstat()
-        identity = (info.st_dev, info.st_ino)
-        if info.st_dev != home_device:
-            raise ValueError("Selected application crosses a mount or device; prepare a bounded independent tree")
-        inodes.add(identity)
-        link = ""
-        if stat.S_ISLNK(info.st_mode):
-            link = os.readlink(path)
-            resolved = path.resolve(strict=True)
-            if not any(resolved.is_relative_to(root) for root in roots):
-                raise ValueError("A selected link resolves outside the website into retained or unrelated data")
-            files.append(relative)
-        elif stat.S_ISDIR(info.st_mode):
-            with os.scandir(path) as entries:
-                for entry in entries:
-                    if len(pending) + len(records) >= MAX_ENTRIES:
-                        raise ValueError("Selected application tree exceeds the qualification limit")
-                    pending.append(Path(entry.path))
-        elif stat.S_ISREG(info.st_mode):
-            if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
-                raise ValueError("Selected application has a privileged executable; prepare it before migration")
-            file_links[identity] += 1
-            expected_links[identity] = info.st_nlink
-            if file_links[identity] == 1:
-                total += info.st_size
-            files.append(relative)
-        else:
-            raise ValueError("Selected application contains a socket, pipe or device; classify its writer first")
-        records.append(
-            (relative, info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink, link)
-        )
+    home_descriptor = os.open(home, _DIRECTORY_FLAGS)
+    try:
+        home_device = os.fstat(home_descriptor).st_dev
+        inodes: set[tuple[int, int]] = set()
+        file_links: Counter[tuple[int, int]] = Counter()
+        expected_links: dict[tuple[int, int], int] = {}
+        records: list[tuple[object, ...]] = []
+        files: list[str] = []
+        total = 0
+
+        def record(parts: tuple[str, ...], info: os.stat_result, link: str) -> None:
+            nonlocal total
+            if len(records) >= MAX_ENTRIES:
+                raise ValueError("Selected application tree exceeds the qualification limit")
+            relative = "/".join(parts)
+            identity = (info.st_dev, info.st_ino)
+            if info.st_dev != home_device:
+                raise ValueError("Selected application crosses a mount or device; prepare a bounded independent tree")
+            inodes.add(identity)
+            if stat.S_ISLNK(info.st_mode):
+                resolved = home.joinpath(*parts).resolve(strict=True)
+                if not any(resolved.is_relative_to(root) for root in roots):
+                    raise ValueError("A selected link resolves outside the website into retained or unrelated data")
+                files.append(relative)
+            elif stat.S_ISREG(info.st_mode):
+                if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+                    raise ValueError("Selected application has a privileged executable; prepare it before migration")
+                file_links[identity] += 1
+                expected_links[identity] = info.st_nlink
+                if file_links[identity] == 1:
+                    total += info.st_size
+                files.append(relative)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("Selected application contains a socket, pipe or device; classify its writer first")
+            records.append(
+                (relative, info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink, link)
+            )
+
+        pending: list[tuple[tuple[str, ...], tuple[int, int] | None]] = [
+            (root.relative_to(home).parts, None) for root in roots
+        ]
+        while pending:
+            parts, seen = pending.pop()
+            descriptor = _open_below(home_descriptor, parts)
+            try:
+                info = os.fstat(descriptor)
+                if seen is None:
+                    record(parts, info, "")
+                elif (info.st_dev, info.st_ino) != seen:
+                    raise ValueError("Selected application changed during qualification")
+                with os.scandir(descriptor) as entries:
+                    names = []
+                    for entry in entries:
+                        if len(names) + len(pending) + len(records) >= MAX_ENTRIES:
+                            raise ValueError("Selected application tree exceeds the qualification limit")
+                        names.append(entry.name)
+                for name in names:
+                    child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    link = os.readlink(name, dir_fd=descriptor) if stat.S_ISLNK(child.st_mode) else ""
+                    record((*parts, name), child, link)
+                    if stat.S_ISDIR(child.st_mode):
+                        pending.append(((*parts, name), (child.st_dev, child.st_ino)))
+            finally:
+                os.close(descriptor)
+    finally:
+        os.close(home_descriptor)
     if any(file_links[identity] != links for identity, links in expected_links.items()):
         raise ValueError("Selected files have shared hardlinks outside the website")
     digest = hashlib.sha256(json.dumps(sorted(records), separators=(",", ":")).encode()).hexdigest()

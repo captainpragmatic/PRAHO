@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import tempfile
+import unittest.mock
 from pathlib import Path
 
 from django.conf import settings
@@ -76,3 +77,31 @@ class ComponentPathScopeTests(SimpleTestCase):
         (self.home / "application").symlink_to("public_html", target_is_directory=True)
         with self.assertRaises(ValueError):
             self.module.scan_paths(self.home, ("application/uploads",))
+
+    def test_a_directory_swapped_for_a_link_after_it_was_seen_never_redirects_the_walk(self):
+        (self.home / "public_html/sub").mkdir()
+        (self.home / "public_html/sub/inner.php").write_text("inner")
+        sub = self.home / "public_html/sub"
+        sub_inode = sub.stat().st_ino
+        real_scandir = os.scandir
+        swapped = []
+
+        def scandir_then_swap(target):
+            # The swap lands after the walk has seen sub as a directory and before sub is listed.
+            names_sub = isinstance(target, int) and os.fstat(target).st_ino == sub_inode
+            if not swapped and (names_sub or str(target) == str(sub)):
+                sub.rename(self.home / "public_html/sub.real")
+                sub.symlink_to(self.home / "Maildir")
+                swapped.append(True)
+            return real_scandir(target)
+
+        with unittest.mock.patch.object(self.module.os, "scandir", side_effect=scandir_then_swap):
+            try:
+                scope = self.module.scan_paths(self.home, ("public_html",))
+            except ValueError as error:
+                self.assertRegex(str(error), "changed|outside")
+            else:
+                # Whatever the walk saw, it is the website's own content, never the retained mail behind the link.
+                self.assertNotIn("public_html/sub/message", scope["files"])
+                self.assertIn("public_html/sub/inner.php", scope["files"])
+        self.assertEqual(swapped, [True])

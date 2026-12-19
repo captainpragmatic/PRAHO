@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import os
 import re
 import signal
 import stat
@@ -41,6 +42,17 @@ DB = "shop"
 CRONTAB = "MAILTO=owner@example.com\n# nightly\n0 3 * * * /home/shop/bin/report\n*/5 * * * * /home/shop/bin/queue\n"
 
 _SHIMS = {
+    # The owner-side read: records whom it ran as, then runs the command (the test runs as one user).
+    "runuser": r"""#!/bin/bash
+[[ $1 == -u && $3 == -- ]] || exit 2
+echo "runuser $2" >>"$FAKE_STATE/runuser"
+shift 3
+exec "$@"
+""",
+    "timeout": r"""#!/bin/bash
+shift
+exec "$@"
+""",
     "virtualmin": r"""#!/bin/bash
 state=$FAKE_STATE
 cmd=$1; shift
@@ -156,7 +168,10 @@ elif [[ -n ${FAKE_NEUTRAL_NAME:-} && $host == "$FAKE_NEUTRAL_NAME" ]]; then
 elif grep -q AliasMatch "$PRAHO_APACHE_SITES/$host.conf" 2>/dev/null; then cat "$FAKE_PAGE_DIR/disabled_by_virtualmin.html"; else echo "APP-RAN"; fi
 [[ $with_status == 0 ]] || printf '\n%s' "$code"
 """,
-    "python3": PAIR_SHIMS["python3"],
+    # The owner-side page read is real Python; the fixed helpers are fixtures.
+    "python3": PAIR_SHIMS["python3"].replace(
+        "#!/bin/bash\n", f'#!/bin/bash\nif [[ $1 == -I ]]; then exec "{sys.executable}" "$@"; fi\n', 1
+    ),
     "ps": r"""#!/bin/bash
 if [[ $* == "-eo args=" ]]; then cat "$FAKE_STATE/ps_args" 2>/dev/null; exit 0; fi
 cat "$FAKE_STATE/ps_user" 2>/dev/null; exit 0
@@ -599,6 +614,26 @@ class VerifyTests(BarrierScriptCase):
         return self.step("verify", **{**self.inputs(self.recorded), "PRAHO_KILLED_AT": self.killed_at, **overrides})
 
     def test_a_barrier_that_holds_verifies(self) -> None:
+        self.assertEqual(self.verify()["outcome"], "ok")
+
+    def test_the_disabled_page_is_read_as_the_owner_and_never_through_a_link(self) -> None:
+        self.assertEqual(self.verify()["outcome"], "ok")
+        self.assertIn(f"runuser {OWNER}", (self.state / "runuser").read_text())
+        page = self.page / "disabled_by_virtualmin.html"
+        elsewhere = self.page / "elsewhere.html"
+        elsewhere.write_bytes(page.read_bytes())
+        page.unlink()
+        # The served body still matches through the link; root must not prove the barrier from what it points to.
+        page.symlink_to(elsewhere)
+        broken = self.verify()
+        self.assertEqual(broken["outcome"], "failed")
+        self.assertTrue(str(broken["reason"]).startswith("disabled_page_missing:"), broken)
+        page.unlink()
+        os.mkfifo(page)
+        broken = self.verify()
+        self.assertTrue(str(broken["reason"]).startswith("disabled_page_missing:"), broken)
+        page.unlink()
+        page.write_bytes(elsewhere.read_bytes())
         self.assertEqual(self.verify()["outcome"], "ok")
 
     def test_every_open_write_path_breaks_the_barrier(self) -> None:  # noqa: C901  # One table of breaches, each undone
