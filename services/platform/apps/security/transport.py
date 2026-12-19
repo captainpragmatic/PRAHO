@@ -66,7 +66,7 @@ def _node_identity(source: SecuritySource) -> str:
         if source.virtualmin_server_id is not None:
             raise ValidationError(_("Portal sources cannot use a Virtualmin node binding."))
         return ""
-    from apps.provisioning.crowdsec_policy import CROWDSEC_PROFILE  # noqa: PLC0415 -- qualification boundary
+    from apps.provisioning.node_security_profiles import has_crowdsec  # noqa: PLC0415 -- qualification boundary
     from apps.provisioning.virtualmin_security import (  # noqa: PLC0415 -- qualification boundary
         connection_identity,
         selected_profile,
@@ -75,7 +75,7 @@ def _node_identity(source: SecuritySource) -> str:
     server = source.virtualmin_server
     if (
         server is None
-        or selected_profile(server) != CROWDSEC_PROFILE
+        or not has_crowdsec(selected_profile(server))
         or server.security_configuration_digest != source.configuration_digest
     ):
         raise ValidationError(_("The node must explicitly select the matching CrowdSec qualification profile."))

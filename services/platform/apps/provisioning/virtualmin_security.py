@@ -20,14 +20,21 @@ from apps.common.credential_vault import EncryptedCredential
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from . import crowdsec_policy
-from .crowdsec_policy import CROWDSEC_PROFILE, PROFILES
+from .node_security_profiles import (
+    BASE_PROFILE,
+    PROFILES,
+    has_crowdsec,
+    has_tenant_baseline,
+    is_lab_profile,
+    lab_qualification_enabled,
+)
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security_models import NodeSecurityDecision, NodeSecurityReview
 
 if TYPE_CHECKING:
     from apps.users.models import User
 
-POLICY_VERSION = "virtualmin-web-only-v2"
+POLICY_VERSION = BASE_PROFILE
 MAX_EVIDENCE_BYTES = 131072
 MAX_PREVIEW_AGE_SECONDS = 900
 IDENTITY_LENGTH = 64
@@ -156,10 +163,14 @@ def _connection_identity(
         "configured_trust": _configured_file_identity("PRAHO_SSH_KNOWN_HOSTS_PATH") if not host_keys else None,
     }
     # Retain the exact base serialization so unchanged hosts keep their existing attestations.
-    if selected_profile(server) != POLICY_VERSION:
+    profile = selected_profile(server)
+    if profile != POLICY_VERSION:
         inputs.update(
-            security_policy_version=selected_profile(server),
+            security_policy_version=profile,
             security_configuration_digest=server.security_configuration_digest,
+        )
+    if has_crowdsec(profile):
+        inputs.update(
             crowdsec_public_key=_configured_file_identity("PRAHO_CROWDSEC_SSH_PUBLIC_KEY_PATH"),
             crowdsec_artifact_lock=crowdsec_policy.EXPECTED_ARTIFACT_LOCK_SHA256,
             crowdsec_helper=crowdsec_policy.EXPECTED_HELPER_SHA256,
@@ -167,12 +178,17 @@ def _connection_identity(
     return _digest(inputs)
 
 
+def _selectable(profile: str) -> bool:
+    """A lab qualification exists only under lab settings, so its proof never admits production work."""
+    return profile in PROFILES and (not is_lab_profile(profile) or lab_qualification_enabled())
+
+
 def selected_profile(server: VirtualminServer) -> str:
     profile = server.security_policy_version
-    if profile not in PROFILES:
+    if not _selectable(profile):
         raise ValidationError(_("The selected node security policy is unsupported."))
-    if (profile == POLICY_VERSION and server.security_configuration_digest) or (
-        profile == CROWDSEC_PROFILE and not re.fullmatch(r"[0-9a-f]{64}", server.security_configuration_digest)
+    if (not has_crowdsec(profile) and server.security_configuration_digest) or (
+        has_crowdsec(profile) and not re.fullmatch(r"[0-9a-f]{64}", server.security_configuration_digest)
     ):
         raise ValidationError(_("The selected node security policy lacks its intended configuration digest."))
     return profile
@@ -191,12 +207,18 @@ def select_security_profile(
         raise PermissionDenied(_("An active administrator must select the node security policy."))
     locked = VirtualminServer.objects.select_for_update().get(pk=server.pk)
     current = selected_profile(locked)
-    if profile not in PROFILES or (current == CROWDSEC_PROFILE and profile != CROWDSEC_PROFILE):
+    if not _selectable(profile):
+        raise ValidationError(_("The selected node security policy is unsupported."))
+    if has_crowdsec(current) and not has_crowdsec(profile):
         raise ValidationError(_("CrowdSec adoption cannot automatically restore an earlier security policy."))
-    if profile == CROWDSEC_PROFILE and not re.fullmatch(r"[0-9a-f]{64}", configuration_digest):
+    if has_tenant_baseline(current) and not has_tenant_baseline(profile):
+        raise ValidationError(
+            _("The tenant isolation baseline cannot automatically restore an earlier security policy.")
+        )
+    if has_crowdsec(profile) and not re.fullmatch(r"[0-9a-f]{64}", configuration_digest):
         raise ValidationError(_("CrowdSec adoption requires the complete intended configuration digest."))
-    if profile == POLICY_VERSION and configuration_digest:
-        raise ValidationError(_("The base security policy cannot contain a CrowdSec configuration digest."))
+    if not has_crowdsec(profile) and configuration_digest:
+        raise ValidationError(_("A policy without CrowdSec cannot contain a CrowdSec configuration digest."))
     if locked.security_operation:
         raise ValidationError(_("Resolve the current hardening attempt before changing the security policy."))
     if current == profile and locked.security_configuration_digest == configuration_digest:
@@ -208,7 +230,7 @@ def select_security_profile(
     }
     locked.security_policy_version = profile
     locked.security_configuration_digest = configuration_digest
-    if profile == CROWDSEC_PROFILE:
+    if profile != POLICY_VERSION:
         locked.legacy_security_admission = False
     locked.security_state = "unreviewed"
     locked.current_security_review = None

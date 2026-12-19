@@ -21,6 +21,8 @@ from .crowdsec_policy import (
     verify_configuration,
     verify_owned_firewall,
 )
+from .node_security_profiles import PROFILES, has_crowdsec, has_tenant_baseline
+from .tenant_baseline_policy import verify_tenant_baseline
 from .virtualmin_security import _evidence_digest
 from .virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
 
@@ -529,11 +531,11 @@ def verify_network_ingress(
     """Qualify ingress without changing or blanket-rejecting unrelated NAT/routing policy."""
     try:
         owned = _network_json(firewall, "PRAHO_CROWDSEC_NFT")
-        if policy_version == CROWDSEC_PROFILE:
+        if has_crowdsec(policy_version):
             if protected_cidrs is None:
                 _network_fail("The complete reviewed CrowdSec protected inventory is required")
             verify_owned_firewall(owned, protected_cidrs)
-        elif policy_version != BASE_PROFILE or owned:
+        elif policy_version not in PROFILES or owned:
             _network_fail("CrowdSec requires its explicitly selected qualification extension")
         if firewall.count("PRAHO_NETWORK_V2") != 1 or firewall.count("PRAHO_NETWORK_COMPLETE") != 1:
             observed = [
@@ -585,7 +587,7 @@ def verify_selected_network(
 ) -> None:
     protected = (
         verify_configuration(cast("list[str]", evidence["services"]), configuration_digest, cidrs)
-        if policy_version == CROWDSEC_PROFILE
+        if has_crowdsec(policy_version)
         else None
     )
     verify_network_ingress(
@@ -649,7 +651,7 @@ def _verify_listeners(listeners: list[str], policy_version: str = BASE_PROFILE) 
             loopback = address not in {"*", "0.0.0.0", "::"} and ipaddress.ip_address(address).is_loopback  # nosec B104 - reject wildcard evidence before checking loopback.
         except ValueError:
             _fail(f"unparsed listener: {line!r}")
-        if policy_version == CROWDSEC_PROFILE and fields[0] == "tcp" and address == "127.0.0.1" and port == "8080":
+        if has_crowdsec(policy_version) and fields[0] == "tcp" and address == "127.0.0.1" and port == "8080":
             continue
         if fields[0] == "tcp" and (port in {"80", "443", "9876", "10000"} or (loopback and port in LOOPBACK_TCP_PORTS)):
             continue
@@ -659,7 +661,7 @@ def _verify_listeners(listeners: list[str], policy_version: str = BASE_PROFILE) 
     listening_ports = {line.split()[4].rsplit(":", 1)[1] for line in listeners if line.startswith("tcp ")}
     if missing := {"80", "9876", "10000"} - listening_ports:
         _fail("missing TCP listeners: " + ", ".join(sorted(missing)))
-    if policy_version == CROWDSEC_PROFILE and "8080" not in listening_ports:
+    if has_crowdsec(policy_version) and "8080" not in listening_ports:
         _fail("missing TCP listener: 8080 (CrowdSec)")
 
 
@@ -667,7 +669,7 @@ def _verify_firewall(firewall: list[str], cidrs: list[str], policy_version: str 
     if missing := {"Status: active", "PRAHO_NFT_INPUT_INSPECTED"} - set(firewall):
         _fail("missing firewall facts: " + ", ".join(sorted(missing)))
     allowed_input = {"NFT input chain: ip:filter:INPUT", "NFT input chain: ip6:filter:INPUT"}
-    if policy_version == CROWDSEC_PROFILE:
+    if has_crowdsec(policy_version):
         allowed_input |= {"NFT input chain: ip:praho_crowdsec4:input", "NFT input chain: ip6:praho_crowdsec6:input"}
     for line in firewall:
         if line.startswith("NFT input chain: ") and line not in allowed_input:
@@ -694,7 +696,7 @@ def _ssh_rows(services: list[str], policy_version: str = BASE_PROFILE) -> dict[s
         allowed_tags = {
             "PRAHO_SSH_" + name for name in ("GLOBAL", "ROOT", "TUNNEL", "ACCOUNT", "KEYS", "KEY", "CONFIG", "STARTUP")
         }
-        if policy_version == CROWDSEC_PROFILE:
+        if has_crowdsec(policy_version):
             allowed_tags |= {
                 "PRAHO_SSH_" + name for name in ("GATEWAY", "GATEWAY_ACCOUNT", "GATEWAY_KEYS", "GATEWAY_KEY")
             }
@@ -720,13 +722,13 @@ def _verify_ssh_context(rows: dict[str, list[object]], name: str, policy_version
     if projection.get("permitrootlogin") == ["prohibit-password"]:
         projection = {**projection, "permitrootlogin": ["without-password"]}
     expected = dict(SSH_BASELINE)
-    if policy_version == CROWDSEC_PROFILE:
+    if has_crowdsec(policy_version):
         expected["disableforwarding"] = ["no"]
     if name == "TUNNEL":
         expected.update(
             allowtcpforwarding=["local"], forcecommand=["/bin/false"], permittty=["no"], permitopen=["127.0.0.1:10000"]
         )
-    if name == "GATEWAY" and policy_version == CROWDSEC_PROFILE:
+    if name == "GATEWAY" and has_crowdsec(policy_version):
         expected.update(forcecommand=[GATEWAY_COMMAND], permittty=["no"], disableforwarding=["yes"])
     files = projection.get("authorizedkeysfile")
     if files not in ([".ssh/authorized_keys"], [".ssh/authorized_keys .ssh/authorized_keys2"]):
@@ -759,7 +761,7 @@ def verify_ssh_policy(
     if _verify_ssh_context(rows, "ROOT", policy_version) != global_files:
         _ssh_fail()
     key_files = _verify_ssh_context(rows, "TUNNEL", policy_version)
-    config_digests = CROWDSEC_SSH_CONFIG_DIGESTS if policy_version == CROWDSEC_PROFILE else SSH_CONFIG_DIGESTS
+    config_digests = CROWDSEC_SSH_CONFIG_DIGESTS if has_crowdsec(policy_version) else SSH_CONFIG_DIGESTS
     startup = _ssh_single(rows, "STARTUP")
     if (
         key_files != global_files
@@ -795,7 +797,7 @@ def verify_ssh_policy(
         actual.append(key["fingerprint"])
     if sorted(actual) != sorted(expected_operator_fingerprints):
         _ssh_fail()
-    if policy_version == CROWDSEC_PROFILE:
+    if has_crowdsec(policy_version):
         _verify_gateway_ssh(rows, global_files, expected_gateway_fingerprint or gateway_key_fingerprint())
 
 
@@ -831,9 +833,7 @@ def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and
     _evidence_digest(evidence, policy_version=policy_version)
     services = cast("list[str]", evidence["services"])
     protected = (
-        verify_configuration(services, expected_configuration_digest, cidrs)
-        if policy_version == CROWDSEC_PROFILE
-        else None
+        verify_configuration(services, expected_configuration_digest, cidrs) if has_crowdsec(policy_version) else None
     )
     verify_network_ingress(
         cast("list[str]", evidence["firewall"]), policy_version=policy_version, protected_cidrs=protected
@@ -847,6 +847,8 @@ def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and
     _verify_services(services)
     _verify_listeners(cast("list[str]", evidence["listeners"]), policy_version)
     _verify_firewall(cast("list[str]", evidence["firewall"]), cidrs, policy_version)
+    if has_tenant_baseline(policy_version):
+        verify_tenant_baseline(services, policy_version)
     verify_ssh_policy(
         services,
         expected_operator_fingerprints,

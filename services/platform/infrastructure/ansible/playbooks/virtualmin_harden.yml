@@ -63,7 +63,7 @@
       vars:
         # The unchanged base profile keeps its existing purge. An explicitly selected
         # extension leaves legacy protection until qualified CrowdSec retirement.
-        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default('virtualmin-web-only-v2') == 'virtualmin-web-only-v2+crowdsec-v1' else '^(fail2ban|usermin|proftpd.*)$' }}"
+        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default('virtualmin-web-only-v2') in ['virtualmin-web-only-v2+crowdsec-v1', 'virtualmin-web-only-v3+crowdsec-v1'] else '^(fail2ban|usermin|proftpd.*)$' }}"
       ansible.builtin.apt:
         name: "{{ ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list }}"
         state: absent
