@@ -1080,15 +1080,13 @@ sub tenant_update_safety_ok {
     return 0 unless $state =~ /\Aenabled\s*\z/;
     return 1 if system($systemctl, 'is-active', '--quiet', 'apt-daily-upgrade.timer') == 0;
     open(my $paused, '<', $apt_pause_state) or return 0;
-    my @timers = grep { /\S/ } <$paused>;
+    my ($generation, @timers) = <$paused>;
     close($paused);
+    return 0 unless defined($generation) && $generation =~ /\A([0-9]{1,30})\s*\z/;
+    my $owner = "praho-apt-resume-$1.timer";
     return 0 unless grep { /\Aapt-daily-upgrade\.timer\s*\z/ } @timers;
-    # Each run arms its own uniquely named resume timer.
-    open(my $armed, '-|', $systemctl, 'list-units', '--state=active', '--plain', '--no-legend', '--type=timer',
-        'praho-apt-resume*') or return 0;
-    my @timers_armed = grep { /\Apraho-apt-resume\S*\.timer\s/ } <$armed>;
-    close($armed);
-    return $? == 0 && @timers_armed ? 1 : 0;
+    # The armed resume must be the one bound to this record's generation: any other would leave it untouched.
+    return system($systemctl, 'is-active', '--quiet', $owner) == 0 ? 1 : 0;
 }
 
 sub tenant_suid_ok {

@@ -1442,15 +1442,21 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.append("apt-blacklist", f'Unattended-Upgrade::Package-Blacklist:: "{entry}";\n')
                 self.assertEqual(self.check()["controls"]["update_safety"], verdict)
 
-    def test_a_paused_upgrade_timer_passes_only_with_its_resume_recorded_and_armed(self) -> None:
+    def test_a_paused_upgrade_timer_passes_only_with_its_own_resume_recorded_and_armed(self) -> None:
         self.update_host()
         (self.root / "active-apt-daily-upgrade.timer").unlink()
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
-        (self.root / "apt-pause-timers").write_text("1766000000000000000\napt-daily.timer\napt-daily-upgrade.timer\n")
+        record = self.root / "apt-pause-timers"
+        record.write_text("1766000000000000000\napt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
-        (self.root / "armed-resume").write_text("")
+        # A resume bound to another pause cannot restore this one.
+        (self.root / "active-praho-apt-resume-17.timer").write_text("")
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+        (self.root / "active-praho-apt-resume-1766000000000000000.timer").write_text("")
         self.assertEqual(self.check()["controls"]["update_safety"], "pass")
-        (self.root / "apt-pause-timers").write_text("1766000000000000000\napt-daily.timer\n")
+        record.write_text("1766000000000000000\napt-daily.timer\n")
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+        record.write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:

@@ -498,3 +498,33 @@ def test_root_repairs_never_follow_a_symlink_an_account_plants_in_its_home(lab: 
         finally:
             lab.exec("rm", "-f", f"{web}/.htaccess", f"{web}/escape")
             lab.exec("perl", POLICY, "converge", identity)
+
+
+def test_the_pause_program_survives_a_retry_and_restores_every_recorded_timer(lab: Lab) -> None:
+    harden_webmin(lab)
+    pause = "/usr/local/libexec/praho-apt-pause"
+    armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'"
+    try:
+        # A retry after an interrupted run keeps every recorded timer, and exactly its own resume stays armed.
+        lab.exec(pause, "pause", "3h")
+        lab.exec(pause, "pause", "3h")
+        assert apt_timer_state(lab)[2] == "apt-daily.timer apt-daily-upgrade.timer"
+        generation = lab.exec("head", "-n", "1", "/var/lib/praho/apt-pause/timers").strip()
+        assert lab.exec("sh", "-c", armed).split() == [f"praho-apt-resume-{generation}.timer"]
+        assert report(lab)["controls"]["update_safety"] == "pass"
+        lab.exec(pause, "resume")
+        assert apt_timer_state(lab) == ("active active", "inactive", "")
+        # With only the upgrade timer enabled, a retry still restores it.
+        lab.exec("systemctl", "disable", "--now", "apt-daily.timer")
+        lab.exec(pause, "pause", "3h")
+        lab.exec(pause, "pause", "3h")
+        lab.exec(pause, "resume")
+        assert apt_timer_state(lab)[0] == "inactive active"
+        # A record without a generation line (no resume bound to it) is still restored in full.
+        lab.exec("systemctl", "enable", "--now", "apt-daily.timer")
+        lab.exec("sh", "-c", "printf 'apt-daily.timer\\napt-daily-upgrade.timer' > /var/lib/praho/apt-pause/timers")
+        lab.exec("systemctl", "stop", "apt-daily.timer", "apt-daily-upgrade.timer")
+        lab.exec(pause, "resume")
+        assert apt_timer_state(lab) == ("active active", "inactive", "")
+    finally:
+        lab.exec("sh", "-c", f"{pause} resume || true; systemctl enable --now apt-daily.timer apt-daily-upgrade.timer")

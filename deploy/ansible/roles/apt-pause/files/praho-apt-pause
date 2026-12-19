@@ -15,6 +15,15 @@ timers="apt-daily.timer apt-daily-upgrade.timer"
 exec 9>"$state_dir/lock"
 flock 9
 
+# The timers a record restores. A record without a numeric generation line holds only timer names.
+recorded_timers() {
+  first=$(head -n 1 "$record")
+  case "$first" in
+    ''|*[!0-9]*) cat "$record" ;;
+    *) tail -n +2 "$record" ;;
+  esac
+}
+
 case "${1:-}" in
   pause)
     after=${2:?usage: praho-apt-pause pause AFTER}
@@ -22,22 +31,28 @@ case "${1:-}" in
     # Only the first pause decides what to restore: after an interrupted run the timers read stopped, which is not
     # their real state. An enabled timer is one that runs at boot, so it is the state to come back to.
     if [ -f "$record" ]; then
-      restore=$(tail -n +2 "$record")
+      restore=$(recorded_timers)
     else
       restore=""
       for timer in $timers; do
-        if [ "$(systemctl is-enabled "$timer" 2>/dev/null || true)" = enabled ]; then restore="$restore$timer
-"; fi
+        state=$(systemctl is-enabled "$timer" 2>/dev/null) || true
+        case "$state" in
+          enabled) restore="$restore$timer
+" ;;
+          disabled|masked|static|indirect|generated|transient|alias|linked|enabled-runtime|linked-runtime|masked-runtime) ;;
+          *) echo "praho-apt-pause: cannot read whether $timer is enabled" >&2; exit 1 ;;
+        esac
       done
     fi
-    printf '%s\n%s' "$generation" "$restore" > "$record.new"
+    # Staged, then published only once its own resume is armed: until then the previous pause's resume stays valid.
+    printf '%s\n%s\n' "$generation" "$restore" > "$record.new"
     chmod 0600 "$record.new"
-    mv -f "$record.new" "$record"
     unit="praho-apt-resume-$generation"
     systemd-run --quiet --unit="$unit" --on-active="$after" --timer-property=AccuracySec=1min \
       /usr/local/libexec/praho-apt-pause resume "$generation"
     systemctl is-active --quiet "$unit.timer"
-    # Only now, with this pause's resume armed, are older ones retired.
+    mv -f "$record.new" "$record"
+    # Only now, with this pause's resume armed and owning the record, are older ones retired.
     for old in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'); do
       [ "$old" = "$unit.timer" ] || systemctl stop "$old" || true
     done
@@ -46,7 +61,7 @@ case "${1:-}" in
   resume)
     [ -f "$record" ] || exit 0
     if [ -n "${2:-}" ] && [ "$(head -n 1 "$record")" != "$2" ]; then exit 0; fi
-    tail -n +2 "$record" | while read -r timer; do
+    recorded_timers | while read -r timer || [ -n "$timer" ]; do
       case "$timer" in
         apt-daily.timer|apt-daily-upgrade.timer) systemctl start "$timer" ;;
         '') ;;
