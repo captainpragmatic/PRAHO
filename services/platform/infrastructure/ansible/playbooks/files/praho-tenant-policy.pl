@@ -8,6 +8,8 @@
 #   apply-reload      validate and reload Apache if an earlier change is still pending
 #   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
 #                     account whose log Apache or logrotate recreated (timer; no native event marks those)
+#   verify ID OP      a PRAHO lifecycle step's gate: converge ID, then print evidence bound to the account and to the
+#                     operation OP; exits non-zero unless the account is a complete hosting account with no drift
 #   check             one JSON report for the inspector and the health poll; changes nothing
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
@@ -131,7 +133,8 @@ if ($mode eq 'mark-dirty') {
 }
 die "Unsupported tenant operation\n"
     unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
-        || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/);
+        || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
+        || ($mode eq 'verify' && @ARGV == 3 && $ARGV[1] =~ /\A[0-9]{1,20}\z/ && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
 $ENV{'WEBMIN_VAR'} = '/var/webmin';
@@ -1269,10 +1272,23 @@ sub tenant_converge_domain {
     return $changes;
 }
 
+# An account PRAHO created carries its recovery seed field; a native record without it is not PRAHO's to judge.
+sub tenant_praho_managed { my ($domain) = @_; return ($domain->{"field_$seed_field"} // '') ne '' ? 1 : 0; }
+
+# The features every PRAHO hosting account has. One that lost any of them (an incomplete restore, a feature
+# turned off) is not a converged account, however clean what remains may be.
+sub tenant_missing_scope {
+    my ($domain) = @_;
+    return () unless tenant_praho_managed($domain);
+    return grep { !$domain->{$_} } qw(unix dir web);
+}
+
 sub tenant_converge_id {
     my ($id) = @_;
     my $domain = &get_domain($id, undef, 1);
     die "Unknown account\n" unless $domain && !$domain->{'parent'} && !$domain->{'alias'};
+    my @missing = tenant_missing_scope($domain);
+    die "Account lacks required hosting features: @missing\n" if @missing;
     return 0 unless $domain->{'unix'};
     my $changes = tenant_converge_domain($domain);
     my @drift = tenant_account_drift(&get_domain($id, undef, 1));
@@ -1340,6 +1356,10 @@ sub tenant_check {
             $failing{$control}++;
             push @drift, "$domain->{'id'}:$control";
         }
+    }
+    # A PRAHO account that lost hosting features is not hidden by leaving the hosting set.
+    for my $domain (grep { !$_->{'parent'} && !$_->{'alias'} } &list_domains()) {
+        push @drift, "$domain->{'id'}:scope" if tenant_missing_scope($domain);
     }
     $verdict{$_} = $failing{$_} ? 'fail' : 'pass' for keys %account_controls;
     $verdict{'cgi'} = 'fail' unless tenant_cgi_node_ok();
@@ -1423,6 +1443,35 @@ elsif ($mode eq 'converge') {
     unlink("$state_root/processing/$id");
     die "Tenant baseline could not be applied to account $id: $error" unless $ok;
     print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
+}
+elsif ($mode eq 'verify') {
+    my ($id, $operation) = @ARGV[1, 2];
+    tenant_claim($id);
+    my $changes;
+    my $ok = eval { $changes = tenant_converge_id($id); 1 };
+    my $error = $ok ? '' : $@;
+    tenant_record($id, $ok ? undef : $error) unless !$ok && $error eq "Unknown account\n";
+    unlink("$state_root/processing/$id");
+    chomp($error);
+    my $domain = &get_domain($id, undef, 1);
+    my $owner = $domain ? tenant_user($domain) : [];
+    my @drift = $ok && $domain ? tenant_account_drift($domain) : ();
+    my $verified = $ok && $domain && !@drift && !tenant_missing_scope($domain) && $domain->{'unix'} ? JSON::PP::true : JSON::PP::false;
+    # Evidence bound to this account, its owner and hosting scope, and the operation that asked.
+    print "PRAHO_TENANT_VERIFY ", $json->encode({
+        schema => 1,
+        operation => $operation,
+        domain_id => $id,
+        owner => $domain ? ($domain->{'user'} // '') : '',
+        uid => ($owner->[2] // -1) + 0,
+        gid => ($owner->[3] // -1) + 0,
+        home => $domain ? ($domain->{'home'} // '') : '',
+        sites => [$domain ? (sort map { $_->{'id'} } tenant_web_domains($domain)) : ()],
+        drift => [@drift],
+        error => substr($error, 0, 200),
+        verified => $verified,
+    }), "\n";
+    exit($verified ? 0 : 1);
 }
 elsif ($mode eq 'converge-pending') {
     my $errors = 0;

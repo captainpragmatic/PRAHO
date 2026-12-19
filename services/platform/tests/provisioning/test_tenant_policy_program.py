@@ -405,7 +405,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         return report
 
     def test_converge_moves_an_old_seed_out_of_gecos_into_the_root_only_field(self) -> None:
-        self.account("101", "alpha", login_shell="/bin/bash", gecos="PRAHO=abc|CID=7", owner="PRAHO=abc|CID=7")
+        self.account(
+            "101", "alpha", login_shell="/bin/bash", gecos="PRAHO=abc|CID=7", owner="PRAHO=abc|CID=7", web="1", dir="1", home="/home/alpha"
+        )
+        self.vhost("101", dirs=[], scriptalias=[])
         before = self.check()
         self.assertEqual(before["controls"]["shell"], "fail")
         self.assertEqual(before["controls"]["gecos"], "fail")
@@ -425,9 +428,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_a_seed_already_in_the_field_is_never_overwritten_by_the_description(self) -> None:
         self.account(
-            "102", "beta", login_shell="/bin/false", gecos="old", owner="PRAHO=stale|CID=1", field_praho_seed="PRAHO=new|CID=1"
+            "102", "beta", login_shell="/bin/false", gecos="old", owner="PRAHO=stale|CID=1", field_praho_seed="PRAHO=new|CID=1",
+            web="1", dir="1", home="/home/beta",
         )
-        self.assertEqual(self.run_program("converge", "102").returncode, 0)
+        self.vhost("102", dirs=[], scriptalias=[])
+        result = self.run_program("converge", "102")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.domain("102")["field_praho_seed"], "PRAHO=new|CID=1")
 
     def test_a_disabled_account_keeps_its_no_login_shell_and_enable_restores_false(self) -> None:
@@ -1553,6 +1559,45 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 processing.chmod(0o700)
                 (self.root / "active-praho-tenant-retry.timer").write_text("")
                 (self.root / "retry.service").write_text("[Service]\n")
+
+    def verify(self, identity: str, operation: str = "op-1") -> tuple[int, dict[str, object]]:
+        result = self.run_program("verify", identity, operation)
+        lines = [line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")]
+        self.assertEqual(len(lines), 1, result.stderr)
+        return result.returncode, json.loads(lines[0].partition(" ")[2])
+
+    def test_verify_binds_its_evidence_to_the_account_and_the_operation(self) -> None:
+        self.account("176", "nub2", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/nub2", field_praho_seed="PRAHO=x")
+        self.vhost("176", dirs=[], scriptalias=[])
+        code, evidence = self.verify("176", "restore-9")
+        self.assertEqual(code, 0, evidence)
+        self.assertEqual(
+            {key: evidence[key] for key in ("operation", "domain_id", "owner", "home", "sites", "drift", "verified")},
+            {"operation": "restore-9", "domain_id": "176", "owner": "nub2", "home": "/home/nub2", "sites": ["176"], "drift": [], "verified": True},
+        )
+        # The repair happened inside the gate.
+        self.assertEqual(self.passwd("nub2")[6], "/bin/false")
+
+    def test_verify_refuses_a_praho_account_that_lost_hosting_features(self) -> None:
+        for missing in ("unix", "web", "dir"):
+            with self.subTest(missing=missing):
+                fields = {"web": "1", "dir": "1", "unix": "1", missing: "0"}
+                identity = str(177 + ("unix", "web", "dir").index(missing))
+                self.account(identity, f"lost{missing}", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", home=f"/home/lost{missing}", field_praho_seed="PRAHO=x", **{k: v for k, v in fields.items() if k != "unix"})
+                if missing == "unix":
+                    (self.native / f"domains/{identity}").write_text((self.native / f"domains/{identity}").read_text().replace("unix=1", "unix=0"))
+                self.vhost(identity, dirs=[], scriptalias=[])
+                code, evidence = self.verify(identity)
+                self.assertNotEqual(code, 0)
+                self.assertIs(evidence["verified"], False)
+                self.assertIn("required hosting features", evidence["error"])
+                self.assertIn(f"{identity}:scope", self.check()["accounts"]["drift"])
+
+    def test_a_native_record_without_a_praho_seed_is_not_judged_for_scope(self) -> None:
+        self.account("180", "nativeonly", login_shell="/bin/false", gecos="x", owner="x")
+        (self.native / "domains/180").write_text((self.native / "domains/180").read_text().replace("unix=1", "unix=0"))
+        self.assertEqual(self.run_program("converge", "180").returncode, 0)
+        self.assertNotIn("180:scope", self.check()["accounts"]["drift"])
 
     def test_htaccess_fails_without_the_home_guard_in_force(self) -> None:
         self.assertEqual(self.check()["controls"]["htaccess"], "pass")

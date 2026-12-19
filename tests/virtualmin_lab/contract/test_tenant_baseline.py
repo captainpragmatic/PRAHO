@@ -582,3 +582,24 @@ def test_the_report_fails_while_the_home_guard_is_off(lab: Lab) -> None:
     finally:
         harden_webmin(lab)
     assert report(lab)["controls"]["htaccess"] == "pass"
+
+
+def test_verify_binds_evidence_and_refuses_an_account_that_lost_its_website(lab: Lab) -> None:
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-verify.praho.test", "contracttx") as domain:
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        out = lab.exec("perl", POLICY, "verify", identity, "lab-op-1")
+        evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        assert evidence["verified"] is True and evidence["operation"] == "lab-op-1" and evidence["domain_id"] == identity
+        assert evidence["owner"] == "contracttx" and evidence["sites"] == [identity]
+        try:
+            # Feature loss (as an incomplete restore leaves it): the gate refuses instead of passing what remains.
+            lab.exec("virtualmin", "disable-feature", "--domain", domain, "--web")
+            out = lab.exec("sh", "-c", f"perl {POLICY} verify {identity} lab-op-2; echo rc=$?")
+            evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+            assert evidence["verified"] is False and "rc=1" in out
+            assert "required hosting features" in evidence["error"]
+            assert f"{identity}:scope" in report(lab)["accounts"]["drift"]
+        finally:
+            lab.exec("sh", "-c", f"virtualmin enable-feature --domain {domain} --web || true")
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
