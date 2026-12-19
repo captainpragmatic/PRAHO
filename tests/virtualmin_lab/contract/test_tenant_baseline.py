@@ -43,7 +43,9 @@ def wait_for_repair(lab: Lab, user: str, *, login_shell: str = "/bin/false", tim
         entry = passwd(lab, user)
         if entry[4] == NEUTRAL and entry[6] == login_shell:
             return entry
-        assert time.monotonic() < deadline, f"no repair for {user}: {entry}"
+        if time.monotonic() >= deadline:
+            failed = lab.exec("sh", "-c", "head -c 300 /var/lib/praho/tenant/failed/* 2>/dev/null || true")
+            raise AssertionError(f"no repair for {user}: {entry}; recorded failures: {failed}")
         time.sleep(0.5)
 
 
@@ -752,7 +754,7 @@ def test_a_resume_that_cannot_restore_keeps_its_record_and_armed_resume_and_mark
         lab.exec(pause, "pause", "3h")
         # A record naming a timer the program will not start: every other timer is still attempted.
         lab.exec("sh", "-c", f"echo bogus.timer >> {record}")
-        out = lab.exec("sh", "-c", f"{pause} resume; echo rc=$?")
+        out = lab.exec("sh", "-c", f"{pause} resume 2>&1; echo rc=$?")
         assert "rc=1" in out and "bogus.timer" in out, out
         assert lab.exec("sh", "-c", f"test -e {record} && test -e {marker} && echo kept").strip() == "kept"
         assert lab.exec("sh", "-c", armed).strip().startswith("praho-apt-resume-")
@@ -774,7 +776,7 @@ def test_a_pause_refuses_a_running_masked_timer_before_stopping_anything(lab: La
     try:
         lab.exec("systemctl", "start", "apt-daily.timer")
         lab.exec("systemctl", "mask", "--runtime", "apt-daily.timer")
-        out = lab.exec("sh", "-c", f"{pause} pause 3h; echo rc=$?")
+        out = lab.exec("sh", "-c", f"{pause} pause 3h 2>&1; echo rc=$?")
         assert "rc=1" in out and "masked" in out, out
         # Nothing was stopped, recorded or armed.
         assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
