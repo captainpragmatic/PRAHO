@@ -232,7 +232,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "vhosts").mkdir()
         (self.root / "logs").mkdir()
         detect = self.root / "detect-virt"
-        detect.write_text(f'#!/bin/sh\nif [ -e "{self.root}/container" ]; then echo docker; exit 0; fi\necho none; exit 1\n')
+        detect.write_text(
+            f'#!/bin/sh\n[ -e "{self.root}/detect-odd" ] && exit 1\n'
+            f'if [ -e "{self.root}/container" ]; then echo docker; exit 0; fi\necho none; exit 1\n'
+        )
         detect.chmod(0o755)
         validator = self.root / "php-fpm8.2"
         validator.write_text(f'#!/bin/sh\n[ -e "{self.root}/fpm-refuses" ] && exit 78\nexit 0\n')
@@ -266,7 +269,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $detect_virt = '/usr/bin/systemd-detect-virt';": f"my $detect_virt = '{detect}';",
             "my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';": f"my $kernel_dropin = '{self.root}/99-praho-kernel.conf';",
             "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
-            "my $proc_gid = getgrnam('proc');": "my $proc_gid = 990;",
+            "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
+                "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
+            ),
+            "sub tenant_gid_has_accounts {": "sub tenant_gid_has_accounts { return -e \"$ENV{'PRAHO_NATIVE_FIXTURE'}/proc-gid-used\";",
             "$dropin[4] == 0": "$dropin[4] == $<",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
@@ -1212,6 +1218,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.account("173", "thrc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/thrc")
         self.assertIn("170:logs", self.check()["accounts"]["drift"])
 
+    def test_syslog_is_a_relative_file_name_for_access_logs(self) -> None:
+        shared = self.shared_log_pair()
+        self.vhost("171", dirs=[], scriptalias=[], customlog=["syslog combined"], errorlog=["syslog:local1"])
+        refused = self.run_program("converge", "170")
+        self.assertIn("exclusivity cannot be established", refused.stderr)
+        self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+        self.vhost("171", dirs=[], scriptalias=[], errorlog=["syslog:local1"])
+        self.assertEqual(self.run_program("converge", "170").returncode, 0)
+
     def test_an_ambiguous_directive_never_stops_the_sites_other_logs(self) -> None:
         self.account("172", "kapc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapc")
         error = self.root / "logs/kapc.test_error_log"
@@ -1274,7 +1289,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             path.write_text(f"{value}\n")
         (self.root / "proc/mounts").write_text("sysfs /sys sysfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime,gid=990,hidepid=invisible 0 0\n")
         (self.root / "fstab").write_text("# static\nproc /proc proc defaults,hidepid=invisible,gid=proc 0 0\n")
-        (self.root / "99-praho-kernel.conf").write_text("kernel.dmesg_restrict = 1\n")
+        persisted = {name.replace("/", "."): value for name, value in self.KERNEL_VALUES.items()}
+        (self.root / "99-praho-kernel.conf").write_text("# managed\n" + "".join(f"{k} = {v}\n" for k, v in persisted.items()))
 
     def test_the_kernel_tier_is_skipped_only_inside_a_container(self) -> None:
         (self.root / "container").write_text("")
@@ -1290,6 +1306,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "gid": lambda: (self.root / "proc/mounts").write_text("proc /proc proc rw,gid=4,hidepid=invisible 0 0\n"),
             "fstab": lambda: (self.root / "fstab").write_text("# proc /proc proc defaults,hidepid=invisible,gid=proc 0 0\n"),
             "dropin": (self.root / "99-praho-kernel.conf").unlink,
+            "dropin-truncated": lambda: (self.root / "99-praho-kernel.conf").write_text("kernel.dmesg_restrict = 1\n"),
+            "dropin-wrong": lambda: self.replace_in("99-praho-kernel.conf", "fs.suid_dumpable = 0", "fs.suid_dumpable = 2"),
+            "proc-used": lambda: (self.root / "proc-gid-used").write_text(""),
+            "detector": lambda: (self.root / "detect-odd").write_text(""),
         }
         for name, apply in breaks.items():
             with self.subTest(breaks=name):
@@ -1297,9 +1317,19 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 apply()
                 self.assertEqual(self.check()["controls"]["kernel"], "fail")
 
+    def replace_in(self, name: str, old: str, new: str) -> None:
+        path = self.root / name
+        path.write_text(path.read_text().replace(old, new))
+
+    def test_a_proc_group_with_members_is_not_an_exemption(self) -> None:
+        self.kernel_host()
+        result = self.run_program("check", env={"PROC_MEMBERS": "alice"})
+        self.assertEqual(json.loads(result.stdout)["controls"]["kernel"], "fail")
+
     def test_an_apparmor_kernel_needs_its_own_user_namespace_switch(self) -> None:
         self.kernel_host()
         (self.root / "proc/sys/kernel/unprivileged_userns_clone").unlink()
+        self.replace_in("99-praho-kernel.conf", "kernel.unprivileged_userns_clone = 0", "kernel.apparmor_restrict_unprivileged_userns = 1")
         apparmor = self.root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns"
         apparmor.write_text("0\n")
         self.assertEqual(self.check()["controls"]["kernel"], "fail")

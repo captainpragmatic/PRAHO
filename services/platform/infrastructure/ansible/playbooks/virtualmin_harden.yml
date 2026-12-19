@@ -237,12 +237,22 @@
           {% endfor %}
       vars:
         praho_network_sysctls: *praho_network_sysctls
-      register: praho_network_sysctl_file
+
+    # Live values are compared on every run, so an interrupted run or a later change is repaired too.
+    - name: Read the live network sysctls
+      ansible.builtin.command:
+        argv: "{{ ['sysctl', '-n'] + (praho_network_sysctls | list) }}"
+      vars:
+        praho_network_sysctls: *praho_network_sysctls
+      register: praho_network_live
+      changed_when: false
 
     - name: Apply the network sysctls
       ansible.builtin.command:
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-net.conf]
-      when: praho_network_sysctl_file is changed
+      vars:
+        praho_network_sysctls: *praho_network_sysctls
+      when: (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | dict2items | map(attribute='value') | map('string') | list)
 
     # Disable unnecessary services
     - name: Check for unnecessary services

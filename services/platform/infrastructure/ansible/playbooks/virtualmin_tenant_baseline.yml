@@ -145,20 +145,41 @@
     argv: [systemd-detect-virt, --container]
   register: tenant_container
   changed_when: false
-  failed_when: tenant_container.rc not in [0, 1]
+  # Only two answers are trusted: a named container (0), or exactly "none" (1). Anything else stops the play.
+  failed_when: >-
+    not ((tenant_container.rc == 0 and (tenant_container.stdout | trim) not in ['', 'none'])
+    or (tenant_container.rc == 1 and (tenant_container.stdout | trim) == 'none'))
+
+- name: Record whether this node is a real host
+  ansible.builtin.set_fact:
+    tenant_real_host: "{{ tenant_container.rc == 1 and (tenant_container.stdout | trim) == 'none' }}"
 
 - name: Explain why the kernel tier is skipped
   ansible.builtin.debug:
     msg: "Kernel tier skipped: this node runs in a container ({{ tenant_container.stdout | trim }}), so kernel-global sysctls and the /proc mount are the host's."
-  when: tenant_container.rc == 0
+  when: not tenant_real_host
 
 - name: Apply the kernel tier on a real host
-  when: tenant_container.rc == 1
+  when: tenant_real_host
   block:
     - name: Find which user namespace restriction this kernel offers
       ansible.builtin.stat:
         path: /proc/sys/kernel/apparmor_restrict_unprivileged_userns
       register: tenant_userns_apparmor
+
+    - name: Choose the kernel sysctls
+      ansible.builtin.set_fact:
+        tenant_kernel_sysctls:
+          kernel.yama.ptrace_scope: '2'
+          kernel.dmesg_restrict: '1'
+          kernel.kptr_restrict: '2'
+          fs.suid_dumpable: '0'
+          vm.unprivileged_userfaultfd: '0'
+          kernel.perf_event_paranoid: '3'
+          kernel.unprivileged_bpf_disabled: '1'
+          fs.protected_fifos: '2'
+          fs.protected_regular: '2'
+        tenant_userns_sysctl: "{{ {'kernel.apparmor_restrict_unprivileged_userns': '1'} if tenant_userns_apparmor.stat.exists else {'kernel.unprivileged_userns_clone': '0'} }}"
 
     - name: Install the kernel sysctl drop-in
       ansible.builtin.copy:
@@ -168,34 +189,58 @@
         mode: '0644'
         content: |
           # Managed by PRAHO (ADR-0078). Kernel-global: never applied inside a container.
-          kernel.yama.ptrace_scope = 2
-          kernel.dmesg_restrict = 1
-          kernel.kptr_restrict = 2
-          fs.suid_dumpable = 0
-          vm.unprivileged_userfaultfd = 0
-          kernel.perf_event_paranoid = 3
-          kernel.unprivileged_bpf_disabled = 1
-          fs.protected_fifos = 2
-          fs.protected_regular = 2
-          {% if tenant_userns_apparmor.stat.exists %}
-          kernel.apparmor_restrict_unprivileged_userns = 1
-          {% else %}
-          kernel.unprivileged_userns_clone = 0
-          {% endif %}
-      register: tenant_kernel_sysctls
+          {% for name, value in (tenant_kernel_sysctls | combine(tenant_userns_sysctl)).items() %}
+          {{ name }} = {{ value }}
+          {% endfor %}
+
+    # Live values are compared on every run, so an interrupted run or a later change is repaired too.
+    - name: Read the live kernel sysctls
+      ansible.builtin.command:
+        argv: "{{ ['sysctl', '-n'] + (tenant_kernel_sysctls | combine(tenant_userns_sysctl) | list) }}"
+      register: tenant_kernel_live
+      changed_when: false
 
     - name: Apply the kernel sysctls
       ansible.builtin.command:
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-kernel.conf]
-      when: tenant_kernel_sysctls is changed
+      when: (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | combine(tenant_userns_sysctl) | dict2items | map(attribute='value') | list)
 
     - name: Create the group that may see every process
       ansible.builtin.group:
         name: proc
         system: true
 
+    - name: Read the proc group and the accounts
+      ansible.builtin.getent:
+        database: "{{ item }}"
+      loop: [group, passwd]
+
+    # An existing group of that name could belong to a hosting account; the exemption must be PRAHO's alone.
+    - name: Require the proc group to be a member-less system group no account uses
+      vars:
+        tenant_proc_gid: "{{ ansible_facts.getent_group.proc[1] }}"
+      ansible.builtin.assert:
+        that:
+          - (tenant_proc_gid | int) < 1000
+          - (ansible_facts.getent_group.proc[2] | default('')) == ''
+          - ansible_facts.getent_passwd | dict2items | selectattr('value.2', 'equalto', tenant_proc_gid) | list | length == 0
+        fail_msg: "The proc group is not reserved for PRAHO; refusing to exempt it from hidepid"
+
     - name: Find the services that need every process
       ansible.builtin.service_facts:
+
+    - name: Choose the services that keep seeing every process
+      ansible.builtin.set_fact:
+        tenant_hidepid_units: "{{ ['systemd-logind.service', 'polkit.service'] | select('in', ansible_facts.services) | list }}"
+
+    - name: Create their unit drop-in directories
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.d"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: "{{ tenant_hidepid_units }}"
 
     - name: Let logind and polkit keep seeing every process
       ansible.builtin.copy:
@@ -207,17 +252,32 @@
           # Managed by PRAHO (ADR-0078): /proc is mounted hidepid=invisible,gid=proc.
           [Service]
           SupplementaryGroups=proc
-      loop: "{{ ['systemd-logind.service', 'polkit.service'] | select('in', ansible_facts.services) | list }}"
+      loop: "{{ tenant_hidepid_units }}"
       register: tenant_hidepid_dropins
 
-    - name: Restart the services that gained the proc group
+    - name: Read the groups each running service holds
+      ansible.builtin.shell: |
+        pid=$(systemctl show "$UNIT" -p MainPID --value) || exit 1
+        [ "$pid" != 0 ] || exit 0
+        awk '/^Groups:/ { $1 = ""; print }' "/proc/${pid}/status"
+      environment:
+        UNIT: "{{ item }}"
+      loop: "{{ tenant_hidepid_units }}"
+      register: tenant_hidepid_groups
+      changed_when: false
+
+    # A run interrupted after the drop-in landed still restarts the service on the next run.
+    - name: Restart each service that does not yet hold the proc group
       ansible.builtin.systemd:
         name: "{{ item.item }}"
         state: restarted
         daemon_reload: true
-      loop: "{{ tenant_hidepid_dropins.results | selectattr('changed') | list }}"
+      loop: "{{ tenant_hidepid_groups.results }}"
       loop_control:
         label: "{{ item.item }}"
+      when: >-
+        (tenant_hidepid_dropins.results | selectattr('item', 'equalto', item.item) | first).changed
+        or (item.stdout | trim) != '' and ansible_facts.getent_group.proc[1] not in (item.stdout | split)
 
     - name: Keep /proc hidepid across reboots
       ansible.posix.mount:
@@ -233,10 +293,13 @@
       register: tenant_proc_options
       changed_when: false
 
+    # The live mount must exempt exactly the proc group, not whatever an earlier mount named.
     - name: Hide other accounts' processes now
       ansible.builtin.command:
         argv: [mount, -o, 'remount,hidepid=invisible,gid=proc', /proc]
-      when: "'hidepid=invisible' not in tenant_proc_options.stdout"
+      when: >-
+        'hidepid=invisible' not in (tenant_proc_options.stdout | trim).split(',')
+        or ('gid=' ~ ansible_facts.getent_group.proc[1]) not in (tenant_proc_options.stdout | trim).split(',')
 
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
@@ -380,3 +443,10 @@
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
   loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, dispatcher]
+
+- name: Require the kernel tier the environment calls for
+  ansible.builtin.assert:
+    that:
+      - (tenant_report.stdout | from_json).controls.kernel == ('pass' if tenant_real_host else 'skipped')
+    fail_msg: "Kernel tier did not converge for this {{ 'host' if tenant_real_host else 'container' }}"
+    quiet: true

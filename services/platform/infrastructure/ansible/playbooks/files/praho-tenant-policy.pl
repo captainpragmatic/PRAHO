@@ -836,7 +836,9 @@ sub tenant_site_log_discovery {
                 next unless defined($raw);
                 # Piped and syslog destinations are not files; a relative one is resolved against a ServerRoot
                 # this program does not model, so it cannot be judged.
-                next if $raw =~ /\A\|/ || $raw =~ /\Asyslog(?::|\z)/;
+                next if $raw =~ /\A\|/;
+                # Only ErrorLog has a syslog provider; for access logs "syslog" is a relative file name.
+                next if $name eq 'ErrorLog' && $raw =~ /\Asyslog(?::|\z)/;
                 if ($raw !~ m{\A/}) { push @errors, "Relative log destination: $raw"; next; }
                 my $path = tenant_lexical_path($raw);
                 # Claims stat the destination as written, so the kernel, not this parser, says which file it is.
@@ -977,11 +979,14 @@ sub tenant_sysctl {
 # pass, fail, or skipped inside a container (only the lab profile accepts skipped).
 sub tenant_kernel_verdict {
     open(my $detect, '-|', $detect_virt, '--container') or return 'fail';
-    my $kind = do { local $/; <$detect> };
+    my $kind = do { local $/; <$detect> } // '';
     close($detect);
-    my $container = $? >> 8;
-    return 'skipped' if $container == 0;
-    return 'fail' unless $container == 1;
+    my $status = $?;
+    $kind =~ s/\s+\z//;
+    # Only two answers are trusted: a named container (exit 0), or exactly "none" (exit 1).
+    return 'fail' if $status & 127;
+    return 'skipped' if $status >> 8 == 0 && $kind ne '' && $kind ne 'none';
+    return 'fail' unless $status >> 8 == 1 && $kind eq 'none';
     my %wanted = %kernel_sysctls;
     # The kernel offers one of the two unprivileged user namespace switches.
     if (defined(tenant_sysctl('kernel.apparmor_restrict_unprivileged_userns'))) {
@@ -992,11 +997,22 @@ sub tenant_kernel_verdict {
         my $value = tenant_sysctl($name);
         return 'fail' unless defined($value) && $value == $wanted{$name};
     }
-    # Values that last past a reboot: the drop-in and the fstab line.
+    # Values that last past a reboot: every one of them in the drop-in, and the fstab line.
     my @dropin = lstat($kernel_dropin);
     return 'fail' unless @dropin && Fcntl::S_ISREG($dropin[2]) && $dropin[4] == 0;
-    my $proc_gid = getgrnam('proc');
-    return 'fail' unless defined($proc_gid);
+    open(my $persisted, '<', $kernel_dropin) or return 'fail';
+    my %persisted;
+    while (my $line = <$persisted>) {
+        next if $line =~ /\A\s*(?:[#;]|\z)/;
+        return 'fail' unless $line =~ /\A\s*-?\s*([a-z0-9_.]+)\s*=\s*(-?[0-9]+)\s*\z/;
+        $persisted{$1} = $2;
+    }
+    close($persisted);
+    for my $name (keys %wanted) { return 'fail' unless defined($persisted{$name}) && $persisted{$name} == $wanted{$name}; }
+    # The group exempt from hidepid is PRAHO's alone: a system group with no members that no account uses.
+    my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');
+    return 'fail' unless defined($proc_gid) && $proc_gid < 1000 && ($proc_members // '') eq '';
+    return 'fail' if tenant_gid_has_accounts($proc_gid);
     my $live = 0;
     open(my $mounts, '<', "$proc_root/mounts") or return 'fail';
     while (my $line = <$mounts>) {
@@ -1017,6 +1033,14 @@ sub tenant_kernel_verdict {
     }
     close($table);
     return $persistent ? 'pass' : 'fail';
+}
+
+sub tenant_gid_has_accounts {
+    my ($gid) = @_;
+    setpwent();
+    while (my @user = getpwent()) { if ($user[3] == $gid) { endpwent(); return 1; } }
+    endpwent();
+    return 0;
 }
 
 sub tenant_suid_ok {

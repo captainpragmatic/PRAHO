@@ -10,7 +10,7 @@ from django.conf import settings
 from django.test import SimpleTestCase
 
 PLAYBOOKS = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks"
-KERNEL_GUARD = "tenant_container.rc == 1"
+KERNEL_GUARD = "tenant_real_host"
 
 
 def _tasks(entries: list[dict[str, Any]], guards: tuple[str, ...] = ()) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
@@ -53,8 +53,22 @@ class KernelTierTests(SimpleTestCase):
     def test_the_container_check_fails_closed(self) -> None:
         (detect,) = [task for task, _ in _play_tasks("virtualmin_tenant_baseline.yml") if task.get("name") == "Detect a container"]
         self.assertEqual(detect["ansible.builtin.command"]["argv"], ["systemd-detect-virt", "--container"])
-        # Any answer but "container" (0) or "not a container" (1) stops the play instead of guessing.
-        self.assertEqual(detect["failed_when"], "tenant_container.rc not in [0, 1]")
+        # Any answer but a named container (0) or exactly "none" (1) stops the play instead of guessing.
+        condition = " ".join(detect["failed_when"].split())
+        self.assertIn("tenant_container.rc == 0 and (tenant_container.stdout | trim) not in ['', 'none']", condition)
+        self.assertIn("tenant_container.rc == 1 and (tenant_container.stdout | trim) == 'none'", condition)
+        (decide,) = [task for task, _ in _play_tasks("virtualmin_tenant_baseline.yml") if task.get("name") == "Record whether this node is a real host"]
+        self.assertIn("== 'none'", decide["ansible.builtin.set_fact"]["tenant_real_host"])
+
+    def test_unit_drop_in_directories_exist_before_the_drop_ins(self) -> None:
+        names = [task.get("name") for task, _ in _play_tasks("virtualmin_tenant_baseline.yml")]
+        self.assertLess(names.index("Create their unit drop-in directories"), names.index("Let logind and polkit keep seeing every process"))
+
+    def test_the_final_assertion_requires_the_kernel_verdict_the_environment_calls_for(self) -> None:
+        (final,) = [
+            task for task, _ in _play_tasks("virtualmin_tenant_baseline.yml") if task.get("name") == "Require the kernel tier the environment calls for"
+        ]
+        self.assertEqual(final["ansible.builtin.assert"]["that"], ["(tenant_report.stdout | from_json).controls.kernel == ('pass' if tenant_real_host else 'skipped')"])
 
     def test_no_other_play_writes_a_kernel_global_setting(self) -> None:
         for name in ("virtualmin_harden.yml", "virtualmin.yml"):
