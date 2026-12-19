@@ -81,6 +81,39 @@ sub list_domains {
 sub lock_domain { lock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
 sub unlock_domain { unlock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
 sub save_domain { write_file("$domains_dir/$_[0]->{'id'}", $_[0]); }
+sub write_file_contents { open(my $f, '>', $_[0]) or die; print $f $_[1]; close $f or die; }
+sub require_apache {}
+sub obtain_lock_web {}
+sub release_lock_web {}
+sub register_post_action { open(my $l, '>>', "$root/post-actions") or die; print $l "registered\n"; close $l; }
+sub run_post_actions {}
+sub restart_apache {}
+sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
+sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
+sub get_apache_virtual {
+    my ($name, $port) = @_;
+    my ($d) = grep { $_->{'dom'} eq $name } list_domains();
+    my $file = "$root/vhosts/$d->{'id'}-$port.json";
+    return () unless -f $file;
+    my $members = JSON::PP::decode_json(read_file_contents($file));
+    $members->{'file'} = $file;
+    return ({file => $file, line => 0}, $members);
+}
+sub flush_file_lines {
+    my ($file) = @_;
+    my $members = $main::vhost_cache{$file} or return;
+    my %copy = %$members; delete $copy{'file'};
+    write_file_contents($file, JSON::PP->new->canonical->encode(\%copy));
+}
+package apache;
+sub get_config { return []; }
+sub find_directive_struct { my ($n, $v) = @_; $main::vhost_cache{$v->{'file'}} = $v; return map { {words => [$_]} } @{$v->{'dirs'}}; }
+sub save_directive_struct { my ($old, $new, $v) = @_; $v->{'dirs'} = [grep { $_ ne $old->{'words'}->[0] } @{$v->{'dirs'}}]; }
+sub find_directive { my ($n, $v) = @_; $main::vhost_cache{$v->{'file'}} = $v; return @{$v->{'scriptalias'} || []}; }
+sub save_directive { my ($n, $values, $v) = @_; $v->{'scriptalias'} = [@$values]; }
+sub test_config { return -e "$ENV{'PRAHO_NATIVE_FIXTURE'}/apache-refuses" ? 'refused' : undef; }
+sub flush_config_cache {}
+package virtual_server;
 read_file("$module_config_directory/config", \%config);
 1;
 """
@@ -129,6 +162,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
         systemctl = self.root / "systemctl"
         systemctl.write_text(f'#!/bin/sh\n[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n')
         systemctl.chmod(0o755)
+        dpkg_query = self.root / "dpkg-query"
+        dpkg_query.write_text(
+            f'#!/bin/sh\nfor last; do :; done\nif [ -e "{self.root}/installed-$last" ]; then printf "install ok installed"; '
+            'else printf "unknown ok not-installed"; fi\n'
+        )
+        dpkg_query.chmod(0o755)
+        (self.root / "mods-enabled").mkdir()
+        (self.root / "vhosts").mkdir()
         source = SOURCE.read_text()
         replacements = {
             "unless $> == 0": "unless 1",
@@ -140,6 +181,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/local/libexec/praho-usage-hook": str(self.hook),
             "/usr/sbin/usermod": str(usermod),
             "/usr/bin/systemctl": str(systemctl),
+            "/etc/apache2/mods-enabled": str(self.root / "mods-enabled"),
+            "/usr/bin/dpkg-query": str(dpkg_query),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
         for original, replacement in replacements.items():
@@ -325,7 +368,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_root_never_changes_a_name_that_belongs_to_another_identity(self) -> None:
         self.account("108", "theta", login_shell="/bin/bash", gecos="x", owner="x", uid=2002)
-        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi"])
         refused = self.run_program("converge", "108")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("identity", refused.stderr)
@@ -361,9 +404,86 @@ class TenantPolicyProgramTests(SimpleTestCase):
         report = self.check()
         self.assertEqual((report["accounts"]["dirty"], report["accounts"]["drift"]), (0, []))
 
+    def vhost(self, identity: str, port: int = 80, **members: object) -> Path:
+        path = self.root / "vhosts" / f"{identity}-{port}.json"
+        path.write_text(json.dumps(members, sort_keys=True))
+        return path
+
+    def test_apply_templates_drops_cgi_from_new_vhosts_and_keeps_every_other_line(self) -> None:
+        web = "\t".join(
+            [
+                "ServerName ${DOM}",
+                'CustomLog /var/log/praho/usage.log "v1 x ${ID} %{end:usec}t %B"',
+                "CustomLog /var/log/virtualmin/${DOM}_access_log combined",
+                "ScriptAlias /cgi-bin/ ${HOME}/cgi-bin/",
+                "<Directory ${HOME}/public_html>",
+                "    Require all granted",
+                "</Directory>",
+                "<Directory ${HOME}/cgi-bin>",
+                "    Require all granted",
+                "    AllowOverride All",
+                "</Directory>",
+            ]
+        )
+        self.write_config({**self.config(), "apache_config": web, "cgimode": "fcgiwrap"})
+        (self.native / "templates/5").write_text("web_cgimode=fcgiwrap\nweb=ScriptAlias /cgi-bin/ x\tServerName y\n")
+        (self.native / "templates/6").write_text("web_cgimode=none\nweb=\n")
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        config = self.config()
+        self.assertEqual(config["cgimode"], "none")
+        self.assertEqual(
+            config["apache_config"].split("\t"),
+            [
+                "ServerName ${DOM}",
+                'CustomLog /var/log/praho/usage.log "v1 x ${ID} %{end:usec}t %B"',
+                "CustomLog /var/log/virtualmin/${DOM}_access_log combined",
+                "<Directory ${HOME}/public_html>",
+                "    Require all granted",
+                "</Directory>",
+            ],
+        )
+        self.assertEqual((self.native / "templates/5").read_text(), "web=ServerName y\nweb_cgimode=none\n")
+        self.assertIn("changed=0", self.run_program("apply-templates").stdout)
+
+    def test_converge_turns_off_an_accounts_cgi_and_cleans_its_sub_servers_vhosts(self) -> None:
+        self.account(
+            "120", "nu", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account",
+            web="1", ssl="1", home="/home/nu", fake_cgi="fcgiwrap",
+        )
+        (self.native / "domains/121").write_text("id=121\ndom=sub.nu.test\nparent=120\nweb=1\nhome=/home/nu/domains/sub\n")
+        plain = self.vhost("120", dirs=["/home/nu/public_html", "/home/nu/cgi-bin"], scriptalias=["/cgi-bin/ /home/nu/cgi-bin/"])
+        secure = self.vhost("120", 443, dirs=["/home/nu/cgi-bin/"], scriptalias=[])
+        child = self.vhost("121", dirs=["/home/nu/domains/sub/cgi-bin"], scriptalias=[])
+        self.assertEqual(self.check()["accounts"]["drift"], ["120:cgi"])
+        result = self.run_program("converge", "120")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(plain.read_text()), {"dirs": ["/home/nu/public_html"], "scriptalias": []})
+        self.assertEqual(json.loads(secure.read_text())["dirs"], [])
+        self.assertEqual(json.loads(child.read_text())["dirs"], [])
+        self.assertEqual(self.domain("120")["fake_cgi"], "")
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+        self.assertTrue((self.root / "post-actions").exists())
+
+    def test_a_vhost_apache_refuses_is_restored_and_the_failure_recorded(self) -> None:
+        self.account("122", "xi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/xi")
+        original = json.dumps({"dirs": ["/home/xi/cgi-bin"], "scriptalias": []}, sort_keys=True)
+        path = self.vhost("122", dirs=["/home/xi/cgi-bin"], scriptalias=[])
+        (self.root / "apache-refuses").write_text("")
+        self.assertNotEqual(self.run_program("converge", "122").returncode, 0)
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(self.check()["accounts"]["failed"], 1)
+
+    def test_an_enabled_script_module_or_installed_cgi_runner_fails_the_cgi_control(self) -> None:
+        self.assertEqual(self.check()["controls"]["cgi"], "pass")
+        (self.root / "mods-enabled/cgid.load").write_text("")
+        self.assertEqual(self.check()["controls"]["cgi"], "fail")
+        (self.root / "mods-enabled/cgid.load").unlink()
+        (self.root / "installed-fcgiwrap").write_text("")
+        self.assertEqual(self.check()["controls"]["cgi"], "fail")
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("cgi", "htaccess", "php_pool", "files", "logs", "suid", "kernel", "update_safety"):
+        for control in ("htaccess", "php_pool", "files", "logs", "suid", "kernel", "update_safety"):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:

@@ -39,6 +39,11 @@ my $seed_field = 'praho_seed';
 # name:type:opts:desc:show:visible. Not listed (show 0), hidden from domain owners (visible 2).
 my $seed_declaration = "$seed_field:0::PRAHO recovery seed:0:2";
 my $lock_seconds = 30;
+# CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
+my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
+my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
+my $apache_mods = '/etc/apache2/mods-enabled';
+my $dpkg_query = '/usr/bin/dpkg-query';
 my @controls = qw(templates shell gecos cgi htaccess php_pool files logs suid kernel update_safety dispatcher);
 
 die "Root required\n" unless $> == 0;
@@ -119,17 +124,38 @@ sub tenant_template_paths {
 # Template 0 lives in the module config under its own key names; custom templates use template keys.
 sub tenant_template_keys {
     my ($path) = @_;
-    return $path eq "$module_config_directory/config" ? {shell => 'defushell'} : {shell => 'ushell'};
+    return $path eq "$module_config_directory/config"
+        ? {shell => 'defushell', cgi => 'cgimode', web => ['apache_config', 'apache_ssl_config']}
+        : {shell => 'ushell', cgi => 'web_cgimode', web => ['web', 'web_ssl']};
+}
+
+# The Apache directives a template copies into every new vhost, without CGI: no ScriptAlias and no cgi-bin
+# directory block. Other lines, including the usage reconciler's CustomLog, are left exactly as they are.
+sub tenant_web_value {
+    my ($value) = @_;
+    return $value if !defined($value) || $value eq '' || $value eq 'none';
+    my ($skipping, @output) = (0);
+    for my $line (split(/\t/, $value, -1)) {
+        if ($skipping) { $skipping = 0 if $line =~ m{\A\s*</Directory>\s*\z}i; next; }
+        if ($line =~ m{\A\s*<Directory\s+"?\$\{HOME\}/cgi-bin/?"?\s*>}i) { $skipping = 1; next; }
+        next if $line =~ m{\A\s*ScriptAlias\s+/cgi-bin/}i;
+        push @output, $line;
+    }
+    return join("\t", @output);
 }
 
 sub tenant_template_wanted {
     my ($path, $values) = @_;
     my $keys = tenant_template_keys($path);
+    my $main = $path eq "$module_config_directory/config";
     my %wanted;
     # A custom template that inherits ("none" or absent) follows template 0.
-    my $shell = $values->{$keys->{'shell'}};
-    $wanted{$keys->{'shell'}} = $owner_shell
-        if $path eq "$module_config_directory/config" || (defined($shell) && $shell ne '' && $shell ne 'none');
+    my $inherits = sub { my $value = $values->{$_[0]}; return !defined($value) || $value eq '' || $value eq 'none'; };
+    $wanted{$keys->{'shell'}} = $owner_shell if $main || !$inherits->($keys->{'shell'});
+    $wanted{$keys->{'cgi'}} = 'none' if $main || !$inherits->($keys->{'cgi'});
+    for my $key (@{$keys->{'web'}}) {
+        $wanted{$key} = tenant_web_value($values->{$key}) unless $inherits->($key);
+    }
     return \%wanted;
 }
 
@@ -218,7 +244,7 @@ sub tenant_owner_matches {
 sub tenant_account_drift {
     my ($domain) = @_;
     my $user = tenant_user($domain);
-    return ('shell', 'gecos') unless tenant_owner_matches($domain, $user);
+    return ('shell', 'gecos', 'cgi') unless tenant_owner_matches($domain, $user);
     my @drift;
     my $shell = $user->[8] // '';
     if (tenant_disabled_unix($domain)) {
@@ -231,7 +257,121 @@ sub tenant_account_drift {
     }
     push @drift, 'gecos' unless ($user->[6] // '') eq $neutral_description
         && ($domain->{'owner'} // '') eq $neutral_description;
+    my %web;
+    for my $site (tenant_web_domains($domain)) {
+        my %issues = tenant_vhost_issues($site);
+        $web{$_}++ for keys %issues;
+    }
+    push @drift, grep { $web{$_} } qw(cgi);
     return @drift;
+}
+
+# A top-level account and its own sub-servers share the owner, and each has its own vhosts.
+sub tenant_web_domains {
+    my ($top) = @_;
+    return grep { ($_->{'id'} eq $top->{'id'} || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'} && $_->{'web'} }
+        &list_domains();
+}
+
+sub tenant_vhosts {
+    my ($domain) = @_;
+    &require_apache();
+    my @found;
+    my %seen;
+    for my $port ($domain->{'web_port'} || 80, $domain->{'ssl'} ? ($domain->{'web_sslport'} || 443) : ()) {
+        my ($virt, $vconf) = &get_apache_virtual($domain->{'dom'}, $port);
+        next unless $virt;
+        next if $seen{"$virt->{'file'}:$virt->{'line'}"}++;
+        push @found, [$virt, $vconf];
+    }
+    return @found;
+}
+
+# Each live vhost problem this program repairs, by control.
+sub tenant_vhost_issues {
+    my ($domain) = @_;
+    my %issues;
+    $issues{'cgi'}++ if &get_domain_cgi_mode($domain);
+    for my $pair (tenant_vhosts($domain)) {
+        my ($virt, $vconf) = @$pair;
+        $issues{'cgi'}++ if grep { $_->{'words'}->[0] eq "$domain->{'home'}/cgi-bin" || $_->{'words'}->[0] eq "$domain->{'home'}/cgi-bin/" }
+            &apache::find_directive_struct('Directory', $vconf);
+        $issues{'cgi'}++ if grep { m{\A/cgi-bin/?\s} } &apache::find_directive('ScriptAlias', $vconf);
+    }
+    return %issues;
+}
+
+sub tenant_snapshot {
+    my ($snapshots, $path) = @_;
+    return if exists $snapshots->{$path};
+    my $contents = &read_file_contents($path);
+    die "Native configuration cannot be read\n" unless defined($contents);
+    $snapshots->{$path} = $contents;
+}
+
+# Repair one web domain's vhosts. Every edited file is restored if Apache would refuse the result.
+sub tenant_converge_vhosts {
+    my ($domain) = @_;
+    my $changes = 0;
+    if (&get_domain_cgi_mode($domain)) {
+        # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
+        my $error = &save_domain_cgi_mode($domain, '');
+        die "CGI could not be turned off: $error\n" if $error;
+        $changes++;
+    }
+    &require_apache();
+    &obtain_lock_web($domain);
+    my %snapshots;
+    my $ok = eval {
+        my $conf = &apache::get_config();
+        for my $pair (tenant_vhosts($domain)) {
+            my ($virt, $vconf) = @$pair;
+            my $edits = 0;
+            for my $dir (&apache::find_directive_struct('Directory', $vconf)) {
+                next unless $dir->{'words'}->[0] =~ m{\A\Q$domain->{'home'}\E/cgi-bin/?\z};
+                tenant_snapshot(\%snapshots, $virt->{'file'});
+                &apache::save_directive_struct($dir, undef, $vconf, $conf);
+                $edits++;
+            }
+            my @aliases = &apache::find_directive('ScriptAlias', $vconf);
+            my @kept = grep { !m{\A/cgi-bin/?\s} } @aliases;
+            if (@kept != @aliases) {
+                tenant_snapshot(\%snapshots, $virt->{'file'});
+                &apache::save_directive('ScriptAlias', \@kept, $vconf, $conf);
+                $edits++;
+            }
+            &flush_file_lines($virt->{'file'}) if $edits;
+            $changes += $edits;
+        }
+        if (%snapshots) {
+            my $error = &apache::test_config();
+            die "Apache refused the repaired vhost\n" if defined($error);
+        }
+        1;
+    };
+    my $failure = $@;
+    if (!$ok) {
+        &write_file_contents($_, $snapshots{$_}) for keys %snapshots;
+        &apache::flush_config_cache() if defined(&apache::flush_config_cache);
+    }
+    &release_lock_web($domain);
+    die $failure unless $ok;
+    &register_post_action(\&restart_apache) if %snapshots;
+    return $changes;
+}
+
+sub tenant_installed_package {
+    my ($name) = @_;
+    open(my $query, '-|', $dpkg_query, '-W', '-f=${Status}', $name) or return 0;
+    my $status = do { local $/; <$query> } // '';
+    close($query);
+    return $status eq 'install ok installed' ? 1 : 0;
+}
+
+sub tenant_cgi_node_ok {
+    return 0 if grep { -e "$apache_mods/$_.load" } @cgi_modules;
+    return 0 if grep { tenant_installed_package($_) } @cgi_packages;
+    return 1;
 }
 
 sub tenant_run {
@@ -241,8 +381,11 @@ sub tenant_run {
 
 sub tenant_converge_domain {
     my ($domain) = @_;
-    &lock_domain($domain);
     my $changes = 0;
+    # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
+    $changes += tenant_converge_vhosts($_) for tenant_web_domains($domain);
+    &run_post_actions();
+    &lock_domain($domain);
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
         # Re-read under the lock: the account may have changed while this waited.
@@ -336,7 +479,7 @@ sub tenant_check {
     my (%accounts, @drift);
     my %verdict = map { $_ => 'fail' } @controls;
     my @domains = tenant_top_domains();
-    my %account_controls = map { $_ => 1 } qw(shell gecos);
+    my %account_controls = map { $_ => 1 } qw(shell gecos cgi);
     my %failing;
     for my $domain (@domains) {
         for my $control (tenant_account_drift($domain)) {
@@ -345,6 +488,7 @@ sub tenant_check {
         }
     }
     $verdict{$_} = $failing{$_} ? 'fail' : 'pass' for keys %account_controls;
+    $verdict{'cgi'} = 'fail' unless tenant_cgi_node_ok();
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;

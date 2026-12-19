@@ -165,3 +165,43 @@ def test_a_failed_repair_is_reported_until_it_succeeds(lab: Lab) -> None:
     finally:
         lab.exec("systemctl", "start", "praho-tenant-repair.path")
         lab.remove_domain(domain)
+
+
+def http_status(lab: Lab, host: str, path: str) -> str:
+    return lab.exec(
+        "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", f"Host: {host}", f"http://127.0.0.1{path}"
+    ).strip()
+
+
+def test_cgi_runs_nothing_and_a_reenabled_cgi_path_is_repaired(lab: Lab) -> None:
+    harden_webmin(lab)
+    modules = lab.exec("apache2ctl", "-M")
+    for module in ("cgi_module", "cgid_module", "fcgid_module", "suexec_module", "userdir_module"):
+        assert f" {module} " not in modules, module
+    for package in ("fcgiwrap", "apache2-suexec-custom"):
+        status = lab.exec("sh", "-c", f"dpkg-query -W -f='${{Status}}' {package} 2>/dev/null || true")
+        assert status != "install ok installed", package
+    with lab.domain("contract-tenant-cgi.praho.test", "contracttg") as domain:
+        home = "/home/contracttg"
+        vhost = f"/etc/apache2/sites-available/{domain}.conf"
+        assert "cgi-bin" not in lab.exec("cat", vhost)
+        lab.exec("sh", "-c", f"mkdir -p {home}/cgi-bin && printf '#!/bin/sh\\necho Content-Type: text/plain\\necho\\necho ran\\n' > {home}/cgi-bin/probe.cgi && chmod 755 {home}/cgi-bin/probe.cgi && chown -R contracttg: {home}/cgi-bin")
+        assert http_status(lab, domain, "/cgi-bin/probe.cgi") == "404"
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        try:
+            # Weakened twin: the native default (a script module and a cgi-bin alias) really executes the probe.
+            lab.exec("a2enmod", "-q", "cgid")
+            lab.exec(
+                "sed", "-i", f"s#^\\(\\s*DocumentRoot .*\\)$#\\1\\n    ScriptAlias /cgi-bin/ {home}/cgi-bin/\\n    <Directory {home}/cgi-bin>\\n        Require all granted\\n    </Directory>#", vhost,
+            )
+            lab.exec("systemctl", "reload", "apache2")
+            assert lab.exec("curl", "-s", "-H", f"Host: {domain}", "http://127.0.0.1/cgi-bin/probe.cgi").strip() == "ran"
+            weak = report(lab)
+            assert weak["controls"]["cgi"] == "fail"
+            assert f"{identity}:cgi" in weak["accounts"]["drift"]
+            lab.exec("perl", POLICY, "converge", identity)
+        finally:
+            harden_webmin(lab)
+        assert "cgi-bin" not in lab.exec("cat", vhost)
+        assert http_status(lab, domain, "/cgi-bin/probe.cgi") == "404"
+        assert report(lab)["controls"]["cgi"] == "pass"

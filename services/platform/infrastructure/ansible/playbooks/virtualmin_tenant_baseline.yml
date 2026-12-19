@@ -35,6 +35,38 @@
   register: tenant_accounts
   changed_when: "'changed=0' not in tenant_accounts.stdout"
 
+# Accounts are off fcgiwrap now, so nothing serves from these any more.
+- name: Remove the CGI runners
+  ansible.builtin.apt:
+    name: [fcgiwrap, apache2-suexec-custom, apache2-suexec-pristine]
+    state: absent
+    purge: true
+
+- name: Find enabled Apache modules that execute scripts or publish user directories
+  ansible.builtin.stat:
+    path: "/etc/apache2/mods-enabled/{{ item }}.load"
+  loop: [cgi, cgid, fcgid, suexec, userdir]
+  register: tenant_cgi_modules
+
+- name: Disable Apache modules that execute scripts or publish user directories
+  ansible.builtin.command:
+    argv: [a2dismod, -q, "{{ item.item }}"]
+  loop: "{{ tenant_cgi_modules.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: tenant_cgi_disabled
+
+- name: Validate Apache without the script modules
+  ansible.builtin.command: apache2ctl configtest
+  changed_when: false
+  when: tenant_cgi_disabled.changed
+
+- name: Load Apache without the script modules
+  ansible.builtin.service:
+    name: apache2
+    state: reloaded
+  when: tenant_cgi_disabled.changed
+
 - name: Install the tenant repair service
   ansible.builtin.copy:
     dest: /etc/systemd/system/praho-tenant-repair.service
@@ -89,4 +121,4 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, dispatcher]
+  loop: [templates, shell, gecos, cgi, dispatcher]
