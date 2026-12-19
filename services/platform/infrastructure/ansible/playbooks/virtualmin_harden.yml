@@ -317,6 +317,10 @@
         group: root
         mode: '0644'
 
+    # Tenant isolation baseline (#771, ADR-0078): owner shell, account descriptions, templates and repairs.
+    - name: Converge the tenant isolation baseline
+      ansible.builtin.import_tasks: virtualmin_tenant_baseline.yml
+
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers
 

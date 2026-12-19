@@ -80,7 +80,13 @@ from .virtualmin_revoked_create import (
 )
 from .virtualmin_security import connection_identity
 from .virtualmin_units import quota_parameters
-from .virtualmin_validators import DEFAULT_VIRTUALMIN_TEMPLATE, WEB_ONLY_VIRTUALMIN_FEATURES, VirtualminValidator
+from .virtualmin_validators import (
+    DEFAULT_VIRTUALMIN_TEMPLATE,
+    NEUTRAL_ACCOUNT_DESCRIPTION,
+    RECOVERY_SEED_FIELD,
+    WEB_ONLY_VIRTUALMIN_FEATURES,
+    VirtualminValidator,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -135,8 +141,9 @@ def create_domain_params(  # noqa: PLR0913  # One keyword per remote.cgi paramet
         "user": username,
         "pass": password,
         "template": template,
-        # The recovery seed, as the server description (8.x has no --comment).
-        "desc": recovery_seed,
+        # GECOS carries the description; the seed goes to the root-only custom field (ADR-0078).
+        "desc": NEUTRAL_ACCOUNT_DESCRIPTION,
+        "field-" + RECOVERY_SEED_FIELD: recovery_seed,
         "no-email": "",
         # Explicit flags prevent mutable templates/defaults from introducing
         # customer Webmin, mail/DNS or additional plugins on a web destination.

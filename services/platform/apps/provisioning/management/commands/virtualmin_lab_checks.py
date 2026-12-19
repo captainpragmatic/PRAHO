@@ -53,6 +53,7 @@ never touches the round-trip domain on vm-a. Each check fails the command:
 from __future__ import annotations
 
 import io
+import json
 import logging
 import re
 import select
@@ -82,6 +83,7 @@ from apps.provisioning.management.commands._virtualmin_lab import (
     refuse_unless_lab_settings,
 )
 from apps.provisioning.management.commands.virtualmin_lab_roundtrip import node_exec
+from apps.provisioning.virtualmin_validators import NEUTRAL_ACCOUNT_DESCRIPTION
 
 logger = logging.getLogger(__name__)
 
@@ -389,7 +391,11 @@ class Command(BaseCommand):
         features = set(listing_attribute(values, "Features").split())
         self._ok("default features enabled", {"unix", "dir", "web", "mysql"} <= features, features)
         description = listing_attribute(values, "Description")
-        self._ok("recovery seed stored as the description", description.startswith("PRAHO="), description)
+        self._ok(
+            "the description is neutral and the seed stays out of the listing",
+            description == NEUTRAL_ACCOUNT_DESCRIPTION and "PRAHO=" not in json.dumps(values),
+            description,
+        )
 
         account.refresh_from_db()
         return account

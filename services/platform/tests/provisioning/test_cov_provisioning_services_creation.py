@@ -81,9 +81,11 @@ class VirtualminCreationCoverageTests(VirtualminServiceCoverageCase):
         self.assertEqual(job.status, "completed")
         self.assertEqual(job.parameters["task_budget_seconds"], 777)
         self.assertEqual(
-            {key: value for key, value in self.requests[-1].items() if key != "desc"},
+            self.requests[-1],
             {
                 "program": "create-domain",
+                "desc": "Hosting account",
+                "field-praho_seed": job.parameters["recovery_seed"],
                 "no-email": "",
                 "quota": "0",
                 "uquota": "0",

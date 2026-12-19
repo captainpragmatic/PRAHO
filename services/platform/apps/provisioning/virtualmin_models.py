@@ -545,11 +545,11 @@ class VirtualminAccount(models.Model):
 
     def get_recovery_seed(self) -> str:
         """
-        Generate the recovery seed stored as the Virtualmin server description.
+        Generate the recovery seed stored in the account's root-only praho_seed custom field.
 
         Format: "PRAHO=service_id|CID=customer_id|STATUS=status", at most 200
-        characters. create-domain takes it as --desc, which refuses ":"
-        (Virtualmin 8.x has no --comment option at all).
+        characters, with no ":" (the custom-field and older --desc forms both refuse it).
+        It never goes in the description: Virtualmin copies that into world-readable GECOS.
         """
         parts = []
 
@@ -566,7 +566,7 @@ class VirtualminAccount(models.Model):
     @classmethod
     def parse_recovery_seed(cls, seed: str) -> dict[str, Any]:
         """
-        Parse a recovery seed from the Virtualmin server description.
+        Parse a recovery seed (the praho_seed custom field, or an older node's description).
 
         Accepts the current "KEY=value" form and the older "KEY:value" one.
 

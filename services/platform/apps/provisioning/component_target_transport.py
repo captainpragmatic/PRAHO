@@ -19,6 +19,7 @@ from .virtualmin_models import VirtualminServer
 from .virtualmin_node_capability import destination_refusal
 from .virtualmin_security import connection_identity
 from .virtualmin_units import quota_parameters
+from .virtualmin_validators import NEUTRAL_ACCOUNT_DESCRIPTION
 
 TARGET_PHASES = {
     "target_prepare": frozenset({"restoring"}),
@@ -69,7 +70,7 @@ def target_operation_variables(
             "domain": source["domain"],
             "user": source["owner"],
             "template": "Default Settings",
-            "desc": "PRAHO selected website " + source["domain"],
+            "desc": NEUTRAL_ACCOUNT_DESCRIPTION,
             "no-email": "",
             **dict.fromkeys(FEATURES, ""),
             **quota_parameters(limits["disk_quota_mb"], limits["bandwidth_quota_mb"]),

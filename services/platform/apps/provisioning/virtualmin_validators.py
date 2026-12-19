@@ -23,6 +23,10 @@ MAX_TEMPLATE_NAME_LENGTH = 50
 # there is no template called "Default" (create-domain: "Unknown template name").
 DEFAULT_VIRTUALMIN_TEMPLATE = "Default Settings"
 WEB_ONLY_VIRTUALMIN_FEATURES = ("unix", "dir", "web", "ssl", "logrotate", "mysql")
+# The description becomes the owner's world-readable GECOS, so it names nothing (ADR-0078). The recovery
+# seed lives in a root-only custom field that the tenant baseline declares and that backups carry.
+NEUTRAL_ACCOUNT_DESCRIPTION = "Hosting account"
+RECOVERY_SEED_FIELD = "praho_seed"
 MAX_PARAMETER_VALUE_LENGTH = 1000
 # Parameters that carry a domain name. Virtualmin turns each parameter into a command-line option,
 # so a domain value starting with "-" would be read as another option.

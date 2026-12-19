@@ -1,0 +1,364 @@
+"""Exercise the real tenant baseline program against a substituted native Virtualmin boundary.
+
+Only root identity, filesystem locations, the passwd lookup and usermod are substituted. Template,
+account and dispatcher logic run unmodified.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from django.test import SimpleTestCase
+
+FILES = Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files"
+SOURCE = FILES / "praho-tenant-policy.pl"
+HOOK = FILES / "praho-usage-hook"
+CONTROLS = {
+    "templates",
+    "shell",
+    "gecos",
+    "cgi",
+    "htaccess",
+    "php_pool",
+    "files",
+    "logs",
+    "suid",
+    "kernel",
+    "update_safety",
+    "dispatcher",
+}
+
+NATIVE = r"""
+use JSON::PP ();
+our (%config, $module_config_directory, $templates_dir, $custom_fields_file, $domains_dir, @list_templates_cache);
+my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
+$module_config_directory = "$root/native";
+$templates_dir = "$module_config_directory/templates";
+$custom_fields_file = "$module_config_directory/custom-fields";
+$domains_dir = "$module_config_directory/domains";
+sub read_file {
+    my ($path, $hash) = @_;
+    open(my $f, '<', $path) or return 0;
+    while (my $line = <$f>) { chomp $line; my ($k, $v) = split(/=/, $line, 2); $hash->{$k} = $v if defined $v; }
+    close $f;
+    return 1;
+}
+sub write_file {
+    my ($path, $hash) = @_;
+    open(my $f, '>', $path) or die; print $f map { "$_=$hash->{$_}\n" } sort keys %$hash; close $f or die;
+}
+sub save_module_config { write_file("$module_config_directory/config", $_[0]); %config = %{$_[0]}; }
+sub read_file_contents { open(my $f, '<', $_[0]) or return undef; local $/; return <$f>; }
+sub lock_file { open(my $l, '>>', "$root/locks") or die; print $l "lock $_[0]\n"; close $l; }
+sub unlock_file { open(my $l, '>>', "$root/locks") or die; print $l "unlock $_[0]\n"; close $l; }
+sub list_custom_fields {
+    my @rv;
+    open(my $f, '<', $custom_fields_file) or return ();
+    while (my $line = <$f>) {
+        chomp $line; my @a = split(/:/, $line, 6);
+        push @rv, {name => $a[0], type => $a[1], opts => $a[2], desc => $a[3], show => $a[4], visible => $a[5]};
+    }
+    return @rv;
+}
+sub save_custom_fields {
+    open(my $f, '>', $custom_fields_file) or die;
+    print $f join(':', @$_{qw(name type opts desc show visible)}), "\n" for @{$_[0]};
+    close $f or die;
+}
+sub get_domain {
+    my ($id) = @_;
+    my %d; read_file("$domains_dir/$id", \%d) or return undef;
+    return \%d;
+}
+sub list_domains {
+    opendir(my $dir, $domains_dir) or return ();
+    return map { get_domain($_) } sort grep { /^\d+$/ } readdir($dir);
+}
+sub lock_domain { lock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
+sub unlock_domain { unlock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
+sub save_domain { write_file("$domains_dir/$_[0]->{'id'}", $_[0]); }
+read_file("$module_config_directory/config", \%config);
+1;
+"""
+
+# usermod substitute: edits the fixture passwd file the substituted getpwnam reads.
+USERMOD = r"""#!/usr/bin/perl
+use strict; use warnings;
+my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
+exit(9) if -e "$root/usermod-fails";
+my ($flag, $value, $user) = @ARGV;
+my $field = $flag eq '-s' ? 6 : $flag eq '-c' ? 4 : die "unsupported flag\n";
+open(my $in, '<', "$root/passwd") or die; my @lines = <$in>; close $in;
+for (@lines) { my @f = split(/:/, $_, -1); chomp $f[-1]; if ($f[0] eq $user) { $f[$field] = $value; $_ = join(':', @f) . "\n"; } }
+open(my $out, '>', "$root/passwd") or die; print $out @lines; close $out;
+open(my $log, '>>', "$root/usermod-calls") or die; print $log "@ARGV\n"; close $log;
+"""
+
+PASSWD_LOOKUP = r"""sub tenant_user {
+    my ($domain) = @_;
+    open(my $f, '<', "$ENV{'PRAHO_NATIVE_FIXTURE'}/passwd") or return [];
+    while (my $line = <$f>) {
+        chomp $line; my @f = split(/:/, $line, -1);
+        # getpwnam order: name, passwd, uid, gid, quota, comment, gcos, dir, shell
+        return [$f[0], $f[1], $f[2], $f[3], '', '', $f[4], $f[5], $f[6]] if $f[0] eq $domain->{'user'};
+    }
+    return [];
+}"""
+
+
+class TenantPolicyProgramTests(SimpleTestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.native = self.root / "native"
+        (self.native / "templates").mkdir(parents=True)
+        (self.native / "domains").mkdir()
+        (self.root / "usage").mkdir()
+        self.hook = self.root / "praho-usage-hook"
+        self.hook.write_text("#!/bin/sh\n/usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty\n")
+        self.hook.chmod(0o755)
+        self.write_config({"hashpass": "1", "defushell": "none", "shell": "/dev/null", "post_command": str(self.hook)})
+        (self.root / "passwd").write_text("")
+        usermod = self.root / "usermod"
+        usermod.write_text(USERMOD)
+        usermod.chmod(0o755)
+        source = SOURCE.read_text()
+        replacements = {
+            "unless $> == 0": "unless 1",
+            # The dispatcher must be root-owned; the test's files belong to the test user.
+            "$info[4] == 0": "$info[4] == $<",
+            "/usr/share/webmin/virtual-server": str(self.native),
+            "/var/lib/praho/tenant": str(self.root / "tenant"),
+            "/var/lib/praho/usage/lock": str(self.root / "usage/lock"),
+            "/usr/local/libexec/praho-usage-hook": str(self.hook),
+            "/usr/sbin/usermod": str(usermod),
+            "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
+        }
+        for original, replacement in replacements.items():
+            self.assertIn(original, source)
+            source = source.replace(original, replacement)
+        (self.native / "virtual-server-lib.pl").write_text(NATIVE)
+        self.program = self.root / "tenant.pl"
+        self.program.write_text(source)
+
+    def write_config(self, values: dict[str, str]) -> None:
+        (self.native / "config").write_text("".join(f"{key}={value}\n" for key, value in sorted(values.items())))
+
+    def config(self) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in (self.native / "config").read_text().splitlines())
+
+    def account(self, identity: str, user: str, *, login_shell: str, gecos: str, **fields: str) -> None:
+        domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", **fields}
+        (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
+        with (self.root / "passwd").open("a") as passwd:
+            passwd.write(f"{user}:x:1001:1001:{gecos}:/home/{user}:{login_shell}\n")
+
+    def domain(self, identity: str) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in (self.native / "domains" / identity).read_text().splitlines())
+
+    def passwd(self, user: str) -> list[str]:
+        for line in (self.root / "passwd").read_text().splitlines():
+            if line.startswith(user + ":"):
+                return line.split(":")
+        raise AssertionError(user)
+
+    def run_program(self, *arguments: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- fixed interpreter and a program written into this test's directory
+            ["/usr/bin/perl", str(self.program), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env={**os.environ, "PRAHO_NATIVE_FIXTURE": str(self.root), **(env or {})},
+        )
+
+    def check(self) -> dict[str, object]:
+        result = self.run_program("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(set(report["controls"]), CONTROLS)
+        return report
+
+    def test_converge_moves_an_old_seed_out_of_gecos_into_the_root_only_field(self) -> None:
+        self.account("101", "alpha", login_shell="/bin/bash", gecos="PRAHO=abc|CID=7", owner="PRAHO=abc|CID=7")
+        before = self.check()
+        self.assertEqual(before["controls"]["shell"], "fail")
+        self.assertEqual(before["controls"]["gecos"], "fail")
+        self.assertEqual(before["accounts"]["drift"], ["101:shell", "101:gecos"])
+        result = self.run_program("converge", "101")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        domain = self.domain("101")
+        self.assertEqual(domain["owner"], "Hosting account")
+        self.assertEqual(domain["field_praho_seed"], "PRAHO=abc|CID=7")
+        self.assertEqual(self.passwd("alpha")[4], "Hosting account")
+        self.assertEqual(self.passwd("alpha")[6], "/bin/false")
+        after = self.check()
+        self.assertEqual((after["controls"]["shell"], after["controls"]["gecos"]), ("pass", "pass"))
+        self.assertEqual(after["accounts"]["drift"], [])
+        again = self.run_program("converge", "101")
+        self.assertIn("changed=0", again.stdout)
+
+    def test_a_seed_already_in_the_field_is_never_overwritten_by_the_description(self) -> None:
+        self.account(
+            "102", "beta", login_shell="/bin/false", gecos="old", owner="PRAHO=stale|CID=1", field_praho_seed="PRAHO=new|CID=1"
+        )
+        self.assertEqual(self.run_program("converge", "102").returncode, 0)
+        self.assertEqual(self.domain("102")["field_praho_seed"], "PRAHO=new|CID=1")
+
+    def test_a_disabled_account_keeps_its_no_login_shell_and_enable_restores_false(self) -> None:
+        self.account(
+            "103", "gamma", login_shell="/dev/null", gecos="Hosting account", owner="Hosting account",
+            disabled="unix,web", disabled_shell="/bin/bash",
+        )
+        self.assertEqual(self.check()["accounts"]["drift"], ["103:shell"])
+        self.assertEqual(self.run_program("converge", "103").returncode, 0)
+        self.assertEqual(self.passwd("gamma")[6], "/dev/null")
+        self.assertEqual(self.domain("103")["disabled_shell"], "/bin/false")
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+
+    def test_an_enabled_account_drops_a_stale_saved_shell(self) -> None:
+        self.account(
+            "104", "delta", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account",
+            disabled_shell="/bin/bash",
+        )
+        self.assertEqual(self.check()["accounts"]["drift"], ["104:shell"])
+        self.assertEqual(self.run_program("converge", "104").returncode, 0)
+        self.assertNotIn("disabled_shell", self.domain("104"))
+
+    def test_apply_templates_sets_the_owner_shell_and_declares_the_hidden_seed_field(self) -> None:
+        (self.native / "templates/5").write_text("ushell=/bin/bash\nweb=x\n")
+        (self.native / "templates/6").write_text("ushell=none\n")
+        self.assertEqual(self.check()["controls"]["templates"], "fail")
+        result = self.run_program("apply-templates")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.config()["defushell"], "/bin/false")
+        self.assertIn("ushell=/bin/false", (self.native / "templates/5").read_text())
+        self.assertIn("ushell=none", (self.native / "templates/6").read_text())
+        self.assertEqual((self.native / "custom-fields").read_text(), "praho_seed:0::PRAHO recovery seed:0:2\n")
+        self.assertEqual((self.native / "custom-fields").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.check()["controls"]["templates"], "pass")
+        self.assertIn("changed=0", self.run_program("apply-templates").stdout)
+
+    def test_a_visible_seed_field_or_unhashed_passwords_fail_the_templates_control(self) -> None:
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        (self.native / "custom-fields").write_text("praho_seed:0::PRAHO recovery seed:1:0\n")
+        self.assertEqual(self.check()["controls"]["templates"], "fail")
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual(self.check()["controls"]["templates"], "pass")
+        self.write_config({**self.config(), "hashpass": "0"})
+        self.assertEqual(self.check()["controls"]["templates"], "fail")
+        refused = self.run_program("apply-templates")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("hashpass", refused.stderr)
+
+    def test_mark_dirty_records_the_top_level_account_and_ignores_repairs(self) -> None:
+        dirty = self.root / "tenant/dirty"
+        self.assertEqual(self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "55"}).returncode, 0)
+        self.assertEqual(self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "56", "PARENT_VIRTUALSERVER_ID": "57"}).returncode, 0)
+        self.assertEqual(self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "../x"}).returncode, 0)
+        self.assertEqual(self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "58", "PRAHO_TENANT_CONVERGING": "1"}).returncode, 0)
+        self.assertEqual(sorted(path.name for path in dirty.iterdir()), ["55", "57", "all"])
+        self.assertEqual(self.check()["accounts"]["dirty"], 3)
+
+    def test_mark_dirty_loads_no_native_library(self) -> None:
+        (self.native / "virtual-server-lib.pl").write_text("die 'loaded';\n")
+        self.assertEqual(self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "60"}).returncode, 0)
+
+    def test_pending_repairs_clear_their_marker_and_failures_stay_visible(self) -> None:
+        self.account("105", "eps", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "105"})
+        (self.root / "usermod-fails").write_text("")
+        failed = self.run_program("converge-pending")
+        self.assertNotEqual(failed.returncode, 0)
+        report = self.check()
+        self.assertEqual((report["accounts"]["dirty"], report["accounts"]["failed"]), (0, 1))
+        (self.root / "usermod-fails").unlink()
+        self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "105"})
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        report = self.check()
+        self.assertEqual((report["accounts"]["dirty"], report["accounts"]["failed"]), (0, 0))
+        self.assertEqual(report["accounts"]["drift"], [])
+
+    def test_a_failure_for_a_deleted_account_no_longer_counts(self) -> None:
+        (self.root / "tenant/failed").mkdir(parents=True)
+        (self.root / "tenant/failed/999").write_text("gone\n")
+        self.assertEqual(self.check()["accounts"]["failed"], 0)
+
+    def test_converge_all_reports_changes_and_is_idempotent(self) -> None:
+        self.account("106", "zeta", login_shell="/bin/bash", gecos="x", owner="x")
+        self.account("107", "eta", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account")
+        first = self.run_program("converge-all")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("accounts=2 changed=3 errors=0", first.stdout)
+        self.assertIn("changed=0", self.run_program("converge-all").stdout)
+
+    def test_the_dispatcher_control_needs_the_hook_that_queues_tenant_repairs(self) -> None:
+        self.assertEqual(self.check()["controls"]["dispatcher"], "pass")
+        self.hook.write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.check()["controls"]["dispatcher"], "fail")
+        self.hook.write_text("#!/bin/sh\n/usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty\n")
+        self.write_config({**self.config(), "post_command": "/usr/local/bin/other"})
+        self.assertEqual(self.check()["controls"]["dispatcher"], "fail")
+
+    def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
+        report = self.check()
+        for control in ("cgi", "htaccess", "php_pool", "files", "logs", "suid", "kernel", "update_safety"):
+            self.assertEqual(report["controls"][control], "fail", control)
+
+    def test_unknown_operations_and_ids_are_refused(self) -> None:
+        for arguments in (("converge",), ("converge", "1x"), ("check", "extra"), ("nothing",)):
+            with self.subTest(arguments=arguments):
+                self.assertNotEqual(self.run_program(*arguments).returncode, 0)
+
+
+class DispatcherHookTests(SimpleTestCase):
+    """The tenant line never changes whether Virtualmin sees the previous hook succeed or fail."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = HOOK.read_text()
+        self.tenant = self.root / "tenant-policy"
+        self.usage = self.root / "usage.pl"
+        self.usage.write_text("exit 0;\n")
+        self.previous = self.root / "previous-hook"
+        for original, replacement in {
+            "/usr/local/libexec/praho-usage-metadata.pl": str(self.usage),
+            "/usr/local/libexec/praho-tenant-policy": str(self.tenant),
+            "/var/lib/praho/usage/previous-hook": str(self.previous),
+        }.items():
+            self.assertIn(original, source)
+            source = source.replace(original, replacement)
+        self.hook = self.root / "hook"
+        self.hook.write_text(source)
+
+    def run_hook(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- fixed shell and a hook written into this test's directory
+            ["/bin/sh", str(self.hook)], capture_output=True, text=True, timeout=10, check=False
+        )
+
+    def install_tenant(self, body: str) -> None:
+        self.tenant.write_text(body)
+        self.tenant.chmod(0o700)
+
+    def test_the_previous_hook_still_decides_the_exit_status(self) -> None:
+        self.install_tenant(f"open(my $f, '>', '{self.root}/marked'); exit 0;\n")
+        self.previous.write_text("exit 7")
+        self.assertEqual(self.run_hook().returncode, 7)
+        self.assertTrue((self.root / "marked").exists())
+        self.previous.write_text("true")
+        self.assertEqual(self.run_hook().returncode, 0)
+
+    def test_a_failing_tenant_marker_is_reported_but_never_fails_the_hook(self) -> None:
+        self.install_tenant("exit 3;\n")
+        result = self.run_hook()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PRAHO tenant repair could not be queued", result.stderr)
+
+    def test_a_node_without_the_tenant_program_keeps_the_old_behaviour(self) -> None:
+        self.previous.write_text("exit 4")
+        result = self.run_hook()
+        self.assertEqual(result.returncode, 4)
+        self.assertNotIn("tenant", result.stderr)

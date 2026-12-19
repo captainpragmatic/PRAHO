@@ -1,0 +1,90 @@
+---
+# Tenant isolation baseline (ADR-0078), imported by virtualmin_harden.yml, so generated deploys, Security apply
+# and the container lab all converge it. Every step is idempotent: a second run reports changed=0.
+
+# An imported node may never have run virtualmin.yml; the dispatcher that queues tenant repairs comes from here too.
+- name: Install and verify the usage dispatcher
+  ansible.builtin.import_tasks: virtualmin_usage_tasks.yml
+
+- name: Create the private tenant baseline state
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  loop: [/var/lib/praho/tenant, /var/lib/praho/tenant/dirty, /var/lib/praho/tenant/failed]
+
+- name: Install the tenant baseline program
+  ansible.builtin.copy:
+    src: files/praho-tenant-policy.pl
+    dest: /usr/local/libexec/praho-tenant-policy
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Apply the tenant baseline template keys
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-templates]
+  register: tenant_templates
+  changed_when: "'changed=0' not in tenant_templates.stdout"
+
+- name: Bring every existing account to the tenant baseline
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, converge-all]
+  register: tenant_accounts
+  changed_when: "'changed=0' not in tenant_accounts.stdout"
+
+- name: Install the tenant repair service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-repair.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Repair accounts that left the tenant isolation baseline
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/perl /usr/local/libexec/praho-tenant-policy converge-pending
+      TimeoutStartSec=300
+      UMask=0077
+  register: tenant_repair_service
+
+- name: Install the tenant repair trigger
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-repair.path
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Repair accounts the dispatcher marked as changed
+      [Path]
+      DirectoryNotEmpty=/var/lib/praho/tenant/dirty
+      [Install]
+      WantedBy=paths.target
+  register: tenant_repair_path
+
+- name: Enable the tenant repair trigger
+  ansible.builtin.systemd_service:
+    name: praho-tenant-repair.path
+    enabled: true
+    state: started
+    daemon_reload: "{{ tenant_repair_service.changed or tenant_repair_path.changed }}"
+
+- name: Read the tenant baseline report
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, check]
+  register: tenant_report
+  changed_when: false
+
+- name: Require the tenant controls this play converges
+  vars:
+    tenant_verdicts: "{{ (tenant_report.stdout | from_json).controls }}"
+  ansible.builtin.assert:
+    that:
+      - tenant_verdicts[item] == 'pass'
+    fail_msg: "Tenant baseline control {{ item }} did not converge"
+    quiet: true
+  loop: [templates, shell, gecos, dispatcher]
