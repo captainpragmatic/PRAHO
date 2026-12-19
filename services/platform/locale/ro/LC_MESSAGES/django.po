@@ -34596,12 +34596,18 @@ msgid "CrowdSec adoption requires the complete intended configuration digest."
 msgstr ""
 "Adoptarea CrowdSec necesită amprenta completă a configurației prevăzute."
 
-#: apps/provisioning/virtualmin_security.py:155
-msgid ""
-"The base security policy cannot contain a CrowdSec configuration digest."
-msgstr ""
-"Politica de securitate de bază nu poate conține o amprentă de configurație "
-"CrowdSec."
+#: apps/provisioning/virtualmin_security.py:221
+msgid "A policy without CrowdSec cannot contain a CrowdSec configuration digest."
+msgstr "O politică fără CrowdSec nu poate conține o amprentă de configurație CrowdSec."
+
+#: apps/provisioning/virtualmin_security.py:216
+msgid "The tenant isolation baseline cannot automatically restore an earlier security policy."
+msgstr "Baza de izolare a conturilor nu poate reveni automat la o politică de securitate anterioară."
+
+#: apps/provisioning/tenant_baseline_policy.py:46
+#, python-format
+msgid "The node's tenant isolation baseline is incomplete (%(detail)s)."
+msgstr "Baza de izolare a conturilor pe acest nod este incompletă (%(detail)s)."
 
 #: apps/provisioning/virtualmin_security.py:157
 #| msgid ""

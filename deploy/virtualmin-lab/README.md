@@ -279,6 +279,21 @@ run id. The bracket tasks are no-ops on a lab node until `common_base.yml` has i
 
 The role itself is tested on Ubuntu by `make test-deploy-docker FILE=tests/deploy/test_etckeeper_role_docker.py`.
 
+### Tenant isolation (ADR-0078)
+
+`tests/virtualmin_lab/contract/test_tenant_baseline.py` runs on vm-b. It hardens the node, then proves each control
+against real Virtualmin operations:
+- native create, modify, disable/enable, rename and fresh restore;
+- an account's PHP through its real pool, and a weakened twin;
+- CGI, `.htaccess` options and links an account plants;
+- logs recreated by a graceful reload;
+- a passwd reinstall against the SUID statoverrides;
+- a hardening run that fails after pausing the apt timers.
+
+The containers report the kernel tier as "skipped". Its sysctls and `/proc` mount belong to the machine running
+Docker, so the playbook never applies them here, and only the lab profile `virtualmin-web-only-v3+lab-v1` accepts that
+verdict.
+
 ## Limits
 
 The lab is not a production node. It does not provide:
