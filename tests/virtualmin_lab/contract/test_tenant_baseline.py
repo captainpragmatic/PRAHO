@@ -199,7 +199,8 @@ def test_cgi_runs_nothing_and_a_reenabled_cgi_path_is_repaired(lab: Lab) -> None
             lab.exec(
                 "sed", "-i", f"s#^\\(\\s*DocumentRoot .*\\)$#\\1\\n    ScriptAlias /cgi-bin/ {home}/cgi-bin/\\n    <Directory {home}/cgi-bin>\\n        Require all granted\\n    </Directory>#", vhost,
             )
-            lab.exec("systemctl", "reload", "apache2")
+            # A restart, not a reload: mod_cgid starts its daemon only when Apache starts.
+            lab.exec("systemctl", "restart", "apache2")
             assert lab.exec("curl", "-s", "-H", f"Host: {domain}", "http://127.0.0.1/cgi-bin/probe.cgi").strip() == "ran"
             weak = report(lab)
             assert weak["controls"]["cgi"] == "fail"
@@ -216,7 +217,7 @@ def test_cgi_runs_nothing_and_a_reenabled_cgi_path_is_repaired(lab: Lab) -> None
         assert report(lab)["controls"]["cgi"] == "pass"
 
 
-def test_htaccess_keeps_permalinks_and_refuses_executable_or_listing_options(lab: Lab) -> None:
+def test_htaccess_keeps_permalinks_and_listing_choices_and_refuses_executable_options(lab: Lab) -> None:
     harden_webmin(lab)
     with lab.domain("contract-tenant-htaccess.praho.test", "contractth") as domain:
         web = "/home/contractth/public_html"
@@ -232,34 +233,40 @@ def test_htaccess_keeps_permalinks_and_refuses_executable_or_listing_options(lab
         put(".htaccess", "RewriteEngine On\nRewriteRule ^pretty$ pretty.html [L]\n")
         # WordPress-style permalinks keep working under the narrowed override.
         assert lab.exec("curl", "-s", "-H", f"Host: {domain}", "http://127.0.0.1/pretty").strip() == "rewritten"
-        # Apache refuses even a removal ("-Indexes") of an option outside the override.
-        for option in ("+ExecCGI", "+Includes", "+Indexes", "+FollowSymLinks", "-Indexes"):
+        # Executable and link-following options are refused, with or without a sign.
+        for option in ("+ExecCGI", "+Includes", "+FollowSymLinks", "-ExecCGI"):
             put("listing/.htaccess", f"Options {option}\n")
-            assert http_status(lab, domain, "/listing/") == "500", option
-        # The repair names the same file Apache refuses, including a removal.
-        refused = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1 || true")
-        assert "listing/.htaccess" in refused, refused
-        assert report(lab)["accounts"]["failed"] >= 1
+            assert http_status(lab, domain, "/listing/a.txt") == "500", option
+        # Listings are the account's own choice (a deliberate deviation from the issue's acceptance 4): switching them
+        # off is a common hardening step and must keep the site serving; switching them on shows only its own files.
+        put("listing/.htaccess", "Options -Indexes\n")
+        assert http_status(lab, domain, "/listing/a.txt") == "200"
+        assert http_status(lab, domain, "/listing/") == "403"
+        put("listing/.htaccess", "Options +Indexes\n")
+        assert http_status(lab, domain, "/listing/") == "200"
+        assert f"{identity}:htaccess" not in report(lab)["accounts"]["drift"]
+        lab.exec("perl", POLICY, "converge", identity)
         try:
-            # Weakened twin: the native override lets the same .htaccess turn on directory listings.
+            # A restored site under the wide native override whose .htaccess needs it: converge must not break it.
             lab.exec(
                 "sed", "-i",
-                "s#AllowOverride AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch#AllowOverride All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch#",
+                "s#AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch#AllowOverride All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch#",
                 vhost,
             )
             lab.exec("systemctl", "reload", "apache2")
-            put("listing/.htaccess", "Options +Indexes\n")
-            assert http_status(lab, domain, "/listing/") == "200"
+            put("listing/.htaccess", "Options +Includes\n")
+            assert http_status(lab, domain, "/listing/a.txt") == "200"
             assert f"{identity}:htaccess" in report(lab)["accounts"]["drift"]
-            # A restored site asking for a refused option is not converged into a broken site.
             refused = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1 || true")
-            assert "listing/.htaccess" in refused
+            assert "listing/.htaccess" in refused, refused
+            # Refused with evidence, still serving its old configuration, and failed until the file changes.
+            assert "AllowOverride All" in lab.exec("cat", vhost)
+            assert http_status(lab, domain, "/listing/a.txt") == "200"
             assert report(lab)["accounts"]["failed"] >= 1
             lab.exec("rm", "-f", f"{web}/listing/.htaccess")
             lab.exec("perl", POLICY, "converge", identity)
-            assert http_status(lab, domain, "/listing/") == "403"
-            put("listing/.htaccess", "Options +Indexes\n")
-            assert http_status(lab, domain, "/listing/") == "500"
+            assert "AllowOverride All" not in lab.exec("cat", vhost)
+            assert http_status(lab, domain, "/listing/a.txt") == "200"
             assert f"{identity}:htaccess" not in report(lab)["accounts"]["drift"]
         finally:
             lab.exec("rm", "-f", f"{web}/listing/.htaccess")

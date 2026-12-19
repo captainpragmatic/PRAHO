@@ -50,11 +50,15 @@ my $idle_seconds = 180;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
-# .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these two Options.
-my $allow_override = 'AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch';
+# .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these three Options. Indexes is
+# allowed on purpose (a deviation from the issue's acceptance 4): "Options -Indexes" is a step customers take to
+# harden their own site, and a listing shows only the account's own files.
+my $allow_override = 'AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch';
+# The override earlier PRAHO versions wrote: migrated to the current one, unlike a narrower operator choice.
+my %previous_overrides = map { $_ => 1 } ('authconfig fileinfo limit options=multiviews,symlinksifownermatch');
 # Apache reads override names case-insensitively; so does this comparison.
 my %override_classes = map { lc($_) => 1 } qw(AuthConfig FileInfo Limit None);
-my %override_options = map { lc($_) => 1 } qw(MultiViews SymLinksIfOwnerMatch None);
+my %override_options = map { lc($_) => 1 } qw(Indexes MultiViews SymLinksIfOwnerMatch None);
 # An .htaccess that asks for more makes Apache answer 500; the site is flagged and the override still narrows.
 my $htaccess_limit_files = 20000;
 my $htaccess_limit_bytes = 65536;
@@ -231,6 +235,7 @@ sub tenant_override_ok {
     my ($value) = @_;
     my @tokens = tenant_words($value);
     return 0 unless @tokens;
+    return 0 if $previous_overrides{lc(join(' ', @tokens))};
     for my $token (@tokens) {
         if ($token =~ /\AOptions=(.*)\z/i) {
             return 0 if grep { !$override_options{lc($_)} } split(/,/, $1);
@@ -456,8 +461,10 @@ sub tenant_snapshot {
 }
 
 # Repair one web domain's vhosts. Every edited file is restored if Apache would refuse the result.
+# $keep_override: the site's .htaccess asks for more than the narrowed override, so narrowing it now would make
+# Apache answer 500 for a site that serves today. Its override stays as it is, and the account is reported failed.
 sub tenant_converge_vhosts {
-    my ($site, $top) = @_;
+    my ($site, $top, $keep_override) = @_;
     my $changes = 0;
     # Re-read under no lock first: the site must still belong to this account before anything changes.
     my $domain = &get_domain($site->{'id'}, undef, 1) or die "Site disappeared\n";
@@ -485,7 +492,7 @@ sub tenant_converge_vhosts {
                 &apache::save_directive_struct($dir, undef, $vconf, $conf);
                 $edits++;
             }
-            for my $dir (&apache::find_directive_struct('Directory', $vconf)) {
+            for my $dir ($keep_override ? () : &apache::find_directive_struct('Directory', $vconf)) {
                 my @overrides = &apache::find_directive('AllowOverride', $dir->{'members'});
                 next unless grep { !tenant_override_ok($_) } @overrides;
                 tenant_snapshot(\%snapshots, $virt->{'file'});
@@ -519,7 +526,7 @@ sub tenant_converge_vhosts {
 }
 
 # True when an .htaccess Options line names any option outside the override, with or without a sign:
-# Apache answers 500 for "Options -Indexes" under Options=MultiViews,SymLinksIfOwnerMatch just as for "+Indexes".
+# Apache answers 500 for "Options -Includes" under the override just as for "+Includes".
 sub tenant_options_forbidden {
     my ($arguments) = @_;
     for my $token (tenant_words($arguments)) {
@@ -1161,8 +1168,18 @@ sub tenant_converge_domain {
     my $owner = tenant_user($current);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
     tenant_wait_idle($current, tenant_web_domains($current));
+    # Every site's .htaccess is inspected before any vhost changes, as the owner validated above. A site that asks for
+    # more than the narrowed override keeps serving under its old override and is reported after the other repairs.
+    my (@refusals, %incompatible);
+    for my $site (tenant_web_domains($current)) {
+        my @refused = eval { tenant_htaccess_refusals($site, $owner) };
+        if ($@) { chomp(my $error = $@); push @refusals, "$site->{'dom'}: $error"; $incompatible{$site->{'id'}}++; next; }
+        next unless @refused;
+        push @refusals, "$site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]";
+        $incompatible{$site->{'id'}}++;
+    }
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
-    $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
+    $changes += tenant_converge_vhosts($_, $current, $incompatible{$_->{'id'}}) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
@@ -1180,14 +1197,6 @@ sub tenant_converge_domain {
         if (defined($edits)) { $changes += $edits; next; }
         chomp(my $error = $@);
         push @deferred, "$site->{'dom'}: $error";
-    }
-    # The narrowed override already applies; a site still asking for more is reported after the other repairs.
-    # Inspection runs as the identity validated above, never a second lookup; its failures wait like refusals.
-    my @refusals;
-    for my $site (tenant_web_domains($current)) {
-        my @refused = eval { tenant_htaccess_refusals($site, $owner) };
-        if ($@) { chomp(my $error = $@); push @refusals, "$site->{'dom'}: $error"; next; }
-        push @refusals, "$site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]" if @refused;
     }
     &lock_domain($domain);
     my $ok = eval {

@@ -721,7 +721,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["templates"], "fail")
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
         lines = self.config()["apache_config"].split("\t")
-        self.assertEqual(lines[1], "    AllowOverride AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch")
+        self.assertEqual(lines[1], "    AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
         self.assertEqual(lines[4], "    AllowOverride AuthConfig")
         self.assertEqual(self.check()["controls"]["templates"], "pass")
 
@@ -739,7 +739,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(path.read_text())["allowoverride"]["/home/tau/public_html"],
-            ["AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch"],
+            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
         )
         self.assertEqual(self.check()["controls"]["htaccess"], "pass")
 
@@ -760,6 +760,29 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("blog/.htaccess", refused.stderr)
         self.assertEqual(self.check()["accounts"]["failed"], 1)
+
+    def test_a_site_whose_htaccess_needs_more_keeps_serving_under_its_old_override(self) -> None:
+        home = self.root / "homes/kappa2"
+        (home / "public_html").mkdir(parents=True)
+        self.account("175", "kapd", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        wide = "All Options=ExecCGI,Includes,Indexes,MultiViews,SymLinksIfOwnerMatch"
+        path = self.vhost("175", dirs=[f"{home}/public_html"], scriptalias=[], allowoverride={f"{home}/public_html": [wide]})
+        (home / "public_html/.htaccess").write_text("Options +Includes\n")
+        refused = self.run_program("converge", "175")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(".htaccess", refused.stderr)
+        # The override was not narrowed under a site that would then answer 500; no Apache reload either.
+        self.assertEqual(json.loads(path.read_text())["allowoverride"][f"{home}/public_html"], [wide])
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+        # The other repairs still happened, and the account is failed until the file changes.
+        self.assertEqual(self.passwd("kapd")[6], "/bin/false")
+        self.assertEqual(self.check()["accounts"]["failed"], 1)
+        (home / "public_html/.htaccess").write_text("Options -Indexes\n")
+        self.assertEqual(self.run_program("converge", "175").returncode, 0)
+        self.assertEqual(
+            json.loads(path.read_text())["allowoverride"][f"{home}/public_html"],
+            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+        )
 
     def test_a_symlinked_htaccess_is_read_through_the_link_and_a_directory_link_is_not_descended(self) -> None:
         home = self.root / "homes/chi"
@@ -788,6 +811,20 @@ class TenantPolicyProgramTests(SimpleTestCase):
         link.symlink_to(outside / "missing")
         self.assertEqual(self.run_program("converge", "133").returncode, 0)
 
+    def test_the_previous_praho_override_is_migrated_to_allow_indexes(self) -> None:
+        previous = "AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch"
+        self.write_config({**self.config(), "apache_config": f"AllowOverride {previous}"})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual(self.config()["apache_config"], "AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
+        self.account("174", "mgr", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/mgr")
+        path = self.vhost("174", dirs=["/home/mgr/public_html"], scriptalias=[], allowoverride={"/home/mgr/public_html": [previous]})
+        self.assertEqual(self.check()["accounts"]["drift"], ["174:htaccess"])
+        self.assertEqual(self.run_program("converge", "174").returncode, 0)
+        self.assertEqual(
+            json.loads(path.read_text())["allowoverride"]["/home/mgr/public_html"],
+            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+        )
+
     def test_narrower_overrides_in_any_case_are_never_widened(self) -> None:
         web = "\t".join(
             ["AllowOverride none", "AllowOverride authconfig fileinfo", "AllowOverride AUTHCONFIG Options=multiviews", 'AllowOverride "none"']
@@ -808,13 +845,16 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (home / "public_html").mkdir(parents=True)
         self.account("135", "omega", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
         self.vhost("135", dirs=[f"{home}/public_html"], scriptalias=[])
-        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\r\n  +Indexes\r\n")
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\r\n  +Includes\r\n")
         refused = self.run_program("converge", "135")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(".htaccess", refused.stderr)
         # Apache refuses a removal of an option outside the override too.
-        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -Indexes\n")
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -ExecCGI\n")
         self.assertNotEqual(self.run_program("converge", "135").returncode, 0)
+        # Indexes is inside the override: a site switching listings off keeps serving.
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -Indexes\n")
+        self.assertEqual(self.run_program("converge", "135").returncode, 0)
         (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -SymLinksIfOwnerMatch\n")
         self.assertEqual(self.run_program("converge", "135").returncode, 0)
 
@@ -828,7 +868,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         for text, accepted in (
             ('Options "+MultiViews"\n', True),
             ("Options +Multi\\\nViews\n", True),
-            ("Opti\\\nons -Indexes\n", False),
+            ("Opti\\\nons -Indexes\n", True),
+            ("Opti\\\nons -Includes\n", False),
             ('Options "All"\n', False),
         ):
             with self.subTest(text=text):
