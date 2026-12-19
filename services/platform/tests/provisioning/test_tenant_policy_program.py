@@ -664,7 +664,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         refused = self.run_program("converge", "135")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(".htaccess", refused.stderr)
+        # Apache refuses a removal of an option outside the override too.
         (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -Indexes\n")
+        self.assertNotEqual(self.run_program("converge", "135").returncode, 0)
+        (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -SymLinksIfOwnerMatch\n")
         self.assertEqual(self.run_program("converge", "135").returncode, 0)
 
     def test_an_unreadable_web_root_fails_the_repair_instead_of_passing(self) -> None:

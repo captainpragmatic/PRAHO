@@ -414,13 +414,13 @@ sub tenant_converge_vhosts {
     return $changes;
 }
 
-# True when an Options line, read in order, grants an option the narrowed override refuses.
+# True when an .htaccess Options line names any option outside the override, with or without a sign:
+# Apache answers 500 for "Options -Indexes" under Options=MultiViews,SymLinksIfOwnerMatch just as for "+Indexes".
 sub tenant_options_forbidden {
     my ($arguments) = @_;
     for my $token (split(' ', $arguments)) {
-        next if $token =~ /\A-/;
-        (my $option = $token) =~ s/\A\+//;
-        return 1 if $option =~ /\A(?:All|ExecCGI|Includes|IncludesNOEXEC|Indexes|FollowSymLinks)\z/i;
+        (my $option = $token) =~ s/\A[+-]//;
+        return 1 unless $override_options{lc($option)};
     }
     return 0;
 }

@@ -227,7 +227,8 @@ def test_htaccess_keeps_permalinks_and_refuses_executable_or_listing_options(lab
         put(".htaccess", "RewriteEngine On\nRewriteRule ^pretty$ pretty.html [L]\n")
         # WordPress-style permalinks keep working under the narrowed override.
         assert lab.exec("curl", "-s", "-H", f"Host: {domain}", "http://127.0.0.1/pretty").strip() == "rewritten"
-        for option in ("+ExecCGI", "+Includes", "+Indexes", "+FollowSymLinks"):
+        # Apache refuses even a removal ("-Indexes") of an option outside the override.
+        for option in ("+ExecCGI", "+Includes", "+Indexes", "+FollowSymLinks", "-Indexes"):
             put("listing/.htaccess", f"Options {option}\n")
             assert http_status(lab, domain, "/listing/") == "500", option
         try:
