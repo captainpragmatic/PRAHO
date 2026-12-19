@@ -6,8 +6,9 @@
     argv: [/usr/local/libexec/praho-apt-resume]
   changed_when: false
 
-- name: Disarm the resume timer
+- name: Disarm the resume timers
   ansible.builtin.shell: |
-    systemctl stop praho-apt-resume.timer 2>/dev/null || true
-    systemctl reset-failed praho-apt-resume.service praho-apt-resume.timer 2>/dev/null || true
+    for unit in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume*' | awk '{ print $1 }'); do
+      systemctl stop "$unit" || true
+    done
   changed_when: false

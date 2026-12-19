@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import ClassVar
@@ -228,6 +229,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             f'if [ "$1" = is-enabled ]; then cat "{self.root}/enabled-$2" 2>/dev/null || echo disabled; exit 0; fi\n'
             f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && {{ [ ! -e {self.root}/trigger-stopped ]; exit; }}\n'
             f'[ "$1 $2" = "is-active --quiet" ] && {{ [ -e "{self.root}/active-$3" ]; exit; }}\n'
+            f'if [ "$1" = list-units ]; then [ -e "{self.root}/armed-resume" ] && echo "praho-apt-resume-17.timer loaded active waiting x"; exit 0; fi\n'
             f'exit 1\n'
         )
         systemctl.chmod(0o755)
@@ -288,6 +290,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';": f"my $kernel_dropin = '{self.root}/99-praho-kernel.conf';",
             "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
             "my $apt_config = '/usr/bin/apt-config';": f"my $apt_config = '{apt_config}';",
+            "my $python = '/usr/bin/python3';": f"my $python = '{sys.executable}';",
             "my $apt_pause_state = '/var/lib/praho/apt-pause/timers';": f"my $apt_pause_state = '{self.root}/apt-pause-timers';",
             "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
                 "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
@@ -1415,6 +1418,19 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 apply()
                 self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
+    def test_held_entries_are_judged_as_python_compiles_and_matches_them(self) -> None:
+        for entry, verdict in (
+            ("linux-image-7", "fail"),
+            ("linux-image-(?!6[.]8[.])[0-9].*-generic$", "fail"),
+            # Perl accepts this with a warning; Python refuses to compile it, so unattended-upgrades cannot use it.
+            ("linux-image-[0-9]{2,1}", "fail"),
+            ("webmin", "pass"),
+        ):
+            with self.subTest(entry=entry):
+                self.update_host()
+                self.append("apt-blacklist", f'Unattended-Upgrade::Package-Blacklist:: "{entry}";\n')
+                self.assertEqual(self.check()["controls"]["update_safety"], verdict)
+
     def test_a_held_package_whose_name_mentions_linux_is_not_the_kernel(self) -> None:
         self.update_host()
         self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "util-linux";\n')
@@ -1426,7 +1442,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
         (self.root / "apt-pause-timers").write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
-        (self.root / "active-praho-apt-resume.timer").write_text("")
+        (self.root / "armed-resume").write_text("")
         self.assertEqual(self.check()["controls"]["update_safety"], "pass")
         (self.root / "apt-pause-timers").write_text("apt-daily.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")

@@ -431,7 +431,8 @@ def test_the_kernel_tier_is_skipped_in_the_container_and_network_sysctls_moved_t
 
 def apt_timer_state(lab: Lab) -> tuple[str, str, str]:
     timers = lab.exec("sh", "-c", "systemctl is-active apt-daily.timer apt-daily-upgrade.timer | tr '\\n' ' '").strip()
-    resume = lab.exec("sh", "-c", "systemctl is-active praho-apt-resume.timer || true").strip()
+    armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume*'"
+    resume = "active" if lab.exec("sh", "-c", f"{armed} || true").strip() else "inactive"
     paused = lab.exec("sh", "-c", "cat /var/lib/praho/apt-pause/timers 2>/dev/null | tr -s '\\n' ' ' || true").strip()
     return timers, resume, paused
 
@@ -456,7 +457,11 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         # While paused with a recorded, armed resume, update safety still holds.
         assert report(lab)["controls"]["update_safety"] == "pass"
         # The armed resume (here started early instead of waiting hours) brings back exactly what was paused.
-        lab.exec("systemctl", "start", "praho-apt-resume.service")
+        lab.exec(
+            "sh", "-c",
+            "unit=$(systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume*' | awk '{ print $1 }');"
+            ' systemctl start "${unit%.timer}.service"',
+        )
         assert apt_timer_state(lab)[0::2] == ("active active", "")
     finally:
         lab.exec("sh", "-c", f"[ -d {blocker} ] || {{ rm -f {blocker} && mkdir -m 0700 {blocker}; }}")
