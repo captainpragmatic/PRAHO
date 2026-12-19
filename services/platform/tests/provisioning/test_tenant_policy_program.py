@@ -246,6 +246,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
             "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2];": "1;",
+            # Fixture homes are not real directories; one test turns the real canonical-path check back on.
+            "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
@@ -886,12 +888,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.pool("147", "/home/lamb", pm="dynamic")
         (self.root / "fpm-fails").write_text("")
         self.assertNotEqual(self.run_program("converge", "147").returncode, 0)
-        self.assertTrue((self.root / "tenant/fpm-reload-pending").exists())
+        self.assertTrue((self.root / "tenant/fpm-reload-pending-8.2").exists())
         # The file already holds the repair; until FPM loads it, the pool is still drift.
         self.assertEqual(self.check()["accounts"]["drift"], ["147:php_pool"])
         (self.root / "fpm-fails").unlink()
         self.assertEqual(self.run_program("converge", "147").returncode, 0)
-        self.assertFalse((self.root / "tenant/fpm-reload-pending").exists())
+        self.assertFalse((self.root / "tenant/fpm-reload-pending-8.2").exists())
         self.assertEqual(self.check()["accounts"]["drift"], [])
 
     def test_a_pool_fpm_refuses_is_restored_without_touching_the_running_fpm(self) -> None:
@@ -903,7 +905,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertNotEqual(self.run_program("converge", "148").returncode, 0)
         self.assertEqual(path.read_text(), before)
         self.assertFalse((self.root / "fpm-reloads").exists())
-        self.assertFalse((self.root / "tenant/fpm-reload-pending").exists())
+        self.assertFalse((self.root / "tenant/fpm-reload-pending-8.2").exists())
 
     def test_no_pool_changes_without_a_validator(self) -> None:
         self.account("149", "nub", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/nub")
@@ -946,6 +948,62 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.native / "templates/7").write_text("php_fpm=none\nphp_fpmtype=dynamic\n")
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
         self.assertEqual((self.native / "templates/7").read_text(), "php_fpm=none\nphp_fpmtype=ondemand\n")
+
+    def test_a_rejected_repair_keeps_an_earlier_reload_obligation(self) -> None:
+        self.account("152", "pib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/pib")
+        self.account("153", "rhob", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/rhob")
+        for identity in ("152", "153"):
+            self.vhost(identity, dirs=[], scriptalias=[])
+        self.pool("152", "/home/pib", pm="dynamic")
+        self.pool("153", "/home/rhob", pm="dynamic")
+        (self.root / "fpm-fails").write_text("")
+        self.assertNotEqual(self.run_program("converge", "152").returncode, 0)
+        (self.root / "fpm-fails").unlink()
+        (self.root / "fpm-refuses").write_text("")
+        self.assertNotEqual(self.run_program("converge", "153").returncode, 0)
+        self.assertTrue((self.root / "tenant/fpm-reload-pending-8.2").exists())
+        (self.root / "fpm-refuses").unlink()
+        self.assertEqual(self.run_program("converge", "152").returncode, 0)
+        self.assertEqual((self.root / "fpm-reloads").read_text().count("reload"), 2)
+
+    def test_a_home_with_a_path_separator_is_refused(self) -> None:
+        self.account("154", "sigb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/sigb", pool=False)
+        self.vhost("154", dirs=[], scriptalias=[])
+        (self.native / "domains/155").write_text("id=155\ndom=sub.sigb.test\nparent=154\nuser=sigb\nweb=1\nhome=/home/sigb/sub:/:x\n")
+        self.vhost("155", dirs=[], scriptalias=[])
+        self.pool("154", "/home/sigb")
+        child = self.pool("155", "/home/sigb/sub", pm="dynamic")
+        before = child.read_text()
+        self.assertEqual(self.check()["accounts"]["drift"], ["154:php_pool"])
+        refused = self.run_program("converge", "154")
+        self.assertIn("character", refused.stderr)
+        self.assertEqual(child.read_text(), before)
+
+    def test_a_home_below_a_symlink_is_not_canonical(self) -> None:
+        base = self.root / "realhomes/taub"
+        base.mkdir(parents=True)
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        (base / "link").symlink_to(outside)
+        self.account("156", "taub", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(base), pool=False)
+        self.vhost("156", dirs=[], scriptalias=[])
+        (self.native / "domains/157").write_text(f"id=157\ndom=sub.taub.test\nparent=156\nuser=taub\nweb=1\nhome={base}/link\n")
+        self.vhost("157", dirs=[], scriptalias=[])
+        self.pool("156", str(base))
+        child = self.pool("157", f"{base}/link", pm="dynamic")
+        before = child.read_text()
+        refused = self.run_program("converge", "156", env={"PRAHO_REAL_PATHS": "1"})
+        self.assertIn("not canonical", refused.stderr)
+        self.assertEqual(child.read_text(), before)
+
+    def test_a_released_journal_needs_the_exact_schema(self) -> None:
+        self.account("158", "upsb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/upsb")
+        self.vhost("158", dirs=[], scriptalias=[])
+        self.pool("158", "/home/upsb", pm="dynamic")
+        (self.root / "fences").mkdir()
+        (self.root / "fences/7.json").write_text('{"schema": "2broken", "phase": "released"}')
+        self.assertNotEqual(self.run_program("converge", "158").returncode, 0)
+        self.assertFalse((self.root / "fpm-reloads").exists())
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

@@ -14,6 +14,7 @@
 # Converge never calls a native command, so it never re-enters the dispatcher.
 use strict;
 use warnings;
+use Cwd ();
 use Digest::SHA ();
 use Fcntl ();
 use File::Basename ();
@@ -68,7 +69,14 @@ my @pool_directives = (
     ['pm', 'ondemand'],
 );
 my $fence_dir = '/var/lib/praho/component-fences';
-my $fpm_reload_pending = "$state_root/fpm-reload-pending";
+# One obligation per PHP-FPM service version, so reloading one service never discharges another's.
+sub tenant_fpm_marker { my ($conf) = @_; return "$state_root/fpm-reload-pending-$conf->{'shortversion'}"; }
+sub tenant_fpm_pending_any {
+    opendir(my $dir, $state_root) or return 0;
+    my @pending = grep { /\Afpm-reload-pending-/ } readdir($dir);
+    closedir($dir);
+    return scalar(@pending);
+}
 my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
 # Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
@@ -655,7 +663,16 @@ sub tenant_site_home {
     my $owner = tenant_user($top);
     my $home = $domain->{'home'} // '';
     my $base = $owner->[7] // '';
+    # A colon separates open_basedir entries, and whitespace or control characters end a pool directive.
+    for my $path ($home, $base) {
+        die "Account home holds a character a pool directive cannot carry\n" if $path =~ /[:;\s[:cntrl:]]/;
+    }
     die "Account home is not the owner's home\n" unless $base =~ m{\A/[^\0]*[^/]\z} && ($top->{'home'} // '') eq $base;
+    # Containment is checked on canonical paths: no component of either may be a symlink.
+    for my $path ($home, $base) {
+        my $canonical = Cwd::realpath($path);
+        die "Account home is not canonical\n" unless defined($canonical) && $canonical eq $path;
+    }
     die "Site home is outside the account\n"
         unless $home eq $base || ($home =~ m{\A\Q$base\E/[^\0]+\z} && $home !~ m{(?:\A|/)\.\.?(?:/|\z)});
     my @info = lstat($home);
@@ -677,7 +694,7 @@ sub tenant_pool_wanted {
 
 sub tenant_pool_drift {
     my ($domain, $top) = @_;
-    return 1 if -e $fpm_reload_pending;
+    return 1 if tenant_fpm_pending_any();
     return 1 unless (&get_domain_php_mode($domain) // '') eq 'fpm';
     my $conf = &get_php_fpm_config($domain) or return 1;
     return 1 unless -f "$conf->{'dir'}/$domain->{'id'}.conf";
@@ -699,11 +716,12 @@ sub tenant_fence_active {
         unless (defined($name)) { if ($! != 0) { closedir($dir); return 1; } last; }
         push @journals, $name if $name =~ /\A[0-9]{1,30}\.json\z/;
     }
-    closedir($dir);
+    closedir($dir) or return 1;
     for my $name (@journals) {
         my $text = &read_file_contents("$fence_dir/$name");
         my $state = defined($text) ? eval { JSON::PP::decode_json($text) } : undef;
-        return 1 unless ref($state) eq 'HASH' && ($state->{'schema'} // 0) == 2 && ($state->{'phase'} // '') eq 'released';
+        return 1 unless ref($state) eq 'HASH' && defined($state->{'schema'}) && !ref($state->{'schema'})
+            && $state->{'schema'} =~ /\A2\z/ && ($state->{'phase'} // '') eq 'released';
     }
     return 0;
 }
@@ -721,7 +739,8 @@ sub tenant_fpm_reload {
     die "PHP-FPM validator unavailable: $binary\n" unless -x $binary;
     system($binary, '-t') == 0 or die "PHP-FPM refused its configuration\n";
     &restart_php_fpm_server($conf) or die "PHP-FPM reload failed\n";
-    unlink($fpm_reload_pending) or die "PHP-FPM reload state cannot be cleared\n";
+    my $marker = tenant_fpm_marker($conf);
+    unlink($marker) or die "PHP-FPM reload state cannot be cleared\n" if -e $marker;
 }
 
 # Bring one site's pool to the baseline. The pool file is restored if FPM refuses it; a reload that fails after
@@ -738,20 +757,23 @@ sub tenant_converge_pool {
     for my $pair (tenant_pool_wanted($domain, $top)) {
         push @edits, $pair if (&get_php_fpm_config_value($domain, $pair->[0]) // '') ne $pair->[1];
     }
-    return 0 unless @edits || -e $fpm_reload_pending;
+    my $marker = tenant_fpm_marker($conf);
+    return 0 unless @edits || -e $marker;
     my $lock = tenant_fpm_lock();
     die "Deferred: a component fence is active on this node\n" if tenant_fence_active();
     if (@edits) {
         my $before = &read_file_contents($file);
         die "PHP-FPM pool cannot be read\n" unless defined($before);
-        tenant_private_write($fpm_reload_pending, time()."\n");
+        # An obligation an earlier repair left behind survives this one's rollback.
+        my $earlier = -e $marker;
+        tenant_private_write($marker, time()."\n");
         # Each native save writes the pool file itself.
         for my $pair (@edits) { &save_php_fpm_config_value($domain, $pair->[0], $pair->[1]); }
         if (system($binary, '-t') != 0) {
             # Nothing was activated: put the file back and leave the running FPM alone.
             &write_file_contents($file, $before);
             &unflush_file_lines($file) if defined(&unflush_file_lines);
-            unlink($fpm_reload_pending);
+            unlink($marker) unless $earlier;
             die "PHP-FPM refused the repaired pool\n";
         }
     }
