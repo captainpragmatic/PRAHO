@@ -29,18 +29,18 @@ case "${1:-}" in
     after=${2:?usage: praho-apt-pause pause AFTER}
     generation=$(date +%s%N)
     # Only the first pause decides what to restore: after an interrupted run the timers read stopped, which is not
-    # their real state. An enabled timer is one that runs at boot, so it is the state to come back to.
+    # their real state. What comes back is exactly what was running; whether a timer is enabled is never changed.
     if [ -f "$record" ]; then
       restore=$(recorded_timers)
     else
       restore=""
       for timer in $timers; do
-        state=$(systemctl is-enabled "$timer" 2>/dev/null) || true
+        state=$(systemctl is-active "$timer" 2>/dev/null) || true
         case "$state" in
-          enabled) restore="$restore$timer
+          active|activating|reloading|refreshing) restore="$restore$timer
 " ;;
-          disabled|masked|static|indirect|generated|transient|alias|linked|enabled-runtime|linked-runtime|masked-runtime) ;;
-          *) echo "praho-apt-pause: cannot read whether $timer is enabled" >&2; exit 1 ;;
+          inactive|failed|deactivating) ;;
+          *) echo "praho-apt-pause: cannot read whether $timer is running" >&2; exit 1 ;;
         esac
       done
     fi

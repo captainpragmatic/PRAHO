@@ -638,3 +638,36 @@ def test_a_swapped_ancestor_of_a_sub_server_is_refused_and_never_followed_by_roo
             lab.exec("sh", "-c", "cd /home/contractta && [ -L domains ] && rm -f domains && mv domains.real domains || true")
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
         assert f"{identity}:php_pool" not in report(lab)["accounts"]["drift"]
+
+
+def test_the_pause_restores_each_timers_running_state_and_never_its_enablement(lab: Lab) -> None:
+    harden_webmin(lab)
+    pause = "/usr/local/libexec/praho-apt-pause"
+    timer = "apt-daily.timer"
+    armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'"
+
+    def state() -> tuple[str, str]:
+        return (
+            lab.exec("sh", "-c", f"systemctl is-enabled {timer} || true").strip(),
+            lab.exec("sh", "-c", f"systemctl is-active {timer} || true").strip(),
+        )
+
+    try:
+        for enabled in (True, False):
+            for active in (True, False):
+                lab.exec("systemctl", "enable" if enabled else "disable", timer)
+                lab.exec("systemctl", "start" if active else "stop", timer)
+                expected = state()
+                for recovery in ("resume", "deadman"):
+                    with_label = f"enabled={enabled} active={active} {recovery}"
+                    lab.exec(pause, "pause", "3h")
+                    assert state()[1] == "inactive", with_label
+                    if recovery == "resume":
+                        lab.exec(pause, "resume")
+                    else:
+                        unit = lab.exec("sh", "-c", armed).strip()
+                        lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
+                        lab.exec("sh", "-c", f"systemctl stop {unit} || true")
+                    assert state() == expected, with_label
+    finally:
+        lab.exec("sh", "-c", f"{pause} resume || true; systemctl enable --now {timer}")
