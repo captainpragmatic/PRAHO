@@ -92,6 +92,36 @@ sub restart_apache {
     return !-e "$root/reload-fails";
 }
 sub public_html_dir { return "$_[0]->{'home'}/public_html"; }
+sub get_website_file { return "$root/vhosts/$_[0]->{'id'}-80.json"; }
+sub test_lock {
+    my ($file) = @_;
+    open(my $l, '<', "$file.lock") or return undef;
+    my $pid = int(<$l> // 0);
+    return $pid && kill(0, $pid) ? $pid : undef;
+}
+sub get_domain_php_mode { return $_[0]->{'fake_php'} // 'fpm'; }
+sub get_php_fpm_config { return {dir => "$root/pools", shortversion => '8.2'}; }
+sub get_php_fpm_config_value {
+    my ($d, $name) = @_;
+    open(my $f, '<', "$root/pools/$d->{'id'}.conf") or return undef;
+    while (my $line = <$f>) { return $2 if $line =~ /^\s*(\S+)\s*=\s*(.*?)\s*$/ && $1 eq $name; }
+    return undef;
+}
+sub save_php_fpm_config_value {
+    my ($d, $name, $value) = @_;
+    my $file = "$root/pools/$d->{'id'}.conf";
+    my @lines = do { open(my $f, '<', $file) or die; <$f> };
+    my $found = 0;
+    for (@lines) { if (/^\s*(\S+)\s*=/ && $1 eq $name) { $_ = "$name = $value\n"; $found = 1; } }
+    push @lines, "$name = $value\n" unless $found;
+    write_file_contents($file, join('', @lines));
+    return 1;
+}
+sub unflush_file_lines {}
+sub restart_php_fpm_server {
+    open(my $l, '>>', "$root/fpm-reloads") or die; print $l "reload\n"; close $l;
+    return !-e "$root/fpm-fails";
+}
 sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
 sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
 sub get_apache_virtual {
@@ -111,6 +141,7 @@ sub flush_file_lines {
 }
 package apache;
 sub get_config { return []; }
+sub find_httpd_conf { return ("$ENV{'PRAHO_NATIVE_FIXTURE'}/httpd.conf"); }
 sub find_directive_struct {
     my ($n, $v) = @_;
     $main::vhost_cache{$v->{'file'}} = $v;
@@ -207,6 +238,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/sbin/usermod": str(usermod),
             "/usr/bin/systemctl": str(systemctl),
             "/usr/sbin/apache2ctl": str(apachectl),
+            "/var/lib/praho/component-fences": str(self.root / "fences"),
+            "my $idle_seconds = 180;": "my $idle_seconds = 2;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
@@ -223,11 +256,33 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def config(self) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "config").read_text().splitlines())
 
-    def account(self, identity: str, user: str, *, login_shell: str, gecos: str, uid: int = 1001, **fields: str) -> None:
+    def account(  # noqa: PLR0913 -- one keyword per native account field the fixture writes
+        self, identity: str, user: str, *, login_shell: str, gecos: str, uid: int = 1001, pool: bool = True, **fields: str
+    ) -> None:
         domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", "uid": "1001", "ugid": "1001", **fields}
+        if fields.get("web") and pool:
+            self.pool(identity, fields.get("home", f"/home/{user}"))
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
             passwd.write(f"{user}:x:{uid}:1001:{gecos}:/home/{user}:{login_shell}\n")
+
+    def pool(self, identity: str, home: str, **overrides: str | None) -> Path:
+        directives = {
+            "php_admin_value[open_basedir]": f"{home}/:/usr/share/php/",
+            "php_admin_value[disable_functions]": "exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,pcntl_fork,dl,putenv",
+            "php_admin_flag[allow_url_include]": "Off",
+            "php_admin_flag[expose_php]": "Off",
+            "php_admin_value[sys_temp_dir]": f"{home}/tmp",  # noqa: S108 -- the account's own temp, not /tmp
+            "security.limit_extensions": ".php",
+            "rlimit_core": "0",
+            "request_terminate_timeout": "120",
+            "pm": "ondemand",
+        }
+        directives.update(overrides)
+        path = self.root / "pools" / f"{identity}.conf"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"[{identity}]\nuser = x\n" + "".join(f"{k} = {v}\n" for k, v in directives.items() if v is not None))
+        return path
 
     def domain(self, identity: str) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "domains" / identity).read_text().splitlines())
@@ -393,7 +448,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_root_never_changes_a_name_that_belongs_to_another_identity(self) -> None:
         self.account("108", "theta", login_shell="/bin/bash", gecos="x", owner="x", uid=2002)
-        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi", "108:htaccess"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi", "108:htaccess", "108:php_pool"])
         refused = self.run_program("converge", "108")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("identity", refused.stderr)
@@ -476,6 +531,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             web="1", ssl="1", home="/home/nu", fake_cgi="fcgiwrap",
         )
         (self.native / "domains/121").write_text("id=121\ndom=sub.nu.test\nparent=120\nuser=nu\nweb=1\nhome=/home/nu/domains/sub\n")
+        self.pool("121", "/home/nu/domains/sub")
         plain = self.vhost("120", dirs=["/home/nu/public_html", "/home/nu/cgi-bin"], scriptalias=["/cgi-bin/ /home/nu/cgi-bin/"])
         secure = self.vhost("120", 443, dirs=["/home/nu/cgi-bin/"], scriptalias=[])
         child = self.vhost("121", dirs=["/home/nu/domains/sub/cgi-bin"], scriptalias=[])
@@ -729,9 +785,92 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "tenant/apache-reload-pending").write_text("x")
         self.assertEqual(self.check()["controls"]["htaccess"], "fail")
 
+    def test_apply_templates_puts_the_pool_directives_in_place_and_keeps_others(self) -> None:
+        self.write_config({**self.config(), "php_fpm": "pm.max_children = 8\tphp_admin_value[open_basedir] = /\tpm = dynamic", "php_fpmtype": "dynamic"})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        lines = self.config()["php_fpm"].split("\t")
+        self.assertEqual(lines[0], "pm.max_children = 8")
+        self.assertIn("php_admin_value[open_basedir] = ${HOME}/:/usr/share/php/", lines)
+        self.assertIn("pm = ondemand", lines)
+        self.assertEqual(sum(line.startswith("pm =") for line in lines), 1)
+        self.assertEqual(self.config()["php_fpmtype"], "ondemand")
+        self.assertIn("changed=0", self.run_program("apply-templates").stdout)
+
+    def test_each_weakened_pool_directive_is_drift_and_converge_restores_it(self) -> None:
+        self.account("140", "epsb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/epsb")
+        self.vhost("140", dirs=[], scriptalias=[])
+        for name, weak in (
+            ("php_admin_value[open_basedir]", "/"),
+            ("php_admin_value[disable_functions]", None),
+            ("php_admin_flag[allow_url_include]", "On"),
+            ("php_admin_value[sys_temp_dir]", "/srv/shared"),
+            ("security.limit_extensions", ".php .phtml .cgi"),
+            ("pm", "dynamic"),
+        ):
+            with self.subTest(name=name):
+                path = self.pool("140", "/home/epsb", **{name: weak})
+                self.assertEqual(self.check()["accounts"]["drift"], ["140:php_pool"])
+                result = self.run_program("converge", "140")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{name} = " + ("/home/epsb/:/usr/share/php/" if name.endswith("[open_basedir]") else ""), path.read_text())
+                self.assertEqual(self.check()["accounts"]["drift"], [])
+        self.assertTrue((self.root / "fpm-reloads").exists())
+
+    def test_a_site_not_running_php_fpm_is_drift(self) -> None:
+        self.account("141", "zetb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/zetb", fake_php="fcgid")
+        self.vhost("141", dirs=[], scriptalias=[])
+        self.assertEqual(self.check()["accounts"]["drift"], ["141:php_pool"])
+        self.assertNotEqual(self.run_program("converge", "141").returncode, 0)
+
+    def test_pool_changes_wait_while_a_component_fence_is_active(self) -> None:
+        self.account("142", "etab", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", home="/home/etab")
+        self.vhost("142", dirs=[], scriptalias=[])
+        path = self.pool("142", "/home/etab", pm="dynamic")
+        fences = self.root / "fences"
+        fences.mkdir()
+        (fences / "9.json").write_text(json.dumps({"schema": 2, "phase": "held"}))
+        deferred = self.run_program("converge", "142")
+        self.assertNotEqual(deferred.returncode, 0)
+        self.assertIn("component fence", deferred.stderr)
+        self.assertIn("pm = dynamic", path.read_text())
+        self.assertFalse((self.root / "fpm-reloads").exists())
+        # The shell repair did not wait for the fence.
+        self.assertEqual(self.passwd("etab")[6], "/bin/false")
+        self.assertIn("queued=1", self.run_program("retry-failed").stdout)
+        self.assertTrue((self.root / "tenant/dirty/142").exists())
+        (fences / "9.json").write_text(json.dumps({"schema": 2, "phase": "released"}))
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertIn("pm = ondemand", path.read_text())
+        self.assertEqual(self.check()["accounts"]["failed"], 0)
+
+    def test_a_repair_waits_for_a_native_operation_and_never_deadlocks_with_it(self) -> None:
+        self.account("144", "iotb", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", home="/home/iotb")
+        vhost = self.vhost("144", dirs=[], scriptalias=[])
+        holder = subprocess.Popen(["/bin/sleep", "30"])  # a live process to hold the native lock
+        self.addCleanup(holder.kill)
+        Path(f"{vhost}.lock").write_text(f"{holder.pid}\n")
+        busy = self.run_program("converge", "144")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        # Nothing changed while the native operation held the account.
+        self.assertEqual(self.passwd("iotb")[6], "/bin/bash")
+        holder.kill()
+        holder.wait()
+        self.assertEqual(self.run_program("converge", "144").returncode, 0)
+        self.assertEqual(self.passwd("iotb")[6], "/bin/false")
+
+    def test_a_pool_fpm_cannot_reload_is_restored(self) -> None:
+        self.account("143", "thetb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/thetb")
+        self.vhost("143", dirs=[], scriptalias=[])
+        path = self.pool("143", "/home/thetb", pm="dynamic")
+        before = path.read_text()
+        (self.root / "fpm-fails").write_text("")
+        self.assertNotEqual(self.run_program("converge", "143").returncode, 0)
+        self.assertEqual(path.read_text(), before)
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("php_pool", "files", "logs", "suid", "kernel", "update_safety"):
+        for control in ("files", "logs", "suid", "kernel", "update_safety"):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:

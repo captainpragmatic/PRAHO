@@ -104,6 +104,44 @@
       WantedBy=paths.target
   register: tenant_repair_path
 
+- name: Install the tenant repair retry service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-retry.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Queue accounts whose tenant repair failed for another attempt
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/perl /usr/local/libexec/praho-tenant-policy retry-failed
+      UMask=0077
+  register: tenant_retry_service
+
+- name: Install the tenant repair retry timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-retry.timer
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Retry failed tenant repairs every fifteen minutes
+      [Timer]
+      OnBootSec=5min
+      OnUnitActiveSec=15min
+      [Install]
+      WantedBy=timers.target
+  register: tenant_retry_timer
+
+- name: Enable the tenant repair retry timer
+  ansible.builtin.systemd_service:
+    name: praho-tenant-retry.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ tenant_retry_service.changed or tenant_retry_timer.changed }}"
+
 - name: Enable the tenant repair trigger
   ansible.builtin.systemd_service:
     name: praho-tenant-repair.path
@@ -125,4 +163,4 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, cgi, htaccess, dispatcher]
+  loop: [templates, shell, gecos, cgi, htaccess, php_pool, dispatcher]

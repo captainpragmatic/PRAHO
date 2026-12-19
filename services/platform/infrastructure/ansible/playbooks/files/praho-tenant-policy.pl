@@ -6,6 +6,7 @@
 #   converge-pending  converge every account the dispatcher marked dirty (path unit)
 #   converge-all      converge every top-level account (hardening runs)
 #   apply-reload      validate and reload Apache if an earlier change is still pending
+#   retry-failed      queue every account whose last repair failed (timer), e.g. after a fence is released
 #   check             one JSON report for the inspector and the health poll; changes nothing
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
@@ -24,7 +25,7 @@ use Time::HiRes ();
 
 package virtual_server;
 our ($first_print, $second_print, $indent_print, $outdent_print);
-our ($module_config_directory, $templates_dir, $custom_fields_file, @list_templates_cache, %config);
+our ($module_config_directory, $templates_dir, $custom_fields_file, $domains_dir, @list_templates_cache, %config);
 
 my $state_root = '/var/lib/praho/tenant';
 my $usage_lock_path = '/var/lib/praho/usage/lock';
@@ -41,6 +42,9 @@ my $seed_field = 'praho_seed';
 # name:type:opts:desc:show:visible. Not listed (show 0), hidden from domain owners (visible 2).
 my $seed_declaration = "$seed_field:0::PRAHO recovery seed:0:2";
 my $lock_seconds = 30;
+# A native operation (a restore, say) can hold an account's vhost while it waits for the domain lock. A repair
+# that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
+my $idle_seconds = 180;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
@@ -52,6 +56,19 @@ my %override_options = map { lc($_) => 1 } qw(MultiViews SymLinksIfOwnerMatch No
 # An .htaccess that asks for more makes Apache answer 500; the site is flagged and the override still narrows.
 my $htaccess_limit_files = 20000;
 my $htaccess_limit_bytes = 65536;
+# Every account's PHP-FPM pool. ${HOME} is the account home, as Virtualmin substitutes it in new pools.
+my @pool_directives = (
+    ['php_admin_value[open_basedir]', '${HOME}/:/usr/share/php/'],
+    ['php_admin_value[disable_functions]', 'exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,pcntl_fork,dl,putenv'],
+    ['php_admin_flag[allow_url_include]', 'Off'],
+    ['php_admin_flag[expose_php]', 'Off'],
+    ['php_admin_value[sys_temp_dir]', '${HOME}/tmp'],
+    ['security.limit_extensions', '.php'],
+    ['rlimit_core', '0'],
+    ['request_terminate_timeout', '120'],
+    ['pm', 'ondemand'],
+);
+my $fence_dir = '/var/lib/praho/component-fences';
 my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
 # Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
@@ -71,7 +88,7 @@ if ($mode eq 'mark-dirty') {
     exit(0);
 }
 die "Unsupported tenant operation\n"
-    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|check)\z/ && @ARGV == 1)
+    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
@@ -83,6 +100,8 @@ $0 = '/usr/share/webmin/virtual-server/praho-tenant-policy.pl';
 chdir('/usr/share/webmin/virtual-server') or die "Virtualmin unavailable\n";
 require './virtual-server-lib.pl';
 $first_print = $second_print = $indent_print = $outdent_print = sub {};
+# A native &error must reach this program's own failure handling instead of exiting mid-repair.
+$main::error_must_die = 1;
 
 sub tenant_private_write {
     my ($path, $contents) = @_;
@@ -138,8 +157,9 @@ sub tenant_template_paths {
 sub tenant_template_keys {
     my ($path) = @_;
     return $path eq "$module_config_directory/config"
-        ? {shell => 'defushell', cgi => 'cgimode', web => ['apache_config', 'apache_ssl_config']}
-        : {shell => 'ushell', cgi => 'web_cgimode', web => ['web', 'web_ssl']};
+        ? {shell => 'defushell', cgi => 'cgimode', web => ['apache_config', 'apache_ssl_config'], fpm => 'php_fpm',
+           fpmtype => 'php_fpmtype'}
+        : {shell => 'ushell', cgi => 'web_cgimode', web => ['web', 'web_ssl'], fpm => 'php_fpm', fpmtype => 'php_fpmtype'};
 }
 
 # The Apache directives a template copies into every new vhost, without CGI: no ScriptAlias and no cgi-bin
@@ -162,6 +182,23 @@ sub tenant_override_ok {
         elsif (!$override_classes{lc($token)}) { return 0; }
     }
     return 1;
+}
+
+# The template's pool directives with PRAHO's set in place: other directives keep their order and value.
+sub tenant_fpm_value {
+    my ($value) = @_;
+    my %ours = map { $_->[0] => $_->[1] } @pool_directives;
+    my (@output, %seen);
+    for my $line (grep { length } split(/\t/, (defined($value) && $value ne 'none') ? $value : '')) {
+        my ($name) = $line =~ /\A\s*(\S+)\s*=/;
+        if (defined($name) && exists $ours{$name}) {
+            next if $seen{$name}++;
+            push @output, "$name = $ours{$name}";
+        }
+        else { push @output, $line; }
+    }
+    push @output, map { "$_->[0] = $_->[1]" } grep { !$seen{$_->[0]} } @pool_directives;
+    return join("\t", @output);
 }
 
 # undef when a cgi-bin block never closes: the template is refused rather than truncated.
@@ -190,6 +227,10 @@ sub tenant_template_wanted {
     $wanted{$keys->{'cgi'}} = 'none' if $main || !$inherits->($keys->{'cgi'});
     for my $key (@{$keys->{'web'}}) {
         $wanted{$key} = tenant_web_value($values->{$key}) unless $inherits->($key);
+    }
+    if ($main || !$inherits->($keys->{'fpm'})) {
+        $wanted{$keys->{'fpm'}} = tenant_fpm_value($values->{$keys->{'fpm'}});
+        $wanted{$keys->{'fpmtype'}} = 'ondemand';
     }
     return \%wanted;
 }
@@ -280,7 +321,7 @@ sub tenant_owner_matches {
 sub tenant_account_drift {
     my ($domain) = @_;
     my $user = tenant_user($domain);
-    return ('shell', 'gecos', 'cgi', 'htaccess') unless tenant_owner_matches($domain, $user);
+    return ('shell', 'gecos', 'cgi', 'htaccess', 'php_pool') unless tenant_owner_matches($domain, $user);
     my @drift;
     my $shell = $user->[8] // '';
     if (tenant_disabled_unix($domain)) {
@@ -297,8 +338,9 @@ sub tenant_account_drift {
     for my $site (tenant_web_domains($domain)) {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
+        $web{'php_pool'}++ if eval { tenant_pool_drift($site) } // 1;
     }
-    push @drift, grep { $web{$_} } qw(cgi htaccess);
+    push @drift, grep { $web{$_} } qw(cgi htaccess php_pool);
     return @drift;
 }
 
@@ -579,9 +621,93 @@ sub tenant_cgi_node_ok {
     return 1;
 }
 
+# The pool directives one site must carry, with the home substituted as Virtualmin substitutes it.
+sub tenant_pool_wanted {
+    my ($domain) = @_;
+    my @wanted;
+    for my $directive (@pool_directives) {
+        my $value = $directive->[1];
+        $value =~ s/\$\{HOME\}/$domain->{'home'}/g;
+        push @wanted, [$directive->[0], $value];
+    }
+    return @wanted;
+}
+
+sub tenant_pool_drift {
+    my ($domain) = @_;
+    return 1 unless (&get_domain_php_mode($domain) // '') eq 'fpm';
+    my $conf = &get_php_fpm_config($domain) or return 1;
+    return 1 unless -f "$conf->{'dir'}/$domain->{'id'}.conf";
+    for my $pair (tenant_pool_wanted($domain)) {
+        return 1 unless (&get_php_fpm_config_value($domain, $pair->[0]) // '') eq $pair->[1];
+    }
+    return 0;
+}
+
+# A component fence holds a site's PHP writers still; reloading FPM restarts every pool, so it waits for all.
+sub tenant_fence_active {
+    opendir(my $dir, $fence_dir) or return 0;
+    my @journals = grep { /\A[0-9]{1,30}\.json\z/ } readdir($dir);
+    closedir($dir);
+    for my $name (@journals) {
+        my $text = &read_file_contents("$fence_dir/$name");
+        my $state = defined($text) ? eval { JSON::PP::decode_json($text) } : undef;
+        return 1 unless ref($state) eq 'HASH' && ($state->{'phase'} // '') eq 'released';
+    }
+    return 0;
+}
+
+# Bring one site's pool to the baseline. The pool file is restored if FPM refuses it or cannot reload.
+sub tenant_converge_pool {
+    my ($domain) = @_;
+    die "PHP must run through PHP-FPM for $domain->{'dom'}\n" unless (&get_domain_php_mode($domain) // '') eq 'fpm';
+    my $conf = &get_php_fpm_config($domain) or die "PHP-FPM is not configured for $domain->{'dom'}\n";
+    my $file = "$conf->{'dir'}/$domain->{'id'}.conf";
+    die "Missing PHP-FPM pool for $domain->{'dom'}\n" unless -f $file && !-l $file;
+    my @edits;
+    for my $pair (tenant_pool_wanted($domain)) {
+        push @edits, $pair if (&get_php_fpm_config_value($domain, $pair->[0]) // '') ne $pair->[1];
+    }
+    return 0 unless @edits;
+    die "Deferred: a component fence is active on this node\n" if tenant_fence_active();
+    my $before = &read_file_contents($file);
+    die "PHP-FPM pool cannot be read\n" unless defined($before);
+    my $ok = eval {
+        # Each native save writes the pool file itself.
+        for my $pair (@edits) { &save_php_fpm_config_value($domain, $pair->[0], $pair->[1]); }
+        my $binary = "/usr/sbin/php-fpm$conf->{'shortversion'}";
+        system($binary, '-t') == 0 or die "PHP-FPM refused the repaired pool\n" if -x $binary;
+        &restart_php_fpm_server($conf) or die "PHP-FPM reload failed\n";
+        1;
+    };
+    unless ($ok) {
+        my $failure = $@;
+        &write_file_contents($file, $before);
+        &unflush_file_lines($file) if defined(&unflush_file_lines);
+        &restart_php_fpm_server($conf);
+        die $failure;
+    }
+    return scalar(@edits);
+}
+
 sub tenant_run {
     my (@argv) = @_;
     system({$argv[0]} @argv) == 0 or die "Native account change failed: $argv[0]\n";
+}
+
+# Wait until no other live process holds a Virtualmin lock on the account's domain records, vhosts or httpd.conf.
+sub tenant_wait_idle {
+    my (@sites) = @_;
+    &require_apache();
+    my ($httpd) = &apache::find_httpd_conf();
+    my @files = grep { defined && length } ((map { ("$domains_dir/$_->{'id'}", &get_website_file($_)) } @sites), $httpd);
+    my $until = Time::HiRes::time() + $idle_seconds;
+    while (1) {
+        my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @files;
+        return unless @busy;
+        die "Busy: a native operation still holds $busy[0]\n" if Time::HiRes::time() >= $until;
+        Time::HiRes::sleep(0.5);
+    }
 }
 
 sub tenant_converge_domain {
@@ -592,10 +718,19 @@ sub tenant_converge_domain {
     die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
     my $owner = tenant_user($current);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
+    tenant_wait_idle($current, tenant_web_domains($current));
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
     $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
+    # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
+    my @deferred;
+    for my $site (tenant_web_domains($current)) {
+        my $edits = eval { tenant_converge_pool($site) };
+        if (defined($edits)) { $changes += $edits; next; }
+        chomp(my $error = $@);
+        push @deferred, "$site->{'dom'}: $error";
+    }
     # The narrowed override already applies; a site still asking for more is reported after the other repairs.
     # Inspection runs as the identity validated above, never a second lookup; its failures wait like refusals.
     my @refusals;
@@ -647,6 +782,7 @@ sub tenant_converge_domain {
     my $failure = $@;
     &unlock_domain($domain);
     die $failure unless $ok;
+    die "PHP-FPM pool not converged: @deferred\n" if @deferred;
     die "Refused .htaccess in @refusals\n" if @refusals;
     return $changes;
 }
@@ -699,7 +835,7 @@ sub tenant_check {
     my (%accounts, @drift);
     my %verdict = map { $_ => 'fail' } @controls;
     my @domains = tenant_top_domains();
-    my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess);
+    my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess php_pool);
     my %failing;
     for my $domain (@domains) {
         for my $control (tenant_account_drift($domain)) {
@@ -736,6 +872,12 @@ if ($mode eq 'check') {
     exit(0);
 }
 my @locks = tenant_locks();
+if ($mode eq 'retry-failed') {
+    my @failed = tenant_list_dir("$state_root/failed");
+    tenant_private_write("$state_root/dirty/$_", time()."\n") for @failed;
+    print "PRAHO_TENANT_RETRY queued=".scalar(@failed)."\n";
+    exit(0);
+}
 if ($mode eq 'apply-reload') {
     &require_apache();
     my $reloaded = tenant_apply_reload();

@@ -6,6 +6,7 @@ and a check that the hardened state survives the native operations that reset it
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 
@@ -274,3 +275,67 @@ def test_the_htaccess_inspection_reads_only_what_the_owner_can_read(lab: Lab) ->
         finally:
             lab.exec("rm", "-rf", private)
             lab.exec("perl", POLICY, "converge", identity)
+
+
+PROBE = r"""<?php
+header('Content-Type: application/json');
+$other = $_GET['other'] ?? '';
+echo json_encode([
+    'exec' => function_exists('exec'),
+    'shell_exec' => function_exists('shell_exec'),
+    'putenv' => function_exists('putenv'),
+    'etc' => @file_get_contents('/etc/hostname') !== false,
+    'other' => $other !== '' && @file_get_contents($other) !== false,
+    'own' => @file_get_contents(__FILE__) !== false,
+    'temp' => sys_get_temp_dir(),
+    'temp_write' => @file_put_contents(sys_get_temp_dir() . '/probe', 'x') !== false,
+    'url_include' => ini_get('allow_url_include'),
+    'curl' => function_exists('curl_init'),
+    'mysqli' => function_exists('mysqli_connect'),
+]);
+"""
+
+
+def php_probe(lab: Lab, domain: str, query: str = "") -> tuple[dict[str, object], str]:
+    raw = lab.exec("curl", "-s", "-i", "-H", f"Host: {domain}", f"http://127.0.0.1/probe.php{query}")
+    # The harness reads text: header line endings arrive as plain newlines.
+    head, _, body = raw.partition("\n\n")
+    assert body.startswith("{"), raw[:800]
+    return json.loads(body), head
+
+
+def test_php_runs_inside_the_account_and_a_weakened_pool_is_detected_and_repaired(lab: Lab) -> None:
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-php.praho.test", "contracttp") as domain, lab.domain(
+        "contract-tenant-phpb.praho.test", "contracttq"
+    ):
+        home = "/home/contracttp"
+        encoded = base64.b64encode(PROBE.encode()).decode()
+        lab.exec("sh", "-c", f"echo {encoded} | base64 -d > {home}/public_html/probe.php && chown contracttp: {home}/public_html/probe.php")
+        lab.exec("sh", "-c", "printf 'neighbour' > /home/contracttq/public_html/secret.txt && chown contracttq: /home/contracttq/public_html/secret.txt")
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        pool = lab.exec("sh", "-c", f"cat /etc/php/*/fpm/pool.d/{identity}.conf")
+        assert f"php_admin_value[open_basedir] = {home}/:/usr/share/php/" in pool
+        assert "pm = ondemand" in pool
+        result, head = php_probe(lab, domain, "?other=/home/contracttq/public_html/secret.txt")
+        assert result == {
+            "exec": False, "shell_exec": False, "putenv": False, "etc": False, "other": False, "own": True,
+            "temp": f"{home}/tmp",  # noqa: S108 -- the account's own temp, which is the point
+            "temp_write": True, "url_include": "0", "curl": True, "mysqli": True,
+        }, result
+        assert "X-Powered-By" not in head
+        try:
+            # Weakened twin: the native pool without PRAHO's directives really reaches outside the account.
+            lab.exec("sh", "-c", f"sed -i '/open_basedir/d;/disable_functions/d;/sys_temp_dir/d' /etc/php/*/fpm/pool.d/{identity}.conf && systemctl reload \"php$(ls /etc/php)-fpm.service\"")
+            weak, _ = php_probe(lab, domain)
+            assert weak["exec"] is True and weak["etc"] is True
+            assert f"{identity}:php_pool" in report(lab)["accounts"]["drift"]
+            lab.exec("perl", POLICY, "converge", identity)
+            repaired, _ = php_probe(lab, domain)
+            assert repaired["exec"] is False and repaired["etc"] is False
+            # A native PHP change never reaches the dispatcher; the check reports it.
+            lab.exec("virtualmin", "modify-web", "--domain", domain, "--php-fpm-mode", "dynamic")
+            assert f"{identity}:php_pool" in report(lab)["accounts"]["drift"]
+        finally:
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+        assert f"{identity}:php_pool" not in report(lab)["accounts"]["drift"]
