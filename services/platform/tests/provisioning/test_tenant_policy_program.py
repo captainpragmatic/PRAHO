@@ -643,7 +643,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_narrower_overrides_in_any_case_are_never_widened(self) -> None:
-        web = "\t".join(["AllowOverride none", "AllowOverride authconfig fileinfo", "AllowOverride AUTHCONFIG Options=multiviews"])
+        web = "\t".join(
+            ["AllowOverride none", "AllowOverride authconfig fileinfo", "AllowOverride AUTHCONFIG Options=multiviews", 'AllowOverride "none"']
+        )
         self.write_config({**self.config(), "apache_config": web})
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
         self.assertEqual(self.config()["apache_config"], web)
@@ -670,10 +672,28 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (home / "public_html/.htaccess").write_text("Options +MultiViews \\\n  -SymLinksIfOwnerMatch\n")
         self.assertEqual(self.run_program("converge", "135").returncode, 0)
 
+    def test_quoted_and_split_options_are_read_as_apache_reads_them(self) -> None:
+        home = self.root / "homes/delta2"
+        (home / "public_html").mkdir(parents=True)
+        self.account("139", "deltb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.vhost("139", dirs=[f"{home}/public_html"], scriptalias=[], options={f"{home}/public_html": ['"+FollowSymLinks"']})
+        self.assertEqual(self.check()["accounts"]["drift"], ["139:htaccess"])
+        self.vhost("139", dirs=[f"{home}/public_html"], scriptalias=[])
+        for text, accepted in (
+            ('Options "+MultiViews"\n', True),
+            ("Options +Multi\\\nViews\n", True),
+            ("Opti\\\nons -Indexes\n", False),
+            ('Options "All"\n', False),
+        ):
+            with self.subTest(text=text):
+                (home / "public_html/.htaccess").write_text(text)
+                result = self.run_program("converge", "139")
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
     def test_an_unreadable_web_root_fails_the_repair_instead_of_passing(self) -> None:
         home = self.root / "homes/alpha2"
         (home / "public_html/locked").mkdir(parents=True)
-        self.account("136", "alphb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.account("136", "alphb", login_shell="/bin/bash", gecos="PRAHO=y|CID=2", owner="PRAHO=y|CID=2", web="1", home=str(home))
         self.vhost("136", dirs=[f"{home}/public_html"], scriptalias=[])
         (home / "public_html/locked").chmod(0)
         try:
@@ -682,6 +702,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
             (home / "public_html/locked").chmod(0o755)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("cannot be read", refused.stderr)
+        # An inspection that cannot finish still lets the identity repairs happen first.
+        self.assertEqual(self.passwd("alphb")[6], "/bin/false")
+        self.assertEqual(self.domain("136")["field_praho_seed"], "PRAHO=y|CID=2")
+        self.assertEqual(self.check()["accounts"]["failed"], 1)
 
     def test_a_refused_htaccess_still_gets_shell_and_gecos_repaired(self) -> None:
         home = self.root / "homes/beta2"

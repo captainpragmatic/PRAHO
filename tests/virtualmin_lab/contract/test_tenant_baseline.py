@@ -231,6 +231,10 @@ def test_htaccess_keeps_permalinks_and_refuses_executable_or_listing_options(lab
         for option in ("+ExecCGI", "+Includes", "+Indexes", "+FollowSymLinks", "-Indexes"):
             put("listing/.htaccess", f"Options {option}\n")
             assert http_status(lab, domain, "/listing/") == "500", option
+        # The repair names the same file Apache refuses, including a removal.
+        refused = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1 || true")
+        assert "listing/.htaccess" in refused, refused
+        assert report(lab)["accounts"]["failed"] >= 1
         try:
             # Weakened twin: the native override lets the same .htaccess turn on directory listings.
             lab.exec(

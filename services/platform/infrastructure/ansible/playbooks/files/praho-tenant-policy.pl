@@ -19,6 +19,7 @@ use File::Basename ();
 use File::Temp ();
 use JSON::PP ();
 use POSIX ();
+use Text::ParseWords ();
 use Time::HiRes ();
 
 package virtual_server;
@@ -147,9 +148,12 @@ sub tenant_template_keys {
 sub tenant_cgi_alias { my ($arguments) = @_; return $arguments =~ m{\A\s*(["']?)/cgi-bin/?\1(?:\s|\z)}i ? 1 : 0; }
 
 # True when an AllowOverride value grants nothing beyond the reviewed set.
+# Apache's own word splitting: double quotes group, and are not part of the word.
+sub tenant_words { my ($value) = @_; return grep { defined && length } Text::ParseWords::parse_line('\s+', 0, $value // ''); }
+
 sub tenant_override_ok {
     my ($value) = @_;
-    my @tokens = split(' ', $value // '');
+    my @tokens = tenant_words($value);
     return 0 unless @tokens;
     for my $token (@tokens) {
         if ($token =~ /\AOptions=(.*)\z/i) {
@@ -418,7 +422,7 @@ sub tenant_converge_vhosts {
 # Apache answers 500 for "Options -Indexes" under Options=MultiViews,SymLinksIfOwnerMatch just as for "+Indexes".
 sub tenant_options_forbidden {
     my ($arguments) = @_;
-    for my $token (split(' ', $arguments)) {
+    for my $token (tenant_words($arguments)) {
         (my $option = $token) =~ s/\A[+-]//;
         return 1 unless $override_options{lc($option)};
     }
@@ -429,7 +433,7 @@ sub tenant_options_forbidden {
 sub tenant_options_follow {
     my ($arguments) = @_;
     my $follows = 0;
-    for my $token (split(' ', $arguments)) {
+    for my $token (tenant_words($arguments)) {
         if ($token =~ /\A-(?:FollowSymLinks|All)\z/i) { $follows = 0; }
         elsif ($token =~ /\A\+?(?:FollowSymLinks|All)\z/i) { $follows = 1; }
     }
@@ -442,7 +446,8 @@ sub tenant_logical_lines {
     my (@lines, $pending) = ();
     for my $line (split(/\r?\n/, $contents, -1)) {
         $line = ($pending // '') . $line;
-        if ($line =~ s/\\\z/ /) { $pending = $line; next; }
+        # Apache drops the backslash and joins the next line as written, adding nothing.
+        if ($line =~ s/\\\z//) { $pending = $line; next; }
         push @lines, $line;
         $pending = undef;
     }
@@ -459,7 +464,10 @@ sub tenant_htaccess_walk {
     my $entries = 0;
     while (defined(my $dir = shift @dirs)) {
         opendir(my $handle, $dir) or die "Web root cannot be read: $dir\n";
-        while (defined(my $name = readdir($handle))) {
+        while (1) {
+            $! = 0;
+            my $name = readdir($handle);
+            unless (defined($name)) { die "Web root cannot be read: $dir\n" if $! != 0; last; }
             next if $name eq '.' || $name eq '..';
             die "Web root too large to inspect: $root\n" if ++$entries > $htaccess_limit_files;
             my $path = "$dir/$name";
@@ -494,17 +502,23 @@ sub tenant_htaccess_walk {
 
 sub tenant_become_owner {
     my ($owner) = @_;
+    my ($uid, $gid) = @$owner[2, 3];
+    die "No unprivileged owner identity\n" unless defined($uid) && defined($gid) && $uid =~ /\A[1-9][0-9]*\z/
+        && $gid =~ /\A[1-9][0-9]*\z/;
     POSIX::setgid($owner->[3]) or die "setgid\n";
     $) = "$owner->[3] $owner->[3]";
     POSIX::setuid($owner->[2]) or die "setuid\n";
-    die "privileges kept\n" unless $< == $owner->[2] && $> == $owner->[2] && $( == $owner->[3];
+    die "privileges kept\n" unless $< == $uid && $> == $uid && $( == $gid && $) eq "$gid $gid";
 }
 
 # Each .htaccess under a site's web root that asks for an option the narrowed override refuses.
 sub tenant_htaccess_refusals {
     my ($domain, $owner) = @_;
     my $root = &public_html_dir($domain);
-    return () unless defined($root) && -d $root && !-l $root;
+    return () unless defined($root);
+    my @root_info = lstat($root);
+    unless (@root_info) { return () if $!{ENOENT}; die "Web root cannot be read: $root\n"; }
+    die "Web root is not a directory: $root\n" unless Fcntl::S_ISDIR($root_info[2]);
     pipe(my $reader, my $writer) or die "Inspection pipe unavailable\n";
     my $pid = fork();
     die "Inspection process unavailable\n" unless defined($pid);
@@ -576,15 +590,18 @@ sub tenant_converge_domain {
     # Nothing changes for an account whose name no longer belongs to its own owner.
     my $current = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
     die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
-    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, tenant_user($current));
+    my $owner = tenant_user($current);
+    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
     $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
     # The narrowed override already applies; a site still asking for more is reported after the other repairs.
+    # Inspection runs as the identity validated above, never a second lookup; its failures wait like refusals.
     my @refusals;
     for my $site (tenant_web_domains($current)) {
-        my @refused = tenant_htaccess_refusals($site, tenant_user($current));
+        my @refused = eval { tenant_htaccess_refusals($site, $owner) };
+        if ($@) { chomp(my $error = $@); push @refusals, "$site->{'dom'}: $error"; next; }
         push @refusals, "$site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]" if @refused;
     }
     &lock_domain($domain);
@@ -630,7 +647,7 @@ sub tenant_converge_domain {
     my $failure = $@;
     &unlock_domain($domain);
     die $failure unless $ok;
-    die "Refused .htaccess options in @refusals\n" if @refusals;
+    die "Refused .htaccess in @refusals\n" if @refusals;
     return $changes;
 }
 
