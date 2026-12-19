@@ -13,7 +13,7 @@
     owner: root
     group: root
     mode: '0700'
-  loop: [/var/lib/praho/tenant, /var/lib/praho/tenant/dirty, /var/lib/praho/tenant/failed]
+  loop: [/var/lib/praho/tenant, /var/lib/praho/tenant/dirty, /var/lib/praho/tenant/processing, /var/lib/praho/tenant/failed]
 
 - name: Install the tenant baseline program
   ansible.builtin.copy:
@@ -62,6 +62,8 @@
       Description=Repair accounts the dispatcher marked as changed
       [Path]
       DirectoryNotEmpty=/var/lib/praho/tenant/dirty
+      # A claim an interrupted repair left behind is redone after a restart.
+      DirectoryNotEmpty=/var/lib/praho/tenant/processing
       [Install]
       WantedBy=paths.target
   register: tenant_repair_path

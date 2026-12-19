@@ -62,10 +62,11 @@ def test_a_read_only_program_is_replayed_and_a_mutation_is_sent_once(bench: Benc
         assert write.is_err() and retriability_of(write) is Retriability.UNKNOWN
         assert attempts["modify-domain"] == 1, "a program that changes the node is sent exactly once"
         # Whether the node ever saw that one request is its own business (a paused node may not have completed
-        # the handshake): the description is the new one or still the recovery seed provisioning wrote.
+        # the handshake): the description is the new one or still the neutral one provisioning wrote, which the
+        # tenant repair also restores after any native change (ADR-0078).
         chaos.wait_api("vm-a")
         [description] = bench.lab("vm-a").domain_values(account.domain)["description"]
-        assert description == "timed out" or description.startswith("PRAHO="), description
+        assert description in {"timed out", "Hosting account"}, description
 
 
 def test_a_suspend_that_timed_out_is_not_reported_done_and_is_not_replayed(bench: Bench, chaos: Chaos) -> None:

@@ -20,6 +20,8 @@ from typing import Any
 
 POLICY = "component-target-v1"
 MAX_CREATION_VALUE = 4096
+NEUTRAL_DESCRIPTION = "Hosting account"
+HISTORICAL_DESCRIPTION = "PRAHO selected website "
 MAX_POLICY_RECEIPT_BYTES = 4096
 SHADOW_COLUMNS = 9
 FEATURES = frozenset({"unix", "dir", "web", "ssl", "mysql", "logrotate"})
@@ -76,11 +78,16 @@ class TargetCoordinator:
         if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in (target_identity, archive_sha256)):
             raise ValueError("Exact target connection and selected archive digests are required")
         digest = self._creation_digest(self.creation)
-        # Original v1 receipts predate these additive execution protections.
-        # Retain every approved value when qualifying their historical digest.
-        self._legacy_scope_digest = self._creation_digest(
-            {key: value for key, value in self.creation.items() if key not in {"no-email", "uquota"}}
-        )
+        # Original v1 receipts predate these additive execution protections, and receipts made before the
+        # tenant baseline (ADR-0078) named the website in the description. Retain every other approved value
+        # when qualifying those historical digests; a new creation always uses the neutral description.
+        variants = [
+            self.creation,
+            {key: value for key, value in self.creation.items() if key not in {"no-email", "uquota"}},
+        ]
+        if self.creation["desc"] == NEUTRAL_DESCRIPTION:
+            variants += [{**variant, "desc": HISTORICAL_DESCRIPTION + self.domain} for variant in variants]
+        self._historical_scope_digests = {self._creation_digest(variant) for variant in variants} - {digest}
         self.journal = journals.ComponentJournal(
             state_dir or Path("/var/lib/praho/component-targets") / operation_id,
             manifest["source"]["domain_id"],
@@ -108,16 +115,17 @@ class TargetCoordinator:
         ).hexdigest()
 
     def _assert_journal_owned(self, journal: Any, state: dict[str, Any]) -> None:
-        if state.get("scope_digest") == self._legacy_scope_digest:
+        recorded = state.get("scope_digest")
+        if recorded in self._historical_scope_digests:
             historical = journals.ComponentJournal(
                 journal.directory,
                 self.manifest["source"]["domain_id"],
-                {**journal.identity, "scope_digest": self._legacy_scope_digest},
+                {**journal.identity, "scope_digest": recorded},
             )
             historical.assert_owned(state)
             # Held receipts and nested SQL journals must continue using their
             # original authority; never rewrite a persisted envelope on resume.
-            journal.identity["scope_digest"] = self._legacy_scope_digest
+            journal.identity["scope_digest"] = recorded
         journal.assert_owned(state)
 
     def _parameters(self) -> None:

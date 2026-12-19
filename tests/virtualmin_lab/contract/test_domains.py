@@ -12,7 +12,7 @@ from apps.common.types import Retriability
 from apps.provisioning.virtualmin_disaster_recovery import VirtualminDisasterRecoveryService
 from apps.provisioning.virtualmin_gateway import is_absent_domain_rejection, listing_attribute, listing_enabled
 from apps.provisioning.virtualmin_service import create_domain_params
-from apps.provisioning.virtualmin_validators import DEFAULT_VIRTUALMIN_TEMPLATE
+from apps.provisioning.virtualmin_validators import DEFAULT_VIRTUALMIN_TEMPLATE, NEUTRAL_ACCOUNT_DESCRIPTION
 from tests.virtualmin_lab.contract.harness import (
     DELETE_TIMEOUT,
     SANDBOX_DOMAIN,
@@ -48,13 +48,16 @@ def test_create_domain(lab: Lab) -> None:
             "create-domain",
             params,
             case="success",
-            note="PRAHO's own parameters: default template, explicit web-only features, the recovery seed as description",
+            note="PRAHO's own parameters: default template, explicit web-only features, a neutral description and"
+            " the recovery seed in its root-only custom field",
         )
         assert_accepted(created)
 
         values = lab.domain_values(domain)
         assert listing_attribute(values, "Template") == DEFAULT_VIRTUALMIN_TEMPLATE
-        assert listing_attribute(values, "Description") == SEED
+        # The description is the owner's world-readable GECOS; the seed never appears in the listing.
+        assert listing_attribute(values, "Description") == NEUTRAL_ACCOUNT_DESCRIPTION
+        assert SEED not in str(values)
         assert set(listing_attribute(values, "Features").split()) == DEFAULT_FEATURES
         assert listing_enabled(values) is True
 
@@ -134,7 +137,7 @@ def test_list_domains(lab: Lab) -> None:
                 "username": "contract",
                 "type": "Top-level server",
                 "parent_domain": "",
-                "description": "contract-recovery-seed",
+                "description": NEUTRAL_ACCOUNT_DESCRIPTION,
             }
         ]
         # Other owned lab probes may legitimately coexist. Independent native

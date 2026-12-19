@@ -221,6 +221,31 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         with self.assertRaisesRegex(ValueError, "seal|retir"):
             target.prepare()
 
+    def test_receipts_made_before_the_neutral_description_still_resume_and_compensate(self):
+        for regenerated in (False, True):
+            with self.subTest(regenerated_flags=regenerated):
+                self.setUp()
+                self.creation["desc"] = "PRAHO selected website example.test"
+                limits = {"quota": "5767168", "bandwidth": "104857600"}
+                if regenerated:
+                    limits.update(uquota="5767168", **{"no-email": ""})
+                legacy, _state = self.legacy_journal(phase="prepared", limits=limits)
+                # Platform now regenerates every envelope with the neutral description.
+                self.creation["desc"] = "Hosting account"
+                self.regenerated_creation()
+                target = self.target()
+                self.assertEqual(target.prepare()["phase"], "prepared")
+                self.assertEqual(target.journal.identity, legacy.identity)
+                self.native.assert_not_called()
+
+    def test_only_the_exact_historical_website_description_is_accepted(self):
+        self.creation["desc"] = "PRAHO selected website other.test"
+        self.legacy_journal(phase="prepared")
+        self.creation["desc"] = "Hosting account"
+        self.regenerated_creation()
+        with self.assertRaisesRegex(ValueError, "own|scope|authority|journal"):
+            self.target().prepare()
+
     def test_legacy_digest_alias_never_accepts_changed_approved_terms_or_identity(self):
         self.legacy_journal()
         self.regenerated_creation()

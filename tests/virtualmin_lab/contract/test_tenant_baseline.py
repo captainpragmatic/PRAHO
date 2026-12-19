@@ -115,10 +115,13 @@ def test_a_fresh_restore_of_an_old_backup_is_converged(lab: Lab) -> None:
             "perl", "-e",
             "chdir('/usr/share/webmin/virtual-server'); $ENV{WEBMIN_CONFIG}='/etc/webmin'; $ENV{WEBMIN_VAR}='/var/webmin';"
             "$main::no_acl_check=1; $0='/usr/share/webmin/virtual-server/x.pl'; require './virtual-server-lib.pl';"
-            "my $d=&get_domain_by('dom', $ARGV[0]); $d->{'owner'}=$ARGV[1];"
+            "my $d=&get_domain_by('dom', $ARGV[0]); $d->{'owner'}=$ARGV[1]; delete($d->{'field_praho_seed'});"
             "&save_domain($d);",
             domain, OLD_SEED,
         )
+        # The archive carries only the description-era seed: restore must move it into the field itself.
+        assert "field_praho_seed" not in domain_file(lab, domain)
+        assert passwd(lab, user)[4] == OLD_SEED
         lab.exec(
             "virtualmin", "backup-domain", "--domain", domain, "--all-features", "--dest", archive, "--newformat"
         )

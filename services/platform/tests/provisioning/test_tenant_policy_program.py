@@ -90,6 +90,7 @@ USERMOD = r"""#!/usr/bin/perl
 use strict; use warnings;
 my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
 exit(9) if -e "$root/usermod-fails";
+if (-e "$root/event-during-repair") { open(my $m, '>', "$root/tenant/dirty/" . `cat $root/event-during-repair`) or die; close $m; }
 my ($flag, $value, $user) = @ARGV;
 my $field = $flag eq '-s' ? 6 : $flag eq '-c' ? 4 : die "unsupported flag\n";
 open(my $in, '<', "$root/passwd") or die; my @lines = <$in>; close $in;
@@ -118,13 +119,16 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.native / "domains").mkdir()
         (self.root / "usage").mkdir()
         self.hook = self.root / "praho-usage-hook"
-        self.hook.write_text("#!/bin/sh\n/usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty\n")
-        self.hook.chmod(0o755)
+        self.hook.write_bytes(HOOK.read_bytes())
+        self.hook.chmod(0o700)
         self.write_config({"hashpass": "1", "defushell": "none", "shell": "/dev/null", "post_command": str(self.hook)})
         (self.root / "passwd").write_text("")
         usermod = self.root / "usermod"
         usermod.write_text(USERMOD)
         usermod.chmod(0o755)
+        systemctl = self.root / "systemctl"
+        systemctl.write_text(f'#!/bin/sh\n[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n')
+        systemctl.chmod(0o755)
         source = SOURCE.read_text()
         replacements = {
             "unless $> == 0": "unless 1",
@@ -135,6 +139,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/var/lib/praho/usage/lock": str(self.root / "usage/lock"),
             "/usr/local/libexec/praho-usage-hook": str(self.hook),
             "/usr/sbin/usermod": str(usermod),
+            "/usr/bin/systemctl": str(systemctl),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
         for original, replacement in replacements.items():
@@ -150,11 +155,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def config(self) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "config").read_text().splitlines())
 
-    def account(self, identity: str, user: str, *, login_shell: str, gecos: str, **fields: str) -> None:
-        domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", **fields}
+    def account(self, identity: str, user: str, *, login_shell: str, gecos: str, uid: int = 1001, **fields: str) -> None:
+        domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", "uid": "1001", "ugid": "1001", **fields}
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
-            passwd.write(f"{user}:x:1001:1001:{gecos}:/home/{user}:{login_shell}\n")
+            passwd.write(f"{user}:x:{uid}:1001:{gecos}:/home/{user}:{login_shell}\n")
 
     def domain(self, identity: str) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "domains" / identity).read_text().splitlines())
@@ -295,13 +300,66 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("accounts=2 changed=3 errors=0", first.stdout)
         self.assertIn("changed=0", self.run_program("converge-all").stdout)
 
-    def test_the_dispatcher_control_needs_the_hook_that_queues_tenant_repairs(self) -> None:
+    def test_the_dispatcher_control_needs_the_exact_executable_hook_and_a_running_trigger(self) -> None:
         self.assertEqual(self.check()["controls"]["dispatcher"], "pass")
-        self.hook.write_text("#!/bin/sh\nexit 0\n")
-        self.assertEqual(self.check()["controls"]["dispatcher"], "fail")
-        self.hook.write_text("#!/bin/sh\n/usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty\n")
-        self.write_config({**self.config(), "post_command": "/usr/local/bin/other"})
-        self.assertEqual(self.check()["controls"]["dispatcher"], "fail")
+        original = HOOK.read_bytes()
+        for name, mutate in (
+            ("commented marker", lambda: self.hook.write_bytes(b"#!/bin/sh\nexit 0\n# praho-tenant-policy mark-dirty\n")),
+            ("not executable", lambda: self.hook.chmod(0o600)),
+            ("stopped trigger", lambda: (self.root / "trigger-stopped").write_text("")),
+            ("other hook selected", lambda: self.write_config({**self.config(), "post_command": "/usr/local/bin/other"})),
+        ):
+            with self.subTest(name=name):
+                mutate()
+                self.assertEqual(self.check()["controls"]["dispatcher"], "fail")
+                self.hook.write_bytes(original)
+                self.hook.chmod(0o700)
+                (self.root / "trigger-stopped").unlink(missing_ok=True)
+                self.write_config({**self.config(), "post_command": str(self.hook)})
+                self.assertEqual(self.check()["controls"]["dispatcher"], "pass")
+
+    def test_the_program_pins_the_dispatcher_it_ships_with(self) -> None:
+        import hashlib  # noqa: PLC0415
+
+        self.assertIn(f"my $dispatcher_sha256 = '{hashlib.sha256(HOOK.read_bytes()).hexdigest()}';", SOURCE.read_text())
+
+    def test_root_never_changes_a_name_that_belongs_to_another_identity(self) -> None:
+        self.account("108", "theta", login_shell="/bin/bash", gecos="x", owner="x", uid=2002)
+        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos"])
+        refused = self.run_program("converge", "108")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("identity", refused.stderr)
+        self.assertFalse((self.root / "usermod-calls").exists())
+        self.assertEqual(self.check()["accounts"]["failed"], 1)
+
+    def test_a_disabled_account_with_a_login_shell_is_drift_and_gets_false(self) -> None:
+        self.account(
+            "109", "iota", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account",
+            disabled="unix", disabled_shell="/bin/false",
+        )
+        self.write_config({**self.config(), "shell": "/bin/bash"})
+        self.assertEqual(self.check()["accounts"]["drift"], ["109:shell"])
+        self.assertEqual(self.run_program("converge", "109").returncode, 0)
+        self.assertEqual(self.passwd("iota")[6], "/bin/false")
+
+    def test_an_event_during_an_explicit_repair_keeps_its_marker(self) -> None:
+        self.account("110", "kappa", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": "110"})
+        (self.root / "event-during-repair").write_text("110")
+        self.assertEqual(self.run_program("converge", "110").returncode, 0)
+        self.assertTrue((self.root / "tenant/dirty/110").exists())
+        self.assertFalse((self.root / "tenant/processing/110").exists())
+
+    def test_an_interrupted_claim_is_redone_by_the_next_pending_run(self) -> None:
+        self.account("111", "lambda", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        self.account("112", "mu", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "tenant/processing").mkdir(parents=True)
+        (self.root / "tenant/processing/all").write_text("claimed\n")
+        self.assertEqual(self.check()["accounts"]["dirty"], 1)
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertEqual(list((self.root / "tenant/processing").iterdir()), [])
+        report = self.check()
+        self.assertEqual((report["accounts"]["dirty"], report["accounts"]["drift"]), (0, []))
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

@@ -12,6 +12,7 @@
 # Converge never calls a native command, so it never re-enters the dispatcher.
 use strict;
 use warnings;
+use Digest::SHA ();
 use Fcntl ();
 use File::Basename ();
 use File::Temp ();
@@ -27,6 +28,12 @@ my $state_root = '/var/lib/praho/tenant';
 my $usage_lock_path = '/var/lib/praho/usage/lock';
 my $dispatcher = '/usr/local/libexec/praho-usage-hook';
 my $owner_shell = '/bin/false';
+# A disabled account's live shell must still refuse logins; native disable uses the configured no-login shell.
+my %no_login_shells = map { $_ => 1 } ('/bin/false', '/dev/null', '/usr/sbin/nologin', '/sbin/nologin');
+# The exact dispatcher this program ships with (files/praho-usage-hook); tests bind the two.
+my $dispatcher_sha256 = 'b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc';
+my $repair_trigger = 'praho-tenant-repair.path';
+my $systemctl = '/usr/bin/systemctl';
 my $neutral_description = 'Hosting account';
 my $seed_field = 'praho_seed';
 # name:type:opts:desc:show:visible. Not listed (show 0), hidden from domain owners (visible 2).
@@ -93,7 +100,7 @@ sub tenant_locks {
     # The usage reconciler snapshots and rolls back the same templates and vhosts; hold its lock first.
     my @held;
     push @held, tenant_lock($usage_lock_path) if -d File::Basename::dirname($usage_lock_path);
-    for my $dir ($state_root, "$state_root/dirty", "$state_root/failed") {
+    for my $dir ($state_root, "$state_root/dirty", "$state_root/processing", "$state_root/failed") {
         mkdir($dir, 0700) or die "Tenant state cannot be created\n" unless -d $dir;
     }
     push @held, tenant_lock("$state_root/lock");
@@ -198,16 +205,25 @@ sub tenant_disabled_unix {
 
 sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }
 
+# Root changes a Unix account by name, so the name must still belong to this domain's own unprivileged owner.
+sub tenant_owner_matches {
+    my ($domain, $user) = @_;
+    return 0 unless @$user && ($domain->{'uid'} // '') =~ /\A[0-9]+\z/;
+    my $gid = $domain->{'ugid'} // $domain->{'gid'} // '';
+    return $user->[2] == $domain->{'uid'} && $gid =~ /\A[0-9]+\z/ && $user->[3] == $gid && $user->[2] > 0 && $user->[3] > 0
+        ? 1 : 0;
+}
+
 # Each account-level control: an empty list means the account meets it.
 sub tenant_account_drift {
     my ($domain) = @_;
     my $user = tenant_user($domain);
-    return ('shell', 'gecos') unless @$user;
+    return ('shell', 'gecos') unless tenant_owner_matches($domain, $user);
     my @drift;
     my $shell = $user->[8] // '';
     if (tenant_disabled_unix($domain)) {
         # Native disable swaps in the no-login shell and saves the old one for enable to restore.
-        push @drift, 'shell' unless ($shell eq $owner_shell || $shell eq ($config{'shell'} // ''))
+        push @drift, 'shell' unless $no_login_shells{$shell}
             && ($domain->{'disabled_shell'} // $owner_shell) eq $owner_shell;
     }
     else {
@@ -229,8 +245,10 @@ sub tenant_converge_domain {
     my $changes = 0;
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
+        # Re-read under the lock: the account may have changed while this waited.
+        die "Account is no longer a top-level Unix account\n" if $fresh->{'parent'} || $fresh->{'alias'} || !$fresh->{'unix'};
         my $user = tenant_user($fresh);
-        die "Account owner is missing\n" unless @$user;
+        die "Account owner identity does not match its domain\n" unless tenant_owner_matches($fresh, $user);
         my $save = 0;
         my $description = $fresh->{'owner'} // '';
         if ($description ne $neutral_description) {
@@ -244,6 +262,10 @@ sub tenant_converge_domain {
             if (($fresh->{'disabled_shell'} // $owner_shell) ne $owner_shell) {
                 $fresh->{'disabled_shell'} = $owner_shell;
                 $save++;
+            }
+            unless ($no_login_shells{$user->[8] // ''}) {
+                tenant_run('/usr/sbin/usermod', '-s', $owner_shell, $fresh->{'user'});
+                $changes++;
             }
         }
         else {
@@ -286,6 +308,12 @@ sub tenant_record {
     else { unlink("$state_root/failed/$id"); }
 }
 
+sub tenant_claim {
+    my ($marker) = @_;
+    return unless -e "$state_root/dirty/$marker";
+    rename("$state_root/dirty/$marker", "$state_root/processing/$marker") or die "Tenant repair cannot be claimed\n";
+}
+
 sub tenant_list_dir {
     my ($dir) = @_;
     opendir(my $handle, $dir) or return ();
@@ -297,9 +325,11 @@ sub tenant_list_dir {
 sub tenant_dispatcher_ok {
     return 0 unless ($config{'post_command'} // '') eq $dispatcher && -f $dispatcher && !-l $dispatcher;
     my @info = stat($dispatcher);
-    return 0 unless $info[4] == 0 && ($info[2] & 022) == 0;
+    return 0 unless $info[4] == 0 && ($info[2] & 022) == 0 && ($info[2] & 0100);
     my $contents = &read_file_contents($dispatcher) // '';
-    return index($contents, '/usr/local/libexec/praho-tenant-policy mark-dirty') >= 0 ? 1 : 0;
+    return 0 unless Digest::SHA::sha256_hex($contents) eq $dispatcher_sha256;
+    # A marked account is only repaired while the trigger runs.
+    return system($systemctl, 'is-active', '--quiet', $repair_trigger) == 0 ? 1 : 0;
 }
 
 sub tenant_check {
@@ -318,7 +348,8 @@ sub tenant_check {
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;
-    my @dirty = tenant_list_dir("$state_root/dirty");
+    my %pending = map { $_ => 1 } (tenant_list_dir("$state_root/dirty"), tenant_list_dir("$state_root/processing"));
+    my @dirty = keys %pending;
     # A failure recorded for an account since deleted no longer serves anyone.
     my @failed = grep { $present{$_} } tenant_list_dir("$state_root/failed");
     return {
@@ -345,18 +376,21 @@ if ($mode eq 'apply-templates') {
 }
 elsif ($mode eq 'converge') {
     my $id = $ARGV[1];
+    # Claim this account's marker before repairing: an event that arrives meanwhile writes a new one.
+    tenant_claim($id);
     my $changes;
     my $ok = eval { $changes = tenant_converge_id($id); 1 };
-    tenant_record($id, $ok ? undef : $@) unless !$ok && $@ eq "Unknown account\n";
-    die "Tenant baseline could not be applied to account $id: $@" unless $ok;
-    unlink("$state_root/dirty/$id");
+    my $error = $ok ? undef : $@;
+    tenant_record($id, $error) unless !$ok && $error eq "Unknown account\n";
+    unlink("$state_root/processing/$id");
+    die "Tenant baseline could not be applied to account $id: $error" unless $ok;
     print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
 }
 elsif ($mode eq 'converge-pending') {
     my $errors = 0;
-    for my $marker (tenant_list_dir("$state_root/dirty")) {
-        # Claim the marker first: an event that arrives during this repair writes a new one.
-        unlink("$state_root/dirty/$marker");
+    # A claim left in processing by an interrupted run is redone before new markers.
+    tenant_claim($_) for tenant_list_dir("$state_root/dirty");
+    for my $marker (tenant_list_dir("$state_root/processing")) {
         my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_top_domains() : ($marker);
         for my $id (@ids) {
             my $ok = eval { tenant_converge_id($id); 1 };
@@ -364,6 +398,8 @@ elsif ($mode eq 'converge-pending') {
             tenant_record($id, $ok ? undef : $@);
             $errors++ unless $ok;
         }
+        # Retired only once every account it named is repaired or durably recorded as failed.
+        unlink("$state_root/processing/$marker");
     }
     print "PRAHO_TENANT_PENDING errors=$errors\n";
     exit($errors ? 1 : 0);
