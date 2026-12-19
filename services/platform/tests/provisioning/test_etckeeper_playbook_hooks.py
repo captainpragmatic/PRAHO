@@ -103,8 +103,12 @@ class PlaybookBracketTests(SimpleTestCase):
                 play = load(playbook)[0]
                 tasks = play.get("tasks", [])
                 if anchor == ROLES:
-                    self.assertEqual(names(play["pre_tasks"]), [CHOOSE, BEFORE])
-                    self.assertEqual(names(play["post_tasks"]), [AFTER])
+                    # A package-mutating play also pauses the apt timers after the before-commit and resumes them
+                    # before the after-commit (ADR-0078).
+                    self.assertEqual(names(play["pre_tasks"])[:2], [CHOOSE, BEFORE])
+                    self.assertIn(names(play["pre_tasks"])[2:], ([], ["Pause the apt timers for this run"]))
+                    self.assertEqual(names(play["post_tasks"])[-1], AFTER)
+                    self.assertIn(names(play["post_tasks"])[:-1], ([], ["Resume the apt timers"]))
                     self.assertNotIn("tasks", play)
                 elif anchor == BLOCK:
                     blocks = [task for task in tasks if "block" in task]

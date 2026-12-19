@@ -44,6 +44,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     - name: Create backup directory
       ansible.builtin.file:
         path: "{{ backup_local_path }}"
@@ -142,6 +148,7 @@
       ansible.builtin.apt:
         name: awscli
         state: present
+        lock_timeout: 600
       when: backup_enabled and backup_storage == 's3'
 
     - name: Create AWS credentials directory
@@ -206,6 +213,11 @@
           BACKUP_SCHEDULE={{ backup_schedule }}
         dest: /etc/praho-backup-config
         mode: '0644'
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

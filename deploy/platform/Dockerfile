@@ -122,6 +122,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 COPY services/platform/ /app/services/platform/
 COPY shared/ /app/shared/
 # Every role the node playbooks use (roles_path is the shared deploy/ansible/roles); the runtime test lists them.
+COPY deploy/ansible/roles/apt-pause/ /app/deploy/ansible/roles/apt-pause/
 COPY deploy/ansible/roles/etckeeper/ /app/deploy/ansible/roles/etckeeper/
 COPY deploy/ansible/roles/ssh-hardening/ /app/deploy/ansible/roles/ssh-hardening/
 COPY deploy/ansible/roles/virtualmin-web-only/ /app/deploy/ansible/roles/virtualmin-web-only/

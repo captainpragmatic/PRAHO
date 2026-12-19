@@ -10,6 +10,7 @@ import base64
 import json
 import time
 
+from apps.infrastructure.ansible_service import AnsibleService
 from tests.virtualmin_lab.contract.harness import Lab
 from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
 
@@ -426,3 +427,39 @@ def test_the_kernel_tier_is_skipped_in_the_container_and_network_sysctls_moved_t
     assert lab.exec("sh", "-c", "grep -c '^net\\.' /etc/sysctl.conf || true").strip() == "0"
     assert "net.ipv4.tcp_syncookies = 1" in lab.exec("cat", "/etc/sysctl.d/99-praho-net.conf")
     assert lab.exec("cat", "/proc/sys/net/ipv4/conf/all/rp_filter").strip() == "1"
+
+
+def apt_timer_state(lab: Lab) -> tuple[str, str, str]:
+    timers = lab.exec("sh", "-c", "systemctl is-active apt-daily.timer apt-daily-upgrade.timer | tr '\\n' ' '").strip()
+    resume = lab.exec("sh", "-c", "systemctl is-active praho-apt-resume.timer || true").strip()
+    paused = lab.exec("sh", "-c", "cat /var/lib/praho/apt-pause/timers 2>/dev/null | tr -s '\\n' ' ' || true").strip()
+    return timers, resume, paused
+
+
+def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: Lab) -> None:
+    harden_webmin(lab)
+    # Success: both timers run again, nothing is left paused and no resume is pending.
+    assert apt_timer_state(lab) == ("active active", "inactive", "")
+    assert report(lab)["controls"]["update_safety"] == "pass"
+    # Failure: a run that stops after the pause leaves its resume armed with the timers it paused.
+    blocker = "/var/lib/praho/tenant/processing"
+    lab.exec("sh", "-c", f"rmdir {blocker} && touch {blocker}")
+    try:
+        result = AnsibleService().run_playbook(
+            lab.server.node_deployment,
+            "virtualmin_harden.yml",
+            {"security_hardening_approved": True, "praho_api_user": lab.server.api_username},
+            timeout_seconds=1200,
+        )
+        assert result.is_ok() and not result.unwrap().success
+        assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
+        # While paused with a recorded, armed resume, update safety still holds.
+        assert report(lab)["controls"]["update_safety"] == "pass"
+        # The armed resume (here started early instead of waiting hours) brings back exactly what was paused.
+        lab.exec("systemctl", "start", "praho-apt-resume.service")
+        assert apt_timer_state(lab)[0::2] == ("active active", "")
+    finally:
+        lab.exec("sh", "-c", f"[ -d {blocker} ] || {{ rm -f {blocker} && mkdir -m 0700 {blocker}; }}")
+        lab.exec("sh", "-c", "/usr/local/libexec/praho-apt-resume || true")
+    harden_webmin(lab)
+    assert apt_timer_state(lab) == ("active active", "inactive", "")

@@ -27,10 +27,17 @@ def _tasks(entries: list[dict[str, Any]], guards: tuple[str, ...] = ()) -> list[
     return found
 
 
-def _play_tasks(name: str) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
-    document = yaml.safe_load((PLAYBOOKS / name).read_text())
+def _play_tasks(name: str, directory: Path = PLAYBOOKS) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
+    document = yaml.safe_load((directory / name).read_text())
     if isinstance(document, list) and document and "hosts" in document[0]:
-        return [item for play in document for key in ("pre_tasks", "tasks") for item in _tasks(play.get(key) or [])]
+        found: list[tuple[dict[str, Any], tuple[str, ...]]] = []
+        for play in document:
+            found.extend(_tasks(play.get("pre_tasks") or []))
+            # Roles run between pre_tasks and tasks.
+            found.extend(({"ansible.builtin.import_role": {"name": role}}, ()) for role in play.get("roles") or [])
+            found.extend(_tasks(play.get("tasks") or []))
+            found.extend(_tasks(play.get("post_tasks") or []))
+        return found
     return _tasks(document)
 
 
@@ -81,14 +88,10 @@ class KernelTierTests(SimpleTestCase):
             task for task, _ in _play_tasks("virtualmin_harden.yml") if task.get("name") == "Install the network sysctl drop-in"
         ]
         self.assertEqual(dropin["ansible.builtin.copy"]["dest"], "/etc/sysctl.d/99-praho-net.conf")
-        (cleanup,) = [
-            task
-            for task, _ in _play_tasks("virtualmin_harden.yml")
-            if task.get("name") == "Remove the network sysctls earlier PRAHO versions wrote into /etc/sysctl.conf"
-        ]
-        names = cleanup["vars"]["praho_network_sysctls"]
-        self.assertTrue(names)
-        self.assertTrue(all(name.startswith("net.") for name in names))
+        (choice,) = [task for task, _ in _play_tasks("virtualmin_harden.yml") if task.get("name") == "Choose the network sysctls"]
+        pairs = choice["ansible.builtin.set_fact"]["praho_network_sysctls"]
+        self.assertTrue(pairs)
+        self.assertTrue(all(pair.startswith("net.") and "=" in pair for pair in pairs))
 
 
 class PhpDefaultsTests(SimpleTestCase):
@@ -105,3 +108,88 @@ class PhpDefaultsTests(SimpleTestCase):
         ]
         self.assertEqual([task["name"] for task in edits], ["Return php.ini to its packaged values"])
         self.assertIn("php_production_ini", edits[0]["ansible.builtin.lineinfile"]["line"])
+
+
+PACKAGE_ENTRYPOINTS = (
+    "common_base.yml",
+    "virtualmin.yml",
+    "virtualmin_harden.yml",
+    "virtualmin_backup.yml",
+    "virtualmin_usage.yml",
+    "ssh-hardening.yml",
+    "virtualmin_firewall.yml",
+)
+DEPLOY = Path(settings.BASE_DIR).parent.parent / "deploy/ansible"
+ROLES = DEPLOY / "roles"
+
+
+def _expand_entries(entries: list[dict[str, Any]], directory: Path) -> list[dict[str, Any]]:
+    """Tasks in order, with task files and roles expanded in place (recursively)."""
+    expanded: list[dict[str, Any]] = []
+    for task in entries:
+        role = task.get("ansible.builtin.import_role") or task.get("ansible.builtin.include_role")
+        included = task.get("ansible.builtin.import_tasks") or task.get("ansible.builtin.include_tasks")
+        if role:
+            tasks_dir = ROLES / role["name"] / "tasks"
+            path = tasks_dir / f"{role.get('tasks_from', 'main')}.yml"
+            if not path.exists():
+                path = tasks_dir / str(role.get("tasks_from", "main"))
+            expanded.extend(_expand_entries([entry for entry, _ in _tasks(yaml.safe_load(path.read_text()))], tasks_dir))
+        elif included:
+            expanded.extend(_expand_entries([entry for entry, _ in _tasks(yaml.safe_load((directory / included).read_text()))], directory))
+        else:
+            expanded.append(task)
+    return expanded
+
+
+def _expanded(name: str, directory: Path = PLAYBOOKS) -> list[dict[str, Any]]:
+    """The entrypoint's tasks in order, with imported task files and roles expanded in place."""
+    return _expand_entries([task for task, _ in _play_tasks(name, directory)], directory)
+
+
+def _mutates_packages(task: dict[str, Any]) -> bool:
+    command = yaml.safe_dump(task.get("ansible.builtin.command") or task.get("ansible.builtin.shell") or "")
+    return "ansible.builtin.apt" in task or "virtualmin-install.sh" in command or "apt-get" in command
+
+
+class UpdateSafetyTests(SimpleTestCase):
+    def test_every_package_change_runs_while_the_apt_timers_are_paused(self) -> None:
+        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [("crowdsec.yml", DEPLOY / "playbooks")]
+        for name, directory in entrypoints:
+            with self.subTest(playbook=name):
+                tasks = _expanded(name, directory)
+                names = [task.get("name") for task in tasks]
+                pause = names.index("Pause the apt timers")
+                resume = names.index("Resume the apt timers PRAHO paused")
+                changes = [index for index, task in enumerate(tasks) if _mutates_packages(task)]
+                self.assertTrue(changes)
+                self.assertTrue(all(pause < index < resume for index in changes), [names[i] for i in changes])
+                # The wait for a running apt job and the armed resume come before the first package change.
+                self.assertLess(names.index("Wait for a running apt or unattended-upgrades job"), min(changes))
+                self.assertLess(names.index("Arm the resume in case this run stops"), pause)
+
+    def test_no_other_node_playbook_changes_packages(self) -> None:
+        for path in sorted(PLAYBOOKS.glob("*.yml")):
+            if path.name in PACKAGE_ENTRYPOINTS or path.name.startswith("blesta") or not path.read_text().lstrip().startswith(("---\n- name", "- name", "---\n# ", "#")):
+                continue
+            document = yaml.safe_load(path.read_text())
+            if not (isinstance(document, list) and document and "hosts" in document[0]):
+                continue
+            with self.subTest(playbook=path.name):
+                self.assertFalse([task.get("name") for task in _expanded(path.name) if _mutates_packages(task)])
+
+    def test_every_apt_task_waits_for_the_lock(self) -> None:
+        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [("crowdsec.yml", DEPLOY / "playbooks")]
+        for name, directory in entrypoints:
+            for task in _expanded(name, directory):
+                if "ansible.builtin.apt" in task:
+                    with self.subTest(playbook=name, task=task.get("name")):
+                        self.assertEqual(task["ansible.builtin.apt"].get("lock_timeout"), 600)
+
+    def test_the_resume_starts_only_the_two_apt_timers(self) -> None:
+        tasks = {task.get("name"): task for task in _expanded("virtualmin_harden.yml")}
+        program = tasks["Install the apt timer resume program"]["ansible.builtin.copy"]["content"]
+        self.assertIn("apt-daily.timer|apt-daily-upgrade.timer) systemctl start", program)
+        record = tasks["Record which apt timers PRAHO pauses"]["ansible.builtin.copy"]
+        # Only the first pause records, so an interrupted run's stopped timers are never taken as their real state.
+        self.assertIs(record["force"], False)

@@ -1,0 +1,13 @@
+---
+# Resume what tasks/pause.yml paused (ADR-0078): the timers that were running come back, and the
+# resume timer armed for a failed run is no longer needed.
+- name: Resume the apt timers PRAHO paused
+  ansible.builtin.command:
+    argv: [/usr/local/libexec/praho-apt-resume]
+  changed_when: false
+
+- name: Disarm the resume timer
+  ansible.builtin.shell: |
+    systemctl stop praho-apt-resume.timer 2>/dev/null || true
+    systemctl reset-failed praho-apt-resume.service praho-apt-resume.timer 2>/dev/null || true
+  changed_when: false

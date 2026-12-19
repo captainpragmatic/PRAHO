@@ -225,9 +225,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
         systemctl.write_text(
             f'#!/bin/sh\nif [ "$*" = "show apache2.service -p MainPID --value" ]; then echo 4242; exit 0; fi\n'
             f'if [ "$1" = show ]; then cat "{self.root}/apache-umask" 2>/dev/null || echo 0022; exit 0; fi\n'
-            f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n'
+            f'if [ "$1" = is-enabled ]; then cat "{self.root}/enabled-$2" 2>/dev/null || echo disabled; exit 0; fi\n'
+            f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && {{ [ ! -e {self.root}/trigger-stopped ]; exit; }}\n'
+            f'[ "$1 $2" = "is-active --quiet" ] && {{ [ -e "{self.root}/active-$3" ]; exit; }}\n'
+            f'exit 1\n'
         )
         systemctl.chmod(0o755)
+        apt_config = self.root / "apt-config"
+        apt_config.write_text(f'#!/bin/sh\n[ -e "{self.root}/apt-config-fails" ] && exit 100\ncat "{self.root}/apt-blacklist" 2>/dev/null\nexit 0\n')
+        apt_config.chmod(0o755)
         dpkg_query = self.root / "dpkg-query"
         dpkg_query.write_text(
             f'#!/bin/sh\nfor last; do :; done\n[ -e "{self.root}/dpkg-fails" ] && exit 2\n'
@@ -281,6 +287,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $detect_virt = '/usr/bin/systemd-detect-virt';": f"my $detect_virt = '{detect}';",
             "my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';": f"my $kernel_dropin = '{self.root}/99-praho-kernel.conf';",
             "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
+            "my $apt_config = '/usr/bin/apt-config';": f"my $apt_config = '{apt_config}';",
+            "my $apt_pause_state = '/var/lib/praho/apt-pause/timers';": f"my $apt_pause_state = '{self.root}/apt-pause-timers';",
             "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
                 "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
             ),
@@ -1379,10 +1387,40 @@ class TenantPolicyProgramTests(SimpleTestCase):
         apparmor.write_text("1\n")
         self.assertEqual(self.check()["controls"]["kernel"], "pass")
 
-    def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
-        report = self.check()
-        for control in ("update_safety",):
-            self.assertEqual(report["controls"][control], "fail", control)
+    def update_host(self) -> None:
+        (self.root / "apt-blacklist").write_text(
+            'Unattended-Upgrade::Package-Blacklist "";\nUnattended-Upgrade::Package-Blacklist:: "webmin";\n'
+        )
+        (self.root / "enabled-apt-daily-upgrade.timer").write_text("enabled\n")
+        (self.root / "active-apt-daily-upgrade.timer").write_text("")
+
+    def test_update_safety_needs_the_kernel_unheld_and_the_upgrade_timer_running(self) -> None:
+        self.update_host()
+        self.assertEqual(self.check()["controls"]["update_safety"], "pass")
+        breaks = {
+            "kernel-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "linux-image-amd64";\n'),
+            "disabled": lambda: (self.root / "enabled-apt-daily-upgrade.timer").write_text("disabled\n"),
+            "stopped": (self.root / "active-apt-daily-upgrade.timer").unlink,
+            "apt-config": lambda: (self.root / "apt-config-fails").write_text(""),
+        }
+        for name, apply in breaks.items():
+            with self.subTest(breaks=name):
+                self.update_host()
+                (self.root / "apt-config-fails").unlink(missing_ok=True)
+                self.assertEqual(self.check()["controls"]["update_safety"], "pass")
+                apply()
+                self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+
+    def test_a_paused_upgrade_timer_passes_only_with_its_resume_recorded_and_armed(self) -> None:
+        self.update_host()
+        (self.root / "active-apt-daily-upgrade.timer").unlink()
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+        (self.root / "apt-pause-timers").write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+        (self.root / "active-praho-apt-resume.timer").write_text("")
+        self.assertEqual(self.check()["controls"]["update_safety"], "pass")
+        (self.root / "apt-pause-timers").write_text("apt-daily.timer\n")
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:
         for arguments in (("converge",), ("converge", "1x"), ("check", "extra"), ("nothing",)):

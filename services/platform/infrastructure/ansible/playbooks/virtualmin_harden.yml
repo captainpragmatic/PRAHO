@@ -51,6 +51,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     - name: Converge the reviewed host firewall
       ansible.builtin.include_role:
         name: virtualmin-web-only
@@ -68,12 +74,14 @@
         name: "{{ ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list }}"
         state: absent
         purge: true
+        lock_timeout: 600
       when: ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list | length > 0
 
     - name: Install system update and password policy tools
       ansible.builtin.apt:
         name: [unattended-upgrades, apt-listchanges, logwatch, libpam-pwquality, nftables]
         state: present
+        lock_timeout: 600
 
     - name: Read service units before disabling public ancillary services
       ansible.builtin.service_facts:
@@ -204,25 +212,28 @@
 
     # System hardening. Network sysctls live in a drop-in (ADR-0078), never in the package-owned /etc/sysctl.conf;
     # they are per network namespace, so the container lab applies them too. The kernel tier is in the tenant baseline.
+    # name=value pairs: sysctl names are not YAML keys here, since a dotted key reads as a module name to tooling.
+    - name: Choose the network sysctls
+      ansible.builtin.set_fact:
+        praho_network_sysctls:
+          - net.ipv4.tcp_syncookies=1
+          - net.ipv4.conf.all.rp_filter=1
+          - net.ipv4.conf.default.rp_filter=1
+          - net.ipv4.conf.all.accept_redirects=0
+          - net.ipv4.conf.default.accept_redirects=0
+          - net.ipv4.conf.all.send_redirects=0
+          - net.ipv4.conf.default.send_redirects=0
+          - net.ipv4.conf.all.accept_source_route=0
+          - net.ipv4.conf.default.accept_source_route=0
+          - net.ipv4.icmp_echo_ignore_broadcasts=1
+          - net.ipv4.icmp_ignore_bogus_error_responses=1
+
     - name: Remove the network sysctls earlier PRAHO versions wrote into /etc/sysctl.conf
       ansible.builtin.lineinfile:
         path: /etc/sysctl.conf
         regexp: '^\s*{{ item | regex_escape }}\s*='
         state: absent
-      loop: "{{ praho_network_sysctls.keys() | list }}"
-      vars:
-        praho_network_sysctls: &praho_network_sysctls
-          net.ipv4.tcp_syncookies: 1
-          net.ipv4.conf.all.rp_filter: 1
-          net.ipv4.conf.default.rp_filter: 1
-          net.ipv4.conf.all.accept_redirects: 0
-          net.ipv4.conf.default.accept_redirects: 0
-          net.ipv4.conf.all.send_redirects: 0
-          net.ipv4.conf.default.send_redirects: 0
-          net.ipv4.conf.all.accept_source_route: 0
-          net.ipv4.conf.default.accept_source_route: 0
-          net.ipv4.icmp_echo_ignore_broadcasts: 1
-          net.ipv4.icmp_ignore_bogus_error_responses: 1
+      loop: "{{ praho_network_sysctls | map('split', '=') | map('first') | list }}"
 
     - name: Install the network sysctl drop-in
       ansible.builtin.copy:
@@ -232,27 +243,21 @@
         mode: '0644'
         content: |
           # Managed by PRAHO (ADR-0078). Per network namespace.
-          {% for name, value in praho_network_sysctls.items() %}
-          {{ name }} = {{ value }}
+          {% for pair in praho_network_sysctls %}
+          {{ pair.split('=')[0] }} = {{ pair.split('=')[1] }}
           {% endfor %}
-      vars:
-        praho_network_sysctls: *praho_network_sysctls
 
     # Live values are compared on every run, so an interrupted run or a later change is repaired too.
     - name: Read the live network sysctls
       ansible.builtin.command:
-        argv: "{{ ['sysctl', '-n'] + (praho_network_sysctls | list) }}"
-      vars:
-        praho_network_sysctls: *praho_network_sysctls
+        argv: "{{ ['sysctl', '-n'] + (praho_network_sysctls | map('split', '=') | map('first') | list) }}"
       register: praho_network_live
       changed_when: false
 
     - name: Apply the network sysctls
       ansible.builtin.command:
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-net.conf]
-      vars:
-        praho_network_sysctls: *praho_network_sysctls
-      when: (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | dict2items | map(attribute='value') | map('string') | list)
+      when: (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | map('split', '=') | map('last') | list)
 
     # Disable unnecessary services
     - name: Check for unnecessary services
@@ -362,6 +367,11 @@
           POLICY=virtualmin-web-only-v1
         dest: /etc/praho-security-hardening
         mode: '0644'
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

@@ -85,6 +85,9 @@ my $statoverride_db = '/var/lib/dpkg/statoverride';
 my $detect_virt = '/usr/bin/systemd-detect-virt';
 my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';
 my $fstab = '/etc/fstab';
+# Update safety.
+my $apt_config = '/usr/bin/apt-config';
+my $apt_pause_state = '/var/lib/praho/apt-pause/timers';
 my %kernel_sysctls = (
     'kernel.yama.ptrace_scope' => 2, 'kernel.dmesg_restrict' => 1, 'kernel.kptr_restrict' => 2, 'fs.suid_dumpable' => 0,
     'vm.unprivileged_userfaultfd' => 0, 'kernel.perf_event_paranoid' => 3, 'kernel.unprivileged_bpf_disabled' => 1,
@@ -1053,6 +1056,26 @@ sub tenant_gid_has_accounts {
     return $records == 1 ? 0 : 1;
 }
 
+# Security updates keep flowing: the kernel is never held back, and the upgrade timer is enabled and running,
+# unless a PRAHO run paused it with a recorded resume.
+sub tenant_update_safety_ok {
+    open(my $dump, '-|', $apt_config, 'dump', 'Unattended-Upgrade::Package-Blacklist') or return 0;
+    my @held = map { /\A\S+\s+"(.*)";\s*\z/ ? $1 : () } <$dump>;
+    close($dump);
+    return 0 unless $? == 0;
+    return 0 if grep { /linux|kernel/i } @held;
+    open(my $enabled, '-|', $systemctl, 'is-enabled', 'apt-daily-upgrade.timer') or return 0;
+    my $state = do { local $/; <$enabled> } // '';
+    close($enabled);
+    return 0 unless $state =~ /\Aenabled\s*\z/;
+    return 1 if system($systemctl, 'is-active', '--quiet', 'apt-daily-upgrade.timer') == 0;
+    open(my $paused, '<', $apt_pause_state) or return 0;
+    my @timers = grep { /\S/ } <$paused>;
+    close($paused);
+    return 0 unless grep { /\Aapt-daily-upgrade\.timer\s*\z/ } @timers;
+    return system($systemctl, 'is-active', '--quiet', 'praho-apt-resume.timer') == 0 ? 1 : 0;
+}
+
 sub tenant_suid_ok {
     my %override;
     open(my $db, '<', $statoverride_db) or return 0;
@@ -1267,6 +1290,7 @@ sub tenant_check {
     $verdict{'logs'} = 'fail' if ($log_claims //= tenant_log_claims())->{'unidentified'};
     $verdict{'suid'} = tenant_suid_ok() ? 'pass' : 'fail';
     $verdict{'kernel'} = tenant_kernel_verdict();
+    $verdict{'update_safety'} = tenant_update_safety_ok() ? 'pass' : 'fail';
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;

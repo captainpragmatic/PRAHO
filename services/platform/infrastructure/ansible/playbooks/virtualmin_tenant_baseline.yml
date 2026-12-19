@@ -169,17 +169,18 @@
 
     - name: Choose the kernel sysctls
       ansible.builtin.set_fact:
+        # name=value pairs (sysctl names are not YAML keys here: a dotted key reads as a module name to tooling).
         tenant_kernel_sysctls:
-          kernel.yama.ptrace_scope: '2'
-          kernel.dmesg_restrict: '1'
-          kernel.kptr_restrict: '2'
-          fs.suid_dumpable: '0'
-          vm.unprivileged_userfaultfd: '0'
-          kernel.perf_event_paranoid: '3'
-          kernel.unprivileged_bpf_disabled: '1'
-          fs.protected_fifos: '2'
-          fs.protected_regular: '2'
-        tenant_userns_sysctl: "{{ {'kernel.apparmor_restrict_unprivileged_userns': '1'} if tenant_userns_apparmor.stat.exists else {'kernel.unprivileged_userns_clone': '0'} }}"
+          - kernel.yama.ptrace_scope=2
+          - kernel.dmesg_restrict=1
+          - kernel.kptr_restrict=2
+          - fs.suid_dumpable=0
+          - vm.unprivileged_userfaultfd=0
+          - kernel.perf_event_paranoid=3
+          - kernel.unprivileged_bpf_disabled=1
+          - fs.protected_fifos=2
+          - fs.protected_regular=2
+          - "{{ 'kernel.apparmor_restrict_unprivileged_userns=1' if tenant_userns_apparmor.stat.exists else 'kernel.unprivileged_userns_clone=0' }}"
 
     - name: Install the kernel sysctl drop-in
       ansible.builtin.copy:
@@ -189,21 +190,21 @@
         mode: '0644'
         content: |
           # Managed by PRAHO (ADR-0078). Kernel-global: never applied inside a container.
-          {% for name, value in (tenant_kernel_sysctls | combine(tenant_userns_sysctl)).items() %}
-          {{ name }} = {{ value }}
+          {% for pair in tenant_kernel_sysctls %}
+          {{ pair.split('=')[0] }} = {{ pair.split('=')[1] }}
           {% endfor %}
 
     # Live values are compared on every run, so an interrupted run or a later change is repaired too.
     - name: Read the live kernel sysctls
       ansible.builtin.command:
-        argv: "{{ ['sysctl', '-n'] + (tenant_kernel_sysctls | combine(tenant_userns_sysctl) | list) }}"
+        argv: "{{ ['sysctl', '-n'] + (tenant_kernel_sysctls | map('split', '=') | map('first') | list) }}"
       register: tenant_kernel_live
       changed_when: false
 
     - name: Apply the kernel sysctls
       ansible.builtin.command:
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-kernel.conf]
-      when: (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | combine(tenant_userns_sysctl) | dict2items | map(attribute='value') | list)
+      when: (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | map('split', '=') | map('last') | list)
 
     - name: Create the group that may see every process
       ansible.builtin.group:
@@ -400,6 +401,7 @@
     name: [fcgiwrap, apache2-suexec-custom, apache2-suexec-pristine]
     state: absent
     purge: true
+    lock_timeout: 600
 
 - name: Find enabled Apache modules that execute scripts or publish user directories
   ansible.builtin.stat:
@@ -444,7 +446,7 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, dispatcher]
+  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, update_safety, dispatcher]
 
 - name: Require the kernel tier the environment calls for
   ansible.builtin.assert:

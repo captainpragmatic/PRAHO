@@ -178,6 +178,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     - name: Preserve the already verified host firewall during installation
       ansible.builtin.replace:
         path: /root/virtualmin-install.sh
@@ -248,6 +254,7 @@
           - "php{{ php_default_version }}-mysql"
           - quota
         state: present
+        lock_timeout: 600
 
     - name: Install protected hosting policy adapters
       ansible.builtin.import_tasks: virtualmin_hosting_tasks.yml
@@ -432,6 +439,7 @@
       ansible.builtin.apt:
         name: ssl-cert
         state: present
+        lock_timeout: 600
 
     - name: Create the default site's empty document root
       ansible.builtin.file:
@@ -658,6 +666,11 @@
       retries: 15
       delay: 1
       changed_when: false
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes
