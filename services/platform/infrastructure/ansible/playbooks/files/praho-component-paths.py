@@ -19,6 +19,8 @@ from typing import TypedDict
 MAX_ENTRIES = 200000
 MAX_ROOTS = 100
 MAX_RELATIVE_LENGTH = 1024
+MAX_DESCENDANT_LENGTH = 4096  # PATH_MAX: every later pathname-based step must still reach each entry.
+MAX_DEPTH = 128  # The retirement helper's bound.
 MAX_PROCESSES = 65536
 MAX_PROCESS_DESCRIPTORS = 8192
 MAX_PROCESS_FILE_BYTES = 4 * 1024 * 1024
@@ -36,12 +38,19 @@ PF_KTHREAD = 0x00200000  # Linux include/linux/sched.h; no userspace mount names
 RESERVED_ROOTS = frozenset({"mail", "maildir", "homes", "domains", "logs", "etc", "tmp", "cgi-bin"})
 
 
+class RootFacts(TypedDict):
+    device: int
+    inode: int
+    bytes: int
+
+
 class PathScope(TypedDict):
     bytes: int
     files: tuple[str, ...]
     entries: tuple[str, ...]
     inodes: set[tuple[int, int]]
     tree_digest: str
+    roots: dict[str, RootFacts]
 
 
 def _roots(home: Path, selected: tuple[str, ...]) -> tuple[Path, ...]:
@@ -108,6 +117,8 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
         expected_links: dict[tuple[int, int], int] = {}
         records: list[tuple[object, ...]] = []
         files: list[str] = []
+        regular: list[tuple[str, tuple[int, int], int]] = []
+        root_identity: dict[str, tuple[int, int]] = {}
         total = 0
 
         def record(parts: tuple[str, ...], info: os.stat_result, link: str) -> None:
@@ -115,6 +126,8 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
             if len(records) >= MAX_ENTRIES:
                 raise ValueError("Selected application tree exceeds the qualification limit")
             relative = "/".join(parts)
+            if len(parts) > MAX_DEPTH or len(relative) > MAX_DESCENDANT_LENGTH:
+                raise ValueError("Selected application tree is nested beyond the qualification limit")
             identity = (info.st_dev, info.st_ino)
             if info.st_dev != home_device:
                 raise ValueError("Selected application crosses a mount or device; prepare a bounded independent tree")
@@ -123,6 +136,10 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
                 resolved = home.joinpath(*parts).resolve(strict=True)
                 if not any(resolved.is_relative_to(root) for root in roots):
                     raise ValueError("A selected link resolves outside the website into retained or unrelated data")
+                # The pathname resolved must still be the link the walk recorded, with the same target.
+                again = home.joinpath(*parts).lstat()
+                if (again.st_dev, again.st_ino) != identity or os.readlink(home.joinpath(*parts)) != link:
+                    raise ValueError("Selected application changed during qualification")
                 files.append(relative)
             elif stat.S_ISREG(info.st_mode):
                 if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
@@ -131,6 +148,7 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
                 expected_links[identity] = info.st_nlink
                 if file_links[identity] == 1:
                     total += info.st_size
+                regular.append((relative, identity, info.st_size))
                 files.append(relative)
             elif not stat.S_ISDIR(info.st_mode):
                 raise ValueError("Selected application contains a socket, pipe or device; classify its writer first")
@@ -148,12 +166,14 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
                 info = os.fstat(descriptor)
                 if seen is None:
                     record(parts, info, "")
+                    root_identity["/".join(parts)] = (info.st_dev, info.st_ino)
                 elif (info.st_dev, info.st_ino) != seen:
                     raise ValueError("Selected application changed during qualification")
                 with os.scandir(descriptor) as entries:
                     names = []
                     for entry in entries:
-                        if len(names) + len(pending) + len(records) >= MAX_ENTRIES:
+                        # Pending directories are already recorded: each entry counts once.
+                        if len(names) + len(records) >= MAX_ENTRIES:
                             raise ValueError("Selected application tree exceeds the qualification limit")
                         names.append(entry.name)
                 for name in names:
@@ -169,12 +189,25 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
     if any(file_links[identity] != links for identity, links in expected_links.items()):
         raise ValueError("Selected files have shared hardlinks outside the website")
     digest = hashlib.sha256(json.dumps(sorted(records), separators=(",", ":")).encode()).hexdigest()
+    # Per-root sizes from what the walk read, never by reopening names: a hardlinked file counts once, under the
+    # first root (in path order) that holds it.
+    sizes = dict.fromkeys(root_identity, 0)
+    counted: set[tuple[int, int]] = set()
+    for relative, identity, size in sorted(regular):
+        if identity not in counted:
+            owner = next(root for root in sizes if relative == root or relative.startswith(root + "/"))
+            sizes[owner] += size
+            counted.add(identity)
     return {
         "bytes": total,
         "files": tuple(sorted(files)),
         "entries": tuple(sorted(str(row[0]) for row in records)),
         "inodes": inodes,
         "tree_digest": digest,
+        "roots": {
+            root: {"device": identity[0], "inode": identity[1], "bytes": sizes[root]}
+            for root, identity in root_identity.items()
+        },
     }
 
 

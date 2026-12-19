@@ -45,3 +45,30 @@ class NativeCallbackQualificationTests(SimpleTestCase):
         ):
             with self.subTest(webmin=webmin, virtualmin=virtualmin, callback=callback):
                 self.assertNotEqual(self.preparation(webmin, virtualmin, callback), [])
+
+
+class PathFactsTests(SimpleTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        path = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files/praho-component-inspect.py"
+        spec = importlib.util.spec_from_file_location("component_source_path_facts", path)
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def test_root_facts_come_from_the_qualified_walk_without_reopening_names(self):
+        scope = {
+            "files": ("public_html/app.php",),
+            "tree_digest": "d" * 64,
+            "roots": {"public_html": {"device": 7, "inode": 11, "bytes": 42}},
+        }
+        home = Path("/nonexistent-home")
+        with (
+            patch.object(self.module.paths, "scan_paths", return_value=scope),
+            patch.object(Path, "lstat", side_effect=AssertionError("a name was reopened after qualification")),
+        ):
+            facts, _scope = self.module._path_facts(home, [{"relative": "public_html", "kind": "web"}])
+        self.assertEqual(
+            facts,
+            [{"relative": "public_html", "kind": "web", "device": 7, "inode": 11, "bytes": 42, "tree_digest": "d" * 64}],
+        )

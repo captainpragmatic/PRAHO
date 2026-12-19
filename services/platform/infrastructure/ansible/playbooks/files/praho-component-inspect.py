@@ -318,23 +318,16 @@ def _callbacks() -> tuple[dict[str, str], list[str]]:
 
 def _path_facts(home: Path, selected: list[dict[str, str]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     scope = paths.scan_paths(home, tuple(row["relative"] for row in selected))
-    seen, sizes = set(), {row["relative"]: 0 for row in selected}
-    for relative in scope["files"]:
-        info = (home / relative).lstat()
-        identity = info.st_dev, info.st_ino
-        if stat.S_ISREG(info.st_mode) and identity not in seen:
-            root = next(root for root in sizes if relative == root or relative.startswith(root + "/"))
-            sizes[root] += info.st_size
-            seen.add(identity)
     facts = []
     for row in selected:
-        info = (home / row["relative"]).lstat()
+        # Identities and sizes come from the descriptor walk; no name is reopened after qualification.
+        root = scope["roots"][row["relative"]]
         facts.append(
             {
                 **row,
-                "device": info.st_dev,
-                "inode": info.st_ino,
-                "bytes": sizes[row["relative"]],
+                "device": root["device"],
+                "inode": root["inode"],
+                "bytes": root["bytes"],
                 "tree_digest": scope["tree_digest"],
             }
         )  # One qualified inode closure covers cross-root hardlinks.

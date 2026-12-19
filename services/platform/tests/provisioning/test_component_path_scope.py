@@ -105,3 +105,34 @@ class ComponentPathScopeTests(SimpleTestCase):
                 self.assertNotIn("public_html/sub/message", scope["files"])
                 self.assertIn("public_html/sub/inner.php", scope["files"])
         self.assertEqual(swapped, [True])
+
+    def test_nesting_beyond_the_bound_is_refused_before_it_is_walked(self):
+        deep = self.home / "public_html"
+        for _ in range(self.module.MAX_DEPTH):
+            deep = deep / "d"
+        deep.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "nested beyond"):
+            self.module.scan_paths(self.home, ("public_html",))
+
+    def test_each_entry_counts_once_against_the_limit(self):
+        for name in ("a", "b"):
+            (self.home / "public_html" / name).mkdir()
+        (self.home / "public_html/a/f").write_text("x")
+        # root, app.php, a, b, a/f: exactly five entries.
+        with unittest.mock.patch.object(self.module, "MAX_ENTRIES", 5):
+            self.assertEqual(len(self.module.scan_paths(self.home, ("public_html",))["entries"]), 5)
+        with (
+            unittest.mock.patch.object(self.module, "MAX_ENTRIES", 4),
+            self.assertRaisesRegex(ValueError, "qualification limit"),
+        ):
+            self.module.scan_paths(self.home, ("public_html",))
+
+    def test_root_sizes_and_identities_come_from_the_walk(self):
+        (self.home / "uploads").mkdir()
+        os.link(self.home / "public_html/app.php", self.home / "uploads/same.php")
+        (self.home / "uploads/own.bin").write_bytes(b"12345")
+        scope = self.module.scan_paths(self.home, ("public_html", "uploads"))
+        root = (self.home / "uploads").stat()
+        self.assertEqual(scope["roots"]["uploads"], {"device": root.st_dev, "inode": root.st_ino, "bytes": 5})
+        # The hardlinked file counts once, under the first root in path order.
+        self.assertEqual(scope["roots"]["public_html"]["bytes"], len("website"))
