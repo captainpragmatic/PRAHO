@@ -6,6 +6,7 @@ account and dispatcher logic run unmodified.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -244,11 +245,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
         dpkg_query.chmod(0o755)
         apachectl = self.root / "apache2ctl"
         apachectl.write_text(
-            f'#!/bin/sh\n[ -e "{self.root}/apachectl-fails" ] && exit 1\nprintf "Loaded Modules:\\n core_module (static)\\n"\n'
+            f'#!/bin/sh\n[ -e "{self.root}/apachectl-fails" ] && exit 1\n'
+            f'if [ "$3" = DUMP_INCLUDES ]; then echo "Included configuration files:";'
+            f' [ -e "{self.root}/guard-unloaded" ] || echo "  (1) {self.root}/guard-enabled"; exit 0; fi\n'
+            f'printf "Loaded Modules:\\n core_module (static)\\n"\n'
             f'cat "{self.root}/extra-modules" 2>/dev/null\nexit 0\n'
         )
         apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
+        # The /home guard as hardening installs it.
+        (self.root / "guard-available").write_bytes((FILES / "praho-home-symlinks.conf").read_bytes())
+        (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
         (self.root / "logs").mkdir()
         detect = self.root / "detect-virt"
         detect.write_text(
@@ -282,6 +289,13 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "my $proc_root = '/proc';": f"my $proc_root = '{self.root}/proc';",
+            "my $home_guard_available = '/etc/apache2/conf-available/praho-home-symlinks.conf';": (
+                f"my $home_guard_available = '{self.root}/guard-available';"
+            ),
+            "my $home_guard_enabled = '/etc/apache2/conf-enabled/praho-home-symlinks.conf';": (
+                f"my $home_guard_enabled = '{self.root}/guard-enabled';"
+            ),
+            "$available[4] == 0": "$available[4] == $<",
             "my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at\n"
             "    /usr/lib/apache2/suexec-custom);": f"my @suid_stripped = ('{self.root}/bin/chfn', '{self.root}/bin/at');",
             "my $statoverride_db = '/var/lib/dpkg/statoverride';": f"my $statoverride_db = '{self.root}/statoverride';",
@@ -1499,6 +1513,27 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
         record.write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+
+    def test_htaccess_fails_without_the_home_guard_in_force(self) -> None:
+        self.assertEqual(self.check()["controls"]["htaccess"], "pass")
+        for breaks in ("unloaded", "disabled", "edited"):
+            with self.subTest(breaks=breaks):
+                if breaks == "unloaded":
+                    (self.root / "guard-unloaded").write_text("")
+                elif breaks == "disabled":
+                    (self.root / "guard-enabled").unlink()
+                else:
+                    (self.root / "guard-available").write_text("<Directory /home>\n    Options +FollowSymLinks\n</Directory>\n")
+                self.assertEqual(self.check()["controls"]["htaccess"], "fail")
+                (self.root / "guard-unloaded").unlink(missing_ok=True)
+                if not (self.root / "guard-enabled").is_symlink():
+                    (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
+                (self.root / "guard-available").write_bytes((FILES / "praho-home-symlinks.conf").read_bytes())
+                self.assertEqual(self.check()["controls"]["htaccess"], "pass")
+
+    def test_the_pinned_home_guard_digest_is_the_shipped_file(self) -> None:
+        digest = hashlib.sha256((FILES / "praho-home-symlinks.conf").read_bytes()).hexdigest()
+        self.assertIn(f"my $home_guard_sha256 = '{digest}';", SOURCE.read_text())
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:
         for arguments in (("converge",), ("converge", "1x"), ("check", "extra"), ("nothing",)):

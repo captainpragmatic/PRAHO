@@ -562,3 +562,15 @@ def test_logs_stay_private_after_a_rename(lab: Lab) -> None:
     finally:
         for name in (old, new):
             lab.remove_domain(name)
+
+
+def test_the_report_fails_while_the_home_guard_is_off(lab: Lab) -> None:
+    harden_webmin(lab)
+    assert report(lab)["controls"]["htaccess"] == "pass"
+    try:
+        lab.exec("sh", "-c", "a2disconf -q praho-home-symlinks && systemctl reload apache2")
+        # Without the guard Debian's FollowSymLinks reaches every home: the report must not stay green.
+        assert report(lab)["controls"]["htaccess"] == "fail"
+    finally:
+        harden_webmin(lab)
+    assert report(lab)["controls"]["htaccess"] == "pass"

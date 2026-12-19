@@ -240,6 +240,11 @@ class Command(BaseCommand):
             self._check_web_root_links()
             # Someone disables the guard by hand; the next hardening run must put it back in force.
             node_exec(DEPLOY_NODE.container, "sh", "-c", "a2disconf -q praho-home-symlinks && systemctl reload apache2")
+            # The tenant report must notice before anything repairs it (ADR-0078).
+            report = json.loads(
+                node_exec(DEPLOY_NODE.container, "perl", "/usr/local/libexec/praho-tenant-policy", "check")
+            )
+            self._ok("the tenant report fails while the /home guard is off", report["controls"]["htaccess"] == "fail")
             self._run_playbook(deployment, "virtualmin_harden.yml", approved)
             activated = NodeRegistrationService().verify_and_activate(server)
             if activated.is_err():

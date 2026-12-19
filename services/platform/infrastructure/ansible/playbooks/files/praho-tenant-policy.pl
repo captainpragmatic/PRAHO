@@ -60,6 +60,11 @@ my %previous_overrides = map { $_ => 1 } ('authconfig fileinfo limit options=mul
 my %override_classes = map { lc($_) => 1 } qw(AuthConfig FileInfo Limit None);
 my %override_options = map { lc($_) => 1 } qw(Indexes MultiViews SymLinksIfOwnerMatch None);
 # An .htaccess that asks for more makes Apache answer 500; the site is flagged and the override still narrows.
+# The /home guard (files/praho-home-symlinks.conf): without it Debian's <Directory /> FollowSymLinks reaches every
+# home, and a link in one account can serve another account's files. Its sha256 pins the reviewed content.
+my $home_guard_available = '/etc/apache2/conf-available/praho-home-symlinks.conf';
+my $home_guard_enabled = '/etc/apache2/conf-enabled/praho-home-symlinks.conf';
+my $home_guard_sha256 = 'bce955dd73c0bb7e1c46f909087d5d1d668524e08aa7c6c2b97606e2cd5c3f61';
 my $htaccess_limit_files = 20000;
 my $htaccess_limit_bytes = 65536;
 # Every account's PHP-FPM pool. ${HOME} is the account home, as Virtualmin substitutes it in new pools.
@@ -655,6 +660,20 @@ sub tenant_htaccess_refusals {
     die "Web root inspection failed\n" unless ref($result) eq 'HASH';
     die "Web root inspection failed: $result->{'error'}" if defined($result->{'error'});
     return @{$result->{'refused'}};
+}
+
+# The guard is in place with its reviewed content, enabled, and part of the configuration Apache reads.
+sub tenant_home_guard_ok {
+    my @available = lstat($home_guard_available);
+    return 0 unless @available && Fcntl::S_ISREG($available[2]) && $available[4] == 0 && !($available[2] & 022);
+    my $content = &read_file_contents($home_guard_available);
+    return 0 unless defined($content) && Digest::SHA::sha256_hex($content) eq $home_guard_sha256;
+    my $target = readlink($home_guard_enabled);
+    return 0 unless defined($target) && $target =~ m{\A(?:\.\./conf-available/|\Q$home_guard_available\E\z)};
+    open(my $includes, '-|', $apachectl, '-t', '-D', 'DUMP_INCLUDES') or return 0;
+    my $listed = grep { /\Q$home_guard_enabled\E|\Q$home_guard_available\E/ } <$includes>;
+    close($includes);
+    return $listed ? 1 : 0;
 }
 
 # Apply a pending Apache change: the marker goes only after Apache has reloaded.
@@ -1306,7 +1325,7 @@ sub tenant_check {
     $verdict{$_} = $failing{$_} ? 'fail' : 'pass' for keys %account_controls;
     $verdict{'cgi'} = 'fail' unless tenant_cgi_node_ok();
     # Apache still serves the old vhosts until a pending reload succeeds.
-    $verdict{'htaccess'} = 'fail' if -e $reload_pending;
+    $verdict{'htaccess'} = 'fail' if -e $reload_pending || !tenant_home_guard_ok();
     $verdict{'files'} = tenant_files_node_ok() ? 'pass' : 'fail';
     # A log destination whose file cannot be identified leaves every exclusivity judgement unproven.
     $verdict{'logs'} = 'fail' if ($log_claims //= tenant_log_claims())->{'unidentified'};
