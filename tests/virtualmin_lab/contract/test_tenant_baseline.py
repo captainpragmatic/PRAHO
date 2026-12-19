@@ -413,3 +413,16 @@ def test_the_stripped_suid_bits_stay_off_through_a_package_reinstall(lab: Lab) -
     harden_webmin(lab)
     assert lab.exec("stat", "-c", "%a", "/usr/bin/chfn").strip() == "755"
     assert report(lab)["controls"]["suid"] == "pass"
+
+
+def test_the_kernel_tier_is_skipped_in_the_container_and_network_sysctls_moved_to_a_drop_in(lab: Lab) -> None:
+    harden_webmin(lab)
+    assert report(lab)["controls"]["kernel"] == "skipped"
+    # Nothing kernel-global was written or mounted: those would change the machine running the lab.
+    assert lab.exec("sh", "-c", "test -e /etc/sysctl.d/99-praho-kernel.conf && echo yes || echo no").strip() == "no"
+    assert "hidepid" not in lab.exec("findmnt", "-n", "-o", "OPTIONS", "/proc")
+    assert "hidepid" not in lab.exec("cat", "/etc/fstab")
+    # The network sysctls are per namespace and still apply, from the drop-in only.
+    assert lab.exec("sh", "-c", "grep -c '^net\\.' /etc/sysctl.conf || true").strip() == "0"
+    assert "net.ipv4.tcp_syncookies = 1" in lab.exec("cat", "/etc/sysctl.d/99-praho-net.conf")
+    assert lab.exec("cat", "/proc/sys/net/ipv4/conf/all/rp_filter").strip() == "1"

@@ -81,6 +81,15 @@ my $proc_root = '/proc';
 my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at
     /usr/lib/apache2/suexec-custom);
 my $statoverride_db = '/var/lib/dpkg/statoverride';
+# Kernel tier (real hosts only).
+my $detect_virt = '/usr/bin/systemd-detect-virt';
+my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';
+my $fstab = '/etc/fstab';
+my %kernel_sysctls = (
+    'kernel.yama.ptrace_scope' => 2, 'kernel.dmesg_restrict' => 1, 'kernel.kptr_restrict' => 2, 'fs.suid_dumpable' => 0,
+    'vm.unprivileged_userfaultfd' => 0, 'kernel.perf_event_paranoid' => 3, 'kernel.unprivileged_bpf_disabled' => 1,
+    'fs.protected_fifos' => 2, 'fs.protected_regular' => 2,
+);
 # One obligation per PHP-FPM service version, so reloading one service never discharges another's.
 sub tenant_fpm_marker { my ($conf) = @_; return "$state_root/fpm-reload-pending-$conf->{'shortversion'}"; }
 
@@ -956,6 +965,60 @@ sub tenant_converge_logs {
     return $changes;
 }
 
+sub tenant_sysctl {
+    my ($name) = @_;
+    (my $path = $name) =~ tr{.}{/};
+    open(my $file, '<', "$proc_root/sys/$path") or return undef;
+    my $value = <$file>;
+    close($file);
+    return defined($value) && $value =~ /\A\s*(-?[0-9]+)\s*\z/ ? $1 : undef;
+}
+
+# pass, fail, or skipped inside a container (only the lab profile accepts skipped).
+sub tenant_kernel_verdict {
+    open(my $detect, '-|', $detect_virt, '--container') or return 'fail';
+    my $kind = do { local $/; <$detect> };
+    close($detect);
+    my $container = $? >> 8;
+    return 'skipped' if $container == 0;
+    return 'fail' unless $container == 1;
+    my %wanted = %kernel_sysctls;
+    # The kernel offers one of the two unprivileged user namespace switches.
+    if (defined(tenant_sysctl('kernel.apparmor_restrict_unprivileged_userns'))) {
+        $wanted{'kernel.apparmor_restrict_unprivileged_userns'} = 1;
+    }
+    else { $wanted{'kernel.unprivileged_userns_clone'} = 0; }
+    for my $name (sort keys %wanted) {
+        my $value = tenant_sysctl($name);
+        return 'fail' unless defined($value) && $value == $wanted{$name};
+    }
+    # Values that last past a reboot: the drop-in and the fstab line.
+    my @dropin = lstat($kernel_dropin);
+    return 'fail' unless @dropin && Fcntl::S_ISREG($dropin[2]) && $dropin[4] == 0;
+    my $proc_gid = getgrnam('proc');
+    return 'fail' unless defined($proc_gid);
+    my $live = 0;
+    open(my $mounts, '<', "$proc_root/mounts") or return 'fail';
+    while (my $line = <$mounts>) {
+        my (undef, $target, $type, $options) = split(' ', $line);
+        next unless defined($options) && $target eq '/proc' && $type eq 'proc';
+        my %option = map { /\A([^=]+)(?:=(.*))?\z/ ? ($1 => $2 // '') : () } split(/,/, $options);
+        $live = ($option{'hidepid'} // '') =~ /\A(?:invisible|2)\z/ && ($option{'gid'} // '') eq $proc_gid ? 1 : 0;
+    }
+    close($mounts);
+    return 'fail' unless $live;
+    open(my $table, '<', $fstab) or return 'fail';
+    my $persistent = 0;
+    while (my $line = <$table>) {
+        next if $line =~ /\A\s*#/;
+        my (undef, $target, $type, $options) = split(' ', $line);
+        $persistent = 1 if defined($options) && $target eq '/proc' && $type eq 'proc'
+            && $options =~ /(?:\A|,)hidepid=invisible(?:,|\z)/ && $options =~ /(?:\A|,)gid=proc(?:,|\z)/;
+    }
+    close($table);
+    return $persistent ? 'pass' : 'fail';
+}
+
 sub tenant_suid_ok {
     my %override;
     open(my $db, '<', $statoverride_db) or return 0;
@@ -1167,6 +1230,7 @@ sub tenant_check {
     $verdict{'htaccess'} = 'fail' if -e $reload_pending;
     $verdict{'files'} = tenant_files_node_ok() ? 'pass' : 'fail';
     $verdict{'suid'} = tenant_suid_ok() ? 'pass' : 'fail';
+    $verdict{'kernel'} = tenant_kernel_verdict();
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;

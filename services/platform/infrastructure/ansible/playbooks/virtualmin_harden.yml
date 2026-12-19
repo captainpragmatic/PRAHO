@@ -202,26 +202,47 @@
         dest: /etc/apt/apt.conf.d/20auto-upgrades
         mode: '0644'
 
-    # System hardening
-    - name: Configure sysctl security parameters
-      ansible.posix.sysctl:
-        name: "{{ item.name }}"
-        value: "{{ item.value }}"
-        sysctl_set: yes
-        state: present
-        reload: yes
-      loop:
-        - { name: 'net.ipv4.tcp_syncookies', value: '1' }
-        - { name: 'net.ipv4.conf.all.rp_filter', value: '1' }
-        - { name: 'net.ipv4.conf.default.rp_filter', value: '1' }
-        - { name: 'net.ipv4.conf.all.accept_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.default.accept_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.all.send_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.default.send_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.all.accept_source_route', value: '0' }
-        - { name: 'net.ipv4.conf.default.accept_source_route', value: '0' }
-        - { name: 'net.ipv4.icmp_echo_ignore_broadcasts', value: '1' }
-        - { name: 'net.ipv4.icmp_ignore_bogus_error_responses', value: '1' }
+    # System hardening. Network sysctls live in a drop-in (ADR-0078), never in the package-owned /etc/sysctl.conf;
+    # they are per network namespace, so the container lab applies them too. The kernel tier is in the tenant baseline.
+    - name: Remove the network sysctls earlier PRAHO versions wrote into /etc/sysctl.conf
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^\s*{{ item | regex_escape }}\s*='
+        state: absent
+      loop: "{{ praho_network_sysctls.keys() | list }}"
+      vars:
+        praho_network_sysctls: &praho_network_sysctls
+          net.ipv4.tcp_syncookies: 1
+          net.ipv4.conf.all.rp_filter: 1
+          net.ipv4.conf.default.rp_filter: 1
+          net.ipv4.conf.all.accept_redirects: 0
+          net.ipv4.conf.default.accept_redirects: 0
+          net.ipv4.conf.all.send_redirects: 0
+          net.ipv4.conf.default.send_redirects: 0
+          net.ipv4.conf.all.accept_source_route: 0
+          net.ipv4.conf.default.accept_source_route: 0
+          net.ipv4.icmp_echo_ignore_broadcasts: 1
+          net.ipv4.icmp_ignore_bogus_error_responses: 1
+
+    - name: Install the network sysctl drop-in
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-praho-net.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078). Per network namespace.
+          {% for name, value in praho_network_sysctls.items() %}
+          {{ name }} = {{ value }}
+          {% endfor %}
+      vars:
+        praho_network_sysctls: *praho_network_sysctls
+      register: praho_network_sysctl_file
+
+    - name: Apply the network sysctls
+      ansible.builtin.command:
+        argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-net.conf]
+      when: praho_network_sysctl_file is changed
 
     # Disable unnecessary services
     - name: Check for unnecessary services

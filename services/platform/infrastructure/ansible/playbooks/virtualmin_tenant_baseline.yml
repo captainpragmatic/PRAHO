@@ -137,6 +137,107 @@
     label: "{{ item.item }}"
   when: item.stat.exists and item.stat.isreg and item.stat.mode != '0755'
 
+# Kernel tier. Kernel-global sysctls and the /proc mount belong to the host kernel: inside a container (the lab) they
+# would change the machine running it, so the tier is skipped there and the report says "skipped", which only the
+# lab profile accepts.
+- name: Detect a container
+  ansible.builtin.command:
+    argv: [systemd-detect-virt, --container]
+  register: tenant_container
+  changed_when: false
+  failed_when: tenant_container.rc not in [0, 1]
+
+- name: Explain why the kernel tier is skipped
+  ansible.builtin.debug:
+    msg: "Kernel tier skipped: this node runs in a container ({{ tenant_container.stdout | trim }}), so kernel-global sysctls and the /proc mount are the host's."
+  when: tenant_container.rc == 0
+
+- name: Apply the kernel tier on a real host
+  when: tenant_container.rc == 1
+  block:
+    - name: Find which user namespace restriction this kernel offers
+      ansible.builtin.stat:
+        path: /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      register: tenant_userns_apparmor
+
+    - name: Install the kernel sysctl drop-in
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-praho-kernel.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078). Kernel-global: never applied inside a container.
+          kernel.yama.ptrace_scope = 2
+          kernel.dmesg_restrict = 1
+          kernel.kptr_restrict = 2
+          fs.suid_dumpable = 0
+          vm.unprivileged_userfaultfd = 0
+          kernel.perf_event_paranoid = 3
+          kernel.unprivileged_bpf_disabled = 1
+          fs.protected_fifos = 2
+          fs.protected_regular = 2
+          {% if tenant_userns_apparmor.stat.exists %}
+          kernel.apparmor_restrict_unprivileged_userns = 1
+          {% else %}
+          kernel.unprivileged_userns_clone = 0
+          {% endif %}
+      register: tenant_kernel_sysctls
+
+    - name: Apply the kernel sysctls
+      ansible.builtin.command:
+        argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-kernel.conf]
+      when: tenant_kernel_sysctls is changed
+
+    - name: Create the group that may see every process
+      ansible.builtin.group:
+        name: proc
+        system: true
+
+    - name: Find the services that need every process
+      ansible.builtin.service_facts:
+
+    - name: Let logind and polkit keep seeing every process
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.d/praho-hidepid.conf"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078): /proc is mounted hidepid=invisible,gid=proc.
+          [Service]
+          SupplementaryGroups=proc
+      loop: "{{ ['systemd-logind.service', 'polkit.service'] | select('in', ansible_facts.services) | list }}"
+      register: tenant_hidepid_dropins
+
+    - name: Restart the services that gained the proc group
+      ansible.builtin.systemd:
+        name: "{{ item.item }}"
+        state: restarted
+        daemon_reload: true
+      loop: "{{ tenant_hidepid_dropins.results | selectattr('changed') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Keep /proc hidepid across reboots
+      ansible.posix.mount:
+        path: /proc
+        src: proc
+        fstype: proc
+        opts: defaults,hidepid=invisible,gid=proc
+        state: present
+
+    - name: Read the live /proc mount options
+      ansible.builtin.command:
+        argv: [findmnt, -n, -o, OPTIONS, /proc]
+      register: tenant_proc_options
+      changed_when: false
+
+    - name: Hide other accounts' processes now
+      ansible.builtin.command:
+        argv: [mount, -o, 'remount,hidepid=invisible,gid=proc', /proc]
+      when: "'hidepid=invisible' not in tenant_proc_options.stdout"
+
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
   ansible.builtin.copy:

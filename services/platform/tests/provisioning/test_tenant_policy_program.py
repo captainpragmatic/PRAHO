@@ -11,6 +11,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import ClassVar
 
 from django.test import SimpleTestCase
 
@@ -230,6 +231,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
         (self.root / "logs").mkdir()
+        detect = self.root / "detect-virt"
+        detect.write_text(f'#!/bin/sh\nif [ -e "{self.root}/container" ]; then echo docker; exit 0; fi\necho none; exit 1\n')
+        detect.chmod(0o755)
         validator = self.root / "php-fpm8.2"
         validator.write_text(f'#!/bin/sh\n[ -e "{self.root}/fpm-refuses" ] && exit 78\nexit 0\n')
         validator.chmod(0o755)
@@ -259,6 +263,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at\n"
             "    /usr/lib/apache2/suexec-custom);": f"my @suid_stripped = ('{self.root}/bin/chfn', '{self.root}/bin/at');",
             "my $statoverride_db = '/var/lib/dpkg/statoverride';": f"my $statoverride_db = '{self.root}/statoverride';",
+            "my $detect_virt = '/usr/bin/systemd-detect-virt';": f"my $detect_virt = '{detect}';",
+            "my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';": f"my $kernel_dropin = '{self.root}/99-praho-kernel.conf';",
+            "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
+            "my $proc_gid = getgrnam('proc');": "my $proc_gid = 990;",
+            "$dropin[4] == 0": "$dropin[4] == $<",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
                 f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/var-log' => 0755, '{self.root}/logs' => 0751);"
@@ -1251,9 +1260,55 @@ class TenantPolicyProgramTests(SimpleTestCase):
         # The absent at binary needs nothing.
         self.assertEqual(self.check()["controls"]["suid"], "pass")
 
+    KERNEL_VALUES: ClassVar[dict[str, str]] = {
+        "kernel/yama/ptrace_scope": "2", "kernel/dmesg_restrict": "1", "kernel/kptr_restrict": "2",
+        "fs/suid_dumpable": "0", "vm/unprivileged_userfaultfd": "0", "kernel/perf_event_paranoid": "3",
+        "kernel/unprivileged_bpf_disabled": "1", "fs/protected_fifos": "2", "fs/protected_regular": "2",
+        "kernel/unprivileged_userns_clone": "0",
+    }
+
+    def kernel_host(self) -> None:
+        for name, value in self.KERNEL_VALUES.items():
+            path = self.root / "proc/sys" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{value}\n")
+        (self.root / "proc/mounts").write_text("sysfs /sys sysfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime,gid=990,hidepid=invisible 0 0\n")
+        (self.root / "fstab").write_text("# static\nproc /proc proc defaults,hidepid=invisible,gid=proc 0 0\n")
+        (self.root / "99-praho-kernel.conf").write_text("kernel.dmesg_restrict = 1\n")
+
+    def test_the_kernel_tier_is_skipped_only_inside_a_container(self) -> None:
+        (self.root / "container").write_text("")
+        self.assertEqual(self.check()["controls"]["kernel"], "skipped")
+
+    def test_the_kernel_tier_passes_only_with_every_value_live_and_persistent(self) -> None:
+        self.kernel_host()
+        self.assertEqual(self.check()["controls"]["kernel"], "pass")
+        breaks = {
+            "sysctl": lambda: (self.root / "proc/sys/kernel/kptr_restrict").write_text("1\n"),
+            "userns": lambda: (self.root / "proc/sys/kernel/unprivileged_userns_clone").write_text("1\n"),
+            "hidepid": lambda: (self.root / "proc/mounts").write_text("proc /proc proc rw,relatime 0 0\n"),
+            "gid": lambda: (self.root / "proc/mounts").write_text("proc /proc proc rw,gid=4,hidepid=invisible 0 0\n"),
+            "fstab": lambda: (self.root / "fstab").write_text("# proc /proc proc defaults,hidepid=invisible,gid=proc 0 0\n"),
+            "dropin": (self.root / "99-praho-kernel.conf").unlink,
+        }
+        for name, apply in breaks.items():
+            with self.subTest(breaks=name):
+                self.kernel_host()
+                apply()
+                self.assertEqual(self.check()["controls"]["kernel"], "fail")
+
+    def test_an_apparmor_kernel_needs_its_own_user_namespace_switch(self) -> None:
+        self.kernel_host()
+        (self.root / "proc/sys/kernel/unprivileged_userns_clone").unlink()
+        apparmor = self.root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+        apparmor.write_text("0\n")
+        self.assertEqual(self.check()["controls"]["kernel"], "fail")
+        apparmor.write_text("1\n")
+        self.assertEqual(self.check()["controls"]["kernel"], "pass")
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("kernel", "update_safety"):
+        for control in ("update_safety",):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:
