@@ -999,6 +999,7 @@ sub tenant_logs_drift {
     my ($logs, undef, $errors) = tenant_site_log_discovery($site);
     return 1 if @$errors;
     $log_claims //= tenant_log_claims();
+    return 1 if @$logs && !tenant_group_exclusive($owner);
     for my $path (@$logs) {
         return 1 unless tenant_log_ok($path, tenant_log_gid($owner));
         my $refusal = tenant_log_refusal($site, $path, $account, $log_claims);
@@ -1006,6 +1007,33 @@ sub tenant_logs_drift {
         return 1 if defined($refusal) && $refusal !~ /exclusivity cannot be established/;
     }
     return 0;
+}
+
+# Who may share an account's group besides its owner: Apache, which serves the account's files through it.
+my %group_service_members = map { $_ => 1 } ('www-data');
+
+# The owner's primary group belongs to that account alone: no other account has it as its primary group, and its
+# members are the owner and the service identities above. Logs granted to a shared group would be read by others.
+sub tenant_group_exclusive {
+    my ($owner) = @_;
+    return 0 unless @$owner && defined($owner->[3]);
+    my $gid = $owner->[3];
+    setpwent();
+    while (my @user = getpwent()) {
+        if ($user[3] == $gid && $user[0] ne $owner->[0]) { endpwent(); return 0; }
+    }
+    endpwent();
+    setgrent();
+    while (my @group = getgrent()) {
+        next unless $group[2] == $gid;
+        for my $member (split(/[\s,]+/, $group[3] // '')) {
+            next if $member eq '' || $member eq $owner->[0] || $group_service_members{$member};
+            endgrent();
+            return 0;
+        }
+    }
+    endgrent();
+    return 1;
 }
 
 # The group an account's logs belong to: the owner's primary group.
@@ -1049,6 +1077,7 @@ sub tenant_converge_logs {
             return 1 if tenant_log_ok($path, tenant_log_gid($owner));
             my $refusal = tenant_log_refusal($domain, $path, $account, $claims);
             die "$refusal\n" if defined($refusal);
+            die "Account group is shared with another account: $path\n" unless tenant_group_exclusive($owner);
             my @info = lstat($path);
             # O_NOFOLLOW: a log path must never lead root to change another file.
             sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())

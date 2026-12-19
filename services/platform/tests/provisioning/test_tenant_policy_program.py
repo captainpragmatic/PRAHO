@@ -368,12 +368,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def account(  # noqa: PLR0913 -- one keyword per native account field the fixture writes
         self, identity: str, user: str, *, login_shell: str, gecos: str, uid: int = 1001, pool: bool = True, **fields: str
     ) -> None:
-        domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", "uid": "1001", "ugid": "1001", **fields}
+        # Each account has its own primary group, as Virtualmin gives it.
+        gid = str(2000 + int(identity))
+        domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", "uid": "1001", "ugid": gid, **fields}
         if fields.get("web") and pool:
             self.pool(identity, fields.get("home", f"/home/{user}"), user=user)
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
-            passwd.write(f"{user}:x:{uid}:1001:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
+            passwd.write(f"{user}:x:{uid}:{domain['ugid']}:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
 
     def pool(self, identity: str, home: str, *, user: str | None = None, **overrides: str | None) -> Path:
         directives = {
@@ -1268,6 +1270,28 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(error.stat().st_mode & 0o7777, 0o640)
         self.assertEqual(self.check()["controls"]["logs"], "pass")
         self.assertIn("logs=0", self.run_program("retry-failed").stdout)
+
+    def test_no_log_is_granted_to_a_group_another_account_shares(self) -> None:
+        self.account("182", "rhoc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/rhoc")
+        self.vhost("182", dirs=[], scriptalias=[], **self.logs("rhoc.test"))
+        access = self.root / "logs/rhoc.test_access_log"
+        for case, passwd_extra, group_line, granted in (
+            ("apache only", "", "rhoc:x:2182:www-data\n", True),
+            ("another primary", "other:x:1500:2182::/home/other:/bin/false\n", "rhoc:x:2182:\n", False),
+            ("another member", "", "rhoc:x:2182:www-data,other\n", False),
+        ):
+            with self.subTest(case=case):
+                access.write_text("")
+                access.chmod(0o644)
+                base = (self.root / "passwd").read_text().split("other:x:")[0]
+                (self.root / "passwd").write_text(base + passwd_extra)
+                (self.root / "group").write_text(group_line)
+                result = self.run_program("converge", "182")
+                self.assertEqual(result.returncode == 0, granted, result.stderr)
+                self.assertEqual(access.stat().st_mode & 0o7777, 0o640 if granted else 0o644)
+                if not granted:
+                    self.assertIn("group is shared", result.stderr)
+                    self.assertIn("182:logs", self.check()["accounts"]["drift"])
 
     def test_a_log_symlink_is_never_followed(self) -> None:
         self.account(
