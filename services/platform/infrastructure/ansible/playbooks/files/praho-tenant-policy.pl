@@ -43,6 +43,14 @@ my $lock_seconds = 30;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
+# .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these two Options.
+my $allow_override = 'AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch';
+my %override_classes = map { $_ => 1 } qw(AuthConfig FileInfo Limit None);
+my %override_options = map { $_ => 1 } qw(MultiViews SymLinksIfOwnerMatch None);
+# An .htaccess that asks for more makes Apache answer 500; a restored or imported site is refused, not served broken.
+my $forbidden_options = qr/\b(?:All|ExecCGI|Includes|IncludesNOEXEC|Indexes|FollowSymLinks)\b/i;
+my $htaccess_limit_files = 20000;
+my $htaccess_limit_bytes = 65536;
 my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
 # Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
@@ -138,6 +146,20 @@ sub tenant_template_keys {
 # A ScriptAlias whose URL is /cgi-bin, quoted or not, with or without its trailing slash.
 sub tenant_cgi_alias { my ($arguments) = @_; return $arguments =~ m{\A\s*(["']?)/cgi-bin/?\1(?:\s|\z)}i ? 1 : 0; }
 
+# True when an AllowOverride value grants nothing beyond the reviewed set.
+sub tenant_override_ok {
+    my ($value) = @_;
+    my @tokens = split(' ', $value // '');
+    return 0 unless @tokens;
+    for my $token (@tokens) {
+        if ($token =~ /\AOptions=(.*)\z/i) {
+            return 0 if grep { !$override_options{$_} } split(/,/, $1);
+        }
+        elsif (!$override_classes{$token}) { return 0; }
+    }
+    return 1;
+}
+
 # undef when a cgi-bin block never closes: the template is refused rather than truncated.
 sub tenant_web_value {
     my ($value) = @_;
@@ -147,6 +169,7 @@ sub tenant_web_value {
         if ($skipping) { $skipping = 0 if $line =~ m{\A\s*</Directory>\s*\z}i; next; }
         if ($line =~ m{\A\s*<Directory\s+(["']?)\$\{HOME\}/cgi-bin/?\1\s*>}i) { $skipping = 1; next; }
         next if $line =~ m{\A\s*ScriptAlias\s+(.*)\z}i && tenant_cgi_alias($1);
+        $line = "$1AllowOverride $allow_override" if $line =~ m{\A(\s*)AllowOverride\s+(.*?)\s*\z}i && !tenant_override_ok($2);
         push @output, $line;
     }
     return $skipping ? undef : join("\t", @output);
@@ -253,7 +276,7 @@ sub tenant_owner_matches {
 sub tenant_account_drift {
     my ($domain) = @_;
     my $user = tenant_user($domain);
-    return ('shell', 'gecos', 'cgi') unless tenant_owner_matches($domain, $user);
+    return ('shell', 'gecos', 'cgi', 'htaccess') unless tenant_owner_matches($domain, $user);
     my @drift;
     my $shell = $user->[8] // '';
     if (tenant_disabled_unix($domain)) {
@@ -271,7 +294,7 @@ sub tenant_account_drift {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
     }
-    push @drift, grep { $web{$_} } qw(cgi);
+    push @drift, grep { $web{$_} } qw(cgi htaccess);
     return @drift;
 }
 
@@ -310,6 +333,10 @@ sub tenant_vhost_issues {
         $issues{'cgi'}++ if grep { $_->{'words'}->[0] =~ m{\A\Q$domain->{'home'}\E/cgi-bin/?\z} }
             &apache::find_directive_struct('Directory', $vconf);
         $issues{'cgi'}++ if grep { tenant_cgi_alias($_) } &apache::find_directive('ScriptAlias', $vconf);
+        for my $dir (&apache::find_directive_struct('Directory', $vconf)) {
+            $issues{'htaccess'}++ if grep { !tenant_override_ok($_) } &apache::find_directive('AllowOverride', $dir->{'members'});
+            $issues{'htaccess'}++ if grep { /\bFollowSymLinks\b/i && !/-FollowSymLinks\b/i } &apache::find_directive('Options', $dir->{'members'});
+        }
     }
     return %issues;
 }
@@ -353,6 +380,13 @@ sub tenant_converge_vhosts {
                 &apache::save_directive_struct($dir, undef, $vconf, $conf);
                 $edits++;
             }
+            for my $dir (&apache::find_directive_struct('Directory', $vconf)) {
+                my @overrides = &apache::find_directive('AllowOverride', $dir->{'members'});
+                next unless grep { !tenant_override_ok($_) } @overrides;
+                tenant_snapshot(\%snapshots, $virt->{'file'});
+                &apache::save_directive('AllowOverride', [$allow_override], $dir->{'members'}, $conf);
+                $edits++;
+            }
             my @aliases = &apache::find_directive('ScriptAlias', $vconf);
             my @kept = grep { !tenant_cgi_alias($_) } @aliases;
             if (@kept != @aliases) {
@@ -377,6 +411,35 @@ sub tenant_converge_vhosts {
     &release_lock_web($domain);
     die $failure unless $ok;
     return $changes;
+}
+
+# Each .htaccess under a site's web root that asks for an option the narrowed override refuses. Root reads
+# customer files here: no symlink is followed, nothing outside the web root is opened, and the walk is bounded.
+sub tenant_htaccess_refusals {
+    my ($domain) = @_;
+    my $root = &public_html_dir($domain);
+    return () unless defined($root) && -d $root && !-l $root;
+    my (@refused, @pending) = ();
+    my ($files, @dirs) = (0, $root);
+    while (defined(my $dir = shift @dirs)) {
+        opendir(my $handle, $dir) or next;
+        for my $name (readdir($handle)) {
+            next if $name eq '.' || $name eq '..';
+            my $path = "$dir/$name";
+            my @info = lstat($path) or next;
+            die "Web root too large to inspect: $root\n" if ++$files > $htaccess_limit_files;
+            if (Fcntl::S_ISDIR($info[2])) { push @dirs, $path; next; }
+            next unless $name eq '.htaccess' && Fcntl::S_ISREG($info[2]);
+            sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK()) or next;
+            my $read = sysread($file, my $contents, $htaccess_limit_bytes + 1) // 0;
+            close($file);
+            die "Oversized .htaccess: $path\n" if $read > $htaccess_limit_bytes;
+            push @refused, substr($path, length($root) + 1)
+                if grep { /\A\s*Options\s+(.*)\z/i && $1 =~ $forbidden_options } split(/\r?\n/, $contents);
+        }
+        closedir($handle);
+    }
+    return @refused;
 }
 
 # Apply a pending Apache change: the marker goes only after Apache has reloaded.
@@ -431,6 +494,10 @@ sub tenant_converge_domain {
     $changes += tenant_converge_vhosts($_, $current) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
+    for my $site (tenant_web_domains($current)) {
+        my @refused = tenant_htaccess_refusals($site);
+        die "Refused .htaccess options in $site->{'dom'}: @refused[0 .. ($#refused < 2 ? $#refused : 2)]\n" if @refused;
+    }
     &lock_domain($domain);
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
@@ -525,7 +592,7 @@ sub tenant_check {
     my (%accounts, @drift);
     my %verdict = map { $_ => 'fail' } @controls;
     my @domains = tenant_top_domains();
-    my %account_controls = map { $_ => 1 } qw(shell gecos cgi);
+    my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess);
     my %failing;
     for my $domain (@domains) {
         for my $control (tenant_account_drift($domain)) {

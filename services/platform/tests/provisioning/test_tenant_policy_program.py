@@ -91,6 +91,7 @@ sub restart_apache {
     open(my $l, '>>', "$root/reloads") or die; print $l "reload\n"; close $l;
     return !-e "$root/reload-fails";
 }
+sub public_html_dir { return "$_[0]->{'home'}/public_html"; }
 sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
 sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
 sub get_apache_virtual {
@@ -110,10 +111,23 @@ sub flush_file_lines {
 }
 package apache;
 sub get_config { return []; }
-sub find_directive_struct { my ($n, $v) = @_; $main::vhost_cache{$v->{'file'}} = $v; return map { {words => [$_]} } @{$v->{'dirs'}}; }
+sub find_directive_struct {
+    my ($n, $v) = @_;
+    $main::vhost_cache{$v->{'file'}} = $v;
+    return map { {words => [$_], members => {__vhost => $v, __dir => $_}} } @{$v->{'dirs'}};
+}
 sub save_directive_struct { my ($old, $new, $v) = @_; $v->{'dirs'} = [grep { $_ ne $old->{'words'}->[0] } @{$v->{'dirs'}}]; }
-sub find_directive { my ($n, $v) = @_; $main::vhost_cache{$v->{'file'}} = $v; return @{$v->{'scriptalias'} || []}; }
-sub save_directive { my ($n, $values, $v) = @_; $v->{'scriptalias'} = [@$values]; }
+sub find_directive {
+    my ($n, $v) = @_;
+    if ($v->{'__dir'}) { return @{(($v->{'__vhost'}->{lc($n)} || {})->{$v->{'__dir'}}) || []}; }
+    $main::vhost_cache{$v->{'file'}} = $v;
+    return @{$v->{'scriptalias'} || []};
+}
+sub save_directive {
+    my ($n, $values, $v) = @_;
+    if ($v->{'__dir'}) { $v->{'__vhost'}->{lc($n)}->{$v->{'__dir'}} = [@$values]; return; }
+    $v->{'scriptalias'} = [@$values];
+}
 sub test_config { return -e "$ENV{'PRAHO_NATIVE_FIXTURE'}/apache-refuses" ? 'refused' : undef; }
 sub flush_config_cache {}
 package virtual_server;
@@ -377,7 +391,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_root_never_changes_a_name_that_belongs_to_another_identity(self) -> None:
         self.account("108", "theta", login_shell="/bin/bash", gecos="x", owner="x", uid=2002)
-        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi", "108:htaccess"])
         refused = self.run_program("converge", "108")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("identity", refused.stderr)
@@ -558,9 +572,77 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.config()["apache_config"], web)
         self.assertEqual(self.check()["controls"]["templates"], "fail")
 
+    def test_apply_templates_narrows_htaccess_overrides(self) -> None:
+        web = "\t".join(
+            [
+                "<Directory ${HOME}/public_html>",
+                "    AllowOverride All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch",
+                "</Directory>",
+                "<Directory ${HOME}/narrow>",
+                "    AllowOverride AuthConfig",
+                "</Directory>",
+            ]
+        )
+        self.write_config({**self.config(), "apache_config": web})
+        self.assertEqual(self.check()["controls"]["templates"], "fail")
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        lines = self.config()["apache_config"].split("\t")
+        self.assertEqual(lines[1], "    AllowOverride AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch")
+        self.assertEqual(lines[4], "    AllowOverride AuthConfig")
+        self.assertEqual(self.check()["controls"]["templates"], "pass")
+
+    def test_converge_narrows_every_vhost_override_and_check_names_a_wide_one(self) -> None:
+        self.account("130", "tau", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/tau")
+        (self.root / "home-tau").mkdir()
+        wide = ["All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch"]
+        path = self.vhost(
+            "130", dirs=["/home/tau/public_html"], scriptalias=[],
+            allowoverride={"/home/tau/public_html": wide},
+        )
+        report = self.check()
+        self.assertEqual((report["controls"]["htaccess"], report["accounts"]["drift"]), ("fail", ["130:htaccess"]))
+        result = self.run_program("converge", "130")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(path.read_text())["allowoverride"]["/home/tau/public_html"],
+            ["AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch"],
+        )
+        self.assertEqual(self.check()["controls"]["htaccess"], "pass")
+
+    def test_a_vhost_following_symlinks_is_htaccess_drift(self) -> None:
+        self.account("131", "upsilon", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/upsilon")
+        self.vhost("131", dirs=["/home/upsilon/public_html"], scriptalias=[], options={"/home/upsilon/public_html": ["+FollowSymLinks"]})
+        self.assertEqual(self.check()["accounts"]["drift"], ["131:htaccess"])
+
+    def test_a_restored_htaccess_asking_for_forbidden_options_is_refused_and_recorded(self) -> None:
+        home = self.root / "homes/phi"
+        (home / "public_html/blog").mkdir(parents=True)
+        self.account("132", "phi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.vhost("132", dirs=[f"{home}/public_html"], scriptalias=[])
+        (home / "public_html/.htaccess").write_text("RewriteEngine On\nOptions +SymLinksIfOwnerMatch\n")
+        self.assertEqual(self.run_program("converge", "132").returncode, 0)
+        (home / "public_html/blog/.htaccess").write_text("Options +ExecCGI\n")
+        refused = self.run_program("converge", "132")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("blog/.htaccess", refused.stderr)
+        self.assertEqual(self.check()["accounts"]["failed"], 1)
+
+    def test_the_htaccess_walk_never_follows_a_symlink_out_of_the_web_root(self) -> None:
+        home = self.root / "homes/chi"
+        (home / "public_html").mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / ".htaccess").write_text("Options +ExecCGI\n")
+        (home / "public_html/link").symlink_to(outside)
+        (home / "public_html/.htaccess").symlink_to(outside / ".htaccess")
+        self.account("133", "chi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        self.vhost("133", dirs=[f"{home}/public_html"], scriptalias=[])
+        result = self.run_program("converge", "133")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("htaccess", "php_pool", "files", "logs", "suid", "kernel", "update_safety"):
+        for control in ("php_pool", "files", "logs", "suid", "kernel", "update_safety"):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:
