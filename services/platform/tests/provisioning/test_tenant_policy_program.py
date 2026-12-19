@@ -307,6 +307,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 f"my $home_guard_enabled = '{self.root}/guard-enabled';"
             ),
             "$available[4] == 0": "$available[4] == $<",
+            # The fixture's accounts share one gid; each owner's group is named after the owner, as Virtualmin makes it.
+            "tenant_group_name($owner->[3]) : undef;": "$owner->[0] : undef;",
             "my @suid_stripped = qw(/usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/wall /usr/bin/at\n"
             "    /usr/lib/apache2/suexec-custom);": f"my @suid_stripped = ('{self.root}/bin/chfn', '{self.root}/bin/at');",
             "my $statoverride_db = '/var/lib/dpkg/statoverride';": f"my $statoverride_db = '{self.root}/statoverride';",
@@ -355,12 +357,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
     ) -> None:
         domain = {"id": identity, "dom": f"{user}.test", "user": user, "unix": "1", "uid": "1001", "ugid": "1001", **fields}
         if fields.get("web") and pool:
-            self.pool(identity, fields.get("home", f"/home/{user}"))
+            self.pool(identity, fields.get("home", f"/home/{user}"), user=user)
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
             passwd.write(f"{user}:x:{uid}:1001:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
 
-    def pool(self, identity: str, home: str, **overrides: str | None) -> Path:
+    def pool(self, identity: str, home: str, *, user: str | None = None, **overrides: str | None) -> Path:
         directives = {
             "php_admin_value[open_basedir]": f"{home}/:/usr/share/php/",
             "php_admin_value[disable_functions]": "exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,pcntl_fork,dl,putenv",
@@ -375,7 +377,13 @@ class TenantPolicyProgramTests(SimpleTestCase):
         directives.update(overrides)
         path = self.root / "pools" / f"{identity}.conf"
         path.parent.mkdir(exist_ok=True)
-        path.write_text(f"[{identity}]\nuser = x\n" + "".join(f"{k} = {v}\n" for k, v in directives.items() if v is not None))
+        if user is None:
+            record = self.native / "domains" / identity
+            user = self.domain(identity).get("user", "x") if record.exists() else "x"
+        # Virtualmin's own pool header: the site's section, running as the account (group named after the owner).
+        path.write_text(
+            f"[{identity}]\nuser = {user}\ngroup = {user}\n" + "".join(f"{k} = {v}\n" for k, v in directives.items() if v is not None)
+        )
         return path
 
     def domain(self, identity: str) -> dict[str, str]:
@@ -977,6 +985,25 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.assertIn(f"{name} = " + ("/home/epsb/:/usr/share/php/" if name.endswith("[open_basedir]") else ""), path.read_text())
                 self.assertEqual(self.check()["accounts"]["drift"], [])
         self.assertTrue((self.root / "fpm-reloads").exists())
+
+    def test_a_pool_running_as_someone_else_is_drift_and_never_edited(self) -> None:
+        self.account("181", "omic", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omic", pool=False)
+        self.vhost("181", dirs=[], scriptalias=[])
+        for header, case in (
+            ("[181]\nuser = www-data\ngroup = omic\n", "user"),
+            ("[181]\nuser = omic\ngroup = www-data\n", "group"),
+            ("[999]\nuser = omic\ngroup = omic\n", "section"),
+            ("[181]\nuser = omic\ngroup = omic\n[181b]\nuser = omic\n", "shared"),
+        ):
+            with self.subTest(case=case):
+                path = self.pool("181", "/home/omic", pm="dynamic", user="omic")
+                text = path.read_text().split("\n", 3)[3]
+                path.write_text(header + text)
+                before = path.read_text()
+                self.assertEqual(self.check()["accounts"]["drift"], ["181:php_pool"])
+                refused = self.run_program("converge", "181")
+                self.assertIn("pool identity does not match", refused.stderr)
+                self.assertEqual(path.read_text(), before)
 
     def test_a_site_not_running_php_fpm_is_drift(self) -> None:
         self.account("141", "zetb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/zetb", fake_php="fcgid")

@@ -754,12 +754,35 @@ sub tenant_pool_wanted {
     return @wanted;
 }
 
+sub tenant_group_name { my ($gid) = @_; my $name = getgrgid($gid); return $name; }
+
+# The pool is this site's own and runs as the account: one [<site id>] section, user and group the owner's. A pool
+# with every directive in place but another identity would run the site's PHP as someone else.
+sub tenant_pool_identity_ok {
+    my ($domain, $top, $file) = @_;
+    my $owner = tenant_user($top);
+    my $group = defined($owner->[3]) ? tenant_group_name($owner->[3]) : undef;
+    return 0 unless defined($owner->[0]) && defined($group);
+    my @info = lstat($file);
+    return 0 unless @info && Fcntl::S_ISREG($info[2]);
+    my $content = &read_file_contents($file);
+    return 0 unless defined($content);
+    my @sections = $content =~ /^\s*\[([^\]]*)\]\s*$/mg;
+    return 0 unless @sections == 1 && $sections[0] eq $domain->{'id'};
+    my %values;
+    for my $line (split(/\n/, $content)) {
+        $values{$1} = $2 if $line =~ /\A\s*(user|group)\s*=\s*(\S+)\s*\z/;
+    }
+    return ($values{'user'} // '') eq $owner->[0] && ($values{'group'} // '') eq $group ? 1 : 0;
+}
+
 sub tenant_pool_drift {
     my ($domain, $top) = @_;
     return 1 unless (&get_domain_php_mode($domain) // '') eq 'fpm';
     my $conf = &get_php_fpm_config($domain) or return 1;
     return 1 if -e tenant_fpm_marker($conf);
     return 1 unless -f "$conf->{'dir'}/$domain->{'id'}.conf";
+    return 1 unless tenant_pool_identity_ok($domain, $top, "$conf->{'dir'}/$domain->{'id'}.conf");
     for my $pair (tenant_pool_wanted($domain, $top)) {
         return 1 unless (&get_php_fpm_config_value($domain, $pair->[0]) // '') eq $pair->[1];
     }
@@ -821,6 +844,9 @@ sub tenant_converge_pool {
     my $conf = &get_php_fpm_config($domain) or die "PHP-FPM is not configured for $domain->{'dom'}\n";
     my $file = "$conf->{'dir'}/$domain->{'id'}.conf";
     die "Missing PHP-FPM pool for $domain->{'dom'}\n" unless -f $file && !-l $file;
+    # Never repaired by editing: a pool running as someone else needs review, not new directives.
+    die "PHP-FPM pool identity does not match the account for $domain->{'dom'}\n"
+        unless tenant_pool_identity_ok($domain, $top, $file);
     my $binary = "/usr/sbin/php-fpm$conf->{'shortversion'}";
     die "PHP-FPM validator unavailable: $binary\n" unless -x $binary;
     my @edits;

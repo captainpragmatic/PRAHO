@@ -305,6 +305,8 @@ echo json_encode([
     'url_include' => ini_get('allow_url_include'),
     'curl' => function_exists('curl_init'),
     'mysqli' => function_exists('mysqli_connect'),
+    'euid' => function_exists('posix_geteuid') ? posix_geteuid() : null,
+    'egid' => function_exists('posix_getegid') ? posix_getegid() : null,
 ]);
 """
 
@@ -331,6 +333,9 @@ def test_php_runs_inside_the_account_and_a_weakened_pool_is_detected_and_repaire
         assert f"php_admin_value[open_basedir] = {home}/:/usr/share/php/" in pool
         assert "pm = ondemand" in pool
         result, head = php_probe(lab, domain, "?other=/home/contracttq/public_html/secret.txt")
+        # The pool runs as the account itself, not as Apache or another account.
+        owner = lab.exec("id", "-u", "contracttp").strip(), lab.exec("id", "-g", "contracttp").strip()
+        assert (str(result.pop("euid")), str(result.pop("egid"))) == owner, result
         assert result == {
             "exec": False, "shell_exec": False, "putenv": False, "etc": False, "other": False, "own": True,
             "temp": f"{home}/tmp",  # noqa: S108 -- the account's own temp, which is the point
