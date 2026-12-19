@@ -101,6 +101,12 @@ sub main::fake_reset {
     open(my $f, '<', "$root/$name") or do { $fake_rows{$name} = []; return; };
     $fake_rows{$name} = [map { chomp; [split(/:/, $_, -1)] } <$f>];
 }
+sub main::fake_find {
+    my ($name, $index, $value) = @_;
+    open(my $f, '<', "$root/$name") or return ();
+    while (my $line = <$f>) { chomp $line; my @row = split(/:/, $line, -1); return @row[0 .. 3] if $row[$index] eq $value; }
+    return ();
+}
 sub main::fake_next {
     my ($name) = @_;
     my $row = shift(@{$fake_rows{$name} || []}) or return ();
@@ -210,7 +216,7 @@ PASSWD_LOOKUP = r"""sub tenant_user {
 
 class TenantPolicyProgramTests(SimpleTestCase):
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()  # no linked ancestor, as on a node
         self.native = self.root / "native"
         (self.native / "templates").mkdir(parents=True)
         (self.native / "domains").mkdir()
@@ -226,6 +232,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         systemctl = self.root / "systemctl"
         systemctl.write_text(
             f'#!/bin/sh\nif [ "$*" = "show apache2.service -p MainPID --value" ]; then echo 4242; exit 0; fi\n'
+            f'if [ "$1 $3 $4" = "show -p LoadState" ]; then cat "{self.root}/load-$2" 2>/dev/null || echo loaded; exit 0; fi\n'
             f'if [ "$1" = show ]; then cat "{self.root}/apache-umask" 2>/dev/null || echo 0022; exit 0; fi\n'
             f'if [ "$1" = is-enabled ]; then cat "{self.root}/enabled-$2" 2>/dev/null || echo disabled; exit 0; fi\n'
             f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && {{ [ ! -e {self.root}/trigger-stopped ]; exit; }}\n'
@@ -248,7 +255,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         apachectl.write_text(
             f'#!/bin/sh\n[ -e "{self.root}/apachectl-fails" ] && exit 1\n'
             f'if [ "$3" = DUMP_INCLUDES ]; then echo "Included configuration files:";'
-            f' [ -e "{self.root}/guard-unloaded" ] || echo "  (1) {self.root}/guard-enabled"; exit 0; fi\n'
+            f' if [ -e "{self.root}/guard-suffix" ]; then echo "  (1) {self.root}/guard-enabled.old.conf";'
+            f' elif [ ! -e "{self.root}/guard-unloaded" ]; then echo "  (1) {self.root}/guard-enabled"; fi;'
+            f' [ -e "{self.root}/dump-fails" ] && exit 1; exit 0; fi\n'
             f'printf "Loaded Modules:\\n core_module (static)\\n"\n'
             f'cat "{self.root}/extra-modules" 2>/dev/null\nexit 0\n'
         )
@@ -264,7 +273,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "active-praho-tenant-retry.timer").write_text("")
         # The /home guard as hardening installs it.
         (self.root / "guard-available").write_bytes((FILES / "praho-home-symlinks.conf").read_bytes())
+        (self.root / "guard-available").chmod(0o644)  # as hardening installs it, whatever this process's umask
         (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
+        self.mark_guard_loaded()
         (self.root / "logs").mkdir()
         detect = self.root / "detect-virt"
         detect.write_text(
@@ -307,6 +318,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $home_guard_available = '/etc/apache2/conf-available/praho-home-symlinks.conf';": (
                 f"my $home_guard_available = '{self.root}/guard-available';"
             ),
+            "my $home_guard_loaded = '/etc/apache2/.praho-web-root-guard-loaded';": (
+                f"my $home_guard_loaded = '{self.root}/guard-loaded';"
+            ),
+            "$marker[4] == 0": "$marker[4] == $<",
+            # The fixture's protected root is this test's own directory, under a world-writable temp on some hosts.
+            "Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 022)": "Fcntl::S_ISDIR($dir[2])",
             "my $home_guard_enabled = '/etc/apache2/conf-enabled/praho-home-symlinks.conf';": (
                 f"my $home_guard_enabled = '{self.root}/guard-enabled';"
             ),
@@ -332,6 +349,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "setgrent();": "main::fake_reset('group');",
             "getgrent()": "main::fake_next('group')",
             "endgrent();": "1;",
+            "my @named = getpwnam($owner->[0]);": "my @named = main::fake_find('passwd', 0, $owner->[0]);",
+            "my @group = getgrgid($gid);": "my @group = main::fake_find('group', 2, $gid);",
             "$dropin[4] == 0": "$dropin[4] == $<",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
@@ -357,6 +376,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def config(self) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "config").read_text().splitlines())
 
+    def mark_guard_loaded(self) -> None:
+        """What hardening records after Apache reloaded with the guard: its sha1 and the enabling link's inode."""
+        sha1 = hashlib.sha1((self.root / "guard-available").read_bytes()).hexdigest()  # noqa: S324 -- Ansible's copy checksum
+        (self.root / "guard-loaded").write_text(f"{sha1} {(self.root / 'guard-enabled').lstat().st_ino}\n")
+
     def write_module_tools(self) -> None:
         a2dismod = self.root / "a2dismod"
         # Disabling takes a moment, as on a node: a repair arriving meanwhile must not reload in between.
@@ -377,6 +401,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
             passwd.write(f"{user}:x:{uid}:{domain['ugid']}:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
+        # Virtualmin's own group for the account, with Apache in it.
+        with (self.root / "group").open("a") as group:
+            group.write(f"{user}:x:{domain['ugid']}:www-data\n")
 
     def pool(self, identity: str, home: str, *, user: str | None = None, **overrides: str | None) -> Path:
         directives = {
@@ -797,7 +824,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["templates"], "fail")
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
         lines = self.config()["apache_config"].split("\t")
-        self.assertEqual(lines[1], "    AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
+        self.assertEqual(lines[1], "    AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
         self.assertEqual(lines[4], "    AllowOverride AuthConfig")
         self.assertEqual(self.check()["controls"]["templates"], "pass")
 
@@ -815,7 +842,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(path.read_text())["allowoverride"]["/home/tau/public_html"],
-            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+            ["AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
         )
         self.assertEqual(self.check()["controls"]["htaccess"], "pass")
 
@@ -857,10 +884,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.run_program("converge", "175").returncode, 0)
         self.assertEqual(
             json.loads(path.read_text())["allowoverride"][f"{home}/public_html"],
-            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+            ["AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
         )
 
-    def test_a_symlinked_htaccess_is_read_through_the_link_and_a_directory_link_is_not_descended(self) -> None:
+    def test_a_symlinked_htaccess_is_read_through_the_link_and_an_owner_matched_directory_link_is_descended(self) -> None:
         home = self.root / "homes/chi"
         (home / "public_html").mkdir(parents=True)
         outside = self.root / "outside"
@@ -869,7 +896,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (home / "public_html/link").symlink_to(outside)
         self.account("133", "chi", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
         self.vhost("133", dirs=[f"{home}/public_html"], scriptalias=[])
-        # A directory link is not walked; the narrowed override still governs whatever Apache finds there.
+        # Apache follows a directory link whose owner matches its target and reads the .htaccess there; so does the walk,
+        # and the site keeps its override until that file changes.
+        refused = self.run_program("converge", "133")
+        self.assertIn("link/.htaccess", refused.stderr)
+        # A link loop is walked once.
+        (outside / "loop").symlink_to(home / "public_html")
+        self.assertIn("link/.htaccess", self.run_program("converge", "133").stderr)
+        (outside / "loop").unlink()
+        (home / "public_html/link").unlink()
         result = self.run_program("converge", "133")
         self.assertEqual(result.returncode, 0, result.stderr)
         # Apache reads a symlinked .htaccess through the link, so the walk does too.
@@ -891,14 +926,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
         previous = "AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch"
         self.write_config({**self.config(), "apache_config": f"AllowOverride {previous}"})
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
-        self.assertEqual(self.config()["apache_config"], "AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
+        self.assertEqual(self.config()["apache_config"], "AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch")
         self.account("174", "mgr", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/mgr")
         path = self.vhost("174", dirs=["/home/mgr/public_html"], scriptalias=[], allowoverride={"/home/mgr/public_html": [previous]})
         self.assertEqual(self.check()["accounts"]["drift"], ["174:htaccess"])
         self.assertEqual(self.run_program("converge", "174").returncode, 0)
         self.assertEqual(
             json.loads(path.read_text())["allowoverride"]["/home/mgr/public_html"],
-            ["AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+            ["AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
         )
 
     def test_narrower_overrides_in_any_case_are_never_widened(self) -> None:
@@ -1041,6 +1076,32 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 refused = self.run_program("converge", "181")
                 self.assertIn("pool identity does not match", refused.stderr)
                 self.assertEqual(path.read_text(), before)
+
+    def test_pool_identity_is_read_as_php_fpm_reads_it_and_anything_ambiguous_is_refused(self) -> None:
+        self.account("187", "pic", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/pic", pool=False)
+        self.vhost("187", dirs=[], scriptalias=[])
+        path = self.pool("187", "/home/pic", user="pic")
+        compliant = path.read_text()
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+        header = "[187]\nuser = pic\ngroup = pic\n"
+        body = compliant.removeprefix(header)
+        for case, text in (
+            ("quoted", '[187]\nuser = "www-data"\ngroup = pic\n' + body),
+            ("capitalised key", "[187]\nuser = pic\nUser = www-data\ngroup = pic\n" + body),
+            ("repeated", header + body + "user = www-data\n"),
+            ("include", header + body + "include = /etc/php/other.conf\n"),
+            ("second section", header + body + "[187 ]\nuser = www-data\n"),
+        ):
+            with self.subTest(case=case):
+                # Every PRAHO directive is in place: the identity alone is the drift.
+                path.write_text(text)
+                self.assertEqual(self.check()["accounts"]["drift"], ["187:php_pool"])
+                refused = self.run_program("converge", "187")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(path.read_text(), text)
+                self.assertFalse((self.root / "fpm-reloads").exists())
+        path.write_text("; Virtualmin pool\n" + compliant)
+        self.assertEqual(self.check()["accounts"]["drift"], [])
 
     def test_a_site_not_running_php_fpm_is_drift(self) -> None:
         self.account("141", "zetb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/zetb", fake_php="fcgid")
@@ -1272,6 +1333,26 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["logs"], "pass")
         self.assertIn("logs=0", self.run_program("retry-failed").stdout)
 
+    def test_no_log_is_granted_without_affirmative_owner_and_group_records(self) -> None:
+        self.account("190", "aff", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/aff")
+        self.vhost("190", dirs=[], scriptalias=[], **self.logs("aff.test"))
+        access = self.root / "logs/aff.test_access_log"
+        access.write_text("")
+        access.chmod(0o644)
+        group = (self.root / "group").read_text()
+        for case, content in (("group missing", ""), ("group twice", group + group)):
+            with self.subTest(case=case):
+                (self.root / "group").write_text(content)
+                refused = self.run_program("converge", "190")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(access.stat().st_mode & 0o7777, 0o644)
+        (self.root / "group").write_text(group)
+        self.assertEqual(self.run_program("converge", "190").returncode, 0)
+        self.assertEqual(access.stat().st_mode & 0o7777, 0o640)
+        # Shared afterwards: a log already private to this account is drift again.
+        (self.root / "group").write_text(group.replace("www-data", "www-data,other"))
+        self.assertIn("190:logs", self.check()["accounts"]["drift"])
+
     def test_no_log_is_granted_to_a_group_another_account_shares(self) -> None:
         self.account("182", "rhoc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/rhoc")
         self.vhost("182", dirs=[], scriptalias=[], **self.logs("rhoc.test"))
@@ -1307,12 +1388,33 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["accounts"]["drift"], ["161:shell", "161:gecos", "161:php_pool", "161:logs"])
         refused = self.run_program("converge", "161")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("cannot be opened safely", refused.stderr)
+        self.assertRegex(refused.stderr, "cannot be opened safely|cannot be identified")
         self.assertEqual(target.stat().st_mode & 0o7777, 0o600)
         # The other repairs did not wait for the refused log.
         self.assertEqual(self.passwd("psib")[6], "/bin/false")
         self.assertEqual(self.passwd("psib")[4], "Hosting account")
         self.assertIn("pm = ondemand", pool.read_text())
+
+    def test_root_never_resolves_a_log_destination_through_a_linked_ancestor(self) -> None:
+        # An account whose own logs are private.
+        self.account("189", "priv", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/priv")
+        self.vhost("189", dirs=[], scriptalias=[], **self.logs("priv.test"))
+        self.assertEqual(self.run_program("converge", "189").returncode, 0)
+        self.assertEqual(self.check()["controls"]["logs"], "pass")
+        # Another account writes through a directory link into a tree root does not protect.
+        self.account("188", "anc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/anc")
+        outside = self.root / "customer-tree"
+        outside.mkdir()
+        (outside / "anc.test_access_log").write_text("")
+        (outside / "anc.test_access_log").chmod(0o644)
+        linked = self.root / "linked-logs"
+        linked.symlink_to(outside)
+        self.vhost("188", dirs=[], scriptalias=[], customlog=[f"{linked}/anc.test_access_log combined"])
+        report = self.check()
+        # Unidentified, so no account's logs can be shown to be its own: the node verdict and the account fail closed.
+        self.assertEqual(report["controls"]["logs"], "fail")
+        self.assertIn("189:logs", report["accounts"]["drift"])
+        self.assertEqual((outside / "anc.test_access_log").stat().st_mode & 0o7777, 0o644)
 
     def test_logs_outside_the_account_log_directory_are_not_managed(self) -> None:
         self.account("162", "omgb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omgb")
@@ -1394,7 +1496,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             with self.subTest(destination=destination):
                 self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{destination} combined"])
                 refused = self.run_program("converge", "170")
-                self.assertIn("shared with another account", refused.stderr)
+                # A link is never resolved as root, so it cannot be shown to be private: refused either way.
+                self.assertRegex(refused.stderr, "shared with another account|exclusivity cannot be established")
                 self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
 
     def test_no_log_is_handed_over_while_another_sites_logs_cannot_be_read(self) -> None:
@@ -1622,10 +1725,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
         record.write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+        # The armed resume compares the header exactly; one it would ignore never counts as armed.
+        for header in ("1766000000000000000 \n", "1766000000000000000\r\n"):
+            record.write_text(header + "apt-daily-upgrade.timer\n")
+            self.assertEqual(self.check()["controls"]["update_safety"], "fail", repr(header))
 
     def test_unreadable_repair_state_or_a_stopped_trigger_blocks_the_report(self) -> None:
         self.assertEqual(self.check()["controls"]["dispatcher"], "pass")
-        for breaks in ("file", "missing", "open", "timer", "service"):
+        for breaks in ("file", "missing", "open", "timer", "service", "empty service", "masked service", "no owner write"):
             with self.subTest(breaks=breaks):
                 processing = self.root / "tenant/processing"
                 if breaks == "file":
@@ -1637,10 +1744,16 @@ class TenantPolicyProgramTests(SimpleTestCase):
                     processing.chmod(0o755)
                 elif breaks == "timer":
                     (self.root / "active-praho-tenant-retry.timer").unlink()
-                else:
+                elif breaks == "service":
                     (self.root / "retry.service").unlink()
+                elif breaks == "empty service":
+                    (self.root / "retry.service").write_text("")
+                elif breaks == "masked service":
+                    (self.root / "load-retry.service").write_text("masked\n")
+                else:
+                    processing.chmod(0o500)
                 report = self.check()
-                if breaks in ("file", "missing", "open"):
+                if breaks in ("file", "missing", "open", "no owner write"):
                     # Unknown state is never an empty queue: it counts as dirty and failed.
                     self.assertGreaterEqual(report["accounts"]["dirty"], 1)
                     self.assertGreaterEqual(report["accounts"]["failed"], 1)
@@ -1651,9 +1764,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 processing.chmod(0o700)
                 (self.root / "active-praho-tenant-retry.timer").write_text("")
                 (self.root / "retry.service").write_text("[Service]\n")
+                (self.root / "load-retry.service").unlink(missing_ok=True)
+
+    NODE = "ab" * 32
 
     def verify(self, identity: str, operation: str = "op-1") -> tuple[int, dict[str, object]]:
-        result = self.run_program("verify", identity, operation)
+        result = self.run_program("verify", identity, operation, self.NODE)
         lines = [line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")]
         self.assertEqual(len(lines), 1, result.stderr)
         return result.returncode, json.loads(lines[0].partition(" ")[2])
@@ -1664,9 +1780,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
         code, evidence = self.verify("176", "restore-9")
         self.assertEqual(code, 0, evidence)
         self.assertEqual(
-            {key: evidence[key] for key in ("operation", "domain_id", "owner", "home", "sites", "drift", "verified")},
-            {"operation": "restore-9", "domain_id": "176", "owner": "nub2", "home": "/home/nub2", "sites": ["176"], "drift": [], "verified": True},
+            {key: evidence[key] for key in ("identity", "operation", "domain_id", "owner", "home", "sites", "drift", "verified")},
+            {
+                "identity": self.NODE, "operation": "restore-9", "domain_id": "176", "owner": "nub2",
+                "home": "/home/nub2", "sites": ["176"], "drift": [], "verified": True,
+            },
         )
+        # Distinct ids, so the evidence cannot pass by naming one number twice.
+        self.assertEqual((evidence["uid"], evidence["gid"]), (1001, 2176))
         # The repair happened inside the gate.
         self.assertEqual(self.passwd("nub2")[6], "/bin/false")
 
@@ -1685,27 +1806,89 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.assertIn("required hosting features", evidence["error"])
                 self.assertIn(f"{identity}:scope", self.check()["accounts"]["drift"])
 
+    def test_verify_refuses_an_unseeded_incomplete_account(self) -> None:
+        self.account("183", "unseeded", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account")
+        code, evidence = self.verify("183")
+        self.assertNotEqual(code, 0)
+        self.assertIs(evidence["verified"], False)
+        self.assertIn("required hosting features", evidence["error"])
+        # Argument shape: the node identity is required and must be a digest.
+        self.assertNotEqual(self.run_program("verify", "183", "op-1").returncode, 0)
+        self.assertNotEqual(self.run_program("verify", "183", "op-1", "not-a-digest").returncode, 0)
+
+    def test_bulk_repairs_refuse_a_seeded_account_that_lost_unix_and_still_fix_its_shell(self) -> None:
+        self.account("184", "lostunix", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/lostunix", field_praho_seed="PRAHO=x")
+        (self.native / "domains/184").write_text((self.native / "domains/184").read_text().replace("unix=1", "unix=0"))
+        self.assertNotEqual(self.run_program("converge-all").returncode, 0)
+        self.assertTrue((self.root / "tenant/failed/184").exists())
+        (self.root / "tenant/failed/184").unlink()
+        (self.root / "tenant/dirty/all").write_text("")
+        self.assertNotEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertTrue((self.root / "tenant/failed/184").exists())
+
+    def test_a_seeded_account_missing_web_is_refused_but_its_owner_is_still_repaired(self) -> None:
+        self.account("185", "noweb", login_shell="/bin/bash", gecos="PRAHO=abc|CID=7", owner="PRAHO=abc|CID=7", dir="1", home="/home/noweb")
+        result = self.run_program("converge", "185")
+        self.assertNotEqual(result.returncode, 0)
+        # The older seed moved into place on this run; the account is judged as it is afterwards.
+        self.assertIn("required hosting features", result.stderr)
+        self.assertEqual(self.domain("185")["field_praho_seed"], "PRAHO=abc|CID=7")
+        self.assertEqual(self.passwd("noweb")[6], "/bin/false")
+
     def test_a_native_record_without_a_praho_seed_is_not_judged_for_scope(self) -> None:
         self.account("180", "nativeonly", login_shell="/bin/false", gecos="x", owner="x")
         (self.native / "domains/180").write_text((self.native / "domains/180").read_text().replace("unix=1", "unix=0"))
         self.assertEqual(self.run_program("converge", "180").returncode, 0)
         self.assertNotIn("180:scope", self.check()["accounts"]["drift"])
+        # The same record with PRAHO's seed is judged: the seed, not the missing feature, decides.
+        self.account("186", "seededtoo", login_shell="/bin/false", gecos="x", owner="x", field_praho_seed="PRAHO=y")
+        (self.native / "domains/186").write_text((self.native / "domains/186").read_text().replace("unix=1", "unix=0"))
+        self.assertNotEqual(self.run_program("converge", "186").returncode, 0)
+        self.assertIn("186:scope", self.check()["accounts"]["drift"])
 
     def test_htaccess_fails_without_the_home_guard_in_force(self) -> None:
         self.assertEqual(self.check()["controls"]["htaccess"], "pass")
-        for breaks in ("unloaded", "disabled", "edited"):
+        cases = (
+            "unloaded", "disabled", "edited", "enabled again by hand", "never reloaded",
+            "another file", "suffix listing", "partial dump", "group-writable",
+        )
+        for breaks in cases:
             with self.subTest(breaks=breaks):
                 if breaks == "unloaded":
                     (self.root / "guard-unloaded").write_text("")
                 elif breaks == "disabled":
                     (self.root / "guard-enabled").unlink()
+                elif breaks == "enabled again by hand":
+                    # a2disconf then a2enconf without a hardening reload: on disk, but not known to be loaded.
+                    (self.root / "guard-enabled").unlink()
+                    (self.root / "guard-spacer").symlink_to(self.root / "guard-available")
+                    (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
+                    (self.root / "guard-spacer").unlink()
+                elif breaks == "never reloaded":
+                    (self.root / "guard-loaded").unlink()
+                elif breaks == "another file":
+                    # conf-enabled points at another file beside the reviewed one, which itself stays intact.
+                    (self.root / "other.conf").write_text("# not the guard\n")
+                    (self.root / "guard-enabled").unlink()
+                    (self.root / "guard-enabled").symlink_to(self.root / "other.conf")
+                    self.mark_guard_loaded()
+                elif breaks == "suffix listing":
+                    (self.root / "guard-suffix").write_text("")
+                elif breaks == "partial dump":
+                    (self.root / "dump-fails").write_text("")
+                elif breaks == "group-writable":
+                    (self.root / "guard-available").chmod(0o664)
                 else:
                     (self.root / "guard-available").write_text("<Directory /home>\n    Options +FollowSymLinks\n</Directory>\n")
                 self.assertEqual(self.check()["controls"]["htaccess"], "fail")
-                (self.root / "guard-unloaded").unlink(missing_ok=True)
-                if not (self.root / "guard-enabled").is_symlink():
-                    (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
+                for flag in ("guard-unloaded", "guard-suffix", "dump-fails"):
+                    (self.root / flag).unlink(missing_ok=True)
+                if (self.root / "guard-enabled").is_symlink():
+                    (self.root / "guard-enabled").unlink()
+                (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
+                (self.root / "guard-available").chmod(0o644)
                 (self.root / "guard-available").write_bytes((FILES / "praho-home-symlinks.conf").read_bytes())
+                self.mark_guard_loaded()
                 self.assertEqual(self.check()["controls"]["htaccess"], "pass")
 
     def test_the_pinned_home_guard_digest_is_the_shipped_file(self) -> None:

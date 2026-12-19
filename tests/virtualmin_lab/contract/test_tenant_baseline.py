@@ -12,7 +12,7 @@ import shlex
 import time
 
 from apps.infrastructure.ansible_service import AnsibleService
-from apps.provisioning.node_security_profiles import TENANT_PROFILE
+from apps.provisioning.node_security_profiles import LAB_PROFILE
 from apps.provisioning.tenant_baseline_policy import tenant_findings
 from tests.virtualmin_lab.contract.harness import Lab
 from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
@@ -253,7 +253,7 @@ def test_htaccess_keeps_permalinks_and_listing_choices_and_refuses_executable_op
             # A restored site under the wide native override whose .htaccess needs it: converge must not break it.
             lab.exec(
                 "sed", "-i",
-                "s#AllowOverride AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch#AllowOverride All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch#",
+                "s#AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch#AllowOverride All Options=ExecCGI,Includes,IncludesNOEXEC,Indexes,MultiViews,SymLinksIfOwnerMatch#",
                 vhost,
             )
             lab.exec("systemctl", "reload", "apache2")
@@ -456,6 +456,8 @@ def apt_timer_state(lab: Lab) -> tuple[str, str, str]:
 
 def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: Lab) -> None:
     harden_webmin(lab)
+    # A healthy node has no findings under the lab profile, so the refusal below is the broken state's alone.
+    assert tenant_findings(["PRAHO_TENANT_V1 " + json.dumps(report(lab))], LAB_PROFILE) == []
     # Success: both timers run again, nothing is left paused and no resume is pending.
     assert apt_timer_state(lab) == ("active active", "inactive", "")
     assert report(lab)["controls"]["update_safety"] == "pass"
@@ -471,12 +473,12 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         )
         assert result.is_ok() and not result.unwrap().success
         assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
-        # The broken repair state is never an empty queue: the report blocks admission.
+        # The broken repair state is never an empty queue: the report blocks admission, for exactly that reason.
         broken = report(lab)
         assert broken["controls"]["dispatcher"] == "fail"
         assert broken["accounts"]["dirty"] >= 1
-        row = "PRAHO_TENANT_V1 " + json.dumps(broken)
-        assert tenant_findings([row], TENANT_PROFILE)
+        findings = tenant_findings(["PRAHO_TENANT_V1 " + json.dumps(broken)], LAB_PROFILE)
+        assert "dispatcher: fail" in findings and any(f.startswith("accounts awaiting repair:") for f in findings), findings
         # While paused with a recorded, armed resume, update safety still holds.
         assert report(lab)["controls"]["update_safety"] == "pass"
         # A resume armed by an earlier pause never acts on this one.
@@ -594,14 +596,16 @@ def test_verify_binds_evidence_and_refuses_an_account_that_lost_its_website(lab:
     harden_webmin(lab)
     with lab.domain("contract-tenant-verify.praho.test", "contracttx") as domain:
         identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
-        out = lab.exec("perl", POLICY, "verify", identity, "lab-op-1")
+        node = "cd" * 32
+        out = lab.exec("perl", POLICY, "verify", identity, "lab-op-1", node)
         evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         assert evidence["verified"] is True and evidence["operation"] == "lab-op-1" and evidence["domain_id"] == identity
+        assert evidence["identity"] == node
         assert evidence["owner"] == "contracttx" and evidence["sites"] == [identity]
         try:
             # Feature loss (as an incomplete restore leaves it): the gate refuses instead of passing what remains.
             lab.exec("virtualmin", "disable-feature", "--domain", domain, "--web")
-            out = lab.exec("sh", "-c", f"perl {POLICY} verify {identity} lab-op-2; echo rc=$?")
+            out = lab.exec("sh", "-c", f"perl {POLICY} verify {identity} lab-op-2 {node}; echo rc=$?")
             evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
             assert evidence["verified"] is False and "rc=1" in out
             assert "required hosting features" in evidence["error"]
@@ -687,6 +691,12 @@ def harden_check_mode(lab: Lab) -> tuple[bool, dict[str, int], str]:
     return out.success, dict(out.stats or {}), out.stdout or ""
 
 
+def task_changed(stdout: str, task: str) -> bool:
+    """Whether the named task reported a change in the play's output."""
+    block = stdout.split(f"TASK [{task}]", 1)
+    return len(block) == 2 and "changed:" in block[1].split("TASK [", 1)[0]
+
+
 def test_check_mode_reports_a_converged_node_unchanged_and_drift_without_repairing_it(lab: Lab) -> None:
     harden_webmin(lab)
     success, stats, stdout = harden_check_mode(lab)
@@ -694,12 +704,22 @@ def test_check_mode_reports_a_converged_node_unchanged_and_drift_without_repairi
     assert success and stats.get("changed") == 0, (stats, changed)
     guard = "/etc/apache2/conf-available/praho-home-symlinks.conf"
     original = lab.exec("cat", guard)
-    try:
-        lab.exec("sh", "-c", f"echo '# local edit' >> {guard}")
-        success, stats, stdout = harden_check_mode(lab)
-        # Drift is reported, and the dry run changed nothing on the node.
-        assert stats.get("changed", 0) >= 1, stats
-        assert "# local edit" in lab.exec("cat", guard)
-    finally:
-        lab.exec("sh", "-c", f"printf '%s' {shlex.quote(original)} > {guard}")
+    with lab.domain("contract-tenant-dry.praho.test", "contracttd") as domain:
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        lab.exec("perl", POLICY, "converge", identity)
+        try:
+            # Drift early in the play (the /home guard) and late (an account's shell, judged by the final report).
+            lab.exec("sh", "-c", f"echo '# local edit' >> {guard}")
+            lab.exec("usermod", "-s", "/bin/bash", "contracttd")
+            success, stats, stdout = harden_check_mode(lab)
+            # The dry run completes and reports both, and changes nothing on the node.
+            assert success, stdout[-3000:]
+            assert task_changed(stdout, "Keep customer web roots from linking outside their owner"), stdout[-3000:]
+            drift = next(line for line in stdout.splitlines() if "Tenant baseline drift:" in line)
+            assert "shell" in drift and "htaccess" in drift, drift
+            assert "# local edit" in lab.exec("cat", guard)
+            assert lab.exec("getent", "passwd", "contracttd").strip().endswith(":/bin/bash")
+        finally:
+            lab.exec("sh", "-c", f"printf '%s' {shlex.quote(original)} > {guard}")
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
     harden_webmin(lab)

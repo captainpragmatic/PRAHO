@@ -1,28 +1,14 @@
 ---
 # Resume what tasks/pause.yml paused (ADR-0078): the recorded timers come back, and every armed resume timer is
-# retired.
+# retired. The program itself keeps the record and the armed resume, and leaves a durable resume-failed marker, when
+# any timer cannot be started; the next successful resume (explicit or armed) clears it.
 #
 # praho_apt_resume_fatal: false keeps a resume failure from failing a play whose real work already completed, such
-# as an SSH handoff Platform must record. The record and the armed resume timer stay, so the timers still come back
-# within the timer's window, and the failure is left as a durable marker.
+# as an SSH handoff Platform must record. The program and its path are fixed on a node; only the role's own fault
+# test points praho_apt_pause_program elsewhere.
 - name: Resume the apt timers PRAHO paused
   ansible.builtin.command:
-    argv: [/usr/local/libexec/praho-apt-pause, resume]
+    argv: ["{{ praho_apt_pause_program | default('/usr/local/libexec/praho-apt-pause') }}", resume]
   register: praho_apt_resume
   changed_when: false
   failed_when: praho_apt_resume.rc != 0 and (praho_apt_resume_fatal | default(true) | bool)
-
-- name: Leave a durable marker for a resume that failed after the run's work completed
-  ansible.builtin.copy:
-    dest: /var/lib/praho/apt-pause/resume-failed
-    owner: root
-    group: root
-    mode: '0600'
-    content: "{{ praho_apt_resume.stderr | default('') | truncate(400) }}\n"
-  when: praho_apt_resume.rc != 0
-
-- name: Clear the marker once a resume succeeds
-  ansible.builtin.file:
-    path: /var/lib/praho/apt-pause/resume-failed
-    state: absent
-  when: praho_apt_resume.rc == 0

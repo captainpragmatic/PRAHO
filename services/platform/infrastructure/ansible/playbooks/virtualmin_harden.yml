@@ -343,17 +343,28 @@
       register: web_root_guard_loaded
       failed_when: false
 
+    # The marker names the guard's content and the enabling link: a guard someone disabled and enabled again by
+    # hand has a new link, so it is reloaded here and the tenant report fails until then.
+    - name: Read the web root link guard's enabling link
+      ansible.builtin.stat:
+        path: /etc/apache2/conf-enabled/praho-home-symlinks.conf
+        follow: false
+        get_checksum: false
+      register: web_root_guard_link
+      check_mode: false
+
     - name: Load the web root link guard into Apache
       ansible.builtin.service:
         name: apache2
         state: reloaded
       when: >-
         web_root_guard_loaded.content is not defined or
-        (web_root_guard_loaded.content | b64decode | trim) != web_root_guard.checksum
+        (web_root_guard_loaded.content | b64decode | trim) !=
+        (web_root_guard.checksum ~ ' ' ~ web_root_guard_link.stat.inode | default(''))
 
     - name: Record which web root link guard Apache loaded
       ansible.builtin.copy:
-        content: "{{ web_root_guard.checksum }}\n"
+        content: "{{ web_root_guard.checksum }} {{ web_root_guard_link.stat.inode | default('') }}\n"
         dest: /etc/apache2/.praho-web-root-guard-loaded
         owner: root
         group: root

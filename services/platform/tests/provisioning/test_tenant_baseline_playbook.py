@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -194,14 +198,67 @@ class UpdateSafetyTests(SimpleTestCase):
                     with self.subTest(playbook=name, task=task.get("name")):
                         self.assertEqual(task["ansible.builtin.apt"].get("lock_timeout"), 600)
 
+    def run_resume(self, state: Path, *, exit_code: int, fatal: bool) -> subprocess.CompletedProcess[str]:
+        """The role's resume tasks, executed by Ansible against a stand-in program."""
+        program = state / "praho-apt-pause"
+        program.write_text(f"#!/bin/sh\necho 'resume refused' >&2\nexit {exit_code}\n")
+        program.chmod(0o700)
+        play = state / "play.yml"
+        play.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "hosts": "localhost",
+                        "connection": "local",
+                        "gather_facts": False,
+                        "tasks": [
+                            {
+                                "ansible.builtin.import_role": {"name": "apt-pause", "tasks_from": "resume"},
+                                "vars": {"praho_apt_resume_fatal": fatal, "praho_apt_pause_program": str(program)},
+                            }
+                        ],
+                    }
+                ]
+            )
+        )
+        (state / "ansible.cfg").write_text("[defaults]\n")
+        env = {**os.environ, "ANSIBLE_ROLES_PATH": str(ROLES), "ANSIBLE_NOCOLOR": "1", "ANSIBLE_CONFIG": str(state / "ansible.cfg")}
+        return subprocess.run(  # noqa: S603 -- fixed interpreter-adjacent ansible-playbook and a test playbook
+            [
+                str(Path(sys.executable).parent / "ansible-playbook"),
+                "-i",
+                "localhost,",
+                "-e",
+                f"ansible_python_interpreter={sys.executable}",
+                str(play),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+
+    def test_a_non_fatal_resume_failure_keeps_the_play_green_and_a_fatal_one_fails_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            failed = self.run_resume(state, exit_code=1, fatal=False)
+            self.assertEqual(failed.returncode, 0, failed.stdout[-2000:])
+            # Everywhere else a failed resume still fails the play.
+            fatal = self.run_resume(state, exit_code=1, fatal=True)
+            self.assertNotEqual(fatal.returncode, 0)
+            resumed = self.run_resume(state, exit_code=0, fatal=True)
+            self.assertEqual(resumed.returncode, 0, resumed.stdout[-2000:])
+
     def test_a_resume_failure_never_fails_the_ssh_handoff_and_is_left_as_a_marker(self) -> None:
         play = yaml.safe_load((PLAYBOOKS / "ssh-hardening.yml").read_text())[0]
         (resume,) = [task for task in play["post_tasks"] if task.get("name") == "Resume the apt timers"]
         self.assertIs(resume["vars"]["praho_apt_resume_fatal"], False)
         tasks = yaml.safe_load((ROLES / "apt-pause/tasks/resume.yml").read_text())
         self.assertIn("praho_apt_resume_fatal | default(true)", tasks[0]["failed_when"])
-        marker = [task for task in tasks if (task.get("ansible.builtin.copy") or {}).get("dest") == "/var/lib/praho/apt-pause/resume-failed"]
-        self.assertEqual([task["when"] for task in marker], ["praho_apt_resume.rc != 0"])
+        # The marker is the locked program's own: no Ansible file step that could itself fail the handoff.
+        self.assertEqual(len(tasks), 1)
+        self.assertIn('failed_marker=$state_dir/resume-failed', (ROLES / "apt-pause/files/praho-apt-pause").read_text())
         # Every other entrypoint keeps a failed resume fatal.
         for name in PACKAGE_ENTRYPOINTS:
             if name == "ssh-hardening.yml":
@@ -222,4 +279,4 @@ class UpdateSafetyTests(SimpleTestCase):
         # One lock for both modes, and a resume bound to the pause that armed it.
         self.assertIn("flock 9", program)
         self.assertIn('/usr/local/libexec/praho-apt-pause resume "$generation"', program)
-        self.assertIn('[ "$(head -n 1 "$record")" != "$2" ]', program)
+        self.assertIn('[ "${content%%\n*}" != "$2" ]', program)

@@ -10,8 +10,11 @@
 #   apply-reload      validate and reload Apache if an earlier change is still pending
 #   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
 #                     account whose log Apache or logrotate recreated (timer; no native event marks those)
-#   verify ID OP      a PRAHO lifecycle step's gate: converge ID, then print evidence bound to the account and to the
-#                     operation OP; exits non-zero unless the account is a complete hosting account with no drift
+#   verify ID OP IDENTITY
+#                     a PRAHO lifecycle step's gate: converge ID, then print evidence bound to the account, the
+#                     operation OP and Platform's connection IDENTITY for this node (echoed, so a receipt from another
+#                     node or run cannot be replayed); exits non-zero unless the account is a complete hosting account
+#                     with no drift
 #   check             one JSON report for the inspector and the health poll; changes nothing
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
@@ -59,14 +62,16 @@ my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
 my $mods_enabled = '/etc/apache2/mods-enabled';
 my $a2dismod = '/usr/sbin/a2dismod';
-# .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these three Options. Indexes is
-# allowed on purpose (a deviation from the issue's acceptance 4): "Options -Indexes" is a step customers take to
-# harden their own site, and a listing shows only the account's own files.
-my $allow_override = 'AuthConfig FileInfo Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch';
+# .htaccess may set auth, rewrites (WordPress permalinks), access limits and directory indexes (DirectoryIndex,
+# IndexIgnore), and only these three Options. Every override class but Options is granted, so the Options line is the
+# only one the narrowing can refuse. Indexes is allowed on purpose (a deviation from the issue's acceptance 4):
+# "Options -Indexes" is a step customers take to harden their own site, and a listing shows only the account's own
+# files.
+my $allow_override = 'AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch';
 # The override earlier PRAHO versions wrote: migrated to the current one, unlike a narrower operator choice.
 my %previous_overrides = map { $_ => 1 } ('authconfig fileinfo limit options=multiviews,symlinksifownermatch');
 # Apache reads override names case-insensitively; so does this comparison.
-my %override_classes = map { lc($_) => 1 } qw(AuthConfig FileInfo Limit None);
+my %override_classes = map { lc($_) => 1 } qw(AuthConfig FileInfo Indexes Limit None);
 my %override_options = map { lc($_) => 1 } qw(Indexes MultiViews SymLinksIfOwnerMatch None);
 # An .htaccess that asks for more makes Apache answer 500; the site is flagged and the override still narrows.
 # The /home guard (files/praho-home-symlinks.conf): without it Debian's <Directory /> FollowSymLinks reaches every
@@ -74,6 +79,9 @@ my %override_options = map { lc($_) => 1 } qw(Indexes MultiViews SymLinksIfOwner
 my $home_guard_available = '/etc/apache2/conf-available/praho-home-symlinks.conf';
 my $home_guard_enabled = '/etc/apache2/conf-enabled/praho-home-symlinks.conf';
 my $home_guard_sha256 = 'bce955dd73c0bb7e1c46f909087d5d1d668524e08aa7c6c2b97606e2cd5c3f61';
+# Written by hardening only after Apache reloaded with the guard: "<sha1 of the guard> <inode of the enabling link>".
+# A guard enabled again by hand gets a new link, so it counts as loaded only once hardening has reloaded it.
+my $home_guard_loaded = '/etc/apache2/.praho-web-root-guard-loaded';
 my $htaccess_limit_files = 20000;
 my $htaccess_limit_bytes = 65536;
 # Every account's PHP-FPM pool. ${HOME} is the account home, as Virtualmin substitutes it in new pools.
@@ -140,7 +148,8 @@ die "Unsupported tenant operation\n"
     unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
         || ($mode eq 'apply-modules' && @ARGV == 1)
-        || ($mode eq 'verify' && @ARGV == 3 && $ARGV[1] =~ /\A[0-9]{1,20}\z/ && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/);
+        || ($mode eq 'verify' && @ARGV == 4 && $ARGV[1] =~ /\A[0-9]{1,20}\z/ && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/
+            && $ARGV[3] =~ /\A[0-9a-f]{64}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
 $ENV{'WEBMIN_VAR'} = '/var/webmin';
@@ -586,7 +595,12 @@ sub tenant_htaccess_walk {
     my @refused;
     my @dirs = ($root);
     my $entries = 0;
+    my %visited;
     while (defined(my $dir = shift @dirs)) {
+        # A directory reached twice (a link loop, or a link to a directory already walked) is read once.
+        my @here = stat($dir);
+        die "Web root cannot be read: $dir\n" unless @here;
+        next if $visited{"$here[0]:$here[1]"}++;
         opendir(my $handle, $dir) or die "Web root cannot be read: $dir\n";
         while (1) {
             $! = 0;
@@ -598,6 +612,13 @@ sub tenant_htaccess_walk {
             my @info = lstat($path);
             unless (@info) { next if $!{ENOENT}; die "Web root entry cannot be read: $path\n"; }
             if (Fcntl::S_ISDIR($info[2])) { push @dirs, $path; next; }
+            # Apache follows a directory link whose owner matches its target (SymLinksIfOwnerMatch), and reads the
+            # .htaccess files it finds there: the walk follows the same links.
+            if (Fcntl::S_ISLNK($info[2]) && $name ne '.htaccess') {
+                my @target = stat($path);
+                push @dirs, $path if @target && Fcntl::S_ISDIR($target[2]) && $target[4] == $info[4];
+                next;
+            }
             next unless $name eq '.htaccess';
             # Apache reads a symlinked .htaccess through the link, so it is read the same way here. This walk runs
             # as the account owner, so a link can only lead to what the owner itself may read; anything else is
@@ -688,12 +709,20 @@ sub tenant_home_guard_ok {
     return 0 unless @available && Fcntl::S_ISREG($available[2]) && $available[4] == 0 && !($available[2] & 022);
     my $content = &read_file_contents($home_guard_available);
     return 0 unless defined($content) && Digest::SHA::sha256_hex($content) eq $home_guard_sha256;
+    # The link must name exactly the reviewed file: a link to another file in conf-available loads other content.
     my $target = readlink($home_guard_enabled);
-    return 0 unless defined($target) && $target =~ m{\A(?:\.\./conf-available/|\Q$home_guard_available\E\z)};
+    my $relative = '../conf-available/'.File::Basename::basename($home_guard_available);
+    return 0 unless defined($target) && ($target eq $relative || $target eq $home_guard_available);
+    # Apache's own include list, read in full: an exact path entry, and a dump that completed.
     open(my $includes, '-|', $apachectl, '-t', '-D', 'DUMP_INCLUDES') or return 0;
-    my $listed = grep { /\Q$home_guard_enabled\E|\Q$home_guard_available\E/ } <$includes>;
-    close($includes);
-    return $listed ? 1 : 0;
+    my $listed = grep { /\A\s*\(\d+\)\s+(\S+)\s*\z/ && ($1 eq $home_guard_enabled || $1 eq $home_guard_available) } <$includes>;
+    close($includes) or return 0;
+    return 0 unless $listed;
+    my @link = lstat($home_guard_enabled);
+    my @marker = lstat($home_guard_loaded);
+    return 0 unless @link && @marker && Fcntl::S_ISREG($marker[2]) && $marker[4] == 0 && !($marker[2] & 022);
+    my $loaded = &read_file_contents($home_guard_loaded) // '';
+    return $loaded eq Digest::SHA::sha1_hex($content)." $link[1]\n" ? 1 : 0;
 }
 
 # Apply a pending Apache change: the marker goes only after Apache has reloaded.
@@ -788,12 +817,23 @@ sub tenant_pool_identity_ok {
     return 0 unless @info && Fcntl::S_ISREG($info[2]);
     my $content = &read_file_contents($file);
     return 0 unless defined($content);
-    my @sections = $content =~ /^\s*\[([^\]]*)\]\s*$/mg;
-    return 0 unless @sections == 1 && $sections[0] eq $domain->{'id'};
-    my %values;
+    # Read as PHP-FPM reads it, and refuse whatever this cannot judge: any line that opens a section, any include,
+    # and any identity line not in Virtualmin's plain form. Each identity key appears exactly once.
+    my (@sections, %values);
     for my $line (split(/\n/, $content)) {
-        $values{$1} = $2 if $line =~ /\A\s*(user|group)\s*=\s*(\S+)\s*\z/;
+        next if $line =~ /\A\s*(?:[;#].*)?\z/;
+        if ($line =~ /\A\s*\[/) {
+            return 0 unless $line =~ /\A\s*\[([^\]\s]+)\]\s*\z/;
+            push @sections, $1;
+            next;
+        }
+        return 0 if $line =~ /\A\s*include\b/i;
+        my ($key) = $line =~ /\A\s*([^=\s]+)\s*=/;
+        next unless defined($key) && $key =~ /\A(?:user|group)\z/i;
+        return 0 unless $line =~ /\A\s*(user|group)\s*=\s*([a-z_][a-z0-9_.-]*)\s*\z/ && !exists($values{$1});
+        $values{$1} = $2;
     }
+    return 0 unless @sections == 1 && $sections[0] eq $domain->{'id'};
     return ($values{'user'} // '') eq $owner->[0] && ($values{'group'} // '') eq $group ? 1 : 0;
 }
 
@@ -878,6 +918,9 @@ sub tenant_converge_pool {
     return 0 unless @edits || -e $marker;
     my $lock = tenant_fpm_lock();
     die "Deferred: a component fence is active on this node\n" if tenant_fence_active();
+    # Judged again under the lock: the pool may have been replaced while this waited.
+    die "PHP-FPM pool identity does not match the account for $domain->{'dom'}\n"
+        unless -f $file && !-l $file && tenant_pool_identity_ok($domain, $top, $file);
     if (@edits) {
         my $before = &read_file_contents($file);
         die "PHP-FPM pool cannot be read\n" unless defined($before);
@@ -973,8 +1016,22 @@ sub tenant_log_keys {
         push @keys, "file:$identity" if length($identity);
         return @keys;
     }
-    my @info = stat($path);
-    if (@info) { push @keys, "file:$info[0]:$info[1]"; }
+    # Elsewhere root looks only inside protected roots: every ancestor root-owned, not writable by others and not a
+    # link, and the destination itself never a link. Anything else cannot be identified, which fails closed.
+    my $lexical = tenant_lexical_path($path);
+    my @parts = grep { length } split(m{/}, $lexical);
+    my $walk = '';
+    for my $part (@parts[0 .. $#parts - 1]) {
+        $walk .= "/$part";
+        my @dir = lstat($walk);
+        unless (@dir) { return $!{ENOENT} ? @keys : (); }
+        return unless Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 022);
+    }
+    my @info = lstat($lexical);
+    if (@info) {
+        return if Fcntl::S_ISLNK($info[2]);
+        push @keys, "file:$info[0]:$info[1]";
+    }
     elsif (!$!{ENOENT}) { return; }
     return @keys;
 }
@@ -1000,6 +1057,8 @@ sub tenant_logs_drift {
     my ($logs, undef, $errors) = tenant_site_log_discovery($site);
     return 1 if @$errors;
     $log_claims //= tenant_log_claims();
+    # A destination nobody could identify might be this account's log under another name: nothing is proven private.
+    return 1 if @$logs && $log_claims->{'unidentified'};
     return 1 if @$logs && !tenant_group_exclusive($owner);
     for my $path (@$logs) {
         return 1 unless tenant_log_ok($path, tenant_log_gid($owner));
@@ -1019,14 +1078,21 @@ sub tenant_group_exclusive {
     my ($owner) = @_;
     return 0 unless @$owner && defined($owner->[3]);
     my $gid = $owner->[3];
+    # Affirmative evidence first: the owner and its group must both resolve, or nothing below proves anything.
+    my @named = getpwnam($owner->[0]);
+    my @group = getgrgid($gid);
+    return 0 unless @named && $named[2] == $owner->[2] && $named[3] == $gid && @group && $group[2] == $gid;
+    my ($owner_seen, $group_seen) = (0, 0);
     setpwent();
     while (my @user = getpwent()) {
+        $owner_seen = 1 if $user[0] eq $owner->[0];
         if ($user[3] == $gid && $user[0] ne $owner->[0]) { endpwent(); return 0; }
     }
     endpwent();
     setgrent();
     while (my @group = getgrent()) {
         next unless $group[2] == $gid;
+        $group_seen++;
         for my $member (split(/[\s,]+/, $group[3] // '')) {
             next if $member eq '' || $member eq $owner->[0] || $group_service_members{$member};
             endgrent();
@@ -1034,7 +1100,8 @@ sub tenant_group_exclusive {
         }
     }
     endgrent();
-    return 1;
+    # An enumeration that never reached the owner or its group record was cut short: nothing is proven.
+    return $owner_seen && $group_seen == 1 ? 1 : 0;
 }
 
 # The group an account's logs belong to: the owner's primary group.
@@ -1206,9 +1273,10 @@ sub tenant_update_safety_ok {
     open(my $paused, '<', $apt_pause_state) or return 0;
     my ($generation, @timers) = <$paused>;
     close($paused);
-    return 0 unless defined($generation) && $generation =~ /\A([0-9]{1,30})\s*\z/;
+    # Exactly as the armed resume compares it: digits, then only the newline.
+    return 0 unless defined($generation) && $generation =~ /\A([0-9]{1,30})\n\z/;
     my $owner = "praho-apt-resume-$1.timer";
-    return 0 unless grep { /\Aapt-daily-upgrade\.timer\s*\z/ } @timers;
+    return 0 unless grep { $_ eq "apt-daily-upgrade.timer\n" || $_ eq 'apt-daily-upgrade.timer' } @timers;
     # The armed resume must be the one bound to this record's generation: any other would leave it untouched.
     return system($systemctl, 'is-active', '--quiet', $owner) == 0 ? 1 : 0;
 }
@@ -1375,15 +1443,30 @@ sub tenant_missing_scope {
     return grep { !$domain->{$_} } qw(unix dir web);
 }
 
+# Every account a repair covers: the hosting set, plus any PRAHO account that lost unix (so it is refused, not skipped).
+sub tenant_repair_domains {
+    return grep { !$_->{'parent'} && !$_->{'alias'} && ($_->{'unix'} || tenant_praho_managed($_)) } &list_domains();
+}
+
+# The features a lifecycle gate requires of every account it certifies, seeded or not.
+sub tenant_missing_features { my ($domain) = @_; return grep { !$domain->{$_} } qw(unix dir web); }
+
 sub tenant_converge_id {
     my ($id) = @_;
     my $domain = &get_domain($id, undef, 1);
     die "Unknown account\n" unless $domain && !$domain->{'parent'} && !$domain->{'alias'};
-    my @missing = tenant_missing_scope($domain);
-    die "Account lacks required hosting features: @missing\n" if @missing;
+    if (my @missing = tenant_missing_scope($domain)) {
+        # The owner's shell and description are still repaired for a Unix account; the account stays refused.
+        eval { tenant_converge_domain($domain) } if $domain->{'unix'};
+        die "Account lacks required hosting features: @missing\n";
+    }
     return 0 unless $domain->{'unix'};
     my $changes = tenant_converge_domain($domain);
-    my @drift = tenant_account_drift(&get_domain($id, undef, 1));
+    my $fresh = &get_domain($id, undef, 1) or die "Account disappeared\n";
+    # The repair may have moved an older seed into place, or a feature may have gone meanwhile: judge the account
+    # as it is now.
+    if (my @missing = tenant_missing_scope($fresh)) { die "Account lacks required hosting features: @missing\n"; }
+    my @drift = tenant_account_drift($fresh);
     die "Account still drifts: @drift\n" if @drift;
     return $changes;
 }
@@ -1409,7 +1492,7 @@ sub tenant_list_dir {
     my @info = lstat($dir);
     die "Repair state is missing: $dir\n" unless @info;
     die "Repair state is not a private directory: $dir\n"
-        unless Fcntl::S_ISDIR($info[2]) && $info[4] == 0 && !($info[2] & 077);
+        unless Fcntl::S_ISDIR($info[2]) && $info[4] == 0 && ($info[2] & 07777) == 0700;
     opendir(my $handle, $dir) or die "Repair state cannot be read: $dir\n";
     my @names;
     while (1) {
@@ -1431,7 +1514,13 @@ sub tenant_dispatcher_ok {
     # A marked account is only repaired while both triggers run and their services are installed.
     for my $service (@repair_services) {
         my @unit = lstat($service);
-        return 0 unless @unit && Fcntl::S_ISREG($unit[2]);
+        return 0 unless @unit && Fcntl::S_ISREG($unit[2]) && $unit[7] > 0;
+        # systemd must have loaded it: a masked or unparseable unit never runs the repair.
+        my $name = File::Basename::basename($service);
+        open(my $state, '-|', $systemctl, 'show', $name, '-p', 'LoadState', '--value') or return 0;
+        my $load = <$state> // '';
+        close($state) or return 0;
+        return 0 unless $load eq "loaded\n";
     }
     for my $unit (@repair_units) { return 0 unless system($systemctl, 'is-active', '--quiet', $unit) == 0; }
     return 1;
@@ -1549,10 +1638,19 @@ elsif ($mode eq 'converge') {
     print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
 }
 elsif ($mode eq 'verify') {
-    my ($id, $operation) = @ARGV[1, 2];
+    my ($id, $operation, $identity) = @ARGV[1, 2, 3];
     tenant_claim($id);
     my $changes;
-    my $ok = eval { $changes = tenant_converge_id($id); 1 };
+    my $ok = eval {
+        # A lifecycle gate certifies only a complete hosting account, whether or not PRAHO's seed is in place yet.
+        my $before = &get_domain($id, undef, 1);
+        if ($before && (my @missing = tenant_missing_features($before))) {
+            eval { tenant_converge_id($id) };
+            die "Account lacks required hosting features: @missing\n";
+        }
+        $changes = tenant_converge_id($id);
+        1;
+    };
     my $error = $ok ? '' : $@;
     tenant_record($id, $ok ? undef : $error) unless !$ok && $error eq "Unknown account\n";
     unlink("$state_root/processing/$id");
@@ -1560,10 +1658,11 @@ elsif ($mode eq 'verify') {
     my $domain = &get_domain($id, undef, 1);
     my $owner = $domain ? tenant_user($domain) : [];
     my @drift = $ok && $domain ? tenant_account_drift($domain) : ();
-    my $verified = $ok && $domain && !@drift && !tenant_missing_scope($domain) && $domain->{'unix'} ? JSON::PP::true : JSON::PP::false;
+    my $verified = $ok && $domain && !@drift && !tenant_missing_features($domain) ? JSON::PP::true : JSON::PP::false;
     # Evidence bound to this account, its owner and hosting scope, and the operation that asked.
     print "PRAHO_TENANT_VERIFY ", $json->encode({
         schema => 1,
+        identity => $identity,
         operation => $operation,
         domain_id => $id,
         owner => $domain ? ($domain->{'user'} // '') : '',
@@ -1582,7 +1681,7 @@ elsif ($mode eq 'converge-pending') {
     # A claim left in processing by an interrupted run is redone before new markers.
     tenant_claim($_) for tenant_list_dir("$state_root/dirty");
     for my $marker (tenant_list_dir("$state_root/processing")) {
-        my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_top_domains() : ($marker);
+        my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_repair_domains() : ($marker);
         for my $id (@ids) {
             my $ok = eval { tenant_converge_id($id); 1 };
             next if !$ok && $@ eq "Unknown account\n";
@@ -1597,7 +1696,7 @@ elsif ($mode eq 'converge-pending') {
 }
 elsif ($mode eq 'converge-all') {
     my ($errors, $count, $changed) = (0, 0, 0);
-    for my $domain (tenant_top_domains()) {
+    for my $domain (tenant_repair_domains()) {
         my $changes;
         my $ok = eval { $changes = tenant_converge_id($domain->{'id'}); 1 };
         tenant_record($domain->{'id'}, $ok ? undef : $@);

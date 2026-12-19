@@ -432,6 +432,7 @@
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
   loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, update_safety, dispatcher]
+  when: not ansible_check_mode
 
 - name: Require the kernel tier the environment calls for
   ansible.builtin.assert:
@@ -439,3 +440,19 @@
       - (tenant_report.stdout | from_json).controls.kernel == ('pass' if tenant_real_host else 'skipped')
     fail_msg: "Kernel tier did not converge for this {{ 'host' if tenant_real_host else 'container' }}"
     quiet: true
+  when: not ansible_check_mode
+
+# A dry run converges nothing, so the report shows the node as it is: each failing control is drift a real run
+# would repair. Reported as a change, never as a failure, so the rest of the play still reports its own drift.
+- name: Report the tenant controls a real run would converge
+  vars:
+    tenant_verdicts: "{{ (tenant_report.stdout | from_json).controls }}"
+    tenant_expected_kernel: "{{ 'pass' if tenant_real_host else 'skipped' }}"
+    tenant_drifted: >-
+      {{ tenant_verdicts | dict2items | rejectattr('key', 'equalto', 'kernel') | rejectattr('value', 'equalto', 'pass')
+         | map(attribute='key') | list
+         + ([] if tenant_verdicts.kernel == tenant_expected_kernel else ['kernel']) }}
+  ansible.builtin.debug:
+    msg: "Tenant baseline drift: {{ tenant_drifted | join(', ') if tenant_drifted else 'none' }}"
+  changed_when: tenant_drifted | length > 0
+  when: ansible_check_mode
