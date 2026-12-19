@@ -23,6 +23,48 @@
     group: root
     mode: '0700'
 
+# Account names stay unlisted and account logs readable only by their owner.
+- name: Set the node directories accounts may traverse but not list
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: /home, mode: '0711'}
+    - {path: /var/log, mode: '0755'}
+    - {path: /var/log/virtualmin, mode: '0751'}
+
+# Apache recreates a removed or rotated log as root; with this umask that file is never readable by other accounts,
+# and the retry timer hands it back to its owner.
+- name: Create the Apache unit drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/apache2.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Give Apache a umask that keeps the logs it creates private
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/apache2.service.d/praho-umask.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by PRAHO (ADR-0078).
+      [Service]
+      UMask=0027
+  register: apache_umask
+
+- name: Restart Apache so its new umask applies
+  ansible.builtin.systemd:
+    name: apache2
+    state: restarted
+    daemon_reload: true
+  when: apache_umask is changed
+
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
   ansible.builtin.copy:
@@ -164,4 +206,4 @@
       - tenant_verdicts[item] == 'pass'
     fail_msg: "Tenant baseline control {{ item }} did not converge"
     quiet: true
-  loop: [templates, shell, gecos, cgi, htaccess, php_pool, dispatcher]
+  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, dispatcher]

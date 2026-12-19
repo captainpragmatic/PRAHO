@@ -6,7 +6,8 @@
 #   converge-pending  converge every account the dispatcher marked dirty (path unit)
 #   converge-all      converge every top-level account (hardening runs)
 #   apply-reload      validate and reload Apache if an earlier change is still pending
-#   retry-failed      queue every account whose last repair failed (timer), e.g. after a fence is released
+#   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
+#                     account whose log Apache or logrotate recreated (timer; no native event marks those)
 #   check             one JSON report for the inspector and the health poll; changes nothing
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
@@ -69,6 +70,10 @@ my @pool_directives = (
     ['pm', 'ondemand'],
 );
 my $fence_dir = '/var/lib/praho/component-fences';
+# Node paths: account names stay unlisted, account logs stay private to their owner.
+my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);
+my $account_logs = '/var/log/virtualmin';
+my $apache_umask_dropin = '/etc/systemd/system/apache2.service.d/praho-umask.conf';
 # One obligation per PHP-FPM service version, so reloading one service never discharges another's.
 sub tenant_fpm_marker { my ($conf) = @_; return "$state_root/fpm-reload-pending-$conf->{'shortversion'}"; }
 sub tenant_fpm_pending_any {
@@ -356,7 +361,7 @@ sub tenant_owner_matches {
 sub tenant_account_drift {
     my ($domain) = @_;
     my $user = tenant_user($domain);
-    return ('shell', 'gecos', 'cgi', 'htaccess', 'php_pool') unless tenant_owner_matches($domain, $user);
+    return ('shell', 'gecos', 'cgi', 'htaccess', 'php_pool', 'logs') unless tenant_owner_matches($domain, $user);
     my @drift;
     my $shell = $user->[8] // '';
     if (tenant_disabled_unix($domain)) {
@@ -374,8 +379,9 @@ sub tenant_account_drift {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
         $web{'php_pool'}++ if eval { tenant_pool_drift($site, $domain) } // 1;
+        $web{'logs'}++ if grep { !tenant_log_ok($_, tenant_log_gid($user)) } tenant_site_logs($site);
     }
-    push @drift, grep { $web{$_} } qw(cgi htaccess php_pool);
+    push @drift, grep { $web{$_} } qw(cgi htaccess php_pool logs);
     return @drift;
 }
 
@@ -782,6 +788,62 @@ sub tenant_converge_pool {
     return scalar(@edits);
 }
 
+# The access and error logs one site writes under /var/log/virtualmin (logs inside a home belong to the owner).
+sub tenant_site_logs {
+    my ($domain) = @_;
+    my %logs;
+    for my $port ($domain->{'web'} ? ($domain->{'web_port'} || 80) : (), $domain->{'ssl'} ? ($domain->{'web_sslport'} || 443) : ()) {
+        for my $error (0, 1) {
+            my $log = &get_apache_log($domain->{'dom'}, $port, $error);
+            $logs{$log}++ if defined($log) && $log =~ m{\A\Q$account_logs\E/[^/]+\z};
+        }
+    }
+    return sort keys %logs;
+}
+
+# The group an account's logs belong to: the owner's primary group.
+sub tenant_log_gid { my ($owner) = @_; return $owner->[3]; }
+
+# A log is right when it is a plain file, root:<owner group>, 0640; a missing log is created by Apache later.
+sub tenant_log_ok {
+    my ($path, $gid) = @_;
+    my @info = lstat($path);
+    return 1 if !@info && $!{ENOENT};
+    return 0 unless @info && Fcntl::S_ISREG($info[2]);
+    return $info[4] == 0 && $info[5] == $gid && ($info[2] & 07777) == 0640 ? 1 : 0;
+}
+
+sub tenant_converge_logs {
+    my ($domain, $owner) = @_;
+    my $changes = 0;
+    for my $path (tenant_site_logs($domain)) {
+        next if tenant_log_ok($path, tenant_log_gid($owner));
+        # O_NOFOLLOW: a log path must never lead root to change another file.
+        sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())
+            or die "Account log cannot be opened safely: $path\n";
+        my @info = stat($file);
+        die "Account log is not a plain file: $path\n" unless @info && Fcntl::S_ISREG($info[2]);
+        chown(0, tenant_log_gid($owner), $file) or die "Account log ownership cannot be set: $path\n";
+        chmod(0640, $file) or die "Account log mode cannot be set: $path\n";
+        close($file);
+        $changes++;
+    }
+    return $changes;
+}
+
+sub tenant_files_node_ok {
+    for my $path (sort keys %node_modes) {
+        my @info = lstat($path);
+        return 0 unless @info && Fcntl::S_ISDIR($info[2]) && $info[4] == 0 && $info[5] == 0 && ($info[2] & 07777) == $node_modes{$path};
+    }
+    # Apache recreates a removed log on reload; its umask keeps that file unreadable to other accounts.
+    open(my $umask, '-|', $systemctl, 'show', 'apache2.service', '-p', 'UMask', '--value') or return 0;
+    my $value = do { local $/; <$umask> } // '';
+    close($umask);
+    return 0 unless $? == 0 && $value =~ /\A0?027\s*\z/;
+    return -f $apache_umask_dropin ? 1 : 0;
+}
+
 sub tenant_run {
     my (@argv) = @_;
     system({$argv[0]} @argv) == 0 or die "Native account change failed: $argv[0]\n";
@@ -817,6 +879,7 @@ sub tenant_converge_domain {
     tenant_apply_reload();
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
     my @deferred;
+    $changes += tenant_converge_logs($_, $owner) for tenant_web_domains($current);
     for my $site (tenant_web_domains($current)) {
         my $edits = eval { tenant_converge_pool($site, $current) };
         if (defined($edits)) { $changes += $edits; next; }
@@ -927,7 +990,7 @@ sub tenant_check {
     my (%accounts, @drift);
     my %verdict = map { $_ => 'fail' } @controls;
     my @domains = tenant_top_domains();
-    my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess php_pool);
+    my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess php_pool logs);
     my %failing;
     for my $domain (@domains) {
         for my $control (tenant_account_drift($domain)) {
@@ -939,6 +1002,7 @@ sub tenant_check {
     $verdict{'cgi'} = 'fail' unless tenant_cgi_node_ok();
     # Apache still serves the old vhosts until a pending reload succeeds.
     $verdict{'htaccess'} = 'fail' if -e $reload_pending;
+    $verdict{'files'} = tenant_files_node_ok() ? 'pass' : 'fail';
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';
     $verdict{'dispatcher'} = tenant_dispatcher_ok() ? 'pass' : 'fail';
     my %present = map { $_->{'id'} => 1 } @domains;
@@ -965,9 +1029,18 @@ if ($mode eq 'check') {
 }
 my @locks = tenant_locks();
 if ($mode eq 'retry-failed') {
-    my @failed = tenant_list_dir("$state_root/failed");
-    tenant_private_write("$state_root/dirty/$_", time()."\n") for @failed;
-    print "PRAHO_TENANT_RETRY queued=".scalar(@failed)."\n";
+    my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");
+    my $logs = 0;
+    for my $domain (tenant_top_domains()) {
+        next if $queue{$domain->{'id'}};
+        my $owner = eval { tenant_user($domain) } or next;
+        next unless tenant_owner_matches($domain, $owner);
+        next unless grep { !tenant_log_ok($_, tenant_log_gid($owner)) } map { tenant_site_logs($_) } tenant_web_domains($domain);
+        $queue{$domain->{'id'}} = 1;
+        $logs++;
+    }
+    tenant_private_write("$state_root/dirty/$_", time()."\n") for sort keys %queue;
+    print "PRAHO_TENANT_RETRY queued=".scalar(keys %queue)." logs=$logs\n";
     exit(0);
 }
 if ($mode eq 'apply-reload') {

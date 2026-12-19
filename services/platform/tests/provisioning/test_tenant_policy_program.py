@@ -93,6 +93,10 @@ sub restart_apache {
 }
 sub public_html_dir { return "$_[0]->{'home'}/public_html"; }
 sub get_website_file { return "$root/vhosts/$_[0]->{'id'}-80.json"; }
+sub get_apache_log {
+    my ($dom, $port, $error) = @_;
+    return -e "$root/logs-elsewhere" ? "/srv/elsewhere/$dom" : "$root/logs/${dom}_".($error ? 'error' : 'access')."_log";
+}
 sub test_lock {
     my ($file) = @_;
     open(my $l, '<', "$file.lock") or return undef;
@@ -208,7 +212,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         usermod.write_text(USERMOD)
         usermod.chmod(0o755)
         systemctl = self.root / "systemctl"
-        systemctl.write_text(f'#!/bin/sh\n[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n')
+        systemctl.write_text(
+            f'#!/bin/sh\nif [ "$1" = show ]; then cat "{self.root}/apache-umask" 2>/dev/null || echo 0022; exit 0; fi\n'
+            f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n'
+        )
         systemctl.chmod(0o755)
         dpkg_query = self.root / "dpkg-query"
         dpkg_query.write_text(
@@ -224,6 +231,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         )
         apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
+        (self.root / "logs").mkdir()
         validator = self.root / "php-fpm8.2"
         validator.write_text(f'#!/bin/sh\n[ -e "{self.root}/fpm-refuses" ] && exit 78\nexit 0\n')
         validator.chmod(0o755)
@@ -249,6 +257,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
             # Fixture homes are not real directories; one test turns the real canonical-path check back on.
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
+            # Node paths and ownership: the test user and its own group stand in for root and the account group.
+            "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
+                f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/var-log' => 0755, '{self.root}/logs' => 0751);"
+            ),
+            "my $account_logs = '/var/log/virtualmin';": f"my $account_logs = '{self.root}/logs';",
+            "/etc/systemd/system/apache2.service.d/praho-umask.conf": str(self.root / "umask.conf"),
+            "$info[5] == 0 && ": "$info[5] == ($) + 0) && ",
+            "sub tenant_log_gid { my ($owner) = @_; return $owner->[3]; }": "sub tenant_log_gid { return $) + 0; }",
+            "chown(0, tenant_log_gid": "chown($<, tenant_log_gid",
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
         for original, replacement in replacements.items():
@@ -456,7 +473,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_root_never_changes_a_name_that_belongs_to_another_identity(self) -> None:
         self.account("108", "theta", login_shell="/bin/bash", gecos="x", owner="x", uid=2002)
-        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi", "108:htaccess", "108:php_pool"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["108:shell", "108:gecos", "108:cgi", "108:htaccess", "108:php_pool", "108:logs"])
         refused = self.run_program("converge", "108")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("identity", refused.stderr)
@@ -1005,9 +1022,72 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertNotEqual(self.run_program("converge", "158").returncode, 0)
         self.assertFalse((self.root / "fpm-reloads").exists())
 
+    def node_files(self) -> None:
+        for name, mode in (("home", 0o711), ("var-log", 0o755), ("logs", 0o751)):
+            path = self.root / name
+            path.mkdir(exist_ok=True)
+            # BSD temp directories hand new entries the parent's group; the program expects the test's own group.
+            os.chown(path, -1, os.getegid())
+            path.chmod(mode)
+        (self.root / "apache-umask").write_text("0027\n")
+        (self.root / "umask.conf").write_text("[Service]\nUMask=0027\n")
+
+    def test_node_files_pass_only_with_every_mode_and_the_apache_umask(self) -> None:
+        self.node_files()
+        self.assertEqual(self.check()["controls"]["files"], "pass")
+        for breaks in ("home", "logs", "umask", "dropin"):
+            with self.subTest(breaks=breaks):
+                self.node_files()
+                if breaks == "umask":
+                    (self.root / "apache-umask").write_text("0022\n")
+                elif breaks == "dropin":
+                    (self.root / "umask.conf").unlink()
+                else:
+                    (self.root / breaks).chmod(0o755)
+                self.assertEqual(self.check()["controls"]["files"], "fail")
+
+    def test_a_log_apache_recreated_is_drift_queued_by_the_timer_and_handed_back(self) -> None:
+        self.account("160", "chib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib")
+        self.vhost("160", dirs=[], scriptalias=[])
+        access = self.root / "logs/chib.test_access_log"
+        access.write_text("")
+        os.chown(access, -1, os.getegid())
+        access.chmod(0o640)
+        error = self.root / "logs/chib.test_error_log"
+        self.assertEqual(self.check()["controls"]["logs"], "pass")
+        # Apache recreates a deleted log as root under its umask: 0640 but the wrong group, or 0644 without it.
+        error.write_text("")
+        error.chmod(0o644)
+        self.assertEqual(self.check()["accounts"]["drift"], ["160:logs"])
+        self.assertIn("logs=1", self.run_program("retry-failed").stdout)
+        self.assertTrue((self.root / "tenant/dirty/160").exists())
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertEqual(error.stat().st_mode & 0o7777, 0o640)
+        self.assertEqual(self.check()["controls"]["logs"], "pass")
+        self.assertIn("logs=0", self.run_program("retry-failed").stdout)
+
+    def test_a_log_symlink_is_never_followed(self) -> None:
+        self.account("161", "psib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/psib")
+        self.vhost("161", dirs=[], scriptalias=[])
+        target = self.root / "shadow"
+        target.write_text("secret")
+        target.chmod(0o600)
+        (self.root / "logs/psib.test_access_log").symlink_to(target)
+        self.assertEqual(self.check()["accounts"]["drift"], ["161:logs"])
+        refused = self.run_program("converge", "161")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("cannot be opened safely", refused.stderr)
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o600)
+
+    def test_logs_outside_the_account_log_directory_are_not_managed(self) -> None:
+        self.account("162", "omgb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omgb")
+        self.vhost("162", dirs=[], scriptalias=[])
+        (self.root / "logs-elsewhere").write_text("")
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()
-        for control in ("files", "logs", "suid", "kernel", "update_safety"):
+        for control in ("suid", "kernel", "update_safety"):
             self.assertEqual(report["controls"][control], "fail", control)
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:

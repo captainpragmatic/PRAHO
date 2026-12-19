@@ -134,6 +134,8 @@ def test_a_fresh_restore_of_an_old_backup_is_converged(lab: Lab) -> None:
         )
         wait_for_repair(lab, user)
         assert domain_file(lab, domain)["field_praho_seed"] == OLD_SEED
+        # Restore left its logs 0660 <uid>:www-data; converge hands them back to root:<owner group> 0640.
+        assert log_modes(lab, domain) == {f"0640 root:{user}"}
         assert report(lab)["accounts"]["drift"] == []
     finally:
         lab.exec("systemctl", "start", "praho-tenant-repair.path")
@@ -339,3 +341,54 @@ def test_php_runs_inside_the_account_and_a_weakened_pool_is_detected_and_repaire
         finally:
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
         assert f"{identity}:php_pool" not in report(lab)["accounts"]["drift"]
+
+
+def log_modes(lab: Lab, domain: str) -> set[str]:
+    listing = lab.exec("sh", "-c", f"stat -c '%a %U:%G' /var/log/virtualmin/{domain}_access_log /var/log/virtualmin/{domain}_error_log")
+    return {"0" + line for line in listing.strip().splitlines()}
+
+
+def test_account_logs_stay_private_through_create_and_an_apache_recreation(lab: Lab) -> None:
+    harden_webmin(lab)
+    domain, user = "contract-tenant-logs.praho.test", "contracttl"
+    other_domain, other = "contract-tenant-logs2.praho.test", "contracttm"
+    for name in (domain, other_domain):
+        lab.remove_domain(name)
+    try:
+        native_create(lab, domain, user, login_shell="/bin/false", description=NEUTRAL)
+        native_create(lab, other_domain, other, login_shell="/bin/false", description=NEUTRAL)
+        wait_for_repair(lab, user)
+        wait_for_repair(lab, other)
+        deadline = time.monotonic() + 30
+        while log_modes(lab, domain) != {f"0640 root:{user}"} and time.monotonic() < deadline:
+            time.sleep(1)
+        assert log_modes(lab, domain) == {f"0640 root:{user}"}
+        assert lab.exec("stat", "-c", "%a", "/home").strip() == "711"
+        assert lab.exec("stat", "-c", "%a", "/var/log/virtualmin").strip() == "751"
+        access = f"/var/log/virtualmin/{domain}_access_log"
+        # The owner reads its own log; another account reads neither the log nor the list of accounts.
+        lab.exec("runuser", "-u", user, "--", "cat", access)
+        denied = lab.exec("sh", "-c", f"runuser -u {other} -- cat {access} >/dev/null 2>&1; echo $?").strip()
+        assert denied != "0"
+        listing = lab.exec("sh", "-c", f"runuser -u {other} -- ls /home >/dev/null 2>&1; echo $?").strip()
+        assert listing != "0"
+        # Apache recreates a removed log on a graceful reload, as root under its PRAHO umask.
+        error = f"/var/log/virtualmin/{domain}_error_log"
+        lab.exec("rm", "-f", error)
+        lab.exec("apache2ctl", "graceful")
+        deadline = time.monotonic() + 15
+        while lab.exec("sh", "-c", f"test -e {error} && echo yes || echo no").strip() != "yes" and time.monotonic() < deadline:
+            time.sleep(0.5)
+        assert lab.exec("stat", "-c", "%a %U:%G", error).strip() == "640 root:root"
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        assert f"{identity}:logs" in report(lab)["accounts"]["drift"]
+        # No native event marks this; the retry timer finds it and the repair path hands it back.
+        assert "logs=1" in lab.exec("perl", POLICY, "retry-failed")
+        deadline = time.monotonic() + 30
+        while log_modes(lab, domain) != {f"0640 root:{user}"} and time.monotonic() < deadline:
+            time.sleep(1)
+        assert log_modes(lab, domain) == {f"0640 root:{user}"}
+        assert f"{identity}:logs" not in report(lab)["accounts"]["drift"]
+    finally:
+        for name in (domain, other_domain):
+            lab.remove_domain(name)
