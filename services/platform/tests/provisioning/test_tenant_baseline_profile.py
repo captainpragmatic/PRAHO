@@ -7,13 +7,14 @@ import importlib.util
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase as UnitTestCase
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from apps.common.types import Err
 from apps.provisioning import node_security_profiles as profiles
 from apps.provisioning import virtualmin_security as security
 from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS, tenant_findings, verify_tenant_baseline
@@ -328,10 +329,32 @@ class InspectorTenantRowTests(UnitTestCase):
             self.assertEqual(self.module.inspect_tenant(), [])
         command.assert_not_called()
 
+    def test_a_qualified_checker_that_cannot_run_yields_no_row(self) -> None:
+        for failure in (PermissionError("not executable"), FileNotFoundError("gone")):
+            with (
+                self.subTest(failure=type(failure).__name__),
+                patch.object(self.module, "_qualified_checker", return_value=True),
+                patch.object(self.module, "command", side_effect=failure),
+            ):
+                self.assertEqual(self.module.inspect_tenant(), [])
+
     def test_the_inspection_passes_the_shipped_checker_digest(self) -> None:
         from apps.provisioning import virtualmin_security_tasks as tasks  # noqa: PLC0415
 
-        self.assertEqual(tasks.tenant_policy_sha256(), hashlib.sha256(tasks.TENANT_POLICY_PROGRAM.read_bytes()).hexdigest())
+        shipped = hashlib.sha256(
+            (Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-tenant-policy.pl").read_bytes()
+        ).hexdigest()
+        server = MagicMock()
+        with (
+            patch.object(tasks, "connection_identity", return_value="i" * 64),
+            patch.object(tasks, "selected_profile", return_value="virtualmin-web-only-v3"),
+            patch.object(tasks.AnsibleService, "run_server_playbook", return_value=Err("stop here")) as run,
+            self.assertRaises(ValidationError),
+        ):
+            tasks.collect_inspection(server)
+        variables = run.call_args.args[2]
+        self.assertEqual(variables["security_tenant_policy_sha256"], shipped)
+        self.assertEqual(run.call_args.kwargs["timeout_seconds"], tasks.INSPECTION_TIMEOUT_SECONDS)
         read = (Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/virtualmin_security_read.yml").read_text()
         self.assertIn('PRAHO_TENANT_POLICY_SHA256: "{{ security_tenant_policy_sha256', read)
 

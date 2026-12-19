@@ -99,6 +99,29 @@ class AnsiblePlaybookBoundaryTests(SimpleTestCase):
         self.assertEqual(argvs[1][-1], "--check")
         # File contents never reach the logs.
         self.assertNotIn("--diff", argvs[1])
+        self.assertEqual(mock_run.call_args.kwargs["env"]["ANSIBLE_DIFF_ALWAYS"], "False")
+
+    @patch("apps.infrastructure.ansible_service.subprocess.run")
+    @override_settings(PRAHO_SSH_KNOWN_HOSTS_PATH="/etc/praho/known_hosts")
+    def test_check_mode_runs_no_ssh_transaction_and_needs_established_trust(self, mock_run: MagicMock) -> None:
+        service = self._service()
+        service._ssh_manager.get_private_key_file.return_value = Ok(Path("nonexistent-praho-key"))
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        untrusted = enrolled_node()
+        untrusted.ssh_host_keys = None
+        refused = service.run_playbook(untrusted, "virtualmin_harden.yml", check_mode=True)
+        self.assertTrue(refused.is_err())
+        mock_run.assert_not_called()
+        with (
+            patch.object(AnsibleService, "_wait_for_ssh", return_value=Ok(True)),
+            patch.object(AnsibleService, "_scan_host_key", return_value=None),
+            patch.object(service, "_generate_inventory", return_value=Path("nonexistent-praho-inventory")),
+            patch.object(service, "_build_vars", return_value={}),
+        ):
+            self.assertTrue(service.run_playbook(enrolled_node(), "virtualmin_harden.yml", check_mode=True).is_ok())
+        # The SSH policy transaction (a nested mutating play) never ran: only the one --check play did.
+        service._ensure_ssh_policy.assert_not_called()
+        self.assertEqual(mock_run.call_count, 1)
 
     @patch("apps.infrastructure.ansible_service.subprocess.run")
     @override_settings(PRAHO_SSH_KNOWN_HOSTS_PATH="/etc/praho/known_hosts")

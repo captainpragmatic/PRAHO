@@ -191,7 +191,16 @@ class ComponentArchiveTests(SimpleTestCase):
         self.entries = (*self.entries, "public_html/planted")
         # The same link inside the website crosses as a link: the refusals below are about where a link leads.
         self.native_archive(link=("public_html/planted", "index.php"))
-        self.sanitize()
+        result = self.sanitize()
+        # Published as the same link, never dereferenced, and accepted by the target as a link.
+        with tarfile.open(self.output) as outer:
+            (inner,) = [member for member in outer.getmembers() if member.name.endswith("_dir.tar")]
+            with tarfile.open(fileobj=outer.extractfile(inner)) as bundle:
+                planted = bundle.getmember("public_html/planted")
+                self.assertTrue(planted.issym())
+                self.assertEqual(planted.linkname, "index.php")
+        private = self.target.read_component_archive(self.output, result["sha256"], self.operation_id, self.manifest)
+        self.assertIn("public_html/planted", {row["relative"] for row in private["files"]})
         self.output.unlink()
         for target in ("/etc/shadow", "/home/customer/Maildir/message", "../../other/home/secret", "../Maildir/message"):
             self.native_archive(link=("public_html/planted", target))

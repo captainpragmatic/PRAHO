@@ -96,6 +96,7 @@ def test_an_old_seed_in_gecos_and_a_login_shell_are_repaired_after_native_change
         # Disable swaps in the no-login shell and saves the old one; enable must restore /bin/false.
         lab.exec("virtualmin", "disable-domain", "--domain", domain)
         assert domain_file(lab, domain).get("disabled_shell") == "/bin/false"
+        assert passwd(lab, user)[4] == NEUTRAL
         lab.exec("virtualmin", "enable-domain", "--domain", domain)
         assert passwd(lab, user)[6] == "/bin/false"
         assert passwd(lab, user)[4] == NEUTRAL
@@ -562,6 +563,12 @@ def test_logs_stay_private_after_a_rename(lab: Lab) -> None:
     try:
         native_create(lab, old, user, login_shell="/bin/false", description=NEUTRAL)
         wait_for_repair(lab, user)
+        # The creation repair has finished and its logs are private before the rename, so only the rename is judged.
+        deadline = time.monotonic() + 30
+        while log_modes(lab, old) != {f"0640 root:{user}"} and time.monotonic() < deadline:
+            time.sleep(1)
+        assert log_modes(lab, old) == {f"0640 root:{user}"}
+        assert report(lab)["accounts"]["dirty"] == 0
         lab.exec("virtualmin", "modify-domain", "--domain", old, "--newdomain", new)
         # The rename moves the logs and Virtualmin resets them; the dispatcher, or at the latest the retry timer, hands
         # them back.
@@ -672,6 +679,11 @@ def test_the_pause_restores_each_timers_running_state_and_never_its_enablement(l
                     else:
                         unit = lab.exec("sh", "-c", armed).strip()
                         lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
+                        # The armed resume has finished only once its record is gone.
+                        for _ in range(30):
+                            if lab.exec("sh", "-c", "test -e /var/lib/praho/apt-pause/timers && echo held || true").strip() != "held":
+                                break
+                            time.sleep(1)
                         lab.exec("sh", "-c", f"systemctl stop {unit} || true")
                     assert state() == expected, with_label
     finally:
@@ -711,15 +723,61 @@ def test_check_mode_reports_a_converged_node_unchanged_and_drift_without_repairi
             # Drift early in the play (the /home guard) and late (an account's shell, judged by the final report).
             lab.exec("sh", "-c", f"echo '# local edit' >> {guard}")
             lab.exec("usermod", "-s", "/bin/bash", "contracttd")
+            # And a live value a command manages, with its file untouched.
+            lab.exec("sysctl", "-q", "-w", "net.ipv4.conf.all.send_redirects=1")
             success, stats, stdout = harden_check_mode(lab)
             # The dry run completes and reports both, and changes nothing on the node.
             assert success, stdout[-3000:]
             assert task_changed(stdout, "Keep customer web roots from linking outside their owner"), stdout[-3000:]
+            assert task_changed(stdout, "Report drift a real run would repair: apply the network sysctls"), stdout[-3000:]
+            assert lab.exec("sysctl", "-n", "net.ipv4.conf.all.send_redirects").strip() == "1"
             drift = next(line for line in stdout.splitlines() if "Tenant baseline drift:" in line)
             assert "shell" in drift and "htaccess" in drift, drift
             assert "# local edit" in lab.exec("cat", guard)
             assert lab.exec("getent", "passwd", "contracttd").strip().endswith(":/bin/bash")
         finally:
             lab.exec("sh", "-c", f"printf '%s' {shlex.quote(original)} > {guard}")
+            lab.exec("sysctl", "-q", "-w", "net.ipv4.conf.all.send_redirects=0")
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
     harden_webmin(lab)
+
+
+def test_a_resume_that_cannot_restore_keeps_its_record_and_armed_resume_and_marks_the_node(lab: Lab) -> None:
+    harden_webmin(lab)
+    pause = "/usr/local/libexec/praho-apt-pause"
+    record = "/var/lib/praho/apt-pause/timers"
+    marker = "/var/lib/praho/apt-pause/resume-failed"
+    armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'"
+    try:
+        lab.exec(pause, "pause", "3h")
+        # A record naming a timer the program will not start: every other timer is still attempted.
+        lab.exec("sh", "-c", f"echo bogus.timer >> {record}")
+        out = lab.exec("sh", "-c", f"{pause} resume; echo rc=$?")
+        assert "rc=1" in out and "bogus.timer" in out, out
+        assert lab.exec("sh", "-c", f"test -e {record} && test -e {marker} && echo kept").strip() == "kept"
+        assert lab.exec("sh", "-c", armed).strip().startswith("praho-apt-resume-")
+        assert report(lab)["controls"]["update_safety"] == "fail"
+        # Once the record is restorable, the armed resume brings the timers back and clears the marker.
+        lab.exec("sed", "-i", "/bogus.timer/d", record)
+        unit = lab.exec("sh", "-c", armed).strip()
+        lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
+        assert lab.exec("sh", "-c", f"test -e {marker} || echo cleared").strip() == "cleared"
+        assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
+        assert report(lab)["controls"]["update_safety"] == "pass"
+    finally:
+        lab.exec("sh", "-c", f"sed -i '/bogus.timer/d' {record} 2>/dev/null; {pause} resume || true; rm -f {marker}")
+
+
+def test_a_pause_refuses_a_running_masked_timer_before_stopping_anything(lab: Lab) -> None:
+    harden_webmin(lab)
+    pause = "/usr/local/libexec/praho-apt-pause"
+    try:
+        lab.exec("systemctl", "start", "apt-daily.timer")
+        lab.exec("systemctl", "mask", "--runtime", "apt-daily.timer")
+        out = lab.exec("sh", "-c", f"{pause} pause 3h; echo rc=$?")
+        assert "rc=1" in out and "masked" in out, out
+        # Nothing was stopped, recorded or armed.
+        assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
+        assert lab.exec("sh", "-c", "test -e /var/lib/praho/apt-pause/timers || echo none").strip() == "none"
+    finally:
+        lab.exec("sh", "-c", "systemctl unmask --runtime apt-daily.timer; systemctl start apt-daily.timer")

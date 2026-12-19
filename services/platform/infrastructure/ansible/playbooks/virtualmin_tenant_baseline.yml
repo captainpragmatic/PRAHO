@@ -112,6 +112,18 @@
     label: "{{ item.item.item }}"
   when: item.rc == 0 and (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
 
+# Check mode skips a command; this reports the drift it would repair, and changes nothing.
+- name: 'Report drift a real run would repair: drop a statoverride that still grants SUID or SGID'
+  ansible.builtin.debug:
+    msg: 'Would run: Drop a statoverride that still grants SUID or SGID'
+  loop: '{{ tenant_suid_overrides.results | selectattr(''stdout'', ''defined'') | list }}'
+  loop_control:
+    label: '{{ item.item.item }}'
+  changed_when: true
+  when:
+  - ansible_check_mode
+  - item.rc == 0 and (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
 # The file keeps its own owner and group; only the mode changes, and dpkg applies it to the file at once.
 - name: Record each binary without its SUID and SGID bits
   ansible.builtin.command:
@@ -127,6 +139,18 @@
   loop_control:
     label: "{{ item.item.item }}"
   when: (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# Check mode skips a command; this reports the drift it would repair, and changes nothing.
+- name: 'Report drift a real run would repair: record each binary without its SUID and SGID bits'
+  ansible.builtin.debug:
+    msg: 'Would run: Record each binary without its SUID and SGID bits'
+  loop: '{{ tenant_suid_overrides.results | selectattr(''stdout'', ''defined'') | list }}'
+  loop_control:
+    label: '{{ item.item.item }}'
+  changed_when: true
+  when:
+  - ansible_check_mode
+  - (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
 
 # A matching statoverride does not reset a file whose bits came back some other way; the live mode is held too.
 - name: Hold each recorded binary at the statoverride mode
@@ -209,6 +233,15 @@
       ansible.builtin.command:
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-kernel.conf]
       when: (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | map('split', '=') | map('last') | list)
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: apply the kernel sysctls'
+      ansible.builtin.debug:
+        msg: 'Would run: Apply the kernel sysctls'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | map('split', '=') | map('last') | list)
 
     - name: Create the group that may see every process
       ansible.builtin.group:
@@ -309,6 +342,15 @@
       when: >-
         'hidepid=invisible' not in (tenant_proc_options.stdout | trim).split(',')
         or ('gid=' ~ ansible_facts.getent_group.proc[1]) not in (tenant_proc_options.stdout | trim).split(',')
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: hide other accounts'' processes now'
+      ansible.builtin.debug:
+        msg: 'Would run: Hide other accounts'' processes now'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - '''hidepid=invisible'' not in (tenant_proc_options.stdout | trim).split('','') or (''gid='' ~ ansible_facts.getent_group.proc[1]) not in (tenant_proc_options.stdout | trim).split('','')'
 
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
@@ -448,10 +490,14 @@
   vars:
     tenant_verdicts: "{{ (tenant_report.stdout | from_json).controls }}"
     tenant_expected_kernel: "{{ 'pass' if tenant_real_host else 'skipped' }}"
+    tenant_accounts: "{{ (tenant_report.stdout | from_json).accounts }}"
     tenant_drifted: >-
       {{ tenant_verdicts | dict2items | rejectattr('key', 'equalto', 'kernel') | rejectattr('value', 'equalto', 'pass')
          | map(attribute='key') | list
-         + ([] if tenant_verdicts.kernel == tenant_expected_kernel else ['kernel']) }}
+         + ([] if tenant_verdicts.kernel == tenant_expected_kernel else ['kernel'])
+         + (['accounts ' ~ (tenant_accounts.drift | join(' '))] if tenant_accounts.drift else [])
+         + (['awaiting repair ' ~ tenant_accounts.dirty] if tenant_accounts.dirty else [])
+         + (['failed repairs ' ~ tenant_accounts.failed] if tenant_accounts.failed else []) }}
   ansible.builtin.debug:
     msg: "Tenant baseline drift: {{ tenant_drifted | join(', ') if tenant_drifted else 'none' }}"
   changed_when: tenant_drifted | length > 0

@@ -260,7 +260,8 @@ def inspect_tenant() -> list[str]:
         report = json.loads(
             command([TENANT_POLICY, "check"], timeout=TENANT_CHECK_TIMEOUT), object_pairs_hook=_unique_keys
         )
-    except (ValueError, subprocess.TimeoutExpired):
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        # Not executable, gone since it was qualified, failing or hung: no row, so the profile cannot qualify.
         return []
     return ["PRAHO_TENANT_V1 " + json.dumps(report, sort_keys=True, separators=(",", ":"))]
 

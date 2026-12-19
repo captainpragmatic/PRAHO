@@ -19,8 +19,9 @@ from typing import TypedDict
 MAX_ENTRIES = 200000
 MAX_ROOTS = 100
 MAX_RELATIVE_LENGTH = 1024
-MAX_DESCENDANT_LENGTH = 4096  # PATH_MAX: every later pathname-based step must still reach each entry.
-MAX_DEPTH = 128  # The retirement helper's bound.
+PATH_MAX = 4096  # Linux, terminating NUL included: every later pathname-based step must still reach each entry.
+MAX_DEPTH = 128  # Directory levels below a selected root, as the retirement helper counts them.
+MAX_METADATA_BYTES = 64 * 1024 * 1024  # The retirement helper's capture bound, over every recorded name and link.
 MAX_PROCESSES = 65536
 MAX_PROCESS_DESCRIPTORS = 8192
 MAX_PROCESS_FILE_BYTES = 4 * 1024 * 1024
@@ -101,7 +102,7 @@ def _open_below(home_descriptor: int, parts: tuple[str, ...]) -> int:
     return descriptor
 
 
-def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C901, PLR0915 -- bounded native filesystem qualification
+def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C901, PLR0912, PLR0915 -- bounded native filesystem qualification
     """Qualify the selected trees descriptor-relatively.
 
     Each directory is opened from its parent's descriptor without following links and listed from that descriptor,
@@ -120,14 +121,21 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
         regular: list[tuple[str, tuple[int, int], int]] = []
         root_identity: dict[str, tuple[int, int]] = {}
         total = 0
+        metadata = 0
+        home_bytes = len(os.fsencode(str(home)))
 
         def record(parts: tuple[str, ...], info: os.stat_result, link: str) -> None:
-            nonlocal total
+            nonlocal total, metadata
             if len(records) >= MAX_ENTRIES:
                 raise ValueError("Selected application tree exceeds the qualification limit")
             relative = "/".join(parts)
-            if len(parts) > MAX_DEPTH or len(relative) > MAX_DESCENDANT_LENGTH:
+            # Bytes as the filesystem stores them, with the home prefix, its separator and the terminating NUL.
+            encoded = len(os.fsencode(relative))
+            if home_bytes + 1 + encoded + 1 > PATH_MAX:
                 raise ValueError("Selected application tree is nested beyond the qualification limit")
+            metadata += encoded + len(os.fsencode(link))
+            if metadata > MAX_METADATA_BYTES:
+                raise ValueError("Selected application tree exceeds the qualification limit")
             identity = (info.st_dev, info.st_ino)
             if info.st_dev != home_device:
                 raise ValueError("Selected application crosses a mount or device; prepare a bounded independent tree")
@@ -156,11 +164,11 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
                 (relative, info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink, link)
             )
 
-        pending: list[tuple[tuple[str, ...], tuple[int, int] | None]] = [
-            (root.relative_to(home).parts, None) for root in roots
+        pending: list[tuple[tuple[str, ...], tuple[int, int] | None, int]] = [
+            (root.relative_to(home).parts, None, 0) for root in roots
         ]
         while pending:
-            parts, seen = pending.pop()
+            parts, seen, depth = pending.pop()
             descriptor = _open_below(home_descriptor, parts)
             try:
                 info = os.fstat(descriptor)
@@ -179,9 +187,11 @@ def scan_paths(home: Path, selected: tuple[str, ...]) -> PathScope:  # noqa: C90
                 for name in names:
                     child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                     link = os.readlink(name, dir_fd=descriptor) if stat.S_ISLNK(child.st_mode) else ""
+                    if stat.S_ISDIR(child.st_mode) and depth + 1 > MAX_DEPTH:
+                        raise ValueError("Selected application tree is nested beyond the qualification limit")
                     record((*parts, name), child, link)
                     if stat.S_ISDIR(child.st_mode):
-                        pending.append(((*parts, name), (child.st_dev, child.st_ino)))
+                        pending.append(((*parts, name), (child.st_dev, child.st_ino), depth + 1))
             finally:
                 os.close(descriptor)
     finally:

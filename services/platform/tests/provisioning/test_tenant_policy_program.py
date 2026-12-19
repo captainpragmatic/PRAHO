@@ -86,7 +86,8 @@ sub unlock_domain { unlock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : 
 sub save_domain { write_file("$domains_dir/$_[0]->{'id'}", $_[0]); }
 sub write_file_contents { open(my $f, '>', $_[0]) or die; print $f $_[1]; close $f or die; }
 sub require_apache {}
-sub obtain_lock_web {}
+# A test can change the tree while the repair waits for the web lock.
+sub obtain_lock_web { system('/bin/sh', "$root/while-waiting") if -x "$root/while-waiting"; }
 sub release_lock_web {}
 sub register_post_action { open(my $l, '>>', "$root/post-actions") or die; print $l "registered\n"; close $l; }
 sub run_post_actions {}
@@ -752,9 +753,33 @@ class TenantPolicyProgramTests(SimpleTestCase):
         out, err = modules.communicate(timeout=20)
         self.assertEqual(modules.returncode, 0, err)
         self.assertIn("disabled=2 reloaded=1", out)
+        self.assertTrue((self.root / "tenant/modules-applied-v1").exists())
         self.assertEqual(repair.returncode, 0, repair.stderr)
         # Both modules were gone before Apache reloaded, and nothing reloaded in between.
         self.assertEqual((self.root / "reloads").read_text().splitlines(), ["dismod cgid", "dismod userdir", "reload"])
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+
+    def test_the_module_policy_is_applied_with_one_reload_even_when_nothing_is_left_on_disk(self) -> None:
+        # An earlier version removed the module links but never reloaded: the first run reloads anyway, once.
+        first = self.run_program("apply-modules")
+        self.assertIn("disabled=0 reloaded=1", first.stdout)
+        self.assertEqual((self.root / "reloads").read_text(), "reload\n")
+        second = self.run_program("apply-modules")
+        self.assertIn("disabled=0 reloaded=0", second.stdout)
+        # A failed reload leaves the policy unrecorded, so the next run reloads again.
+        (self.root / "tenant/modules-applied-v1").unlink()
+        (self.root / "reload-fails").write_text("")
+        self.assertNotEqual(self.run_program("apply-modules").returncode, 0)
+        self.assertFalse((self.root / "tenant/modules-applied-v1").exists())
+
+    def test_a_reload_still_pending_fails_the_repair_commands_even_with_nothing_queued(self) -> None:
+        (self.root / "tenant/apache-reload-pending").write_text("1\n")
+        (self.root / "reload-fails").write_text("")
+        for mode in ("converge-pending", "converge-all"):
+            with self.subTest(mode=mode):
+                self.assertNotEqual(self.run_program(mode).returncode, 0)
+        (self.root / "reload-fails").unlink()
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
         self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
 
     def test_a_failed_reload_keeps_the_obligation_until_a_later_run_reloads(self) -> None:
@@ -789,25 +814,35 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def test_every_cgi_alias_spelling_leaves_templates_and_vhosts(self) -> None:
         web = "\t".join(
-            ['ScriptAlias "/cgi-bin/" "${HOME}/cgi-bin/"', "ScriptAlias /cgi-bin ${HOME}/cgi-bin", "ScriptAlias /cgi-binary/ /x/", "ServerName ${DOM}"]
+            [
+                'ScriptAlias "/cgi-bin/" "${HOME}/cgi-bin/"', "ScriptAlias /cgi-bin ${HOME}/cgi-bin",
+                "ScriptAlias /cgi-bin/app/ ${HOME}/cgi-bin/app/", "ScriptAlias /cgi-binary/ /x/", "ServerName ${DOM}",
+            ]
         )
         self.write_config({**self.config(), "apache_config": web})
         self.assertEqual(self.run_program("apply-templates").returncode, 0)
         self.assertEqual(self.config()["apache_config"].split("\t"), ["ScriptAlias /cgi-binary/ /x/", "ServerName ${DOM}"])
         self.account("126", "sigma", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/sigma")
-        path = self.vhost("126", dirs=[], scriptalias=['"/cgi-bin" "/home/sigma/cgi-bin"', "/cgi-binary/ /x/"])
+        path = self.vhost(
+            "126", dirs=[], scriptalias=['"/cgi-bin" "/home/sigma/cgi-bin"', '"/cgi-bin/app" "/home/sigma/cgi-bin/app"', "/cgi-binary/ /x/"]
+        )
         self.assertEqual(self.check()["accounts"]["drift"], ["126:cgi"])
         self.assertEqual(self.run_program("converge", "126").returncode, 0)
         self.assertEqual(json.loads(path.read_text())["scriptalias"], ["/cgi-binary/ /x/"])
 
     def test_an_unterminated_cgi_block_is_refused_not_truncated(self) -> None:
-        web = "\t".join(["<Directory ${HOME}/cgi-bin>", "Require all granted", 'CustomLog /var/log/praho/usage.log "v1"'])
-        self.write_config({**self.config(), "apache_config": web})
-        refused = self.run_program("apply-templates")
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("Unsupported CGI block", refused.stderr)
-        self.assertEqual(self.config()["apache_config"], web)
-        self.assertEqual(self.check()["controls"]["templates"], "fail")
+        unclosed = ["<Directory ${HOME}/cgi-bin>", "Require all granted", 'CustomLog /var/log/praho/usage.log "v1"']
+        # Also when a complete block follows, whose </Directory> would otherwise close the cgi-bin one.
+        followed = [*unclosed[:2], "<Directory ${HOME}/public_html>", "Require all granted", "</Directory>", unclosed[2]]
+        for lines in (unclosed, followed):
+            with self.subTest(lines=len(lines)):
+                web = "\t".join(lines)
+                self.write_config({**self.config(), "apache_config": web})
+                refused = self.run_program("apply-templates")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("Unsupported CGI block", refused.stderr)
+                self.assertEqual(self.config()["apache_config"], web)
+                self.assertEqual(self.check()["controls"]["templates"], "fail")
 
     def test_apply_templates_narrows_htaccess_overrides(self) -> None:
         web = "\t".join(
@@ -885,6 +920,33 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(
             json.loads(path.read_text())["allowoverride"][f"{home}/public_html"],
             ["AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch"],
+        )
+
+    def test_an_htaccess_changed_while_the_repair_waits_for_the_web_lock_keeps_the_override(self) -> None:
+        home = self.root / "homes/kappa3"
+        (home / "public_html").mkdir(parents=True)
+        self.account("191", "kape", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        wide = "All Options=ExecCGI,Includes,Indexes,MultiViews,SymLinksIfOwnerMatch"
+        path = self.vhost("191", dirs=[f"{home}/public_html"], scriptalias=[], allowoverride={f"{home}/public_html": [wide]})
+        (home / "public_html/.htaccess").write_text("RewriteEngine On\n")
+        hook = self.root / "while-waiting"
+        hook.write_text(f"#!/bin/sh\nprintf 'Options +Includes\\n' > '{home}/public_html/.htaccess'\n")
+        hook.chmod(0o755)
+        refused = self.run_program("converge", "191")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Refused .htaccess", refused.stderr)
+        self.assertEqual(json.loads(path.read_text())["allowoverride"][f"{home}/public_html"], [wide])
+
+    def test_a_narrower_operator_override_after_the_previous_praho_one_stays_last(self) -> None:
+        home = self.root / "homes/kappa4"
+        (home / "public_html").mkdir(parents=True)
+        self.account("192", "kapf", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=str(home))
+        previous = "AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch"
+        path = self.vhost("192", dirs=[f"{home}/public_html"], scriptalias=[], allowoverride={f"{home}/public_html": [previous, "None"]})
+        self.assertEqual(self.run_program("converge", "192").returncode, 0)
+        self.assertEqual(
+            json.loads(path.read_text())["allowoverride"][f"{home}/public_html"],
+            ["AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch", "None"],
         )
 
     def test_a_symlinked_htaccess_is_read_through_the_link_and_an_owner_matched_directory_link_is_descended(self) -> None:

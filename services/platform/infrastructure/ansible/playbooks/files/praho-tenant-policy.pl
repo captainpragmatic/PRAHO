@@ -225,7 +225,11 @@ sub tenant_template_keys {
 # The Apache directives a template copies into every new vhost, without CGI: no ScriptAlias and no cgi-bin
 # directory block. Other lines, including the usage reconciler's CustomLog, are left exactly as they are.
 # A ScriptAlias whose URL is /cgi-bin, quoted or not, with or without its trailing slash.
-sub tenant_cgi_alias { my ($arguments) = @_; return $arguments =~ m{\A\s*(["']?)/cgi-bin/?\1(?:\s|\z)}i ? 1 : 0; }
+# Its descendants too (/cgi-bin/app), never a longer name (/cgi-binary).
+sub tenant_cgi_alias {
+    my ($arguments) = @_;
+    return $arguments =~ m{\A\s*(["']?)/cgi-bin(?:/[^\s"']*)?\1(?:\s|\z)}i ? 1 : 0;
+}
 
 # True when an AllowOverride value grants nothing beyond the reviewed set.
 # Apache's own word splitting: double quotes group, and are not part of the word.
@@ -297,7 +301,12 @@ sub tenant_web_value {
     return $value if !defined($value) || $value eq '' || $value eq 'none';
     my ($skipping, @output) = (0);
     for my $line (split(/\t/, $value, -1)) {
-        if ($skipping) { $skipping = 0 if $line =~ m{\A\s*</Directory>\s*\z}i; next; }
+        if ($skipping) {
+            # Another block opening inside an unclosed cgi-bin block: the structure cannot be judged, so it is refused.
+            return undef if $line =~ m{\A\s*<Directory}i;
+            $skipping = 0 if $line =~ m{\A\s*</Directory>\s*\z}i;
+            next;
+        }
         if ($line =~ m{\A\s*<Directory\s+(["']?)\$\{HOME\}/cgi-bin/?\1\s*>}i) { $skipping = 1; next; }
         next if $line =~ m{\A\s*ScriptAlias\s+(.*)\z}i && tenant_cgi_alias($1);
         $line = "$1AllowOverride $allow_override" if $line =~ m{\A(\s*)AllowOverride\s+(.*?)\s*\z}i && !tenant_override_ok($2);
@@ -489,14 +498,20 @@ sub tenant_snapshot {
 # Repair one web domain's vhosts. Every edited file is restored if Apache would refuse the result.
 # $keep_override: the site's .htaccess asks for more than the narrowed override, so narrowing it now would make
 # Apache answer 500 for a site that serves today. Its override stays as it is, and the account is reported failed.
-sub tenant_converge_vhosts {
-    my ($site, $top, $keep_override) = @_;
-    my $changes = 0;
-    # Re-read under no lock first: the site must still belong to this account before anything changes.
-    my $domain = &get_domain($site->{'id'}, undef, 1) or die "Site disappeared\n";
+sub tenant_site_of {
+    my ($id, $top) = @_;
+    my $domain = &get_domain($id, undef, 1) or die "Site disappeared\n";
     die "Site no longer belongs to the account\n"
         unless ($domain->{'id'} eq $top->{'id'} || ($domain->{'parent'} // '') eq $top->{'id'}) && !$domain->{'alias'}
             && ($domain->{'user'} // '') eq $top->{'user'};
+    return $domain;
+}
+
+sub tenant_converge_vhosts {
+    my ($site, $top, $keep_override, $late_refusals) = @_;
+    my $changes = 0;
+    # Re-read first: the site must still belong to this account before anything changes.
+    my $domain = tenant_site_of($site->{'id'}, $top);
     if (&get_domain_cgi_mode($domain)) {
         tenant_private_write($reload_pending, time()."\n");
         # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
@@ -508,6 +523,17 @@ sub tenant_converge_vhosts {
     &obtain_lock_web($domain);
     my %snapshots;
     my $ok = eval {
+        # Judged again under the web lock: ownership may have moved, and the site's .htaccess may have changed since
+        # the account-wide inspection. A site that now needs more keeps its override and is reported.
+        $domain = tenant_site_of($site->{'id'}, $top);
+        unless ($keep_override) {
+            my @again = eval { tenant_htaccess_refusals($domain, tenant_user($top)) };
+            chomp(my $error = $@ // '');
+            if ($error || @again) {
+                push @$late_refusals, "$domain->{'dom'}: ".($error || "@again[0 .. ($#again < 2 ? $#again : 2)]");
+                $keep_override = 1;
+            }
+        }
         my $conf = &apache::get_config();
         for my $pair (tenant_vhosts($domain)) {
             my ($virt, $vconf) = @$pair;
@@ -522,7 +548,10 @@ sub tenant_converge_vhosts {
                 my @overrides = &apache::find_directive('AllowOverride', $dir->{'members'});
                 next unless grep { !tenant_override_ok($_) } @overrides;
                 tenant_snapshot(\%snapshots, $virt->{'file'});
-                &apache::save_directive('AllowOverride', [$allow_override], $dir->{'members'}, $conf);
+                # Each directive on its own: a narrower operator line keeps its place, so the last one (which Apache
+                # applies) is never widened.
+                my @narrowed = map { tenant_override_ok($_) ? $_ : $allow_override } @overrides;
+                &apache::save_directive('AllowOverride', \@narrowed, $dir->{'members'}, $conf);
                 $edits++;
             }
             my @aliases = &apache::find_directive('ScriptAlias', $vconf);
@@ -1364,7 +1393,7 @@ sub tenant_converge_domain {
         $incompatible{$site->{'id'}}++;
     }
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
-    $changes += tenant_converge_vhosts($_, $current, $incompatible{$_->{'id'}}) for tenant_web_domains($current);
+    $changes += tenant_converge_vhosts($_, $current, $incompatible{$_->{'id'}}, \@refusals) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
@@ -1604,12 +1633,17 @@ if ($mode eq 'retry-failed') {
 if ($mode eq 'apply-modules') {
     &require_apache();
     my @enabled = grep { -e "$mods_enabled/$_.load" || -l "$mods_enabled/$_.load" } @cgi_modules;
+    # A node an earlier version converted may have the modules gone on disk but still loaded in the running Apache:
+    # this policy is applied with one validated reload before its record is written, and never again after.
+    my $applied = "$state_root/modules-applied-v1";
+    tenant_private_write($reload_pending, "modules\n") unless -e $applied;
     if (@enabled) {
         # Recorded before the change, so a run interrupted before the reload still reloads on the next run.
         tenant_private_write($reload_pending, "modules\n");
         for my $module (@enabled) { system($a2dismod, '-q', $module) == 0 or die "Apache module $module could not be disabled\n"; }
     }
     my $reloaded = tenant_apply_reload();
+    tenant_private_write($applied, "1\n") unless -e $applied;
     print "PRAHO_TENANT_MODULES disabled=".scalar(@enabled)." reloaded=$reloaded\n";
     exit(0);
 }
@@ -1691,6 +1725,7 @@ elsif ($mode eq 'converge-pending') {
         # Retired only once every account it named is repaired or durably recorded as failed.
         unlink("$state_root/processing/$marker");
     }
+    $errors++ if -e $reload_pending;
     print "PRAHO_TENANT_PENDING errors=$errors\n";
     exit($errors ? 1 : 0);
 }
@@ -1704,6 +1739,8 @@ elsif ($mode eq 'converge-all') {
         $changed += $changes if $ok;
         $errors++ unless $ok;
     }
+    # An Apache change still waiting for its reload is not converged, whatever the accounts say.
+    $errors++ if -e $reload_pending;
     print "PRAHO_TENANT_ALL accounts=$count changed=$changed errors=$errors\n";
     exit($errors ? 1 : 0);
 }

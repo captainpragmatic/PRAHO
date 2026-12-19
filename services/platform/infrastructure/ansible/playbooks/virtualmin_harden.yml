@@ -114,6 +114,15 @@
       when: postfix_tool.stat.exists and postfix_interfaces.stdout | trim != 'loopback-only'
       notify: Restart postfix
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: restrict the local application mailer to loopback'
+      ansible.builtin.debug:
+        msg: 'Would run: Restrict the local application mailer to loopback'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - postfix_tool.stat.exists and postfix_interfaces.stdout | trim != 'loopback-only'
+
     - name: Find MariaDB server configuration
       ansible.builtin.stat:
         path: /etc/mysql/mariadb.conf.d/50-server.cnf
@@ -140,6 +149,15 @@
         argv: [virtualmin, disable-feature, --domain, "{{ item }}", --webmin]
       loop: "{{ customer_webmin_domains.stdout_lines }}"
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: disable existing customer Webmin features before global removal'
+      ansible.builtin.debug:
+        msg: 'Would run: Disable existing customer Webmin features before global removal'
+      loop: '{{ customer_webmin_domains.stdout_lines }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+
     - name: Read enabled native features
       ansible.builtin.command:
         argv: [virtualmin, list-features, --json]
@@ -152,10 +170,28 @@
         argv: [virtualmin, set-global-feature, --enable-feature, "{{ item }}", --default-on, "{{ item }}"]
       loop: "{{ ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql'] | difference((web_only_features.stdout | from_json).data | selectattr('values.enabled.0', 'equalto', 'Yes') | map(attribute='name') | list) }}"
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: enable required web-only features that are currently off'
+      ansible.builtin.debug:
+        msg: 'Would run: Enable required web-only features that are currently off'
+      loop: '{{ [''unix'', ''dir'', ''web'', ''ssl'', ''logrotate'', ''mysql''] | difference((web_only_features.stdout | from_json).data | selectattr(''values.enabled.0'', ''equalto'', ''Yes'') | map(attribute=''name'') | list) }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+
     - name: Disable customer Webmin globally and in default selections
       ansible.builtin.command:
         argv: [virtualmin, set-global-feature, --disable-feature, webmin]
       when: (web_only_features.stdout | from_json).data | selectattr('name', 'equalto', 'webmin') | selectattr('values.enabled.0', 'equalto', 'Yes') | list | length > 0
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: disable customer Webmin globally and in default selections'
+      ansible.builtin.debug:
+        msg: 'Would run: Disable customer Webmin globally and in default selections'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (web_only_features.stdout | from_json).data | selectattr('name', 'equalto', 'webmin') | selectattr('values.enabled.0', 'equalto', 'Yes') | list | length > 0
 
     - name: Remove ancillary features from new-domain defaults without deleting existing service data
       ansible.builtin.command:
@@ -164,6 +200,17 @@
       when:
         - item.name not in ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql', 'webmin']
         - item['values']['default'][0] == 'Yes'
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: remove ancillary features from new-domain defaults without deleting existing service data'
+      ansible.builtin.debug:
+        msg: 'Would run: Remove ancillary features from new-domain defaults without deleting existing service data'
+      loop: '{{ (web_only_features.stdout | from_json).data }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - item.name not in ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql', 'webmin']
+      - item['values']['default'][0] == 'Yes'
 
     - name: Install native administrator policy helper
       ansible.builtin.copy:
@@ -264,6 +311,15 @@
         argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-net.conf]
       when: (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | map('split', '=') | map('last') | list)
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: apply the network sysctls'
+      ansible.builtin.debug:
+        msg: 'Would run: Apply the network sysctls'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | map('split', '=') | map('last') | list)
+
     # Disable unnecessary services
     - name: Check for unnecessary services
       ansible.builtin.service_facts:
@@ -308,6 +364,11 @@
 
     # Web roots: a customer could point their own public_html at another customer's home or /etc and be served
     # through it (Apache is in every customer's group). Why and how: files/praho-home-symlinks.conf.
+    # The reviewed guard's checksum, known without the copy: a dry run of an edited guard reports no checksum.
+    - name: Know the reviewed web root link guard's checksum
+      ansible.builtin.set_fact:
+        web_root_guard_sha1: "{{ lookup('ansible.builtin.file', 'files/praho-home-symlinks.conf', rstrip=False) | hash('sha1') }}"
+
     - name: Keep customer web roots from linking outside their owner
       ansible.builtin.copy:
         src: files/praho-home-symlinks.conf
@@ -360,11 +421,11 @@
       when: >-
         web_root_guard_loaded.content is not defined or
         (web_root_guard_loaded.content | b64decode | trim) !=
-        (web_root_guard.checksum ~ ' ' ~ web_root_guard_link.stat.inode | default(''))
+        (web_root_guard_sha1 ~ ' ' ~ web_root_guard_link.stat.inode | default(''))
 
     - name: Record which web root link guard Apache loaded
       ansible.builtin.copy:
-        content: "{{ web_root_guard.checksum }} {{ web_root_guard_link.stat.inode | default('') }}\n"
+        content: "{{ web_root_guard_sha1 }} {{ web_root_guard_link.stat.inode | default('') }}\n"
         dest: /etc/apache2/.praho-web-root-guard-loaded
         owner: root
         group: root

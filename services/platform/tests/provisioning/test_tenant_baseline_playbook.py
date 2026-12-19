@@ -239,6 +239,14 @@ class UpdateSafetyTests(SimpleTestCase):
             timeout=300,
         )
 
+    def test_script_modules_go_only_through_the_locked_apply_modules_step(self) -> None:
+        text = (PLAYBOOKS / "virtualmin_tenant_baseline.yml").read_text()
+        self.assertIn("praho-tenant-policy, apply-modules]", text)
+        # No separate marker write or a2dismod outside the lock, and the step runs before the report is read.
+        self.assertNotIn("a2dismod", text)
+        self.assertNotIn("dest: /var/lib/praho/tenant/apache-reload-pending", text)
+        self.assertLess(text.index("apply-modules]"), text.index("name: Read the tenant baseline report"))
+
     def test_a_non_fatal_resume_failure_keeps_the_play_green_and_a_fatal_one_fails_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

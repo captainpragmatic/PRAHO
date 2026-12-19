@@ -106,26 +106,69 @@ class ComponentPathScopeTests(SimpleTestCase):
                 self.assertIn("public_html/sub/inner.php", scope["files"])
         self.assertEqual(swapped, [True])
 
-    def test_nesting_beyond_the_bound_is_refused_before_it_is_walked(self):
+    def test_nesting_is_bounded_as_the_retirement_helper_counts_it(self):
+        # 128 directory levels below the root, with a file at the bottom, is what retirement accepts: so does this.
         deep = self.home / "public_html"
         for _ in range(self.module.MAX_DEPTH):
             deep = deep / "d"
         deep.mkdir(parents=True)
-        with self.assertRaisesRegex(ValueError, "nested beyond"):
+        (deep / "f").write_text("x")
+        with unittest.mock.patch.object(self.module, "PATH_MAX", 1 << 20):
             self.module.scan_paths(self.home, ("public_html",))
+            (deep / "d").mkdir()
+            with self.assertRaisesRegex(ValueError, "nested beyond"):
+                self.module.scan_paths(self.home, ("public_html",))
 
-    def test_each_entry_counts_once_against_the_limit(self):
-        for name in ("a", "b"):
-            (self.home / "public_html" / name).mkdir()
-        (self.home / "public_html/a/f").write_text("x")
-        # root, app.php, a, b, a/f: exactly five entries.
-        with unittest.mock.patch.object(self.module, "MAX_ENTRIES", 5):
-            self.assertEqual(len(self.module.scan_paths(self.home, ("public_html",))["entries"]), 5)
+    def test_path_length_counts_filesystem_bytes_with_the_home_prefix(self):
+        (self.home / "public_html/app.php").unlink()
+        # Room for 18 bytes after the home: "public_html/" plus four characters, but not four two-byte ones.
+        limit = len(os.fsencode(str(self.home))) + 1 + 18 + 1
+        (self.home / "public_html/eeee").write_text("x")
+        with unittest.mock.patch.object(self.module, "PATH_MAX", limit):
+            self.module.scan_paths(self.home, ("public_html",))
+            (self.home / "public_html/eeee").unlink()
+            (self.home / "public_html/\u00e9\u00e9\u00e9\u00e9").write_text("x")
+            with self.assertRaisesRegex(ValueError, "nested beyond"):
+                self.module.scan_paths(self.home, ("public_html",))
+
+    def test_the_recorded_metadata_is_bounded_in_total(self):
+        for index in range(20):
+            (self.home / "public_html" / f"long-name-{index:02d}").write_text("x")
         with (
-            unittest.mock.patch.object(self.module, "MAX_ENTRIES", 4),
+            unittest.mock.patch.object(self.module, "MAX_METADATA_BYTES", 200),
             self.assertRaisesRegex(ValueError, "qualification limit"),
         ):
             self.module.scan_paths(self.home, ("public_html",))
+
+    def test_each_entry_counts_once_against_the_limit_in_either_enumeration_order(self):
+        for name in ("a", "b"):
+            (self.home / "public_html" / name).mkdir()
+        (self.home / "public_html/a/f").write_text("x")
+        real_scandir = os.scandir
+
+        class Ordered:
+            def __init__(self, target, reverse):
+                self.entries = sorted(real_scandir(target), key=lambda entry: entry.name, reverse=reverse)
+
+            def __enter__(self):
+                return iter(self.entries)
+
+            def __exit__(self, *_):
+                return False
+
+        for reverse in (False, True):
+            with (
+                self.subTest(reverse=reverse),
+                unittest.mock.patch.object(self.module.os, "scandir", side_effect=lambda t, r=reverse: Ordered(t, r)),
+            ):
+                # root, app.php, a, b, a/f: exactly five entries.
+                with unittest.mock.patch.object(self.module, "MAX_ENTRIES", 5):
+                    self.assertEqual(len(self.module.scan_paths(self.home, ("public_html",))["entries"]), 5)
+                with (
+                    unittest.mock.patch.object(self.module, "MAX_ENTRIES", 4),
+                    self.assertRaisesRegex(ValueError, "qualification limit"),
+                ):
+                    self.module.scan_paths(self.home, ("public_html",))
 
     def test_root_sizes_and_identities_come_from_the_walk(self):
         (self.home / "uploads").mkdir()
