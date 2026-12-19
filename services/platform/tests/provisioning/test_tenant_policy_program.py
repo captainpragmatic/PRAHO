@@ -224,6 +224,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         )
         apachectl.chmod(0o755)
         (self.root / "vhosts").mkdir()
+        validator = self.root / "php-fpm8.2"
+        validator.write_text(f'#!/bin/sh\n[ -e "{self.root}/fpm-refuses" ] && exit 78\nexit 0\n')
+        validator.chmod(0o755)
         source = SOURCE.read_text()
         replacements = {
             "unless $> == 0": "unless 1",
@@ -240,6 +243,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/sbin/apache2ctl": str(apachectl),
             "/var/lib/praho/component-fences": str(self.root / "fences"),
             "my $idle_seconds = 180;": "my $idle_seconds = 2;",
+            "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
+            # Site homes must be owned by the account; the test's directories belong to the test user.
+            "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2];": "1;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
@@ -264,7 +270,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             self.pool(identity, fields.get("home", f"/home/{user}"))
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
-            passwd.write(f"{user}:x:{uid}:1001:{gecos}:/home/{user}:{login_shell}\n")
+            passwd.write(f"{user}:x:{uid}:1001:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
 
     def pool(self, identity: str, home: str, **overrides: str | None) -> Path:
         directives = {
@@ -859,14 +865,87 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.run_program("converge", "144").returncode, 0)
         self.assertEqual(self.passwd("iotb")[6], "/bin/false")
 
-    def test_a_pool_fpm_cannot_reload_is_restored(self) -> None:
-        self.account("143", "thetb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/thetb")
-        self.vhost("143", dirs=[], scriptalias=[])
-        path = self.pool("143", "/home/thetb", pm="dynamic")
-        before = path.read_text()
+    def test_a_home_outside_the_owner_never_becomes_an_open_basedir(self) -> None:
+        self.account("145", "kapb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapb", pool=False)
+        self.vhost("145", dirs=[], scriptalias=[])
+        (self.native / "domains/146").write_text("id=146\ndom=sub.kapb.test\nparent=145\nuser=kapb\nweb=1\nhome=\n")
+        self.pool("145", "/home/kapb")
+        child = self.pool("146", "/srv/elsewhere", pm="dynamic")
+        before = child.read_text()
+        self.vhost("146", dirs=[], scriptalias=[])
+        self.assertEqual(self.check()["accounts"]["drift"], ["145:php_pool"])
+        refused = self.run_program("converge", "145")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("outside the account", refused.stderr)
+        # No directive was derived from the empty home: the child pool is untouched.
+        self.assertEqual(child.read_text(), before)
+
+    def test_a_failed_fpm_reload_stays_pending_until_a_later_run_reloads(self) -> None:
+        self.account("147", "lamb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/lamb")
+        self.vhost("147", dirs=[], scriptalias=[])
+        self.pool("147", "/home/lamb", pm="dynamic")
         (self.root / "fpm-fails").write_text("")
-        self.assertNotEqual(self.run_program("converge", "143").returncode, 0)
+        self.assertNotEqual(self.run_program("converge", "147").returncode, 0)
+        self.assertTrue((self.root / "tenant/fpm-reload-pending").exists())
+        # The file already holds the repair; until FPM loads it, the pool is still drift.
+        self.assertEqual(self.check()["accounts"]["drift"], ["147:php_pool"])
+        (self.root / "fpm-fails").unlink()
+        self.assertEqual(self.run_program("converge", "147").returncode, 0)
+        self.assertFalse((self.root / "tenant/fpm-reload-pending").exists())
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+
+    def test_a_pool_fpm_refuses_is_restored_without_touching_the_running_fpm(self) -> None:
+        self.account("148", "mub", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/mub")
+        self.vhost("148", dirs=[], scriptalias=[])
+        path = self.pool("148", "/home/mub", pm="dynamic")
+        before = path.read_text()
+        (self.root / "fpm-refuses").write_text("")
+        self.assertNotEqual(self.run_program("converge", "148").returncode, 0)
         self.assertEqual(path.read_text(), before)
+        self.assertFalse((self.root / "fpm-reloads").exists())
+        self.assertFalse((self.root / "tenant/fpm-reload-pending").exists())
+
+    def test_no_pool_changes_without_a_validator(self) -> None:
+        self.account("149", "nub", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/nub")
+        self.vhost("149", dirs=[], scriptalias=[])
+        path = self.pool("149", "/home/nub", pm="dynamic")
+        before = path.read_text()
+        (self.root / "php-fpm8.2").unlink()
+        refused = self.run_program("converge", "149")
+        self.assertIn("validator unavailable", refused.stderr)
+        self.assertEqual(path.read_text(), before)
+
+    def test_an_unreadable_fence_directory_counts_as_an_active_fence(self) -> None:
+        self.account("150", "xib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/xib")
+        self.vhost("150", dirs=[], scriptalias=[])
+        self.pool("150", "/home/xib", pm="dynamic")
+        (self.root / "fences").write_text("not a directory")
+        deferred = self.run_program("converge", "150")
+        self.assertNotEqual(deferred.returncode, 0)
+        self.assertFalse((self.root / "fpm-reloads").exists())
+
+    def test_adjacent_quoted_words_are_separate_as_in_apache(self) -> None:
+        self.write_config({**self.config(), "apache_config": 'AllowOverride "AuthConfig""FileInfo"'})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual(self.config()["apache_config"], 'AllowOverride "AuthConfig""FileInfo"')
+        self.account("151", "omib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omib")
+        self.vhost("151", dirs=["/home/omib/public_html"], scriptalias=[], options={"/home/omib/public_html": ['"+FollowSymLinks""-Indexes"']})
+        self.assertEqual(self.check()["accounts"]["drift"], ["151:htaccess"])
+
+    def test_the_legacy_php_fpm_flag_is_dropped_and_unknown_entries_are_refused(self) -> None:
+        self.write_config({**self.config(), "php_fpm": "1"})
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertNotIn("\t1\t", "\t" + self.config()["php_fpm"] + "\t")
+        self.assertTrue(self.config()["php_fpm"].startswith("php_admin_value[open_basedir]"))
+        self.write_config({**self.config(), "php_fpm": "not a directive"})
+        refused = self.run_program("apply-templates")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("pool directive", refused.stderr)
+
+    def test_a_custom_template_with_its_own_process_manager_is_converged(self) -> None:
+        (self.native / "templates/7").write_text("php_fpm=none\nphp_fpmtype=dynamic\n")
+        self.assertEqual(self.run_program("apply-templates").returncode, 0)
+        self.assertEqual((self.native / "templates/7").read_text(), "php_fpm=none\nphp_fpmtype=ondemand\n")
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

@@ -23,54 +23,7 @@
     group: root
     mode: '0700'
 
-- name: Apply the tenant baseline template keys
-  ansible.builtin.command:
-    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-templates]
-  register: tenant_templates
-  changed_when: "'changed=0' not in tenant_templates.stdout"
-
-- name: Bring every existing account to the tenant baseline
-  ansible.builtin.command:
-    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, converge-all]
-  register: tenant_accounts
-  changed_when: "'changed=0' not in tenant_accounts.stdout"
-
-# Accounts are off fcgiwrap now, so nothing serves from these any more.
-- name: Remove the CGI runners
-  ansible.builtin.apt:
-    name: [fcgiwrap, apache2-suexec-custom, apache2-suexec-pristine]
-    state: absent
-    purge: true
-
-- name: Find enabled Apache modules that execute scripts or publish user directories
-  ansible.builtin.stat:
-    path: "/etc/apache2/mods-enabled/{{ item }}.load"
-  loop: [cgi, cgid, fcgid, suexec, userdir]
-  register: tenant_cgi_modules
-
-# Recorded before the change, so a run interrupted before Apache reloads still reloads on the next run.
-- name: Record that Apache must reload without the script modules
-  ansible.builtin.copy:
-    content: "modules\n"
-    dest: /var/lib/praho/tenant/apache-reload-pending
-    owner: root
-    group: root
-    mode: '0600'
-  when: tenant_cgi_modules.results | selectattr('stat.exists') | list | length > 0
-
-- name: Disable Apache modules that execute scripts or publish user directories
-  ansible.builtin.command:
-    argv: [a2dismod, -q, "{{ item.item }}"]
-  loop: "{{ tenant_cgi_modules.results | selectattr('stat.exists') | list }}"
-  loop_control:
-    label: "{{ item.item }}"
-
-- name: Validate and reload Apache for any pending tenant change
-  ansible.builtin.command:
-    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-reload]
-  register: tenant_reload
-  changed_when: "'reloaded=1' in tenant_reload.stdout"
-
+# The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
   ansible.builtin.copy:
     dest: /etc/systemd/system/praho-tenant-repair.service
@@ -148,6 +101,54 @@
     enabled: true
     state: started
     daemon_reload: "{{ tenant_repair_service.changed or tenant_repair_path.changed }}"
+
+- name: Apply the tenant baseline template keys
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-templates]
+  register: tenant_templates
+  changed_when: "'changed=0' not in tenant_templates.stdout"
+
+- name: Bring every existing account to the tenant baseline
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, converge-all]
+  register: tenant_accounts
+  changed_when: "'changed=0' not in tenant_accounts.stdout"
+
+# Accounts are off fcgiwrap now, so nothing serves from these any more.
+- name: Remove the CGI runners
+  ansible.builtin.apt:
+    name: [fcgiwrap, apache2-suexec-custom, apache2-suexec-pristine]
+    state: absent
+    purge: true
+
+- name: Find enabled Apache modules that execute scripts or publish user directories
+  ansible.builtin.stat:
+    path: "/etc/apache2/mods-enabled/{{ item }}.load"
+  loop: [cgi, cgid, fcgid, suexec, userdir]
+  register: tenant_cgi_modules
+
+# Recorded before the change, so a run interrupted before Apache reloads still reloads on the next run.
+- name: Record that Apache must reload without the script modules
+  ansible.builtin.copy:
+    content: "modules\n"
+    dest: /var/lib/praho/tenant/apache-reload-pending
+    owner: root
+    group: root
+    mode: '0600'
+  when: tenant_cgi_modules.results | selectattr('stat.exists') | list | length > 0
+
+- name: Disable Apache modules that execute scripts or publish user directories
+  ansible.builtin.command:
+    argv: [a2dismod, -q, "{{ item.item }}"]
+  loop: "{{ tenant_cgi_modules.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Validate and reload Apache for any pending tenant change
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-reload]
+  register: tenant_reload
+  changed_when: "'reloaded=1' in tenant_reload.stdout"
 
 - name: Read the tenant baseline report
   ansible.builtin.command:

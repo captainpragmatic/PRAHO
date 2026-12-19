@@ -20,7 +20,6 @@ use File::Basename ();
 use File::Temp ();
 use JSON::PP ();
 use POSIX ();
-use Text::ParseWords ();
 use Time::HiRes ();
 
 package virtual_server;
@@ -69,6 +68,7 @@ my @pool_directives = (
     ['pm', 'ondemand'],
 );
 my $fence_dir = '/var/lib/praho/component-fences';
+my $fpm_reload_pending = "$state_root/fpm-reload-pending";
 my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
 # Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
@@ -169,7 +169,33 @@ sub tenant_cgi_alias { my ($arguments) = @_; return $arguments =~ m{\A\s*(["']?)
 
 # True when an AllowOverride value grants nothing beyond the reviewed set.
 # Apache's own word splitting: double quotes group, and are not part of the word.
-sub tenant_words { my ($value) = @_; return grep { defined && length } Text::ParseWords::parse_line('\s+', 0, $value // ''); }
+# Apache's ap_getword_conf: a word that opens with a quote runs to the matching quote (a backslash escapes it,
+# an unmatched quote runs to the end); any other word runs to whitespace. Adjacent quoted words stay separate.
+sub tenant_words {
+    my ($value) = @_;
+    my @words;
+    my $text = $value // '';
+    while (1) {
+        $text =~ s/\A\s+//;
+        last if $text eq '';
+        if ($text =~ s/\A(["'])//) {
+            my $quote = $1;
+            my $word = '';
+            while ($text ne '') {
+                if ($text =~ s/\A\\(.)//s) { $word .= $1 eq $quote ? $1 : "\\$1"; next; }
+                last if $text =~ s/\A\Q$quote\E//;
+                $text =~ s/\A(.)//s;
+                $word .= $1;
+            }
+            push @words, $word;
+        }
+        else {
+            $text =~ s/\A(\S+)//;
+            push @words, $1;
+        }
+    }
+    return @words;
+}
 
 sub tenant_override_ok {
     my ($value) = @_;
@@ -190,8 +216,11 @@ sub tenant_fpm_value {
     my %ours = map { $_->[0] => $_->[1] } @pool_directives;
     my (@output, %seen);
     for my $line (grep { length } split(/\t/, (defined($value) && $value ne 'none') ? $value : '')) {
+        # Earlier PRAHO versions stored a bare "1" here; it was never a pool directive.
+        next if $line =~ /\A\s*1\s*\z/;
         my ($name) = $line =~ /\A\s*(\S+)\s*=/;
-        if (defined($name) && exists $ours{$name}) {
+        return undef unless defined($name);
+        if (exists $ours{$name}) {
             next if $seen{$name}++;
             push @output, "$name = $ours{$name}";
         }
@@ -228,10 +257,8 @@ sub tenant_template_wanted {
     for my $key (@{$keys->{'web'}}) {
         $wanted{$key} = tenant_web_value($values->{$key}) unless $inherits->($key);
     }
-    if ($main || !$inherits->($keys->{'fpm'})) {
-        $wanted{$keys->{'fpm'}} = tenant_fpm_value($values->{$keys->{'fpm'}});
-        $wanted{$keys->{'fpmtype'}} = 'ondemand';
-    }
+    $wanted{$keys->{'fpm'}} = tenant_fpm_value($values->{$keys->{'fpm'}}) if $main || !$inherits->($keys->{'fpm'});
+    $wanted{$keys->{'fpmtype'}} = 'ondemand' if $main || !$inherits->($keys->{'fpmtype'});
     return \%wanted;
 }
 
@@ -266,7 +293,7 @@ sub tenant_apply_templates {
             my %fresh;
             &read_file($path, \%fresh) or die "Native template unavailable\n";
             my $wanted = tenant_template_wanted($path, \%fresh);
-            die "Unsupported CGI block in template $path\n" if grep { !defined($wanted->{$_}) } keys %$wanted;
+            die "Unsupported CGI block or pool directive in template $path\n" if grep { !defined($wanted->{$_}) } keys %$wanted;
             my $edits = 0;
             for my $key (keys %$wanted) {
                 next if ($fresh{$key} // '') eq $wanted->{$key};
@@ -338,7 +365,7 @@ sub tenant_account_drift {
     for my $site (tenant_web_domains($domain)) {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
-        $web{'php_pool'}++ if eval { tenant_pool_drift($site) } // 1;
+        $web{'php_pool'}++ if eval { tenant_pool_drift($site, $domain) } // 1;
     }
     push @drift, grep { $web{$_} } qw(cgi htaccess php_pool);
     return @drift;
@@ -622,71 +649,114 @@ sub tenant_cgi_node_ok {
 }
 
 # The pool directives one site must carry, with the home substituted as Virtualmin substitutes it.
+# The home a pool directive confines PHP to: the owner's own home or a directory inside it, never a guess.
+sub tenant_site_home {
+    my ($domain, $top) = @_;
+    my $owner = tenant_user($top);
+    my $home = $domain->{'home'} // '';
+    my $base = $owner->[7] // '';
+    die "Account home is not the owner's home\n" unless $base =~ m{\A/[^\0]*[^/]\z} && ($top->{'home'} // '') eq $base;
+    die "Site home is outside the account\n"
+        unless $home eq $base || ($home =~ m{\A\Q$base\E/[^\0]+\z} && $home !~ m{(?:\A|/)\.\.?(?:/|\z)});
+    my @info = lstat($home);
+    die "Site home is not a directory\n" unless @info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2];
+    return $home;
+}
+
 sub tenant_pool_wanted {
-    my ($domain) = @_;
+    my ($domain, $top) = @_;
+    my $home = tenant_site_home($domain, $top);
     my @wanted;
     for my $directive (@pool_directives) {
         my $value = $directive->[1];
-        $value =~ s/\$\{HOME\}/$domain->{'home'}/g;
+        $value =~ s/\$\{HOME\}/$home/g;
         push @wanted, [$directive->[0], $value];
     }
     return @wanted;
 }
 
 sub tenant_pool_drift {
-    my ($domain) = @_;
+    my ($domain, $top) = @_;
+    return 1 if -e $fpm_reload_pending;
     return 1 unless (&get_domain_php_mode($domain) // '') eq 'fpm';
     my $conf = &get_php_fpm_config($domain) or return 1;
     return 1 unless -f "$conf->{'dir'}/$domain->{'id'}.conf";
-    for my $pair (tenant_pool_wanted($domain)) {
+    for my $pair (tenant_pool_wanted($domain, $top)) {
         return 1 unless (&get_php_fpm_config_value($domain, $pair->[0]) // '') eq $pair->[1];
     }
     return 0;
 }
 
 # A component fence holds a site's PHP writers still; reloading FPM restarts every pool, so it waits for all.
+# Unreadable fence state counts as an active fence.
 sub tenant_fence_active {
-    opendir(my $dir, $fence_dir) or return 0;
-    my @journals = grep { /\A[0-9]{1,30}\.json\z/ } readdir($dir);
+    my $dir;
+    unless (opendir($dir, $fence_dir)) { return $!{ENOENT} ? 0 : 1; }
+    my @journals;
+    while (1) {
+        $! = 0;
+        my $name = readdir($dir);
+        unless (defined($name)) { if ($! != 0) { closedir($dir); return 1; } last; }
+        push @journals, $name if $name =~ /\A[0-9]{1,30}\.json\z/;
+    }
     closedir($dir);
     for my $name (@journals) {
         my $text = &read_file_contents("$fence_dir/$name");
         my $state = defined($text) ? eval { JSON::PP::decode_json($text) } : undef;
-        return 1 unless ref($state) eq 'HASH' && ($state->{'phase'} // '') eq 'released';
+        return 1 unless ref($state) eq 'HASH' && ($state->{'schema'} // 0) == 2 && ($state->{'phase'} // '') eq 'released';
     }
     return 0;
 }
 
-# Bring one site's pool to the baseline. The pool file is restored if FPM refuses it or cannot reload.
+# The component fence publishes a new fence only under this lock; a reload holds it from its check to its end.
+sub tenant_fpm_lock {
+    unless (-d $fence_dir) { mkdir($fence_dir, 0700) or die "Component fence state cannot be created\n"; }
+    return tenant_lock("$fence_dir/fpm.lock");
+}
+
+# Validate and reload one FPM service. A pending reload survives every failure, so a later run redoes it.
+sub tenant_fpm_reload {
+    my ($conf) = @_;
+    my $binary = "/usr/sbin/php-fpm$conf->{'shortversion'}";
+    die "PHP-FPM validator unavailable: $binary\n" unless -x $binary;
+    system($binary, '-t') == 0 or die "PHP-FPM refused its configuration\n";
+    &restart_php_fpm_server($conf) or die "PHP-FPM reload failed\n";
+    unlink($fpm_reload_pending) or die "PHP-FPM reload state cannot be cleared\n";
+}
+
+# Bring one site's pool to the baseline. The pool file is restored if FPM refuses it; a reload that fails after
+# a valid change stays pending and is redone, so nothing passes until FPM serves the repaired pool.
 sub tenant_converge_pool {
-    my ($domain) = @_;
+    my ($domain, $top) = @_;
     die "PHP must run through PHP-FPM for $domain->{'dom'}\n" unless (&get_domain_php_mode($domain) // '') eq 'fpm';
     my $conf = &get_php_fpm_config($domain) or die "PHP-FPM is not configured for $domain->{'dom'}\n";
     my $file = "$conf->{'dir'}/$domain->{'id'}.conf";
     die "Missing PHP-FPM pool for $domain->{'dom'}\n" unless -f $file && !-l $file;
+    my $binary = "/usr/sbin/php-fpm$conf->{'shortversion'}";
+    die "PHP-FPM validator unavailable: $binary\n" unless -x $binary;
     my @edits;
-    for my $pair (tenant_pool_wanted($domain)) {
+    for my $pair (tenant_pool_wanted($domain, $top)) {
         push @edits, $pair if (&get_php_fpm_config_value($domain, $pair->[0]) // '') ne $pair->[1];
     }
-    return 0 unless @edits;
+    return 0 unless @edits || -e $fpm_reload_pending;
+    my $lock = tenant_fpm_lock();
     die "Deferred: a component fence is active on this node\n" if tenant_fence_active();
-    my $before = &read_file_contents($file);
-    die "PHP-FPM pool cannot be read\n" unless defined($before);
-    my $ok = eval {
+    if (@edits) {
+        my $before = &read_file_contents($file);
+        die "PHP-FPM pool cannot be read\n" unless defined($before);
+        tenant_private_write($fpm_reload_pending, time()."\n");
         # Each native save writes the pool file itself.
         for my $pair (@edits) { &save_php_fpm_config_value($domain, $pair->[0], $pair->[1]); }
-        my $binary = "/usr/sbin/php-fpm$conf->{'shortversion'}";
-        system($binary, '-t') == 0 or die "PHP-FPM refused the repaired pool\n" if -x $binary;
-        &restart_php_fpm_server($conf) or die "PHP-FPM reload failed\n";
-        1;
-    };
-    unless ($ok) {
-        my $failure = $@;
-        &write_file_contents($file, $before);
-        &unflush_file_lines($file) if defined(&unflush_file_lines);
-        &restart_php_fpm_server($conf);
-        die $failure;
+        if (system($binary, '-t') != 0) {
+            # Nothing was activated: put the file back and leave the running FPM alone.
+            &write_file_contents($file, $before);
+            &unflush_file_lines($file) if defined(&unflush_file_lines);
+            unlink($fpm_reload_pending);
+            die "PHP-FPM refused the repaired pool\n";
+        }
     }
+    tenant_fpm_reload($conf);
+    close($lock);
     return scalar(@edits);
 }
 
@@ -726,7 +796,7 @@ sub tenant_converge_domain {
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
     my @deferred;
     for my $site (tenant_web_domains($current)) {
-        my $edits = eval { tenant_converge_pool($site) };
+        my $edits = eval { tenant_converge_pool($site, $current) };
         if (defined($edits)) { $changes += $edits; next; }
         chomp(my $error = $@);
         push @deferred, "$site->{'dom'}: $error";

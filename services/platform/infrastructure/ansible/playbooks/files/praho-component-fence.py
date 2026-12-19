@@ -243,6 +243,14 @@ class PathFence:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
+    @contextmanager
+    def _fpm_locked(self) -> Iterator[None]:
+        """Node-wide: the tenant baseline holds this across its fence check and any PHP-FPM reload (ADR-0078)."""
+        descriptor = os.open(self.state_dir / "fpm.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def _identity(self, state: dict[str, Any]) -> None:
         expected = {
             "operation_id": self.operation_id,
@@ -308,7 +316,9 @@ class PathFence:
                 "writers": [],
                 "mounts": [],
             }
-            self._write(state)
+            # Publish the active fence only while no PHP-FPM reload can be between its check and its restart.
+            with self._fpm_locked():
+                self._write(state)
             try:
                 self._apply(state, writers, topology)
             except Exception:

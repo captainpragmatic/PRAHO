@@ -1,7 +1,9 @@
 """The native path fence owns exact site writers and mount IDs, with durable uncertain outcomes."""
 
+import fcntl
 import importlib.util
 import json
+import os
 import signal
 import tempfile
 from pathlib import Path
@@ -155,6 +157,28 @@ class ComponentPathFenceTests(SimpleTestCase):
         self.assertFalse(self.system.mounts)
         self.assertFalse(self.system.stopped)
         self.assertEqual(json.loads(self.fence.state_file.read_text())["phase"], "released")
+
+    def test_a_new_fence_is_published_only_under_the_shared_php_fpm_lock(self):
+        observed = []
+        original = self.fence._write
+
+        def write(state):
+            if state.get("phase") == "applying" and not observed:
+                probe = os.open(self.root / "state/fpm.lock", os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        observed.append("held")
+                    else:
+                        observed.append("free")
+                finally:
+                    os.close(probe)
+            original(state)
+
+        self.fence._write = write
+        self.fence.apply()
+        self.assertEqual(observed, ["held"])
 
     def test_unknown_writer_and_unsafe_mounts_refuse_before_any_signal_or_mount(self):
         for unsafe in ("writer", "mount"):
