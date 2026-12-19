@@ -294,7 +294,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $idle_seconds = 180;": "my $idle_seconds = 2;",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
-            "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2];": "1;",
+            "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2] ? 1 : 0;": "1;",
             # Fixture homes are not real directories; one test turns the real canonical-path check back on.
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),

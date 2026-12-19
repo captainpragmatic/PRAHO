@@ -641,25 +641,18 @@ sub tenant_become_owner {
     die "privileges kept\n" unless $< == $uid && $> == $uid && $( == $gid && $) eq "$gid $gid";
 }
 
-# Each .htaccess under a site's web root that asks for an option the narrowed override refuses.
-sub tenant_htaccess_refusals {
-    my ($domain, $owner) = @_;
-    my $root = &public_html_dir($domain);
-    return () unless defined($root);
-    my @root_info = lstat($root);
-    unless (@root_info) { return () if $!{ENOENT}; die "Web root cannot be read: $root\n"; }
-    die "Web root is not a directory: $root\n" unless Fcntl::S_ISDIR($root_info[2]);
-    pipe(my $reader, my $writer) or die "Inspection pipe unavailable\n";
+# Run $code as the validated account owner in a child process and return its JSON-able result. Every lookup of a
+# path below an account's home goes through here: root never resolves a component the customer can swap.
+sub tenant_as_owner {
+    my ($owner, $code) = @_;
+    pipe(my $reader, my $writer) or die "Owner process pipe unavailable\n";
     my $pid = fork();
-    die "Inspection process unavailable\n" unless defined($pid);
+    die "Owner process unavailable\n" unless defined($pid);
     if (!$pid) {
         close($reader);
-        my $ok = eval {
-            tenant_become_owner($owner);
-            print $writer JSON::PP->new->encode({refused => [tenant_htaccess_walk($root)]});
-            1;
-        };
-        print $writer JSON::PP->new->encode({error => substr($@, 0, 200)}) unless $ok;
+        my $value;
+        my $ok = eval { tenant_become_owner($owner); $value = $code->(); 1 };
+        print $writer JSON::PP->new->allow_nonref->encode($ok ? {value => $value} : {error => substr($@, 0, 200)});
         close($writer);
         POSIX::_exit(0);
     }
@@ -668,9 +661,24 @@ sub tenant_htaccess_refusals {
     close($reader);
     waitpid($pid, 0);
     my $result = eval { JSON::PP::decode_json($output) };
-    die "Web root inspection failed\n" unless ref($result) eq 'HASH';
-    die "Web root inspection failed: $result->{'error'}" if defined($result->{'error'});
-    return @{$result->{'refused'}};
+    die "Owner process failed\n" unless ref($result) eq 'HASH';
+    die $result->{'error'} if defined($result->{'error'});
+    return $result->{'value'};
+}
+
+# Each .htaccess under a site's web root that asks for an option the narrowed override refuses.
+sub tenant_htaccess_refusals {
+    my ($domain, $owner) = @_;
+    my $root = &public_html_dir($domain);
+    return () unless defined($root);
+    my $refused = tenant_as_owner($owner, sub {
+        # As the owner: a swapped ancestor leads only where the owner itself may go.
+        my @root_info = lstat($root);
+        unless (@root_info) { return [] if $!{ENOENT}; die "Web root cannot be read: $root\n"; }
+        die "Web root is not a directory: $root\n" unless Fcntl::S_ISDIR($root_info[2]);
+        return [tenant_htaccess_walk($root)];
+    });
+    return @$refused;
 }
 
 # The guard is in place with its reviewed content, enabled, and part of the configuration Apache reads.
@@ -735,15 +743,22 @@ sub tenant_site_home {
         die "Account home holds a character a pool directive cannot carry\n" if $path =~ /[:;\s[:cntrl:]]/;
     }
     die "Account home is not the owner's home\n" unless $base =~ m{\A/[^\0]*[^/]\z} && ($top->{'home'} // '') eq $base;
-    # Containment is checked on canonical paths: no component of either may be a symlink.
-    for my $path ($home, $base) {
-        my $canonical = Cwd::realpath($path);
-        die "Account home is not canonical\n" unless defined($canonical) && $canonical eq $path;
-    }
     die "Site home is outside the account\n"
         unless $home eq $base || ($home =~ m{\A\Q$base\E/[^\0]+\z} && $home !~ m{(?:\A|/)\.\.?(?:/|\z)});
-    my @info = lstat($home);
-    die "Site home is not a directory\n" unless @info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2];
+    # Containment is checked on canonical paths: no component of either may be a symlink. Everything below the
+    # account's home is resolved as the owner, so root never follows a link the customer planted or swapped in.
+    my $resolved = tenant_as_owner($owner, sub {
+        my %result;
+        for my $path ($home, $base) {
+            my $canonical = Cwd::realpath($path);
+            $result{$path} = defined($canonical) && $canonical eq $path ? 1 : 0;
+        }
+        my @info = lstat($home);
+        $result{'directory'} = @info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2] ? 1 : 0;
+        return \%result;
+    });
+    die "Account home is not canonical\n" unless $resolved->{$home} && $resolved->{$base};
+    die "Site home is not a directory\n" unless $resolved->{'directory'};
     return $home;
 }
 
@@ -942,8 +957,21 @@ sub tenant_log_named_for {
 # symlink: claims are read-only, every change goes through O_NOFOLLOW).
 # A destination whose file cannot be identified (other than by being absent) yields undef: exclusivity unknown.
 sub tenant_log_keys {
-    my ($path) = @_;
+    my ($path, $owner) = @_;
     my @keys = ("path:".tenant_lexical_path($path));
+    # Only protected roots are resolved as root; a destination below a home is resolved as its account's owner.
+    if (tenant_lexical_path($path) =~ m{\A/home/}) {
+        return unless $owner && @$owner;
+        my $identity = eval {
+            tenant_as_owner($owner, sub {
+                my @info = stat($path);
+                return @info ? "$info[0]:$info[1]" : ($!{ENOENT} ? '' : undef);
+            });
+        };
+        return unless defined($identity);
+        push @keys, "file:$identity" if length($identity);
+        return @keys;
+    }
     my @info = stat($path);
     if (@info) { push @keys, "file:$info[0]:$info[1]"; }
     elsif (!$!{ENOENT}) { return; }
@@ -1001,8 +1029,9 @@ sub tenant_log_claims {
             my (undef, $all, $errors) = tenant_site_log_discovery($site);
             # A vhost that cannot be read could write to any log: no grant can be proven exclusive meanwhile.
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
+            my $owner = tenant_user($top);
             for my $path (@$all) {
-                my @keys = tenant_log_keys($path);
+                my @keys = tenant_log_keys($path, tenant_owner_matches($top, $owner) ? $owner : undef);
                 $claims{'incomplete'} = $claims{'unidentified'} = 1 unless @keys;
                 $claims{'by'}{$_}{$top->{'id'}}++ for @keys;
             }

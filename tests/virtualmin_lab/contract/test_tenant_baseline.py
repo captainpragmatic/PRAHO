@@ -608,3 +608,33 @@ def test_verify_binds_evidence_and_refuses_an_account_that_lost_its_website(lab:
         finally:
             lab.exec("sh", "-c", f"virtualmin enable-feature --domain {domain} --web || true")
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+
+
+def test_a_swapped_ancestor_of_a_sub_server_is_refused_and_never_followed_by_root(lab: Lab) -> None:
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-anc.praho.test", "contractta") as domain, lab.domain(
+        "contract-tenant-anv.praho.test", "contracttb"
+    ):
+        sub = f"sub.{domain}"
+        lab.exec("virtualmin", "create-domain", "--domain", sub, "--parent", domain, "--dir", "--web")
+        identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
+        sub_id = lab.exec("virtualmin", "list-domains", "--domain", sub, "--id-only").strip()
+        lab.exec("perl", POLICY, "converge", identity)
+        pool = lab.exec("sh", "-c", f"ls /etc/php/*/fpm/pool.d/{sub_id}.conf").strip()
+        victim = "/home/contracttb/public_html"
+        before = lab.exec("stat", "-c", "%U:%G %a", victim).strip()
+        try:
+            # The owner swaps the sub-server's ancestor for a link to another account's web root.
+            lab.exec("runuser", "-u", "contractta", "--", "sh", "-c", f"cd /home/contractta && mv domains domains.real && ln -s {victim} domains")
+            lab.exec("sh", "-c", f"sed -i 's/^pm = ondemand/pm = dynamic/' {pool}")
+            out = lab.exec("sh", "-c", f"perl {POLICY} converge {identity} 2>&1; echo rc=$?")
+            assert "rc=0" not in out, out
+            assert "not canonical" in out or "cannot" in out, out
+            # Root followed nothing: the other account and the swapped pool are untouched.
+            assert lab.exec("stat", "-c", "%U:%G %a", victim).strip() == before
+            assert "pm = dynamic" in lab.exec("cat", pool)
+            assert f"{identity}:php_pool" in report(lab)["accounts"]["drift"]
+        finally:
+            lab.exec("sh", "-c", "cd /home/contractta && [ -L domains ] && rm -f domains && mv domains.real domains || true")
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+        assert f"{identity}:php_pool" not in report(lab)["accounts"]["drift"]
