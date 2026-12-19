@@ -927,7 +927,7 @@ sub tenant_log_claims {
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
             for my $path (@$all) {
                 my @keys = tenant_log_keys($path);
-                $claims{'incomplete'} = 1 unless @keys;
+                $claims{'incomplete'} = $claims{'unidentified'} = 1 unless @keys;
                 $claims{'by'}{$_}{$top->{'id'}}++ for @keys;
             }
         }
@@ -999,7 +999,7 @@ sub tenant_kernel_verdict {
     }
     # Values that last past a reboot: every one of them in the drop-in, and the fstab line.
     my @dropin = lstat($kernel_dropin);
-    return 'fail' unless @dropin && Fcntl::S_ISREG($dropin[2]) && $dropin[4] == 0;
+    return 'fail' unless @dropin && Fcntl::S_ISREG($dropin[2]) && $dropin[4] == 0 && !($dropin[2] & 022);
     open(my $persisted, '<', $kernel_dropin) or return 'fail';
     my %persisted;
     while (my $line = <$persisted>) {
@@ -1035,12 +1035,22 @@ sub tenant_kernel_verdict {
     return $persistent ? 'pass' : 'fail';
 }
 
+# Whether any account holds the gid: as its primary group, or through any group record (of any name) with members.
 sub tenant_gid_has_accounts {
     my ($gid) = @_;
     setpwent();
     while (my @user = getpwent()) { if ($user[3] == $gid) { endpwent(); return 1; } }
     endpwent();
-    return 0;
+    my $records = 0;
+    setgrent();
+    while (my @group = getgrent()) {
+        next unless $group[2] == $gid;
+        $records++;
+        if (($group[3] // '') ne '') { endgrent(); return 1; }
+    }
+    endgrent();
+    # A second group record with the same gid is not PRAHO's reservation.
+    return $records == 1 ? 0 : 1;
 }
 
 sub tenant_suid_ok {
@@ -1253,6 +1263,8 @@ sub tenant_check {
     # Apache still serves the old vhosts until a pending reload succeeds.
     $verdict{'htaccess'} = 'fail' if -e $reload_pending;
     $verdict{'files'} = tenant_files_node_ok() ? 'pass' : 'fail';
+    # A log destination whose file cannot be identified leaves every exclusivity judgement unproven.
+    $verdict{'logs'} = 'fail' if ($log_claims //= tenant_log_claims())->{'unidentified'};
     $verdict{'suid'} = tenant_suid_ok() ? 'pass' : 'fail';
     $verdict{'kernel'} = tenant_kernel_verdict();
     $verdict{'templates'} = tenant_template_drift() ? 'fail' : 'pass';

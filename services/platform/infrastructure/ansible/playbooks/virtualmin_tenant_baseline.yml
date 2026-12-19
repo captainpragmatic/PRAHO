@@ -224,6 +224,7 @@
           - (tenant_proc_gid | int) < 1000
           - (ansible_facts.getent_group.proc[2] | default('')) == ''
           - ansible_facts.getent_passwd | dict2items | selectattr('value.2', 'equalto', tenant_proc_gid) | list | length == 0
+          - ansible_facts.getent_group | dict2items | selectattr('value.1', 'equalto', tenant_proc_gid) | list | length == 1
         fail_msg: "The proc group is not reserved for PRAHO; refusing to exempt it from hidepid"
 
     - name: Find the services that need every process
@@ -259,7 +260,8 @@
       ansible.builtin.shell: |
         pid=$(systemctl show "$UNIT" -p MainPID --value) || exit 1
         [ "$pid" != 0 ] || exit 0
-        awk '/^Groups:/ { $1 = ""; print }' "/proc/${pid}/status"
+        # "running" first, so a running process with no supplementary groups is not mistaken for a stopped one.
+        awk '/^Groups:/ { $1 = "running"; print }' "/proc/${pid}/status"
       environment:
         UNIT: "{{ item }}"
       loop: "{{ tenant_hidepid_units }}"
@@ -277,7 +279,7 @@
         label: "{{ item.item }}"
       when: >-
         (tenant_hidepid_dropins.results | selectattr('item', 'equalto', item.item) | first).changed
-        or (item.stdout | trim) != '' and ansible_facts.getent_group.proc[1] not in (item.stdout | split)
+        or ((item.stdout | split | first | default('')) == 'running' and ansible_facts.getent_group.proc[1] not in (item.stdout | split))
 
     - name: Keep /proc hidepid across reboots
       ansible.posix.mount:

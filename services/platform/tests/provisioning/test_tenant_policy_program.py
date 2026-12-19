@@ -93,6 +93,18 @@ sub restart_apache {
     return !-e "$root/reload-fails";
 }
 sub public_html_dir { return "$_[0]->{'home'}/public_html"; }
+my %fake_rows;
+sub main::fake_reset {
+    my ($name) = @_;
+    open(my $f, '<', "$root/$name") or do { $fake_rows{$name} = []; return; };
+    $fake_rows{$name} = [map { chomp; [split(/:/, $_, -1)] } <$f>];
+}
+sub main::fake_next {
+    my ($name) = @_;
+    my $row = shift(@{$fake_rows{$name} || []}) or return ();
+    # getpwent: name, passwd, uid, gid, ...; getgrent: name, passwd, gid, members.
+    return $name eq 'passwd' ? @$row[0, 1, 2, 3] : @$row[0, 1, 2, 3];
+}
 sub get_website_file { return "$root/vhosts/$_[0]->{'id'}-80.json"; }
 sub test_lock {
     my ($file) = @_;
@@ -272,7 +284,13 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
                 "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
             ),
-            "sub tenant_gid_has_accounts {": "sub tenant_gid_has_accounts { return -e \"$ENV{'PRAHO_NATIVE_FIXTURE'}/proc-gid-used\";",
+            # Account and group enumeration read the fixture's passwd and group files.
+            "setpwent();": "main::fake_reset('passwd');",
+            "getpwent()": "main::fake_next('passwd')",
+            "endpwent();": "1;",
+            "setgrent();": "main::fake_reset('group');",
+            "getgrent()": "main::fake_next('group')",
+            "endgrent();": "1;",
             "$dropin[4] == 0": "$dropin[4] == $<",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
@@ -1218,6 +1236,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.account("173", "thrc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/thrc")
         self.assertIn("170:logs", self.check()["accounts"]["drift"])
 
+    def test_a_destination_that_cannot_be_identified_fails_the_logs_control(self) -> None:
+        shared = self.shared_log_pair()
+        os.chown(shared, -1, os.getegid())
+        shared.chmod(0o640)
+        hidden = self.root / "sealed"
+        hidden.mkdir()
+        self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{hidden}/alias combined"])
+        hidden.chmod(0)
+        self.addCleanup(hidden.chmod, 0o700)
+        self.assertEqual(self.check()["controls"]["logs"], "fail")
+
     def test_syslog_is_a_relative_file_name_for_access_logs(self) -> None:
         shared = self.shared_log_pair()
         self.vhost("171", dirs=[], scriptalias=[], customlog=["syslog combined"], errorlog=["syslog:local1"])
@@ -1291,6 +1320,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "fstab").write_text("# static\nproc /proc proc defaults,hidepid=invisible,gid=proc 0 0\n")
         persisted = {name.replace("/", "."): value for name, value in self.KERNEL_VALUES.items()}
         (self.root / "99-praho-kernel.conf").write_text("# managed\n" + "".join(f"{k} = {v}\n" for k, v in persisted.items()))
+        (self.root / "99-praho-kernel.conf").chmod(0o644)
+        (self.root / "group").write_text("root:x:0:\nproc:x:990:\nusers:x:100:\n")
+        # The kernel tests define no hosting accounts; each fixture starts from the same account list.
+        (self.root / "passwd").write_text("")
+        for marker in ("detect-odd",):
+            (self.root / marker).unlink(missing_ok=True)
 
     def test_the_kernel_tier_is_skipped_only_inside_a_container(self) -> None:
         (self.root / "container").write_text("")
@@ -1308,14 +1343,22 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "dropin": (self.root / "99-praho-kernel.conf").unlink,
             "dropin-truncated": lambda: (self.root / "99-praho-kernel.conf").write_text("kernel.dmesg_restrict = 1\n"),
             "dropin-wrong": lambda: self.replace_in("99-praho-kernel.conf", "fs.suid_dumpable = 0", "fs.suid_dumpable = 2"),
-            "proc-used": lambda: (self.root / "proc-gid-used").write_text(""),
+            "proc-primary": lambda: self.append("passwd", "tenant:x:2001:990:Hosting account:/home/tenant:/bin/false\n"),
+            "proc-twin": lambda: self.append("group", "twin:x:990:tenant\n"),
+            "proc-twin-empty": lambda: self.append("group", "twin:x:990:\n"),
+            "dropin-writable": lambda: (self.root / "99-praho-kernel.conf").chmod(0o666),
             "detector": lambda: (self.root / "detect-odd").write_text(""),
         }
         for name, apply in breaks.items():
             with self.subTest(breaks=name):
                 self.kernel_host()
+                self.assertEqual(self.check()["controls"]["kernel"], "pass")
                 apply()
                 self.assertEqual(self.check()["controls"]["kernel"], "fail")
+
+    def append(self, name: str, text: str) -> None:
+        path = self.root / name
+        path.write_text(path.read_text() + text)
 
     def replace_in(self, name: str, old: str, new: str) -> None:
         path = self.root / name
