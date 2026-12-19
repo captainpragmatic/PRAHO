@@ -60,6 +60,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     # ionCube: a changed upstream archive no longer matches the pinned checksum and is refused,
     # before any package is installed.
     - name: Download the reviewed ionCube loaders
@@ -89,6 +95,7 @@
           - "php{{ php_version }}-bcmath"
         state: present
         update_cache: true
+        lock_timeout: 600
 
     # One directory per reviewed archive: a refreshed pin unpacks beside the loader Apache has mapped, never over it.
     # unarchive compares before writing, so a rerun leaves complete files alone and finishes an interrupted extraction.
@@ -143,6 +150,7 @@
           - mariadb-client
           - python3-mysqldb
         state: present
+        lock_timeout: 600
 
     - name: Start MariaDB
       ansible.builtin.service:
@@ -246,6 +254,11 @@
           PANEL_URL=https://{{ inventory_hostname }}
         dest: /etc/praho-panel-config
         mode: '0644'
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

@@ -118,8 +118,13 @@ PACKAGE_ENTRYPOINTS = (
     "virtualmin_usage.yml",
     "ssh-hardening.yml",
     "virtualmin_firewall.yml",
+    "blesta.yml",
+    "blesta_harden.yml",
+    "blesta_backup.yml",
 )
 DEPLOY = Path(settings.BASE_DIR).parent.parent / "deploy/ansible"
+# Operator playbooks that also run on hosting nodes (CrowdSec adoption, its SSH preparation).
+DEPLOY_NODE_ENTRYPOINTS = ("crowdsec.yml", "ssh-hardening.yml")
 ROLES = DEPLOY / "roles"
 
 
@@ -154,7 +159,9 @@ def _mutates_packages(task: dict[str, Any]) -> bool:
 
 class UpdateSafetyTests(SimpleTestCase):
     def test_every_package_change_runs_while_the_apt_timers_are_paused(self) -> None:
-        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [("crowdsec.yml", DEPLOY / "playbooks")]
+        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [
+            (name, DEPLOY / "playbooks") for name in DEPLOY_NODE_ENTRYPOINTS
+        ]
         for name, directory in entrypoints:
             with self.subTest(playbook=name):
                 tasks = _expanded(name, directory)
@@ -170,7 +177,7 @@ class UpdateSafetyTests(SimpleTestCase):
 
     def test_no_other_node_playbook_changes_packages(self) -> None:
         for path in sorted(PLAYBOOKS.glob("*.yml")):
-            if path.name in PACKAGE_ENTRYPOINTS or path.name.startswith("blesta") or not path.read_text().lstrip().startswith(("---\n- name", "- name", "---\n# ", "#")):
+            if path.name in PACKAGE_ENTRYPOINTS:
                 continue
             document = yaml.safe_load(path.read_text())
             if not (isinstance(document, list) and document and "hosts" in document[0]):
@@ -179,12 +186,21 @@ class UpdateSafetyTests(SimpleTestCase):
                 self.assertFalse([task.get("name") for task in _expanded(path.name) if _mutates_packages(task)])
 
     def test_every_apt_task_waits_for_the_lock(self) -> None:
-        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [("crowdsec.yml", DEPLOY / "playbooks")]
+        entrypoints = [(name, PLAYBOOKS) for name in PACKAGE_ENTRYPOINTS] + [
+            (name, DEPLOY / "playbooks") for name in DEPLOY_NODE_ENTRYPOINTS
+        ]
         for name, directory in entrypoints:
             for task in _expanded(name, directory):
                 if "ansible.builtin.apt" in task:
                     with self.subTest(playbook=name, task=task.get("name")):
                         self.assertEqual(task["ansible.builtin.apt"].get("lock_timeout"), 600)
+
+    def test_a_crowdsec_preview_or_disabled_run_pauses_nothing(self) -> None:
+        play = yaml.safe_load((DEPLOY / "playbooks/crowdsec.yml").read_text())[0]
+        for key in ("pre_tasks", "post_tasks"):
+            (bracket,) = play[key]
+            self.assertIn("crowdsec_enabled", bracket["when"])
+            self.assertIn("not (crowdsec_policy_preview", bracket["when"])
 
     def test_the_resume_starts_only_the_two_apt_timers(self) -> None:
         tasks = {task.get("name"): task for task in _expanded("virtualmin_harden.yml")}

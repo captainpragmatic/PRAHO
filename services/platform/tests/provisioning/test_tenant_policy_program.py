@@ -1248,11 +1248,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
         shared = self.shared_log_pair()
         os.chown(shared, -1, os.getegid())
         shared.chmod(0o640)
-        hidden = self.root / "sealed"
-        hidden.mkdir()
-        self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{hidden}/alias combined"])
-        hidden.chmod(0)
-        self.addCleanup(hidden.chmod, 0o700)
+        # A symlink loop cannot be resolved by anyone, root included: stat fails with ELOOP, not ENOENT.
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{self.root}/elsewhere.log combined"])
+        self.assertEqual(self.check()["controls"]["logs"], "pass")
+        self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{loop} combined"])
         self.assertEqual(self.check()["controls"]["logs"], "fail")
 
     def test_syslog_is_a_relative_file_name_for_access_logs(self) -> None:
@@ -1399,6 +1400,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "pass")
         breaks = {
             "kernel-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "linux-image-amd64";\n'),
+            "everything-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: ".*";\n'),
+            "generic-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: ".*-generic$";\n'),
+            "invalid-entry": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "linux-(";\n'),
             "disabled": lambda: (self.root / "enabled-apt-daily-upgrade.timer").write_text("disabled\n"),
             "stopped": (self.root / "active-apt-daily-upgrade.timer").unlink,
             "apt-config": lambda: (self.root / "apt-config-fails").write_text(""),
@@ -1410,6 +1414,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.assertEqual(self.check()["controls"]["update_safety"], "pass")
                 apply()
                 self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+
+    def test_a_held_package_whose_name_mentions_linux_is_not_the_kernel(self) -> None:
+        self.update_host()
+        self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "util-linux";\n')
+        self.assertEqual(self.check()["controls"]["update_safety"], "pass")
 
     def test_a_paused_upgrade_timer_passes_only_with_its_resume_recorded_and_armed(self) -> None:
         self.update_host()

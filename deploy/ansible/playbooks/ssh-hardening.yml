@@ -3,5 +3,16 @@
   hosts: praho
   become: true
   gather_facts: true
+  pre_tasks:
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
   roles:
     - ssh-hardening
+  post_tasks:
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume

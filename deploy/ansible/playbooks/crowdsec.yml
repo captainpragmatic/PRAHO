@@ -5,10 +5,12 @@
   gather_facts: true
   pre_tasks:
     # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    # A disabled role or a policy preview changes no packages and ends the host early: it pauses nothing.
     - name: Pause the apt timers for this run
       ansible.builtin.import_role:
         name: apt-pause
         tasks_from: pause
+      when: (crowdsec_enabled | default(false) | bool) and not (crowdsec_policy_preview | default(false) | bool)
   roles:
     - crowdsec
   post_tasks:
@@ -16,3 +18,4 @@
       ansible.builtin.import_role:
         name: apt-pause
         tasks_from: resume
+      when: (crowdsec_enabled | default(false) | bool) and not (crowdsec_policy_preview | default(false) | bool)

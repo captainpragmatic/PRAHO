@@ -88,6 +88,10 @@ my $fstab = '/etc/fstab';
 # Update safety.
 my $apt_config = '/usr/bin/apt-config';
 my $apt_pause_state = '/var/lib/praho/apt-pause/timers';
+# Names the kernel's packages take on Debian and Ubuntu nodes: a held-back entry matching any of them holds the kernel.
+my @kernel_packages = qw(linux-image-amd64 linux-image-arm64 linux-image-6.1.0-30-amd64 linux-image-6.1.0-30-cloud-amd64
+    linux-generic linux-image-generic linux-image-virtual linux-image-6.8.0-51-generic linux-modules-6.8.0-51-generic
+    linux-headers-generic linux-generic-hwe-24.04 linux-image-generic-hwe-24.04);
 my %kernel_sysctls = (
     'kernel.yama.ptrace_scope' => 2, 'kernel.dmesg_restrict' => 1, 'kernel.kptr_restrict' => 2, 'fs.suid_dumpable' => 0,
     'vm.unprivileged_userfaultfd' => 0, 'kernel.perf_event_paranoid' => 3, 'kernel.unprivileged_bpf_disabled' => 1,
@@ -1063,7 +1067,12 @@ sub tenant_update_safety_ok {
     my @held = map { /\A\S+\s+"(.*)";\s*\z/ ? $1 : () } <$dump>;
     close($dump);
     return 0 unless $? == 0;
-    return 0 if grep { /linux|kernel/i } @held;
+    # unattended-upgrades matches each entry as a regular expression from the start of the package name, so the
+    # entries are tried against the kernel packages themselves. An entry that is not a valid expression fails.
+    for my $pattern (grep { length } @held) {
+        my $matcher = eval { qr/\A(?:$pattern)/ } or return 0;
+        return 0 if grep { $_ =~ $matcher } @kernel_packages;
+    }
     open(my $enabled, '-|', $systemctl, 'is-enabled', 'apt-daily-upgrade.timer') or return 0;
     my $state = do { local $/; <$enabled> } // '';
     close($enabled);

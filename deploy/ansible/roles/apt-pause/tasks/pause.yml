@@ -37,6 +37,14 @@
   # Run state, not configuration: recreated by every paused run, so it never reports a change.
   changed_when: false
 
+- name: Create the program directory
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
 - name: Install the apt timer resume program
   ansible.builtin.copy:
     dest: /usr/local/libexec/praho-apt-resume
@@ -58,14 +66,16 @@
       done < "$state"
       rm -f "$state"
 
-# A run that dies leaves this timer to bring the apt timers back; a run that finishes stops it.
+# A run that dies leaves this timer to bring the apt timers back; a run that finishes stops it. A timer an
+# interrupted earlier run armed is kept as it is: replacing it could leave a moment with no resume at all.
 - name: Arm the resume in case this run stops
   ansible.builtin.shell: |
     set -eu
-    systemctl stop praho-apt-resume.timer 2>/dev/null || true
+    systemctl is-active --quiet praho-apt-resume.timer && exit 0
     systemctl reset-failed praho-apt-resume.service praho-apt-resume.timer 2>/dev/null || true
     systemd-run --quiet --unit=praho-apt-resume --on-active="$AFTER" --timer-property=AccuracySec=1min \
       /usr/local/libexec/praho-apt-resume
+    systemctl is-active --quiet praho-apt-resume.timer
   environment:
     AFTER: "{{ praho_apt_resume_after | default('3h') }}"
   changed_when: false
@@ -83,7 +93,18 @@
   ansible.builtin.shell: |
     set -u
     deadline=$(( $(date +%s) + 1800 ))
-    while systemctl is-active --quiet apt-daily.service || systemctl is-active --quiet apt-daily-upgrade.service; do
+    # The apt services are oneshot: while one runs, systemd reports it "activating", not "active".
+    while :; do
+      busy=0
+      for unit in apt-daily.service apt-daily-upgrade.service; do
+        state=$(systemctl show "$unit" -p ActiveState --value) || { echo "cannot read $unit" >&2; exit 1; }
+        case "$state" in
+          inactive|failed|'') ;;
+          activating|active|deactivating|reloading|refreshing) busy=1 ;;
+          *) echo "unexpected state $state for $unit" >&2; exit 1 ;;
+        esac
+      done
+      [ "$busy" -eq 1 ] || break
       [ "$(date +%s)" -lt "$deadline" ] || { echo "apt is still busy after 30 minutes" >&2; exit 1; }
       sleep 5
     done
