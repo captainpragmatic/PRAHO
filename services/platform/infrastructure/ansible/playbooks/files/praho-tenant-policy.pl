@@ -106,6 +106,7 @@ my $fstab = '/etc/fstab';
 # Update safety.
 my $apt_config = '/usr/bin/apt-config';
 my $apt_pause_state = '/var/lib/praho/apt-pause/timers';
+my $apt_resume_failed = '/var/lib/praho/apt-pause/resume-failed';
 # The only packages PRAHO's unattended-upgrades template holds back (the panel updates through Platform). Any other
 # entry is drift: entries are regular expressions, so no other entry can be shown to leave the kernel alone.
 my %held_back_allowed = map { $_ => 1 } ('', 'webmin', 'virtualmin', 'usermin');
@@ -1195,6 +1196,8 @@ sub tenant_update_safety_ok {
     close($dump);
     return 0 unless $? == 0;
     return 0 if grep { !$held_back_allowed{$_} } @held;
+    # A resume that failed after a run's work completed stays visible until a later resume succeeds.
+    return 0 if -e $apt_resume_failed || -l $apt_resume_failed;
     open(my $enabled, '-|', $systemctl, 'is-enabled', 'apt-daily-upgrade.timer') or return 0;
     my $state = do { local $/; <$enabled> } // '';
     close($enabled);

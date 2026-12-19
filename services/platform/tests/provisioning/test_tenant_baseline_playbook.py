@@ -194,6 +194,21 @@ class UpdateSafetyTests(SimpleTestCase):
                     with self.subTest(playbook=name, task=task.get("name")):
                         self.assertEqual(task["ansible.builtin.apt"].get("lock_timeout"), 600)
 
+    def test_a_resume_failure_never_fails_the_ssh_handoff_and_is_left_as_a_marker(self) -> None:
+        play = yaml.safe_load((PLAYBOOKS / "ssh-hardening.yml").read_text())[0]
+        (resume,) = [task for task in play["post_tasks"] if task.get("name") == "Resume the apt timers"]
+        self.assertIs(resume["vars"]["praho_apt_resume_fatal"], False)
+        tasks = yaml.safe_load((ROLES / "apt-pause/tasks/resume.yml").read_text())
+        self.assertIn("praho_apt_resume_fatal | default(true)", tasks[0]["failed_when"])
+        marker = [task for task in tasks if (task.get("ansible.builtin.copy") or {}).get("dest") == "/var/lib/praho/apt-pause/resume-failed"]
+        self.assertEqual([task["when"] for task in marker], ["praho_apt_resume.rc != 0"])
+        # Every other entrypoint keeps a failed resume fatal.
+        for name in PACKAGE_ENTRYPOINTS:
+            if name == "ssh-hardening.yml":
+                continue
+            with self.subTest(playbook=name):
+                self.assertNotIn("praho_apt_resume_fatal", (PLAYBOOKS / name).read_text())
+
     def test_a_crowdsec_preview_or_disabled_run_pauses_nothing(self) -> None:
         play = yaml.safe_load((DEPLOY / "playbooks/crowdsec.yml").read_text())[0]
         for key in ("pre_tasks", "post_tasks"):

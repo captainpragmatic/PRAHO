@@ -321,6 +321,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
             "my $apt_config = '/usr/bin/apt-config';": f"my $apt_config = '{apt_config}';",
             "my $apt_pause_state = '/var/lib/praho/apt-pause/timers';": f"my $apt_pause_state = '{self.root}/apt-pause-timers';",
+            "my $apt_resume_failed = '/var/lib/praho/apt-pause/resume-failed';": f"my $apt_resume_failed = '{self.root}/resume-failed';",
             "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
                 "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
             ),
@@ -1583,6 +1584,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.assertEqual(self.check()["controls"]["update_safety"], "pass")
                 apply()
                 self.assertEqual(self.check()["controls"]["update_safety"], "fail")
+
+    def test_a_failed_resume_stays_visible_until_a_later_resume_succeeds(self) -> None:
+        self.update_host()
+        self.assertEqual(self.check()["controls"]["update_safety"], "pass")
+        (self.root / "resume-failed").write_text("systemctl start failed\n")
+        self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
     def test_only_the_templates_reviewed_packages_may_be_held_back(self) -> None:
         for entry, verdict in (

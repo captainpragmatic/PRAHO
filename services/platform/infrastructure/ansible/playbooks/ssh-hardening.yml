@@ -33,10 +33,13 @@
   roles:
     - ssh-hardening
   post_tasks:
+    # The SSH handoff is complete here; a resume failure must never stop Platform recording the verified port.
     - name: Resume the apt timers
       ansible.builtin.import_role:
         name: apt-pause
         tasks_from: resume
+      vars:
+        praho_apt_resume_fatal: false
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes
