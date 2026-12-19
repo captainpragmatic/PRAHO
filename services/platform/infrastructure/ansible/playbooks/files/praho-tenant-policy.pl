@@ -798,24 +798,46 @@ sub tenant_converge_pool {
     return scalar(@edits);
 }
 
-# Every file a site's vhosts log to under /var/log/virtualmin (logs elsewhere are not account logs).
-sub tenant_site_logs {
+# A path as Apache opens it, resolved lexically: "//", "/./" and "/../" never change which file is meant.
+sub tenant_lexical_path {
+    my ($path) = @_;
+    my @parts;
+    for my $part (split(m{/+}, $path)) {
+        next if $part eq '' || $part eq '.';
+        if ($part eq '..') { pop(@parts); next; }
+        push @parts, $part;
+    }
+    return '/'.join('/', @parts);
+}
+
+# Every file a site's vhosts log to, as (managed logs under /var/log/virtualmin, every file destination, errors).
+# Discovery never stops at the first problem: what it found is still checked, and what it could not read is
+# reported.
+sub tenant_site_log_discovery {
     my ($domain) = @_;
-    my %logs;
-    for my $pair (tenant_vhosts($domain)) {
+    my (%managed, %all, @errors);
+    my @vhosts = eval { tenant_vhosts($domain) };
+    if ($@) { chomp(my $error = $@); push @errors, $error; }
+    for my $pair (@vhosts) {
         for my $name (qw(CustomLog TransferLog ErrorLog)) {
             for my $value (&apache::find_directive($name, $pair->[1])) {
-                my ($path) = tenant_words($value);
-                next unless defined($path);
-                # Apache opens /var/log/virtualmin//x and /var/log/virtualmin/./x as the same file.
-                $path =~ s{/(?:\.?/)+}{/}g;
-                next unless $path =~ m{\A\Q$account_logs\E/};
-                die "Ambiguous account log path: $path\n" unless $path =~ m{\A\Q$account_logs\E/[^/]+\z} && $path !~ m{/\.\.?\z};
-                $logs{$path}++;
+                my ($raw) = tenant_words($value);
+                # Piped and syslog destinations are not files.
+                next unless defined($raw) && $raw =~ m{\A/};
+                my $path = tenant_lexical_path($raw);
+                # Claims stat the destination as written, so the kernel, not this parser, says which file it is.
+                $all{$raw}++;
+                next unless index($path, "$account_logs/") == 0;
+                # "//" and "/./" name the same file; a ".." component may not, once symlinks are involved.
+                if ($raw =~ m{(?:\A|/)\.\.(?:/|\z)} || $path !~ m{\A\Q$account_logs\E/[^/]+\z}) {
+                    push @errors, "Ambiguous account log path: $raw";
+                    next;
+                }
+                $managed{$path}++;
             }
         }
     }
-    return sort keys %logs;
+    return ([sort keys %managed], [sort keys %all], \@errors);
 }
 
 # A site's logs carry its own name, so no account is ever handed a log another site writes to.
@@ -824,19 +846,39 @@ sub tenant_log_named_for {
     return File::Basename::basename($path) =~ /\A\Q$domain->{'dom'}\E_/ ? 1 : 0;
 }
 
+# The identities a log path stands for: its own path and, when it exists, the file it reaches (through any
+# symlink: claims are read-only, every change goes through O_NOFOLLOW).
+sub tenant_log_keys {
+    my ($path) = @_;
+    my @keys = ("path:".tenant_lexical_path($path));
+    my @info = stat($path);
+    push @keys, "file:$info[0]:$info[1]" if @info;
+    return @keys;
+}
+
+# Why a log may not be handed to this account, if it may not.
+sub tenant_log_refusal {
+    my ($domain, $path, $account, $claims) = @_;
+    return "Log is not named for its site: $path" unless tenant_log_named_for($domain, $path);
+    return "Log exclusivity cannot be established: a site's logs cannot be read" if $claims->{'incomplete'};
+    for my $key (tenant_log_keys($path)) {
+        return "Log is shared with another account: $path" if grep { $_ ne $account } keys %{$claims->{'by'}{$key} || {}};
+    }
+    return undef;
+}
+
 # Whether any of a site's logs is not as it must be (or cannot be evaluated). One node-wide claim map per run.
 my $log_claims;
 sub tenant_logs_drift {
     my ($site, $owner, $account) = @_;
-    my @logs = eval { tenant_site_logs($site) };
-    return 1 if $@;
+    my ($logs, undef, $errors) = tenant_site_log_discovery($site);
+    return 1 if @$errors;
     $log_claims //= tenant_log_claims();
-    for my $path (@logs) {
-        return 1 unless tenant_log_named_for($site, $path) && tenant_log_ok($path, tenant_log_gid($owner));
-        my @info = lstat($path);
-        for my $key ("path:$path", @info ? ("file:$info[0]:$info[1]") : ()) {
-            return 1 if grep { $_ ne $account } keys %{$log_claims->{$key} || {}};
-        }
+    for my $path (@$logs) {
+        return 1 unless tenant_log_ok($path, tenant_log_gid($owner));
+        my $refusal = tenant_log_refusal($site, $path, $account, $log_claims);
+        # A shared log already private to this account still exposes another account's traffic.
+        return 1 if defined($refusal) && $refusal !~ /exclusivity cannot be established/;
     }
     return 0;
 }
@@ -853,17 +895,16 @@ sub tenant_log_ok {
     return $info[4] == 0 && $info[5] == $gid && ($info[2] & 07777) == 0640 ? 1 : 0;
 }
 
-# Which accounts each log file is written for, node-wide, by path and by file identity: a log is handed to an
-# account only if no other account's site writes to it.
+# Which accounts each log destination is written for, node-wide, by path and by the file it reaches. Any file
+# destination counts, inside /var/log/virtualmin or not, so no spelling or symlink hides a second writer.
 sub tenant_log_claims {
-    my %claims;
+    my %claims = (by => {}, incomplete => 0);
     for my $top (tenant_top_domains()) {
         for my $site (tenant_web_domains($top)) {
-            for my $path (eval { tenant_site_logs($site) }) {
-                $claims{"path:$path"}{$top->{'id'}}++;
-                my @info = lstat($path);
-                $claims{"file:$info[0]:$info[1]"}{$top->{'id'}}++ if @info;
-            }
+            my (undef, $all, $errors) = tenant_site_log_discovery($site);
+            # A vhost that cannot be read could write to any log: no grant can be proven exclusive meanwhile.
+            $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
+            for my $path (@$all) { $claims{'by'}{$_}{$top->{'id'}}++ for tenant_log_keys($path); }
         }
     }
     return \%claims;
@@ -871,14 +912,14 @@ sub tenant_log_claims {
 
 sub tenant_converge_logs {
     my ($domain, $owner, $account, $claims) = @_;
-    my ($changes, @errors) = (0);
-    for my $path (tenant_site_logs($domain)) {
-        my @info = lstat($path);
-        my @keys = ("path:$path", @info ? ("file:$info[0]:$info[1]") : ());
+    my ($logs, undef, $discovery_errors) = tenant_site_log_discovery($domain);
+    my ($changes, @errors) = (0, @$discovery_errors);
+    for my $path (@$logs) {
         my $ok = eval {
-            die "Log is not named for its site: $path\n" unless tenant_log_named_for($domain, $path);
-            die "Log is shared with another account: $path\n" if grep { grep { $_ ne $account } keys %{$claims->{$_} || {}} } @keys;
             return 1 if tenant_log_ok($path, tenant_log_gid($owner));
+            my $refusal = tenant_log_refusal($domain, $path, $account, $claims);
+            die "$refusal\n" if defined($refusal);
+            my @info = lstat($path);
             # O_NOFOLLOW: a log path must never lead root to change another file.
             sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())
                 or die "Account log cannot be opened safely: $path\n";

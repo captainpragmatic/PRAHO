@@ -126,6 +126,17 @@
     label: "{{ item.item.item }}"
   when: (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
 
+# A matching statoverride does not reset a file whose bits came back some other way; the live mode is held too.
+- name: Hold each recorded binary at the statoverride mode
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    mode: '0755'
+    follow: false
+  loop: "{{ tenant_suid_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists and item.stat.isreg and item.stat.mode != '0755'
+
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service
   ansible.builtin.copy:

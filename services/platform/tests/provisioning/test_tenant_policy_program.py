@@ -1162,6 +1162,44 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.vhost("169", dirs=[], scriptalias=[], errorlog=[f"{self.root}/logs/sub/../etab2.test_error_log"])
         self.assertEqual(self.check()["accounts"]["drift"], ["169:logs"])
 
+    def shared_log_pair(self) -> Path:
+        for identity, user in (("170", "aone"), ("171", "ztwo")):
+            self.account(identity, user, login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home=f"/home/{user}")
+        shared = self.root / "logs/aone.test_access_log"
+        shared.write_text("")
+        shared.chmod(0o600)
+        self.vhost("170", dirs=[], scriptalias=[], **self.logs("aone.test"))
+        return shared
+
+    def test_a_second_writer_through_a_symlink_or_another_spelling_is_still_a_second_writer(self) -> None:
+        shared = self.shared_log_pair()
+        alias = self.root / "logs/ztwo.test_access_log"
+        alias.symlink_to(shared)
+        parent_spelling = f"{self.root}/logs/../logs/aone.test_access_log"
+        for destination in (str(alias), parent_spelling, f"/srv/../{str(shared).lstrip('/')}"):
+            with self.subTest(destination=destination):
+                self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{destination} combined"])
+                refused = self.run_program("converge", "170")
+                self.assertIn("shared with another account", refused.stderr)
+                self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+
+    def test_no_log_is_handed_over_while_another_sites_logs_cannot_be_read(self) -> None:
+        shared = self.shared_log_pair()
+        # Account 171's web site has no resolvable vhost, so it could be writing anywhere.
+        refused = self.run_program("converge", "170")
+        self.assertIn("exclusivity cannot be established", refused.stderr)
+        self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+
+    def test_an_ambiguous_directive_never_stops_the_sites_other_logs(self) -> None:
+        self.account("172", "kapc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapc")
+        error = self.root / "logs/kapc.test_error_log"
+        error.write_text("")
+        error.chmod(0o644)
+        self.vhost("172", dirs=[], scriptalias=[], customlog=[f"{self.root}/logs/sub/kapc.test_access_log combined"], errorlog=[str(error)])
+        refused = self.run_program("converge", "172")
+        self.assertIn("Ambiguous account log path", refused.stderr)
+        self.assertEqual(error.stat().st_mode & 0o7777, 0o640)
+
     def test_a_reload_pending_for_another_fpm_service_is_not_this_sites_drift(self) -> None:
         self.account("164", "chib2", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib2")
         self.vhost("164", dirs=[], scriptalias=[])

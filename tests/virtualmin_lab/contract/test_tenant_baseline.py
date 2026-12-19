@@ -407,3 +407,9 @@ def test_the_stripped_suid_bits_stay_off_through_a_package_reinstall(lab: Lab) -
     )
     assert lab.exec("stat", "-c", "%a", "/usr/bin/chfn").strip() == "755"
     assert report(lab)["controls"]["suid"] == "pass"
+    # A bit restored some other way, with the statoverride still in place, is reset by the next hardening run.
+    lab.exec("chmod", "4755", "/usr/bin/chfn")
+    assert report(lab)["controls"]["suid"] == "fail"
+    harden_webmin(lab)
+    assert lab.exec("stat", "-c", "%a", "/usr/bin/chfn").strip() == "755"
+    assert report(lab)["controls"]["suid"] == "pass"
