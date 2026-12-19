@@ -1,7 +1,7 @@
 ---
 # Pause the apt timers for a package-mutating run on a hosting node (ADR-0078), so unattended-upgrades never holds the dpkg lock
-# under a PRAHO step. The timers' state before the first paused run is kept on disk: a run that stops anywhere
-# still gets them back, from the next run's resume or, at the latest, from the resume timer armed here.
+# under a PRAHO step. A run that stops anywhere still gets them back, from the next run's resume or, at the latest,
+# from the resume timer this pause arms.
 
 - name: Create the apt pause state directory
   ansible.builtin.file:
@@ -19,76 +19,18 @@
     group: root
     mode: '0755'
 
-- name: Install the apt timer resume program
+- name: Install the apt pause program
   ansible.builtin.copy:
-    dest: /usr/local/libexec/praho-apt-resume
+    src: praho-apt-pause
+    dest: /usr/local/libexec/praho-apt-pause
     owner: root
     group: root
     mode: '0700'
-    content: |
-      #!/bin/sh
-      # Managed by PRAHO (ADR-0078): start the apt timers PRAHO paused, then forget the pause.
-      set -eu
-      state=/var/lib/praho/apt-pause/timers
-      [ -f "$state" ] || exit 0
-      while read -r timer; do
-        case "$timer" in
-          apt-daily.timer|apt-daily-upgrade.timer) systemctl start "$timer" ;;
-          '') ;;
-          *) echo "praho-apt-resume: unexpected timer $timer" >&2; exit 1 ;;
-        esac
-      done < "$state"
-      rm -f "$state"
 
-# A run that dies leaves this timer to bring the apt timers back; a run that finishes stops it. Each run arms its
-# own, with a full window, and only then retires any an interrupted earlier run left, so a resume is always armed.
-- name: Arm the resume in case this run stops
-  ansible.builtin.shell: |
-    set -eu
-    unit="praho-apt-resume-$(date +%s%N)"
-    systemd-run --quiet --unit="$unit" --on-active="$AFTER" --timer-property=AccuracySec=1min \
-      /usr/local/libexec/praho-apt-resume
-    systemctl is-active --quiet "$unit.timer"
-    for old in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume*' | awk '{ print $1 }'); do
-      [ "$old" = "$unit.timer" ] || systemctl stop "$old" || true
-    done
-  environment:
-    AFTER: "{{ praho_apt_resume_after | default('3h') }}"
-  changed_when: false
-
-# After arming: an older resume that fired meanwhile has started the timers and dropped its record, so the record
-# written here is the true state again.
-# An enabled timer is one that runs at boot, so it is the state to come back to, even if an interrupted earlier run
-# left it stopped.
-- name: Read which apt timers are enabled
-  ansible.builtin.command:
-    argv: [systemctl, is-enabled, apt-daily.timer, apt-daily-upgrade.timer]
-  register: praho_apt_timers_live
-  changed_when: false
-  failed_when: praho_apt_timers_live.stdout_lines | length != 2
-
-# Only the first pause records, so a run never forgets what an interrupted earlier run paused.
-- name: Record which apt timers PRAHO pauses
-  ansible.builtin.copy:
-    dest: /var/lib/praho/apt-pause/timers
-    owner: root
-    group: root
-    mode: '0600'
-    force: false
-    content: |
-      {% for timer, state in ['apt-daily.timer', 'apt-daily-upgrade.timer'] | zip(praho_apt_timers_live.stdout_lines) %}
-      {% if state | trim == 'enabled' %}
-      {{ timer }}
-      {% endif %}
-      {% endfor %}
-  # Run state, not configuration: recreated by every paused run, so it never reports a change.
-  changed_when: false
-
+# One locked step records what to restore, arms a resume bound to this pause and stops the timers (see the program).
 - name: Pause the apt timers
-  ansible.builtin.systemd:
-    name: "{{ item }}"
-    state: stopped
-  loop: [apt-daily.timer, apt-daily-upgrade.timer]
+  ansible.builtin.command:
+    argv: [/usr/local/libexec/praho-apt-pause, pause, "{{ praho_apt_resume_after | default('3h') }}"]
   changed_when: false
 
 # A run the timers already started is waited for, never interrupted. Any other holder of the dpkg lock is waited

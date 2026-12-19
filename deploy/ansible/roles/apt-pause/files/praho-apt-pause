@@ -1,0 +1,67 @@
+#!/bin/sh
+# Managed by PRAHO (ADR-0078): pause the apt timers for a package-mutating run, and bring them back.
+#
+#   praho-apt-pause pause AFTER   record the timers to restore, arm a resume after AFTER, stop the timers
+#   praho-apt-pause resume [GEN]  start the recorded timers and forget the pause; with GEN, only that pause's own
+#
+# The record's first line is the generation of the pause that owns it. Every pause takes a new generation and arms
+# a resume bound to it, so a resume armed by an earlier, interrupted run can never act on a later pause, even if it
+# was already running when the later pause began. Both modes hold one lock for their whole critical section.
+set -eu
+state_dir=/var/lib/praho/apt-pause
+record=$state_dir/timers
+timers="apt-daily.timer apt-daily-upgrade.timer"
+
+exec 9>"$state_dir/lock"
+flock 9
+
+case "${1:-}" in
+  pause)
+    after=${2:?usage: praho-apt-pause pause AFTER}
+    generation=$(date +%s%N)
+    # Only the first pause decides what to restore: after an interrupted run the timers read stopped, which is not
+    # their real state. An enabled timer is one that runs at boot, so it is the state to come back to.
+    if [ -f "$record" ]; then
+      restore=$(tail -n +2 "$record")
+    else
+      restore=""
+      for timer in $timers; do
+        if [ "$(systemctl is-enabled "$timer" 2>/dev/null || true)" = enabled ]; then restore="$restore$timer
+"; fi
+      done
+    fi
+    printf '%s\n%s' "$generation" "$restore" > "$record.new"
+    chmod 0600 "$record.new"
+    mv -f "$record.new" "$record"
+    unit="praho-apt-resume-$generation"
+    systemd-run --quiet --unit="$unit" --on-active="$after" --timer-property=AccuracySec=1min \
+      /usr/local/libexec/praho-apt-pause resume "$generation"
+    systemctl is-active --quiet "$unit.timer"
+    # Only now, with this pause's resume armed, are older ones retired.
+    for old in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'); do
+      [ "$old" = "$unit.timer" ] || systemctl stop "$old" || true
+    done
+    for timer in $timers; do systemctl stop "$timer"; done
+    ;;
+  resume)
+    [ -f "$record" ] || exit 0
+    if [ -n "${2:-}" ] && [ "$(head -n 1 "$record")" != "$2" ]; then exit 0; fi
+    tail -n +2 "$record" | while read -r timer; do
+      case "$timer" in
+        apt-daily.timer|apt-daily-upgrade.timer) systemctl start "$timer" ;;
+        '') ;;
+        *) echo "praho-apt-pause: unexpected timer $timer" >&2; exit 1 ;;
+      esac
+    done
+    rm -f "$record"
+    if [ -z "${2:-}" ]; then
+      for unit in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'); do
+        systemctl stop "$unit" || true
+      done
+    fi
+    ;;
+  *)
+    echo "usage: praho-apt-pause pause AFTER | resume [GENERATION]" >&2
+    exit 2
+    ;;
+esac

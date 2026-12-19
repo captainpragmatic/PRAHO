@@ -433,7 +433,8 @@ def apt_timer_state(lab: Lab) -> tuple[str, str, str]:
     timers = lab.exec("sh", "-c", "systemctl is-active apt-daily.timer apt-daily-upgrade.timer | tr '\\n' ' '").strip()
     armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume*'"
     resume = "active" if lab.exec("sh", "-c", f"{armed} || true").strip() else "inactive"
-    paused = lab.exec("sh", "-c", "cat /var/lib/praho/apt-pause/timers 2>/dev/null | tr -s '\\n' ' ' || true").strip()
+    # The record's first line is the generation of the pause that owns it.
+    paused = lab.exec("sh", "-c", "tail -n +2 /var/lib/praho/apt-pause/timers 2>/dev/null | tr -s '\\n' ' ' || true").strip()
     return timers, resume, paused
 
 
@@ -456,6 +457,9 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
         # While paused with a recorded, armed resume, update safety still holds.
         assert report(lab)["controls"]["update_safety"] == "pass"
+        # A resume armed by an earlier pause never acts on this one.
+        lab.exec("/usr/local/libexec/praho-apt-pause", "resume", "1")
+        assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
         # The armed resume (here started early instead of waiting hours) brings back exactly what was paused.
         lab.exec(
             "sh", "-c",
@@ -465,7 +469,7 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         assert apt_timer_state(lab)[0::2] == ("active active", "")
     finally:
         lab.exec("sh", "-c", f"[ -d {blocker} ] || {{ rm -f {blocker} && mkdir -m 0700 {blocker}; }}")
-        lab.exec("sh", "-c", "/usr/local/libexec/praho-apt-resume || true")
+        lab.exec("sh", "-c", "/usr/local/libexec/praho-apt-pause resume || true")
     harden_webmin(lab)
     assert apt_timer_state(lab) == ("active active", "inactive", "")
 

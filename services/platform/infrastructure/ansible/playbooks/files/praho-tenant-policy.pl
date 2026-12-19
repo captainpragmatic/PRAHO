@@ -88,24 +88,9 @@ my $fstab = '/etc/fstab';
 # Update safety.
 my $apt_config = '/usr/bin/apt-config';
 my $apt_pause_state = '/var/lib/praho/apt-pause/timers';
-# Names the kernel's packages take on Debian and Ubuntu nodes: a held-back entry matching any of them holds the kernel.
-my @kernel_packages = qw(linux-image-amd64 linux-image-arm64 linux-image-6.1.0-30-amd64 linux-image-6.1.0-30-cloud-amd64
-    linux-generic linux-image-generic linux-image-virtual linux-image-6.8.0-51-generic linux-modules-6.8.0-51-generic
-    linux-headers-generic linux-generic-hwe-24.04 linux-image-generic-hwe-24.04 linux-image-7.0.0-15-generic
-    linux-modules-7.0.0-15-generic linux-image-12.0.0-1-generic linux-image-6.12.0-1-amd64);
-my $python = '/usr/bin/python3';
-# argv: count, that many patterns, then package names. Prints "unheld" only when every pattern compiles and none
-# matches a kernel package.
-my $held_kernel_judge = <<'PY';
-import re, sys
-count = int(sys.argv[1])
-patterns, names = sys.argv[2:2 + count], sys.argv[2 + count:]
-try:
-    compiled = [re.compile(pattern) for pattern in patterns]
-except re.error:
-    sys.exit(1)
-print("held" if any(pattern.match(name) for pattern in compiled for name in names) else "unheld")
-PY
+# The only packages PRAHO's unattended-upgrades template holds back (the panel updates through Platform). Any other
+# entry is drift: entries are regular expressions, so no other entry can be shown to leave the kernel alone.
+my %held_back_allowed = map { $_ => 1 } ('', 'webmin', 'virtualmin', 'usermin');
 my %kernel_sysctls = (
     'kernel.yama.ptrace_scope' => 2, 'kernel.dmesg_restrict' => 1, 'kernel.kptr_restrict' => 2, 'fs.suid_dumpable' => 0,
     'vm.unprivileged_userfaultfd' => 0, 'kernel.perf_event_paranoid' => 3, 'kernel.unprivileged_bpf_disabled' => 1,
@@ -1083,30 +1068,12 @@ sub tenant_gid_has_accounts {
 
 # Security updates keep flowing: the kernel is never held back, and the upgrade timer is enabled and running,
 # unless a PRAHO run paused it with a recorded resume.
-sub tenant_installed_kernel_packages {
-    open(my $list, '-|', $dpkg_query, '-W', '-f', '${Package}\n', 'linux-image-*', 'linux-modules-*', 'linux-generic*')
-        or return;
-    my @names = grep { /\Alinux-[a-z0-9.+-]+\z/ } map { chomp; $_ } <$list>;
-    close($list);
-    return @names;
-}
-
 sub tenant_update_safety_ok {
     open(my $dump, '-|', $apt_config, 'dump', 'Unattended-Upgrade::Package-Blacklist') or return 0;
     my @held = map { /\A\S+\s+"(.*)";\s*\z/ ? $1 : () } <$dump>;
     close($dump);
     return 0 unless $? == 0;
-    # unattended-upgrades applies each entry with Python's re.match, so Python judges them, against the kernel
-    # packages this node has installed plus the names a kernel takes on supported releases. An entry Python cannot
-    # compile fails.
-    my @patterns = grep { length } @held;
-    if (@patterns) {
-        my @names = (@kernel_packages, tenant_installed_kernel_packages());
-        open(my $judge, '-|', $python, '-I', '-c', $held_kernel_judge, scalar(@patterns), @patterns, @names) or return 0;
-        my $verdict = do { local $/; <$judge> } // '';
-        close($judge);
-        return 0 unless $? == 0 && $verdict eq "unheld\n";
-    }
+    return 0 if grep { !$held_back_allowed{$_} } @held;
     open(my $enabled, '-|', $systemctl, 'is-enabled', 'apt-daily-upgrade.timer') or return 0;
     my $state = do { local $/; <$enabled> } // '';
     close($enabled);

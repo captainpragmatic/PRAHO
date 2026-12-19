@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import ClassVar
@@ -290,7 +289,6 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $kernel_dropin = '/etc/sysctl.d/99-praho-kernel.conf';": f"my $kernel_dropin = '{self.root}/99-praho-kernel.conf';",
             "my $fstab = '/etc/fstab';": f"my $fstab = '{self.root}/fstab';",
             "my $apt_config = '/usr/bin/apt-config';": f"my $apt_config = '{apt_config}';",
-            "my $python = '/usr/bin/python3';": f"my $python = '{sys.executable}';",
             "my $apt_pause_state = '/var/lib/praho/apt-pause/timers';": f"my $apt_pause_state = '{self.root}/apt-pause-timers';",
             "my (undef, undef, $proc_gid, $proc_members) = getgrnam('proc');": (
                 "my ($proc_gid, $proc_members) = (990, $ENV{'PROC_MEMBERS'} // '');"
@@ -780,9 +778,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         link.symlink_to(outside / ".htaccess")
         refused = self.run_program("converge", "133")
         self.assertIn("Refused .htaccess in", refused.stderr)
-        # A link the owner cannot follow is reported, never passed.
-        (outside / ".htaccess").chmod(0)
-        self.addCleanup((outside / ".htaccess").chmod, 0o644)
+        # A link that cannot be followed is reported, never passed (a loop fails for root too; the lab proves the
+        # owner-only case on a real node).
+        link.unlink()
+        link.symlink_to(link)
         self.assertIn("cannot be read", self.run_program("converge", "133").stderr)
         # A dangling link is an absent .htaccess to Apache, and to the walk.
         link.unlink()
@@ -1416,9 +1415,6 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.check()["controls"]["update_safety"], "pass")
         breaks = {
             "kernel-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "linux-image-amd64";\n'),
-            "everything-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: ".*";\n'),
-            "generic-held": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: ".*-generic$";\n'),
-            "invalid-entry": lambda: self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "linux-(";\n'),
             "disabled": lambda: (self.root / "enabled-apt-daily-upgrade.timer").write_text("disabled\n"),
             "stopped": (self.root / "active-apt-daily-upgrade.timer").unlink,
             "apt-config": lambda: (self.root / "apt-config-fails").write_text(""),
@@ -1431,33 +1427,30 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 apply()
                 self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
-    def test_held_entries_are_judged_as_python_compiles_and_matches_them(self) -> None:
+    def test_only_the_templates_reviewed_packages_may_be_held_back(self) -> None:
         for entry, verdict in (
+            ("virtualmin", "pass"),
+            ("usermin", "pass"),
+            # Entries are regular expressions; none but the reviewed names can be shown to leave the kernel alone.
+            ("util-linux", "fail"),
             ("linux-image-7", "fail"),
             ("linux-image-(?!6[.]8[.])[0-9].*-generic$", "fail"),
-            # Perl accepts this with a warning; Python refuses to compile it, so unattended-upgrades cannot use it.
-            ("linux-image-[0-9]{2,1}", "fail"),
-            ("webmin", "pass"),
+            (".*", "fail"),
         ):
             with self.subTest(entry=entry):
                 self.update_host()
                 self.append("apt-blacklist", f'Unattended-Upgrade::Package-Blacklist:: "{entry}";\n')
                 self.assertEqual(self.check()["controls"]["update_safety"], verdict)
 
-    def test_a_held_package_whose_name_mentions_linux_is_not_the_kernel(self) -> None:
-        self.update_host()
-        self.append("apt-blacklist", 'Unattended-Upgrade::Package-Blacklist:: "util-linux";\n')
-        self.assertEqual(self.check()["controls"]["update_safety"], "pass")
-
     def test_a_paused_upgrade_timer_passes_only_with_its_resume_recorded_and_armed(self) -> None:
         self.update_host()
         (self.root / "active-apt-daily-upgrade.timer").unlink()
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
-        (self.root / "apt-pause-timers").write_text("apt-daily.timer\napt-daily-upgrade.timer\n")
+        (self.root / "apt-pause-timers").write_text("1766000000000000000\napt-daily.timer\napt-daily-upgrade.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
         (self.root / "armed-resume").write_text("")
         self.assertEqual(self.check()["controls"]["update_safety"], "pass")
-        (self.root / "apt-pause-timers").write_text("apt-daily.timer\n")
+        (self.root / "apt-pause-timers").write_text("1766000000000000000\napt-daily.timer\n")
         self.assertEqual(self.check()["controls"]["update_safety"], "fail")
 
     def test_unknown_operations_and_ids_are_refused(self) -> None:

@@ -173,7 +173,6 @@ class UpdateSafetyTests(SimpleTestCase):
                 self.assertTrue(all(pause < index < resume for index in changes), [names[i] for i in changes])
                 # The wait for a running apt job and the armed resume come before the first package change.
                 self.assertLess(names.index("Wait for a running apt or unattended-upgrades job"), min(changes))
-                self.assertLess(names.index("Arm the resume in case this run stops"), pause)
 
     def test_no_other_node_playbook_changes_packages(self) -> None:
         for path in sorted(PLAYBOOKS.glob("*.yml")):
@@ -202,10 +201,10 @@ class UpdateSafetyTests(SimpleTestCase):
             self.assertIn("crowdsec_enabled", bracket["when"])
             self.assertIn("not (crowdsec_policy_preview", bracket["when"])
 
-    def test_the_resume_starts_only_the_two_apt_timers(self) -> None:
-        tasks = {task.get("name"): task for task in _expanded("virtualmin_harden.yml")}
-        program = tasks["Install the apt timer resume program"]["ansible.builtin.copy"]["content"]
+    def test_the_pause_program_owns_its_record_and_starts_only_the_two_apt_timers(self) -> None:
+        program = (ROLES / "apt-pause/files/praho-apt-pause").read_text()
         self.assertIn("apt-daily.timer|apt-daily-upgrade.timer) systemctl start", program)
-        record = tasks["Record which apt timers PRAHO pauses"]["ansible.builtin.copy"]
-        # Only the first pause records, so an interrupted run's stopped timers are never taken as their real state.
-        self.assertIs(record["force"], False)
+        # One lock for both modes, and a resume bound to the pause that armed it.
+        self.assertIn("flock 9", program)
+        self.assertIn('/usr/local/libexec/praho-apt-pause resume "$generation"', program)
+        self.assertIn('[ "$(head -n 1 "$record")" != "$2" ]', program)
