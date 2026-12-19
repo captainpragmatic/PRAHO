@@ -54,12 +54,20 @@ def _count(value: object) -> int:
     return value
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A repeated key could hide a failing verdict behind a later passing one."""
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
 def parse_tenant_row(services: list[str]) -> dict[str, object]:
     rows = [row for row in services if row.split(" ", 1)[0] == TENANT_ROW]
     if len(rows) != 1:
         _tenant_fail("missing tenant report" if not rows else "duplicate tenant reports")
     try:
-        report = json.loads(rows[0].partition(" ")[2])
+        report = json.loads(rows[0].partition(" ")[2], object_pairs_hook=_unique_keys)
     except ValueError:
         _tenant_fail("malformed tenant report")
     if not isinstance(report, dict) or set(report) != {"schema", "controls", "accounts"}:
@@ -69,7 +77,7 @@ def parse_tenant_row(services: list[str]) -> dict[str, object]:
     controls = report["controls"]
     if not isinstance(controls, dict) or set(controls) != TENANT_CONTROLS:
         _tenant_fail("unreviewed tenant control set")
-    if any(verdict not in VERDICTS for verdict in controls.values()):
+    if any(not isinstance(verdict, str) or verdict not in VERDICTS for verdict in controls.values()):
         _tenant_fail("unreviewed tenant control verdict")
     accounts = report["accounts"]
     if not isinstance(accounts, dict) or set(accounts) != {"checked", "drift", "dirty", "failed"}:

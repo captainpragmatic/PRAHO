@@ -31,7 +31,8 @@ PROFILES = frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CRO
 CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE})
 TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
 TENANT_POLICY = "/usr/local/libexec/praho-tenant-policy"
-TENANT_CHECK_TIMEOUT = 120
+# Well inside the 120-second budget Platform gives the whole inspection play.
+TENANT_CHECK_TIMEOUT = 45
 GATEWAY_COMMAND = "sudo -n /usr/local/libexec/praho-crowdsec-gateway"
 CROWDSEC_TABLES = {"ip": "praho_crowdsec4", "ip6": "praho_crowdsec6"}
 CROWDSEC_UNIT_SHA256 = {
@@ -226,12 +227,21 @@ def inspect(
     }
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate key in tenant report")
+    return dict(pairs)
+
+
 def inspect_tenant() -> list[str]:
     """The node's own tenant baseline report; a missing or failing checker yields no row, so it cannot qualify."""
     if not Path(TENANT_POLICY).is_file():
         return []
     try:
-        report = json.loads(command([TENANT_POLICY, "check"], timeout=TENANT_CHECK_TIMEOUT))
+        report = json.loads(
+            command([TENANT_POLICY, "check"], timeout=TENANT_CHECK_TIMEOUT), object_pairs_hook=_unique_keys
+        )
     except (ValueError, subprocess.TimeoutExpired):
         return []
     return ["PRAHO_TENANT_V1 " + json.dumps(report, sort_keys=True, separators=(",", ":"))]

@@ -154,6 +154,24 @@ class TenantEvidenceTests(UnitTestCase):
         with self.assertRaisesMessage(ValidationError, "malformed tenant report"):
             verify_tenant_baseline(["PRAHO_TENANT_V1 {not json"], profiles.TENANT_PROFILE)
 
+    def test_repeated_keys_cannot_hide_a_failing_verdict_or_a_dirty_account(self) -> None:
+        canonical = json.dumps(tenant_report(), sort_keys=True)
+        for name, raw in (
+            ("control", canonical.replace('"cgi": "pass"', '"cgi": "fail", "cgi": "pass"')),
+            ("account field", canonical.replace('"dirty": 0', '"dirty": 1, "dirty": 0')),
+            ("section", canonical.replace('"schema": 1', '"schema": 2, "schema": 1')),
+        ):
+            self.assertNotEqual(raw, canonical, name)
+            with self.subTest(name=name), self.assertRaisesMessage(ValidationError, "malformed tenant report"):
+                verify_tenant_baseline(["PRAHO_TENANT_V1 " + raw], profiles.TENANT_PROFILE)
+
+    def test_non_string_verdicts_are_a_validation_error_not_a_crash(self) -> None:
+        for verdict in ([], {}, None, 1):
+            report = tenant_report()
+            report["controls"] = {**dict.fromkeys(TENANT_CONTROLS, "pass"), "cgi": verdict}
+            with self.subTest(verdict=verdict), self.assertRaisesMessage(ValidationError, "verdict"):
+                verify_tenant_baseline([tenant_row(report)], profiles.TENANT_PROFILE)
+
     def test_a_fully_drifted_report_still_fits_one_bounded_services_row(self) -> None:
         report = tenant_report(
             {"drift": [f"{10**15 + index}:update_safety" for index in range(16)]},
@@ -175,6 +193,8 @@ class TenantProfileSelectionTests(TestCase):
         self.server.refresh_from_db()
 
     def test_the_tenant_profile_is_selectable_and_binds_into_the_connection_identity(self) -> None:
+        VirtualminServer.objects.filter(pk=self.server.pk).update(legacy_security_admission=True)
+        self.server.refresh_from_db()
         base_identity = security.connection_identity(self.server)
         self.select(profiles.TENANT_PROFILE)
         self.assertEqual(security.selected_profile(self.server), profiles.TENANT_PROFILE)
@@ -251,6 +271,19 @@ class InspectorTenantRowTests(UnitTestCase):
         command.assert_called_once_with([self.module.TENANT_POLICY, "check"], timeout=self.module.TENANT_CHECK_TIMEOUT)
         self.assertEqual(rows, [tenant_row(report).replace(": ", ":").replace(", ", ",")])
         verify_tenant_baseline(rows, profiles.TENANT_PROFILE)
+
+    def test_a_report_with_a_repeated_key_yields_no_row(self) -> None:
+        raw = json.dumps(tenant_report(), sort_keys=True).replace('"kernel": "pass"', '"kernel": "fail", "kernel": "pass"')
+        with (
+            patch.object(self.module.Path, "is_file", return_value=True),
+            patch.object(self.module, "command", return_value=raw),
+        ):
+            self.assertEqual(self.module.inspect_tenant(), [])
+
+    def test_the_checker_deadline_leaves_room_inside_the_inspection_play(self) -> None:
+        from apps.provisioning.virtualmin_security_tasks import INSPECTION_TIMEOUT_SECONDS  # noqa: PLC0415
+
+        self.assertLessEqual(self.module.TENANT_CHECK_TIMEOUT * 2, INSPECTION_TIMEOUT_SECONDS)
 
     def test_a_missing_failing_or_hung_checker_yields_no_row(self) -> None:
         with patch.object(self.module.Path, "is_file", return_value=False):

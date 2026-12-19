@@ -30,6 +30,8 @@ from .virtualmin_security_execution import (
 from .virtualmin_security_models import NodeSecurityExecution, NodeSecurityReview
 from .virtualmin_security_policy import selected_network_preparation
 
+INSPECTION_TIMEOUT_SECONDS = 120
+
 
 def collect_inspection(server: VirtualminServer) -> dict[str, object]:
     identity = connection_identity(server)
@@ -42,7 +44,7 @@ def collect_inspection(server: VirtualminServer) -> dict[str, object]:
             "security_crowdsec_helper_sha256": EXPECTED_HELPER_SHA256,
             "security_crowdsec_lock_sha256": EXPECTED_ARTIFACT_LOCK_SHA256,
         },
-        timeout_seconds=120,
+        timeout_seconds=INSPECTION_TIMEOUT_SECONDS,
     )
     if result.is_err() or not result.unwrap().success:
         raise ValidationError(
