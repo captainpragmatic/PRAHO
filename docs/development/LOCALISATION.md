@@ -121,6 +121,22 @@ prior language policy.
 HTML date inputs and machine-readable timestamp attributes retain their wire
 formats. Explicit Romanian date utilities remain available for documents.
 
+### Fiscal dates (ADR-0071)
+
+Fiscal values are the operator's calendar (`TIME_ZONE`) whatever zone is active, which is why no request may activate one:
+
+- "today" is `apps.common.utils.operator_today()`, the day of an instant `operator_local_date()`, an operator midnight
+  `operator_start_of_day()`; any other conversion names `timezone.get_default_timezone()`;
+- customer-facing dates are `format_document_date()` (`DD.MM.YYYY`) or `format_document_datetime()`
+  (`DD.MM.YYYY HH:MM`, operator wall clock); API and machine fields stay ISO;
+- subscription anchors and periods follow the operator calendar (see ADR-0071).
+
+`make lint-fiscal-dates` (phase 15 of `make lint`, and a pre-commit hook) enforces this with
+`scripts/lint_fiscal_dates.py`. Rules: `now-date`, `now-calendar-attr`, `naive-datetime-now` and `banned-clock` in
+`services/*/apps`; `fiscal-localdate`, `fiscal-localtime` and `fiscal-make-aware` in billing and
+`common/tax_service.py`. Exceptions go in `scripts/fiscal_dates_allowlist.txt` as
+`path::Qualified.function::rule::count  # reason`; the count is exact, and an entry that matches nothing fails.
+
 ## Portal propagation
 
 Maintenance windows keep their permitted calendar timezone separate from the viewer's display timezone.

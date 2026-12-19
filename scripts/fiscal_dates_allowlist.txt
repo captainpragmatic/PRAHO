@@ -1,0 +1,5 @@
+# Wrong-calendar clock lint allowlist (scripts/lint_fiscal_dates.py, ADR-0071).
+# Format: path::Qualified.function::rule::count  # reason
+# The count is exact: a further unsafe call in the same function fails, and an entry that
+# matches nothing fails as stale.
+services/platform/apps/provisioning/acme_client.py::LibraryAcmeClient.complete::naive-datetime-now::1  # the acme library compares this deadline with naive local datetimes

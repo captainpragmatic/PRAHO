@@ -2,23 +2,24 @@
 
 import io
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from dateutil.relativedelta import relativedelta
 from django.contrib.auth.hashers import check_password
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
+from freezegun import freeze_time
 
 from apps.billing.models import Currency, Invoice, Subscription
 from apps.billing.plan_change_coverage import load_plan_coverage
 from apps.billing.proforma_service import ProformaPaymentService
-from apps.billing.recurring_billing import RecurringBillingOrchestrator
+from apps.billing.recurring_billing import RecurringBillingOrchestrator, operator_anchor_day, operator_shift_months
 from apps.common.credential_vault import get_credential_vault
 from apps.common.types import Ok
 from apps.customers.models import Customer
@@ -99,7 +100,8 @@ class NativeCommercialSetupTests(TestCase):
     def test_new_historical_initial_world_reaches_real_paid_current_cycle_without_clock_override(self):
 
         subscription = initialize_commercial_subscription(self.service, self.product, self.boundary)
-        initial_end = self.boundary - relativedelta(months=1)
+        # One operator-calendar month before the boundary, as the renewal will advance it (#778).
+        initial_end = operator_shift_months(self.boundary, -1, operator_anchor_day(self.boundary))
         self.assertEqual(subscription.current_period_end, initial_end)
         self.assertEqual(subscription.status, "active")
         result = RecurringBillingOrchestrator.prepare_due_proformas()
@@ -132,6 +134,13 @@ class NativeCommercialSetupTests(TestCase):
         for boundary in (timezone.now() - timedelta(seconds=1), timezone.now() + timedelta(days=1)):
             with self.subTest(boundary=boundary), self.assertRaises(ValueError):
                 initialize_commercial_subscription(self.service, self.product, boundary)
+        self.assertFalse(Subscription.objects.exists())
+
+    def test_a_boundary_whose_previous_month_falls_in_a_dst_gap_is_refused(self):
+        # 03:30 on 29 April a month earlier is 03:30 on 29 March 2026, inside the spring gap (#778).
+        boundary = datetime(2026, 4, 29, 3, 30, tzinfo=ZoneInfo("Europe/Bucharest"))
+        with freeze_time(boundary - timedelta(minutes=75)), self.assertRaisesMessage(ValueError, "not representable"):
+            initialize_commercial_subscription(self.service, self.product, boundary)
         self.assertFalse(Subscription.objects.exists())
 
     def test_new_owner_password_is_supported_by_production_hashers_before_first_save(self):

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import ROUND_UP, Decimal
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -621,15 +621,18 @@ class Subscription(ConcurrentTransitionMixin, models.Model):
 
     def activate(self, user: Any = None) -> None:
         """Activate the subscription."""
-        from .recurring_billing import next_billing_period_end  # noqa: PLC0415
+        from .recurring_billing import next_billing_period_end, operator_anchor_day  # noqa: PLC0415
 
         now = timezone.now()
 
         with transaction.atomic():
             self._activate_now()
+            if self.started_at is None:
+                # The first paid period starts now: its operator day is the canonical anchor, whatever
+                # was written when the row was created (#778).
+                self.billing_anchor_day = operator_anchor_day(now)
             self.started_at = self.started_at or now
             self.current_period_start = now
-            self.billing_anchor_day = self.billing_anchor_day or now.day
             self.current_period_end = next_billing_period_end(
                 now,
                 self.billing_cycle,
@@ -652,13 +655,20 @@ class Subscription(ConcurrentTransitionMixin, models.Model):
             )
 
     def start_trial(self, trial_days: int, user: Any = None) -> None:
-        """Start a trial period."""
+        """Start a trial period.
+
+        The trial lasts `trial_days` operator calendar days, and the first paid period starts when it
+        ends, so the trial end's operator day is the canonical billing anchor (#778).
+        """
+        from .recurring_billing import operator_anchor_day, operator_shift_days  # noqa: PLC0415
+
         now = timezone.now()
 
         with transaction.atomic():
             self._start_trial_now()
             self.trial_start = now
-            self.trial_end = now + timedelta(days=trial_days)
+            self.trial_end = operator_shift_days(now, trial_days)
+            self.billing_anchor_day = operator_anchor_day(self.trial_end)
             self.current_period_start = now
             self.current_period_end = self.trial_end
             self.next_billing_date = self.trial_end
@@ -739,33 +749,85 @@ class Subscription(ConcurrentTransitionMixin, models.Model):
             )
 
     def resume(self, user: Any = None) -> None:
-        """Resume a paused subscription."""
+        """Resume a paused subscription.
+
+        The row is reloaded under its lock and the resume is computed and written from that committed
+        state: an instance loaded earlier may hold a period or anchor another transaction has since
+        changed, and saving it would both move the renewal from the wrong boundary and overwrite them.
+        """
         if self.status != "paused":
             raise ValidationError(_("Can only resume paused subscriptions"))
 
         with transaction.atomic():
-            self._resume_now()
+            # Subscription before BillingCycle, the order payment convergence and failure handling use,
+            # so moving the renewal cycle below cannot deadlock against them.
+            fresh = Subscription.objects.select_for_update(of=("self",)).get(pk=self.pk)
+            if fresh.status != "paused":
+                raise ValidationError(_("Can only resume paused subscriptions"))
+            fresh._resume_now()
 
             # Extend period by paused duration (must happen before clearing paused_at)
-            if self.paused_at:
-                paused_duration = timezone.now() - self.paused_at
-                self.current_period_end += paused_duration
-                self.next_billing_date += paused_duration
-                if self.next_proforma_at is not None:
-                    self.next_proforma_at += paused_duration
-                if self.next_charge_at is not None:
-                    self.next_charge_at += paused_duration
+            if fresh.paused_at:
+                paused_duration = timezone.now() - fresh.paused_at
+                paused_period_end = fresh.current_period_end
+                fresh.current_period_end += paused_duration
+                fresh.next_billing_date += paused_duration
+                if fresh.next_proforma_at is not None:
+                    fresh.next_proforma_at += paused_duration
+                if fresh.next_charge_at is not None:
+                    fresh.next_charge_at += paused_duration
 
-            self.paused_at = None
-            self.resume_at = None
+                fresh._follow_resumed_boundary(paused_period_end)
 
-            self.save()
+            fresh.paused_at = None
+            fresh.resume_at = None
+
+            fresh.save(
+                update_fields=[
+                    "status",
+                    "current_period_end",
+                    "next_billing_date",
+                    "next_proforma_at",
+                    "next_charge_at",
+                    "paused_at",
+                    "resume_at",
+                    "updated_at",
+                ]
+            )
+            self.refresh_from_db()
 
             log_security_event(
                 event_type="subscription_resumed",
                 details={"subscription_id": str(self.id)},
                 user_email=user.email if user else None,
             )
+
+    def _follow_resumed_boundary(self, paused_period_end: datetime) -> None:
+        """Move a not-yet-prepared renewal cycle to the period boundary a resume moved (#778).
+
+        A prepared cycle (a document issued or a collection under way), a started one or one with frozen
+        terms stays where it is; payment convergence then refuses it as overlapping the extended
+        period, for an operator to resolve.
+        """
+        from .metering_models import BillingCycle  # noqa: PLC0415
+        from .recurring_billing import is_movable_cycle, next_billing_period_end  # noqa: PLC0415
+
+        cycle = (
+            BillingCycle.objects.select_for_update(of=("self",))
+            .filter(subscription=self, period_start=paused_period_end)
+            .first()
+        )
+        if cycle is None or not is_movable_cycle(cycle):
+            return
+        cycle.period_start = self.current_period_end
+        cycle.period_end = next_billing_period_end(
+            self.current_period_end,
+            self.billing_cycle,
+            anchor_day=self.billing_anchor_day,
+            custom_cycle_days=self.custom_cycle_days,
+        )
+        cycle.charge_scheduled_at = self.next_charge_at
+        cycle.save(update_fields=["period_start", "period_end", "charge_scheduled_at", "updated_at"])
 
     def renew(self, user: Any = None) -> None:
         """Reject unverified renewal; convergence owns paid entitlement."""

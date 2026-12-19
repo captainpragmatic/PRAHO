@@ -17,6 +17,7 @@ from django.utils.translation import gettext_lazy as _
 from django_fsm import FSMField, transition
 
 from apps.common.constants import FILE_SIZE_CONVERSION_FACTOR_FLOAT
+from apps.common.utils import operator_today
 
 
 class SupportCategory(models.Model):
@@ -262,7 +263,7 @@ class Ticket(models.Model):
         Format: TK{YEAR}-{8_RANDOM_CHARS} where chars are A-Z0-9.
         Handles collisions by retrying with a new random suffix.
         """
-        year = timezone.now().year
+        year = operator_today().year
         prefix = f"TK{year}-"
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 

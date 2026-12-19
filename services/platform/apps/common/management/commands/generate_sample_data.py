@@ -46,7 +46,7 @@ from apps.billing.subscription_models import Subscription, SubscriptionItem
 from apps.common.cnp_validator import CNPValidator
 from apps.common.financial_arithmetic import calculate_line_totals
 from apps.common.legal import LegalDocument, publish_legal_document
-from apps.common.utils import operator_local_date
+from apps.common.utils import operator_local_date, operator_today
 from apps.customers.models import (
     Customer,
     CustomerAddress,
@@ -2882,7 +2882,7 @@ class Command(BaseCommand):
             code="USD", defaults={"name": "US Dollar", "symbol": "$", "decimals": 2}
         )
 
-        today = timezone.now().date()
+        today = operator_today()
         historical = today - timedelta(days=30)
 
         rates = [

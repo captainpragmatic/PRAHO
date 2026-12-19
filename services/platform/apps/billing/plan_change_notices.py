@@ -12,6 +12,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from apps.common.utils import format_document_datetime
 from apps.customers.services import get_customer_locale
 from apps.notifications.services import EmailResult, EmailService, EmailSuppressionService
 from apps.provisioning.hosting_limit_policy import HostingAssignmentTerms
@@ -118,7 +119,7 @@ def plan_change_notice_context(change: PlanChange, customer: Customer) -> dict[s
         "next_recurring_total": f"{Decimal(recurring['total_cents']) / 100:.2f}",
         "next_recurring_tax": f"{Decimal(recurring['tax_cents']) / 100:.2f}",
         "currency": change.currency_id,
-        "effective_date": timezone.localtime(change.effective_at).isoformat(),
+        "effective_date": format_document_datetime(change.effective_at),
         "plan_change_status": change.status,
     }
 

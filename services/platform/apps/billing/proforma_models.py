@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterable
-from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar, TypedDict, cast
 
@@ -33,6 +32,7 @@ from apps.common.cnp_validator import validate_cnp
 from apps.common.fields import EncryptedTextField
 from apps.common.financial_arithmetic import HasLineTotals, calculate_document_totals, calculate_line_totals
 from apps.common.transactional_save import TransactionalSaveModel
+from apps.common.utils import operator_start_of_day
 from apps.common.validators import log_security_event
 
 from .currency_models import Currency
@@ -216,7 +216,7 @@ class ProformaInvoice(TransactionalSaveModel):
             return timezone.now() > self.valid_until
         else:
             # It's a date object, convert to datetime
-            valid_until_datetime = timezone.make_aware(datetime.combine(self.valid_until, datetime.min.time()))
+            valid_until_datetime = operator_start_of_day(self.valid_until)
             return timezone.now() > valid_until_datetime
 
     @property

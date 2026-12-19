@@ -171,6 +171,15 @@ repos:
         files: ^(services/platform/apps/.*\.py|scripts/lint_cross_app_model_imports\.py|scripts/cross_app_model_imports_baseline\.txt)$
         pass_filenames: false
 
+      # Wrong-calendar clock lint: UTC-day reads and zone-less fiscal dates (ADR-0071)
+      - id: fiscal-dates-check
+        name: "Dates: Wrong-Calendar Clock Lint (ADR-0071)"
+        entry: scripts/run_project_python
+        args: [scripts/lint_fiscal_dates.py]
+        language: system
+        files: ^(services/(platform|portal)/apps/.*\.py|scripts/lint_fiscal_dates\.py|scripts/fiscal_dates_allowlist\.txt)$
+        pass_filenames: false
+
       # FSM guardrail lint — detects FSM bypass patterns (ADR-0034)
       - id: fsm-guardrail-check
         name: "FSM: Guardrail Lint (ADR-0034)"

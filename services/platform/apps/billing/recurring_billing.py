@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import calendar
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from apps.common.row_locks import lock_many_and_load
 from apps.common.types import Err, Ok, Result
-from apps.common.utils import operator_local_date
+from apps.common.utils import operator_local_date, operator_today
 from apps.settings.services import SettingsService
 
 from .config import FIXED_RENEWAL_COLLECTION_LEAD_DAYS, get_invoice_generation_lead_days
@@ -55,6 +55,44 @@ def unmanaged_auto_renew_service_count() -> int:
     ).count()
 
 
+def _operator_instant(day: date, wall: time) -> datetime:
+    """The UTC instant of an operator wall-clock time (#778, ADR-0071).
+
+    fold=0 and the UTC round trip are the normalisation: a time inside the spring gap moves forward
+    (03:30 on the last Sunday of March is 04:30 EEST), and an ambiguous autumn time takes its first
+    occurrence. Returning UTC means a value computed here equals the same value read back from the
+    database; a zone-local aware datetime can compare unequal to its own instant (PEP 495).
+    """
+    zone = timezone.get_default_timezone()
+    return datetime.combine(day, wall).replace(tzinfo=zone, fold=0).astimezone(UTC)
+
+
+def _operator_wall(instant: datetime) -> tuple[date, time]:
+    local = timezone.localtime(instant, timezone.get_default_timezone())
+    return local.date(), local.time().replace(tzinfo=None)
+
+
+def operator_anchor_day(instant: datetime) -> int:
+    """The billing anchor of a first paid period starting at `instant`: its operator day of month."""
+    return _operator_wall(instant)[0].day
+
+
+def operator_shift_days(instant: datetime, days: int) -> datetime:
+    """`days` operator calendar days later (or earlier), at the same operator wall time, in UTC."""
+    day, wall = _operator_wall(instant)
+    return _operator_instant(day + timedelta(days=days), wall)
+
+
+def operator_shift_months(instant: datetime, months: int, anchor_day: int) -> datetime:
+    """`months` operator calendar months later (or earlier), on `anchor_day` clamped to the month's length."""
+    if not 1 <= anchor_day <= _MAX_BILLING_ANCHOR_DAY:
+        raise ValueError("anchor_day must be between 1 and 31")
+    day, wall = _operator_wall(instant)
+    target = day.replace(day=1) + relativedelta(months=months)
+    last_day = calendar.monthrange(target.year, target.month)[1]
+    return _operator_instant(target.replace(day=min(anchor_day, last_day)), wall)
+
+
 def next_billing_period_end(
     current_period_end: datetime,
     billing_cycle: str,
@@ -62,37 +100,58 @@ def next_billing_period_end(
     anchor_day: int | None = None,
     custom_cycle_days: int | None = None,
 ) -> datetime:
-    """Advance a period with calendar arithmetic while preserving its original anchor."""
+    """Advance a period on the operator's calendar, keeping its canonical anchor (#778).
+
+    The anchor is the operator day of the first paid period start, written once by creation,
+    activation or the start of a trial (and migration 0024 for older rows); it is used as given,
+    never inferred, so a month-end anchor clamps in a short month and comes back in the next one.
+    Custom cycles count operator calendar days.
+    """
     if billing_cycle == "custom":
         if custom_cycle_days is None or custom_cycle_days < 1:
             raise ValueError("custom_cycle_days must be positive for a custom billing cycle")
-        return current_period_end + timedelta(days=custom_cycle_days)
+        return operator_shift_days(current_period_end, custom_cycle_days)
 
     months = _CYCLE_MONTHS.get(billing_cycle)
     if months is None:
         raise ValueError(f"Unsupported billing cycle: {billing_cycle}")
 
-    resolved_anchor = anchor_day or current_period_end.day
-    if not 1 <= resolved_anchor <= _MAX_BILLING_ANCHOR_DAY:
-        raise ValueError("anchor_day must be between 1 and 31")
+    anchor = anchor_day if anchor_day is not None else operator_anchor_day(current_period_end)
+    return operator_shift_months(current_period_end, months, anchor)
 
-    target_month = current_period_end.replace(day=1) + relativedelta(months=months)
-    last_day = calendar.monthrange(target_month.year, target_month.month)[1]
-    return target_month.replace(day=min(resolved_anchor, last_day))
+
+def renewal_schedule(period_end: datetime, invoice_lead_days: int) -> tuple[datetime, datetime]:
+    """Notice and charge times for a renewal at `period_end`: operator calendar days before it."""
+    return (
+        operator_shift_days(period_end, -invoice_lead_days),
+        operator_shift_days(period_end, -FIXED_RENEWAL_COLLECTION_LEAD_DAYS),
+    )
 
 
 def fixed_renewal_schedule(period_end: datetime) -> tuple[datetime, datetime]:
     """Return the proforma-notice and automatic-charge times for a fixed renewal."""
-    invoice_lead_days = get_invoice_generation_lead_days()
-    return (
-        period_end - timedelta(days=invoice_lead_days),
-        period_end - timedelta(days=FIXED_RENEWAL_COLLECTION_LEAD_DAYS),
-    )
+    return renewal_schedule(period_end, get_invoice_generation_lead_days())
 
 
 def usage_collection_schedule(period_end: datetime) -> tuple[datetime, datetime]:
     """Return postpaid usage notice and charge times after the measured period closes."""
-    return period_end, period_end + timedelta(days=7)
+    return period_end, operator_shift_days(period_end, 7)
+
+
+def is_prepared_cycle(cycle: BillingCycle) -> bool:
+    """A cycle with a document or a collection under way is a commitment: never moved or recomputed."""
+    return bool(
+        cycle.proforma_id or cycle.invoice_id or cycle.usage_invoice_id or cycle.collection_status != "unbilled"
+    )
+
+
+def is_movable_cycle(cycle: BillingCycle) -> bool:
+    """A cycle whose period may still move: unprepared, not started, and with no frozen terms.
+
+    An active cycle accumulates usage against its period and a frozen one refuses period changes
+    (BillingCycle.save), so only an upcoming, unfrozen, unprepared cycle can follow a moved boundary.
+    """
+    return not is_prepared_cycle(cycle) and cycle.status == "upcoming" and cycle.terms_frozen_at is None
 
 
 class RecurringCollectionGate:
@@ -289,8 +348,8 @@ def _resolve_due_unprepared_cycle(
     """Reconcile one fixed-renewal schedule and return its due unprepared cycle."""
     from .metering_models import BillingCycle  # noqa: PLC0415
 
-    expected_proforma_at = subscription.current_period_end - timedelta(days=invoice_lead_days)
     period_start = subscription.current_period_end
+    expected_proforma_at, expected_charge_at = renewal_schedule(period_start, invoice_lead_days)
     period_end = next_billing_period_end(
         period_start,
         subscription.billing_cycle,
@@ -302,16 +361,22 @@ def _resolve_due_unprepared_cycle(
         .filter(subscription=subscription, period_start=period_start)
         .first()
     )
-    if cycle and cycle.period_end != period_end:
-        errors.append(f"Cycle {cycle.id} period does not match subscription {subscription.subscription_number}")
+    if cycle and not _cycle_matches(cycle, period_end, subscription, errors):
         return None
-    if cycle and (cycle.proforma_id or cycle.invoice_id or cycle.collection_status != "unbilled"):
+    if cycle and is_prepared_cycle(cycle):
         return None
 
-    if subscription.next_proforma_at != expected_proforma_at:
+    # Only the unprepared path reaches here, so a corrected schedule never moves a commitment.
+    if (subscription.next_proforma_at, subscription.next_charge_at) != (expected_proforma_at, expected_charge_at):
         subscription.next_proforma_at = expected_proforma_at
         subscription.next_billing_date = expected_proforma_at
-        subscription.save(update_fields=["next_proforma_at", "next_billing_date", "updated_at"])
+        subscription.next_charge_at = expected_charge_at
+        subscription.save(update_fields=["next_proforma_at", "next_billing_date", "next_charge_at", "updated_at"])
+    if cycle and cycle.charge_scheduled_at != expected_charge_at:
+        # Collection reads the cycle's own charge time, so it follows the corrected schedule too.
+        cycle.charge_scheduled_at = expected_charge_at
+        cycle.save(update_fields=["charge_scheduled_at", "updated_at"])
+    # The exact calendar deadline; discovery's cutoff is a day wider (see prepare_due_proformas).
     if expected_proforma_at > run_at:
         return None
 
@@ -327,12 +392,23 @@ def _resolve_due_unprepared_cycle(
                 "charge_scheduled_at": subscription.next_charge_at,
             },
         )
-    if cycle.period_end != period_end:
-        errors.append(f"Cycle {cycle.id} period does not match subscription {subscription.subscription_number}")
+    if not _cycle_matches(cycle, period_end, subscription, errors):
         return None
-    if cycle.proforma_id or cycle.invoice_id or cycle.collection_status != "unbilled":
+    if is_prepared_cycle(cycle):
         return None
     return cycle, period_end
+
+
+def _cycle_matches(cycle: BillingCycle, period_end: datetime, subscription: Subscription, errors: list[str]) -> bool:
+    """A stored cycle must end where the operator-calendar formula says, compared as UTC instants.
+
+    There is deliberately no second, legacy formula: migration 0024 moved every unprepared cycle onto
+    the new arithmetic, and a prepared one that disagrees is a stop for an operator (ADR-0071).
+    """
+    if cycle.period_end.astimezone(UTC) == period_end.astimezone(UTC):
+        return True
+    errors.append(f"Cycle {cycle.id} period does not match subscription {subscription.subscription_number}")
+    return False
 
 
 class RecurringBillingOrchestrator:
@@ -378,7 +454,10 @@ class RecurringBillingOrchestrator:
             reconcile_expired_credits()
             release_expired_reservations()
             invoice_lead_days = get_invoice_generation_lead_days()
-            preparation_cutoff = run_at + timedelta(days=invoice_lead_days)
+            # A day wider than the lead time: the notice deadline is operator calendar days before the
+            # period end, which across the autumn change is 23 elapsed hours closer than whole days.
+            # The exact deadline is applied per subscription in _resolve_due_unprepared_cycle.
+            preparation_cutoff = run_at + timedelta(days=invoice_lead_days + 1)
             with transaction.atomic():
                 policy = get_selling_currency_policy(lock=True)
                 due_subscriptions = (
@@ -469,7 +548,7 @@ class RecurringBillingOrchestrator:
                                 assert_currency_issuable,
                             )
 
-                            assert_currency_issuable(first_terms.currency.code, timezone.localdate())
+                            assert_currency_issuable(first_terms.currency.code, operator_today())
                             customer = first_subscription.customer
                             billing_address = customer.get_billing_address()
                             bill_to_country = billing_country_code(getattr(billing_address, "country", ""))

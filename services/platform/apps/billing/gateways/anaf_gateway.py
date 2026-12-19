@@ -22,10 +22,10 @@ from typing import Any
 
 from django.conf import settings
 from django.core.cache import cache
-from django.utils import timezone
 
 from apps.common.cui_validator import CUIValidator
 from apps.common.outbound_http import OutboundPolicy, OutboundSecurityError, safe_request
+from apps.common.utils import operator_today
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +176,7 @@ class AnafGateway:
 
         if not counters.claim(SPACING_KEY, SPACING_SECONDS, secrets.token_hex(8)):
             return AnafLookup(api_available=False, rate_limited=True)
-        answer = _ask_anaf(missing, on_date or timezone.localdate())
+        answer = _ask_anaf(missing, on_date or operator_today())
         if answer is None:
             return AnafLookup(api_available=False)
 

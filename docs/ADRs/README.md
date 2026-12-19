@@ -38,6 +38,7 @@ providing a historical record of why the system is built the way it is.
 |---|-------|--------|------|
 | [ADR-0077](ADR-0077-etckeeper-configuration-history.md) | /etc configuration history with etckeeper | Accepted | 2026-12-18 |
 | [ADR-0076](ADR-0076-one-node-lts.md) | One node LTS: Ubuntu 26.04 with the distribution PHP | Accepted | 2026-12-16 |
+| [ADR-0071](ADR-0071-utc-clocks-operator-fiscal-dates-viewer-display.md) | UTC clocks, operator fiscal dates, viewer display | Accepted | 2026-12-18 |
 | [ADR-0075](ADR-0075-database-files-outside-the-kernel-quota.md) | Database files stay outside the kernel quota | Accepted | 2026-11-10 |
 | [ADR-0074](ADR-0074-paid-hosting-plan-changes.md) | Paid hosting plan changes | Proposed | 2026-11-04 |
 | [ADR-0067](ADR-0067-crowdsec-independent-host-protection.md) | CrowdSec independent host protection and Platform pull | Accepted design; simulation qualification | 2026-11-03 |
@@ -225,6 +226,7 @@ Billing Ownership
 - [ADR-0062](ADR-0062-deployment-branding-layer.md) — a deployment is env + settings + a brand folder: brand (`company.brand_name`, `BRAND_DIR`), public company identity, the env-only fiscal seller that production requires, and legal documents staff publish as immutable releases
 
 ### 💰 Business & Domain
+- [ADR-0071](ADR-0071-utc-clocks-operator-fiscal-dates-viewer-display.md) — fiscal dates are the operator's calendar whatever zone is active (`operator_today()`); subscription anchors are written once and periods advance on the operator calendar in UTC instants; logs are UTC; a lint enforces it
 - [ADR-0019](ADR-0019-virtualmin-automatic-provisioning.md) — VirtualMin provisioning
 - [ADR-0020](ADR-0020-async-task-processing-architecture.md) — Django-Q2 async tasks
 - [ADR-0025](ADR-0025-monetary-amounts-in-cents.md) — Monetary amounts in cents
@@ -241,8 +243,8 @@ Billing Ownership
 
 ## Statistics
 
-- **Total ADRs**: 72 (ADR-0001 through ADR-0068, ADR-0074 to ADR-0077)
-- **Active**: 66 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
+- **Total ADRs**: 73 (ADR-0001 through ADR-0068, ADR-0071, ADR-0074 to ADR-0077)
+- **Active**: 67 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
 - **Partially Superseded**: 1
 - **Superseded / Historical**: 5
-- **Next available**: ADR-0078 (ADR-0069 to ADR-0073 are reserved by #784/#785, #786, #778, #779 and #787)
+- **Next available**: ADR-0078 (ADR-0069, ADR-0070, ADR-0072 and ADR-0073 are reserved by #784/#785, #786, #779 and #787)

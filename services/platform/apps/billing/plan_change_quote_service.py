@@ -19,6 +19,7 @@ from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from apps.common.tax_service import TaxService, VATCalculationResult
+from apps.common.utils import operator_local_date, operator_today
 from apps.provisioning.hosting_limit_policy import BYTES_PER_MIB
 
 from .metering_models import BillingCycle
@@ -473,7 +474,7 @@ def _create_proforma(change: PlanChange, customer: Customer, service: Service) -
     tax_quote, tax_result = _calculate_tax(customer, [part.net_cents for part in parts])
     if tax_quote != change.quote_snapshot.get("tax_quote"):
         raise PlanChangeConflict(_("The fiscal tax classification or amounts changed. Request a fresh quote."))
-    assert_currency_issuable(change.currency_id, timezone.localdate())
+    assert_currency_issuable(change.currency_id, operator_today())
     sequence, _created = ProformaSequence.objects.get_or_create(scope="plan_change")
     sequence = ProformaSequence.objects.select_for_update(of=("self",)).get(pk=sequence.pk)
     identity = get_customer_fiscal_identity(customer)
@@ -522,8 +523,8 @@ def _create_proforma(change: PlanChange, customer: Customer, service: Service) -
             tax_rate=rate,
             tax_cents=tax,
             line_total_cents=part.net_cents + tax,
-            period_start=timezone.localdate(part.slice_start),
-            period_end=timezone.localdate(part.period_end),
+            period_start=operator_local_date(part.slice_start),
+            period_end=operator_local_date(part.period_end),
             tax_category_code=tax_quote["policy"]["category"],
             sort_order=part.ordinal,
         )

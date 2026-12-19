@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, NotSupportedError, models, transaction
-from django.utils import timezone
 from django.utils.translation import gettext as _
 from django_fsm import ConcurrentTransition, TransitionNotAllowed
 
@@ -20,6 +19,7 @@ from apps.common.operator import operator_country
 from apps.common.row_locks import lock_many_and_load
 from apps.common.transactions import best_effort_atomic
 from apps.common.types import EmailAddress, Err, Ok, Result
+from apps.common.utils import operator_today
 from apps.common.validators import log_security_event
 from apps.products.models import Product
 from apps.provisioning.service_models import Service, ServicePlan
@@ -468,7 +468,8 @@ class OrderNumberingService:
         """
         from .models import Order  # Circular: same-app  # noqa: PLC0415  # Deferred: avoids circular import
 
-        current_year = timezone.now().year
+        # The operator's year: on 1 January before 02:00 Bucharest the UTC year is still the old one.
+        current_year = operator_today().year
         # Use first 8 characters of UUID hex (no hyphens) as customer identifier
         customer_id = str(customer.pk).replace("-", "")[:8].upper()
         prefix = f"ORD-{current_year}-{customer_id}"
@@ -479,7 +480,6 @@ class OrderNumberingService:
         qs = Order.objects.filter(
             customer=customer,
             order_number__startswith=prefix,
-            created_at__year=current_year,
         ).order_by("-order_number")
         try:
             latest_order = qs.select_for_update(of=("self",)).first()

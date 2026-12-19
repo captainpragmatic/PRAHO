@@ -8,7 +8,7 @@ from __future__ import annotations
 import hmac
 import secrets
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import wraps
 from typing import Any, TypeVar
 
@@ -120,6 +120,19 @@ def operator_local_date(dt: datetime) -> date:
     return timezone.localdate(dt, timezone.get_default_timezone())
 
 
+def operator_today() -> date:
+    """Today on the operator's calendar (TIME_ZONE), never the UTC day or an activated zone (#778)."""
+    return operator_local_date(timezone.now())
+
+
+def operator_start_of_day(day: date) -> datetime:
+    """The instant the operator's calendar day `day` begins, as an aware datetime (#778).
+
+    Midnight is never inside a DST gap in the zones PRAHO allows (Bucharest changes at 03:00 and 04:00).
+    """
+    return timezone.make_aware(datetime.combine(day, time.min), timezone.get_default_timezone())
+
+
 def format_document_date(dt: datetime) -> str:
     """A document date as the operator's calendar day, DD.MM.YYYY (invoice PDFs, emails).
 
@@ -127,6 +140,11 @@ def format_document_date(dt: datetime) -> str:
     assumed to be UTC: callers holding an already-local wall clock keep working.
     """
     return (operator_local_date(dt) if timezone.is_aware(dt) else dt).strftime("%d.%m.%Y")
+
+
+def format_document_datetime(dt: datetime) -> str:
+    """An instant as the operator's wall clock, DD.MM.YYYY HH:MM (customer mail that names a time, #778)."""
+    return timezone.localtime(dt, timezone.get_default_timezone()).strftime("%d.%m.%Y %H:%M")
 
 
 # ===============================================================================

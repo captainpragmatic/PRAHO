@@ -27,6 +27,7 @@ from apps.common.constants import (
     SECONDS_PER_TWO_DAYS,
     SECONDS_PER_WEEK,
 )
+from apps.common.utils import operator_today
 
 register = template.Library()
 
@@ -352,7 +353,7 @@ def contract_number_format(value: str) -> str:
 
     # If it looks like a simple number, format it nicely
     if contract_num.isdigit():
-        year = timezone.now().year
+        year = operator_today().year
         return f"CRM-{year}-{contract_num.zfill(6)}"
 
     return contract_num

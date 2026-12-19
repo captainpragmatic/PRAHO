@@ -12,7 +12,8 @@ from collections.abc import Sequence
 from django.core.checks import Error, Tags, register
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError, InterfaceError, connections, router
-from django.utils import timezone
+
+from apps.common.utils import operator_today
 
 
 def _column_installed(alias: str, table: str, column_name: str) -> bool:
@@ -43,7 +44,7 @@ def check_billing_default_currency(*, databases: Sequence[str] | None = None, **
         if not _column_installed(alias, SystemSetting._meta.db_table, "revision"):
             return []
         policy = get_selling_currency_policy()
-        assert_currency_issuable(policy.currency_code, timezone.localdate())
+        assert_currency_issuable(policy.currency_code, operator_today())
     except (CurrencyValidationError, CurrencyNotIssuableError) as exc:
         return [
             Error(

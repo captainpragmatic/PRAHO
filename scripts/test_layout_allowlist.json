@@ -61,7 +61,9 @@
     "test_first_render_labels_the_panel",
     "test_hover_styling_follows_selection",
     "test_keyboard_navigation_roves_activates_and_wraps",
-    "test_ticket_mobile_responsiveness"
+    "test_ticket_mobile_responsiveness",
+    "GunicornLogsInUtcTests.test_access_log_time_is_utc",
+    "GunicornLogsInUtcTests.test_error_log_time_is_utc"
   ],
   "allowed_duplicate_name_patterns": [
     "^BlockTagTests\\.test_",
@@ -151,6 +153,8 @@
     "RealTabTests.test_the_tablist_is_named": "Intentional Platform/Portal copies: each service renders the shared button component through its own ui_components tag, kept in parity; both suites execute.",
     "RealTabTests.test_the_tabs_component_owns_the_state_through_data_not_spliced_values": "Intentional Platform/Portal copies: each service renders the shared button component through its own ui_components tag, kept in parity; both suites execute.",
     "RealTabTests.test_values_are_escaped_even_when_marked_safe": "Intentional Platform/Portal copies: each service renders the shared button component through its own ui_components tag, kept in parity; both suites execute.",
-    "RefusalTests.test_misuse_is_refused": "Intentional Platform/Portal copies: each service renders the shared button component through its own ui_components tag, kept in parity; both suites execute."
+    "RefusalTests.test_misuse_is_refused": "Intentional Platform/Portal copies: each service renders the shared button component through its own ui_components tag, kept in parity; both suites execute.",
+    "GunicornLogsInUtcTests.test_access_log_time_is_utc": "Intentional Platform/Portal copies: each isolated service tests its own Gunicorn logger; both suites execute.",
+    "GunicornLogsInUtcTests.test_error_log_time_is_utc": "Intentional Platform/Portal copies: each isolated service tests its own Gunicorn logger; both suites execute."
   }
 }

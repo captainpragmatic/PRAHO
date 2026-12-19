@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict
@@ -21,6 +21,7 @@ from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from apps.common.operator import operator_country
+from apps.common.utils import operator_start_of_day, operator_today
 
 if TYPE_CHECKING:
     from apps.billing.tax_models import TaxRule
@@ -190,7 +191,7 @@ class TaxConfiguration:
             country_code = "RO"
 
         # One date for the whole lookup: the rule is chosen for it, and the cache expires with it.
-        lookup_date = timezone.localdate()
+        lookup_date = operator_today()
 
         # Check cache first
         cache_key = f"{cls.CACHE_KEY_PREFIX}:{country_code}"
@@ -254,7 +255,7 @@ class TaxConfiguration:
         belong to the next day. Compared as instants, so a DST change cannot shift it; zero or
         less means the date is over and the rate must not be cached at all.
         """
-        end_of_lookup_date = timezone.make_aware(datetime.combine(lookup_date + timedelta(days=1), time.min))
+        end_of_lookup_date = operator_start_of_day(lookup_date + timedelta(days=1))
         return min(cls.CACHE_TIMEOUT, int(end_of_lookup_date.timestamp() - timezone.now().timestamp()))
 
     @classmethod
@@ -266,7 +267,7 @@ class TaxConfiguration:
             )
 
             # A rule is in force for a local calendar date; the UTC date lags it by up to three hours.
-            today = on_date if on_date is not None else timezone.localdate()
+            today = on_date if on_date is not None else operator_today()
             return (
                 TaxRule.objects.filter(country_code=country_code.upper(), tax_type="vat", valid_from__lte=today)
                 .filter(models.Q(valid_to__isnull=True) | models.Q(valid_to__gte=today))

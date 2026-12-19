@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 from django.core import mail
 from django.core.cache import cache
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from apps.customers.models import Customer
 from apps.notifications.models import (
@@ -149,8 +150,8 @@ class InvoiceEmailRomanianDateTests(TestCase):
 
         context = self._sent_context(EmailService.send_invoice_created, invoice)
 
-        self.assertEqual(context["invoice_date"], "2026-01-01")
-        self.assertEqual(context["due_date"], "2026-01-31")
+        self.assertEqual(context["invoice_date"], "01.01.2026")
+        self.assertEqual(context["due_date"], "31.01.2026")
 
     def test_invoice_created_email_falls_back_to_created_at_when_never_issued(self):
         """A draft that was never formally issued has no issued_at; the creation instant is
@@ -163,7 +164,7 @@ class InvoiceEmailRomanianDateTests(TestCase):
 
         context = self._sent_context(EmailService.send_invoice_created, invoice)
 
-        self.assertEqual(context["invoice_date"], "2026-01-01")
+        self.assertEqual(context["invoice_date"], "01.01.2026")
         self.assertEqual(context["due_date"], "N/A")
 
     def test_invoice_paid_email_uses_romanian_summer_date(self):
@@ -178,7 +179,7 @@ class InvoiceEmailRomanianDateTests(TestCase):
 
         context = self._sent_context(EmailService.send_invoice_paid, invoice)
 
-        self.assertEqual(context["paid_date"], "2026-06-16")
+        self.assertEqual(context["paid_date"], "16.06.2026")
 
     def test_payment_reminder_email_uses_romanian_due_date(self):
         """The reminder's due_date must agree with the DueDate on the invoice documents."""
@@ -190,7 +191,23 @@ class InvoiceEmailRomanianDateTests(TestCase):
 
         context = self._sent_context(EmailService.send_payment_reminder, invoice)
 
-        self.assertEqual(context["due_date"], "2026-01-31")
+        self.assertEqual(context["due_date"], "31.01.2026")
+
+    def test_email_dates_ignore_an_activated_viewer_zone(self):
+        """Customer emails carry the operator's day as DD.MM.YYYY, like the attached PDF (#778),
+        even while a New York zone is active: 22:30 UTC on 31 December is 1 January in Bucharest."""
+        invoice = self._invoice(
+            number="INV-EMAIL-TZ5",
+            issued_at=datetime(2026, 12, 31, 22, 30, tzinfo=UTC),
+            due_at=datetime(2027, 1, 30, 22, 30, tzinfo=UTC),
+        )
+
+        with timezone.override("America/New_York"):
+            created = self._sent_context(EmailService.send_invoice_created, invoice)
+            reminder = self._sent_context(EmailService.send_payment_reminder, invoice)
+
+        self.assertEqual((created["invoice_date"], created["due_date"]), ("01.01.2027", "31.01.2027"))
+        self.assertEqual(reminder["due_date"], "31.01.2027")
 
 
 class EmailServiceBasicTests(TestCase):

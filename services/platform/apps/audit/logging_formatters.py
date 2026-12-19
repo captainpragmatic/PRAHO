@@ -17,7 +17,7 @@ import os
 import socket
 import threading
 import traceback
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 from django.conf import settings
@@ -71,6 +71,15 @@ def clear_audit_context() -> None:
 # =============================================================================
 # LOG FILTERS
 # =============================================================================
+
+
+def _utc_timestamp(created: float) -> str:
+    """A record's creation time as naive-UTC ISO text plus "Z", e.g. 2026-01-01T00:00:00.123456Z.
+
+    The exact text feeds the audit integrity chain, so it keeps the shape utcfromtimestamp gave
+    (deprecated since Python 3.12); an aware datetime would print "+00:00" instead.
+    """
+    return datetime.fromtimestamp(created, tz=UTC).replace(tzinfo=None).isoformat() + "Z"
 
 
 class AuditContextFilter(logging.Filter):
@@ -157,7 +166,7 @@ class SIEMJSONFormatter(logging.Formatter):
 
     def _build_base_entry(self, record: logging.LogRecord) -> dict[str, Any]:
         """Build base log entry structure"""
-        timestamp = datetime.utcfromtimestamp(record.created).isoformat() + "Z"
+        timestamp = _utc_timestamp(record.created)
 
         return {
             # Timestamp (ISO 8601 format for SIEM compatibility)
@@ -345,7 +354,7 @@ class AuditLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Format audit log record with integrity chain"""
         self.sequence += 1
-        timestamp = datetime.utcfromtimestamp(record.created).isoformat() + "Z"
+        timestamp = _utc_timestamp(record.created)
 
         # Build audit entry
         audit_entry = {

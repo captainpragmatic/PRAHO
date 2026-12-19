@@ -1069,10 +1069,12 @@ operation leaves its record open, and later commits name it as uncertain. Read t
 
 ### Scheduled Backups
 
-Ansible automatically sets up a cron job for daily backups at 2:00 AM. Manual setup:
+Native deployments install `praho-backup.timer`, which runs daily at 02:00 in the operator's zone: the timer names
+`TIME_ZONE` in its `OnCalendar` line, so the hour does not depend on the host clock (see `SYSTEM_STATUS.md`). Without
+the native role, schedule it yourself:
 
 ```bash
-# Add to crontab
+# Add to crontab (cron uses the host's local time)
 0 2 * * * /opt/praho/scripts/backup.sh >> /opt/praho/logs/backup.log 2>&1
 ```
 
@@ -1512,8 +1514,9 @@ Rollout for #782 / ADR-0068 is additive and disabled by default:
    `/var/lib/praho/usage`, with root-only traffic logs in `/var/log/praho`.
    The adapter preserves the previous Virtualmin hook through a private dispatcher.
    Unsupported templates/storage/mail must stay unknown; do not substitute quota
-   counters. The node stays on UTC. Exact operator-month boundaries use Platform's
-   `TIME_ZONE`, normally Europe/Bucharest.
+   counters. Nodes currently run on the operator's zone (`system_timezone`, Europe/Bucharest);
+   moving host clocks to UTC is the open half of #778. Exact operator-month boundaries use Platform's
+   `TIME_ZONE` either way.
 4. Grow an account's files and local database independently, generate HTTP and HTTPS
    traffic, and verify both account and Service projections, actual source time and
    portal breakdown. Run `make test-virtualmin-lab-full` against the isolated lab.

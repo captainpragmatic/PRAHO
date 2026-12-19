@@ -27,6 +27,7 @@ from apps.billing.subscription_service import (
     SubscriptionService,
     get_max_payment_retries,
 )
+from apps.common.utils import operator_local_date
 from apps.customers.models import Customer
 from apps.products.models import Product, ProductPrice
 
@@ -213,7 +214,7 @@ class SubscriptionServiceCreateTestCase(TestCase):
         self.assertFalse(sub.auto_payment_enabled)
         self.assertIsNone(sub.saved_payment_method_id)
         self.assertIsNone(sub.payment_authorization_id)
-        self.assertEqual(sub.billing_anchor_day, sub.current_period_start.day)
+        self.assertEqual(sub.billing_anchor_day, operator_local_date(sub.current_period_start).day)
         self.assertIsNotNone(sub.next_proforma_at)
         self.assertIsNotNone(sub.next_charge_at)
 

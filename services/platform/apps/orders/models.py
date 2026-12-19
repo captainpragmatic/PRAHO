@@ -18,6 +18,7 @@ from django_fsm import ConcurrentTransitionMixin, FSMField, transition
 
 from apps.common.financial_arithmetic import calculate_document_totals, calculate_line_totals
 from apps.common.transactional_save import TransactionalSaveModel
+from apps.common.utils import operator_today
 
 # ===============================================================================
 # ORDER MANAGEMENT MODELS
@@ -438,7 +439,7 @@ class Order(ConcurrentTransitionMixin, TransactionalSaveModel):
                 self.order_number = OrderNumberingService.generate_order_number(self.customer)
             else:
                 # Fallback: no customer (shouldn't happen in production)
-                date_part = timezone.now().strftime("%Y%m%d")
+                date_part = operator_today().strftime("%Y%m%d")
                 prefix = f"ORD-{date_part}-"
                 qs = Order.objects.filter(order_number__startswith=prefix).order_by("-order_number")
                 latest = self._locked_latest_order_number(qs)

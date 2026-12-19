@@ -44,6 +44,7 @@ from apps.billing.tasks import (
     reconcile_recurring_payment_submissions,
     run_payment_collection,
 )
+from apps.common.utils import operator_local_date
 from apps.customers.models import Customer, CustomerAddress, CustomerPaymentMethod, CustomerTaxProfile
 from apps.products.models import Product
 from apps.provisioning.models import Service, ServicePlan
@@ -130,7 +131,7 @@ class _SubscriptionInvoicePaymentFixture:
             activated_at=now - timedelta(days=30),
             expires_at=now,
         )
-        next_period_end = next_billing_period_end(now, "monthly", anchor_day=now.day)
+        next_period_end = next_billing_period_end(now, "monthly", anchor_day=operator_local_date(now).day)
         self.subscription = Subscription.objects.create(
             customer=self.customer,
             product=self.product,
@@ -144,7 +145,7 @@ class _SubscriptionInvoicePaymentFixture:
             current_period_start=now - timedelta(days=30),
             current_period_end=now,
             next_billing_date=now,
-            billing_anchor_day=now.day,
+            billing_anchor_day=operator_local_date(now).day,
             saved_payment_method=self.payment_method,
             payment_authorization=self.authorization,
             auto_payment_enabled=True,
@@ -527,8 +528,10 @@ class SubscriptionInvoicePaymentTestCase(_SubscriptionInvoicePaymentFixture, Tes
         now = timezone.now()
         first_subscription = self._create_aligned_subscription("FAILGROUP", now)
         second_subscription = self._create_aligned_subscription("GOODGROUP", now)
-        second_subscription.next_charge_at = now + timedelta(days=8)
-        second_subscription.save(update_fields=["next_charge_at", "updated_at"])
+        # A different charge time makes a separate collection group. The charge time follows the period end
+        # (reconciliation recomputes an unprepared schedule, #778), so the second period ends a day later.
+        second_subscription.current_period_end += timedelta(days=1)
+        second_subscription.save(update_fields=["current_period_end", "updated_at"])
         real_calculate_vat = TaxService.calculate_vat_for_document
         calls = 0
 
@@ -591,7 +594,7 @@ class SubscriptionInvoicePaymentTestCase(_SubscriptionInvoicePaymentFixture, Tes
             current_period_start=trial_end - timedelta(days=14),
             current_period_end=trial_end,
             next_billing_date=trial_end,
-            billing_anchor_day=trial_end.day,
+            billing_anchor_day=operator_local_date(trial_end).day,
             next_proforma_at=trial_end - timedelta(days=1),
             next_charge_at=trial_end - timedelta(hours=1),
             saved_payment_method=self.payment_method,
