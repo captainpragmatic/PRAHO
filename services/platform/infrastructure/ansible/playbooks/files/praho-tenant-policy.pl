@@ -5,6 +5,8 @@
 #   converge ID       bring one top-level account to the baseline (PRAHO lifecycle steps, repair)
 #   converge-pending  converge every account the dispatcher marked dirty (path unit)
 #   converge-all      converge every top-level account (hardening runs)
+#   apply-modules     disable the script and userdir modules, record the reload, validate and reload Apache, all under
+#                     the tenant lock, so no repair can reload in between and clear the record early
 #   apply-reload      validate and reload Apache if an earlier change is still pending
 #   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
 #                     account whose log Apache or logrotate recreated (timer; no native event marks those)
@@ -55,6 +57,8 @@ my $idle_seconds = 180;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
+my $mods_enabled = '/etc/apache2/mods-enabled';
+my $a2dismod = '/usr/sbin/a2dismod';
 # .htaccess may set auth, rewrites (WordPress permalinks) and access limits, and only these three Options. Indexes is
 # allowed on purpose (a deviation from the issue's acceptance 4): "Options -Indexes" is a step customers take to
 # harden their own site, and a listing shows only the account's own files.
@@ -134,6 +138,7 @@ if ($mode eq 'mark-dirty') {
 die "Unsupported tenant operation\n"
     unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
+        || ($mode eq 'apply-modules' && @ARGV == 1)
         || ($mode eq 'verify' && @ARGV == 3 && $ARGV[1] =~ /\A[0-9]{1,20}\z/ && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
@@ -1444,6 +1449,18 @@ if ($mode eq 'retry-failed') {
     }
     tenant_private_write("$state_root/dirty/$_", time()."\n") for sort keys %queue;
     print "PRAHO_TENANT_RETRY queued=".scalar(keys %queue)." logs=$logs\n";
+    exit(0);
+}
+if ($mode eq 'apply-modules') {
+    &require_apache();
+    my @enabled = grep { -e "$mods_enabled/$_.load" || -l "$mods_enabled/$_.load" } @cgi_modules;
+    if (@enabled) {
+        # Recorded before the change, so a run interrupted before the reload still reloads on the next run.
+        tenant_private_write($reload_pending, "modules\n");
+        for my $module (@enabled) { system($a2dismod, '-q', $module) == 0 or die "Apache module $module could not be disabled\n"; }
+    }
+    my $reloaded = tenant_apply_reload();
+    print "PRAHO_TENANT_MODULES disabled=".scalar(@enabled)." reloaded=$reloaded\n";
     exit(0);
 }
 if ($mode eq 'apply-reload') {

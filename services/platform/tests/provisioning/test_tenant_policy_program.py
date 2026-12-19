@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import ClassVar
 
@@ -271,6 +272,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             f'if [ -e "{self.root}/container" ]; then echo docker; exit 0; fi\necho none; exit 1\n'
         )
         detect.chmod(0o755)
+        self.write_module_tools()
         validator = self.root / "php-fpm8.2"
         validator.write_text(f'#!/bin/sh\n[ -e "{self.root}/fpm-refuses" ] && exit 78\nexit 0\n')
         validator.chmod(0o755)
@@ -297,6 +299,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
             "my $proc_root = '/proc';": f"my $proc_root = '{self.root}/proc';",
+            "my $mods_enabled = '/etc/apache2/mods-enabled';": f"my $mods_enabled = '{self.root}/mods';",
+            "my $a2dismod = '/usr/sbin/a2dismod';": f"my $a2dismod = '{self.root}/a2dismod';",
             "'/etc/systemd/system/praho-tenant-repair.service', '/etc/systemd/system/praho-tenant-retry.service'": (
                 f"'{self.root}/repair.service', '{self.root}/retry.service'"
             ),
@@ -351,6 +355,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
 
     def config(self) -> dict[str, str]:
         return dict(line.split("=", 1) for line in (self.native / "config").read_text().splitlines())
+
+    def write_module_tools(self) -> None:
+        a2dismod = self.root / "a2dismod"
+        # Disabling takes a moment, as on a node: a repair arriving meanwhile must not reload in between.
+        a2dismod.write_text(
+            f'#!/bin/sh\nfor last; do :; done\nsleep 1\nrm -f "{self.root}/mods/$last.load"\necho "dismod $last" >> "{self.root}/reloads"\n'
+        )
+        a2dismod.chmod(0o755)
+        (self.root / "mods").mkdir()
 
     def account(  # noqa: PLR0913 -- one keyword per native account field the fixture writes
         self, identity: str, user: str, *, login_shell: str, gecos: str, uid: int = 1001, pool: bool = True, **fields: str
@@ -692,6 +705,27 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_removed_runners_count_as_absent(self) -> None:
         (self.root / "status-fcgiwrap").write_text("unknown ok config-files")
         self.assertEqual(self.check()["controls"]["cgi"], "pass")
+
+    def test_module_removal_and_its_reload_never_interleave_with_a_repair(self) -> None:
+        for module in ("cgid", "userdir"):
+            (self.root / f"mods/{module}.load").write_text("")
+        env = {**os.environ, "PRAHO_NATIVE_FIXTURE": str(self.root)}
+        modules = subprocess.Popen(  # noqa: S603 -- fixed interpreter and a program written into this test's directory
+            ["/usr/bin/perl", str(self.program), "apply-modules"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        # A repair that starts while the modules are being disabled waits for the same lock.
+        deadline = time.monotonic() + 5
+        while not (self.root / "tenant/apache-reload-pending").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.root / "tenant/apache-reload-pending").exists())
+        repair = self.run_program("apply-reload")
+        out, err = modules.communicate(timeout=20)
+        self.assertEqual(modules.returncode, 0, err)
+        self.assertIn("disabled=2 reloaded=1", out)
+        self.assertEqual(repair.returncode, 0, repair.stderr)
+        # Both modules were gone before Apache reloaded, and nothing reloaded in between.
+        self.assertEqual((self.root / "reloads").read_text().splitlines(), ["dismod cgid", "dismod userdir", "reload"])
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
 
     def test_a_failed_reload_keeps_the_obligation_until_a_later_run_reloads(self) -> None:
         self.account("123", "omicron", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omicron")

@@ -403,34 +403,12 @@
     purge: true
     lock_timeout: 600
 
-- name: Find enabled Apache modules that execute scripts or publish user directories
-  ansible.builtin.stat:
-    path: "/etc/apache2/mods-enabled/{{ item }}.load"
-  loop: [cgi, cgid, fcgid, suexec, userdir]
-  register: tenant_cgi_modules
-
-# Recorded before the change, so a run interrupted before Apache reloads still reloads on the next run.
-- name: Record that Apache must reload without the script modules
-  ansible.builtin.copy:
-    content: "modules\n"
-    dest: /var/lib/praho/tenant/apache-reload-pending
-    owner: root
-    group: root
-    mode: '0600'
-  when: tenant_cgi_modules.results | selectattr('stat.exists') | list | length > 0
-
-- name: Disable Apache modules that execute scripts or publish user directories
+# One locked step: a repair running meanwhile can neither reload before the modules are gone nor clear the record.
+- name: Disable Apache modules that execute scripts or publish user directories, and reload Apache
   ansible.builtin.command:
-    argv: [a2dismod, -q, "{{ item.item }}"]
-  loop: "{{ tenant_cgi_modules.results | selectattr('stat.exists') | list }}"
-  loop_control:
-    label: "{{ item.item }}"
-
-- name: Validate and reload Apache for any pending tenant change
-  ansible.builtin.command:
-    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-reload]
-  register: tenant_reload
-  changed_when: "'reloaded=1' in tenant_reload.stdout"
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-modules]
+  register: tenant_modules
+  changed_when: "'disabled=0 reloaded=0' not in tenant_modules.stdout"
 
 - name: Read the tenant baseline report
   ansible.builtin.command:
