@@ -1190,6 +1190,19 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("exclusivity cannot be established", refused.stderr)
         self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
 
+    def test_a_relative_destination_blocks_grants_and_a_known_conflict_still_shows(self) -> None:
+        shared = self.shared_log_pair()
+        self.vhost("171", dirs=[], scriptalias=[], customlog=["../../logs/aone.test_access_log combined"])
+        refused = self.run_program("converge", "170")
+        self.assertIn("exclusivity cannot be established", refused.stderr)
+        self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+        # A correctly permissioned log written by two accounts is drift even while a third site is unreadable.
+        os.chown(shared, -1, os.getegid())
+        shared.chmod(0o640)
+        self.vhost("171", dirs=[], scriptalias=[], customlog=[f"{shared} combined"])
+        self.account("173", "thrc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/thrc")
+        self.assertIn("170:logs", self.check()["accounts"]["drift"])
+
     def test_an_ambiguous_directive_never_stops_the_sites_other_logs(self) -> None:
         self.account("172", "kapc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapc")
         error = self.root / "logs/kapc.test_error_log"

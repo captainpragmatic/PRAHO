@@ -820,10 +820,15 @@ sub tenant_site_log_discovery {
     if ($@) { chomp(my $error = $@); push @errors, $error; }
     for my $pair (@vhosts) {
         for my $name (qw(CustomLog TransferLog ErrorLog)) {
-            for my $value (&apache::find_directive($name, $pair->[1])) {
+            my @values = eval { &apache::find_directive($name, $pair->[1]) };
+            if ($@) { chomp(my $error = $@); push @errors, "Log directives cannot be read: $error"; next; }
+            for my $value (@values) {
                 my ($raw) = tenant_words($value);
-                # Piped and syslog destinations are not files.
-                next unless defined($raw) && $raw =~ m{\A/};
+                next unless defined($raw);
+                # Piped and syslog destinations are not files; a relative one is resolved against a ServerRoot
+                # this program does not model, so it cannot be judged.
+                next if $raw =~ /\A\|/ || $raw =~ /\Asyslog(?::|\z)/;
+                if ($raw !~ m{\A/}) { push @errors, "Relative log destination: $raw"; next; }
                 my $path = tenant_lexical_path($raw);
                 # Claims stat the destination as written, so the kernel, not this parser, says which file it is.
                 $all{$raw}++;
@@ -848,11 +853,13 @@ sub tenant_log_named_for {
 
 # The identities a log path stands for: its own path and, when it exists, the file it reaches (through any
 # symlink: claims are read-only, every change goes through O_NOFOLLOW).
+# A destination whose file cannot be identified (other than by being absent) yields undef: exclusivity unknown.
 sub tenant_log_keys {
     my ($path) = @_;
     my @keys = ("path:".tenant_lexical_path($path));
     my @info = stat($path);
-    push @keys, "file:$info[0]:$info[1]" if @info;
+    if (@info) { push @keys, "file:$info[0]:$info[1]"; }
+    elsif (!$!{ENOENT}) { return; }
     return @keys;
 }
 
@@ -860,10 +867,13 @@ sub tenant_log_keys {
 sub tenant_log_refusal {
     my ($domain, $path, $account, $claims) = @_;
     return "Log is not named for its site: $path" unless tenant_log_named_for($domain, $path);
-    return "Log exclusivity cannot be established: a site's logs cannot be read" if $claims->{'incomplete'};
-    for my $key (tenant_log_keys($path)) {
+    my @keys = tenant_log_keys($path);
+    return "Log exclusivity cannot be established: $path cannot be identified" unless @keys;
+    # A known second writer is reported as such even while other discovery is incomplete.
+    for my $key (@keys) {
         return "Log is shared with another account: $path" if grep { $_ ne $account } keys %{$claims->{'by'}{$key} || {}};
     }
+    return "Log exclusivity cannot be established: a site's logs cannot be read" if $claims->{'incomplete'};
     return undef;
 }
 
@@ -904,7 +914,11 @@ sub tenant_log_claims {
             my (undef, $all, $errors) = tenant_site_log_discovery($site);
             # A vhost that cannot be read could write to any log: no grant can be proven exclusive meanwhile.
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
-            for my $path (@$all) { $claims{'by'}{$_}{$top->{'id'}}++ for tenant_log_keys($path); }
+            for my $path (@$all) {
+                my @keys = tenant_log_keys($path);
+                $claims{'incomplete'} = 1 unless @keys;
+                $claims{'by'}{$_}{$top->{'id'}}++ for @keys;
+            }
         }
     }
     return \%claims;
@@ -926,6 +940,9 @@ sub tenant_converge_logs {
             my @opened = stat($file);
             die "Account log is not a plain file: $path\n" unless @opened && Fcntl::S_ISREG($opened[2]);
             die "Account log changed while it was checked: $path\n" if @info && "$opened[0]:$opened[1]" ne "$info[0]:$info[1]";
+            # The file actually opened is the one judged: a replacement claimed by another account is refused.
+            die "Log is shared with another account: $path\n"
+                if grep { $_ ne $account } keys %{$claims->{'by'}{"file:$opened[0]:$opened[1]"} || {}};
             chown(0, tenant_log_gid($owner), $file) or die "Account log ownership cannot be set: $path\n";
             chmod(0640, $file) or die "Account log mode cannot be set: $path\n";
             close($file);
