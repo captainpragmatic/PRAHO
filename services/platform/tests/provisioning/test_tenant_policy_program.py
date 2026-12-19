@@ -93,10 +93,6 @@ sub restart_apache {
 }
 sub public_html_dir { return "$_[0]->{'home'}/public_html"; }
 sub get_website_file { return "$root/vhosts/$_[0]->{'id'}-80.json"; }
-sub get_apache_log {
-    my ($dom, $port, $error) = @_;
-    return -e "$root/logs-elsewhere" ? "/srv/elsewhere/$dom" : "$root/logs/${dom}_".($error ? 'error' : 'access')."_log";
-}
 sub test_lock {
     my ($file) = @_;
     open(my $l, '<', "$file.lock") or return undef;
@@ -156,6 +152,7 @@ sub find_directive {
     my ($n, $v) = @_;
     if ($v->{'__dir'}) { return @{(($v->{'__vhost'}->{lc($n)} || {})->{$v->{'__dir'}}) || []}; }
     $main::vhost_cache{$v->{'file'}} = $v;
+    return @{$v->{lc($n)} || []} if $n =~ /Log\z/;
     return @{$v->{'scriptalias'} || []};
 }
 sub save_directive {
@@ -213,7 +210,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         usermod.chmod(0o755)
         systemctl = self.root / "systemctl"
         systemctl.write_text(
-            f'#!/bin/sh\nif [ "$1" = show ]; then cat "{self.root}/apache-umask" 2>/dev/null || echo 0022; exit 0; fi\n'
+            f'#!/bin/sh\nif [ "$*" = "show apache2.service -p MainPID --value" ]; then echo 4242; exit 0; fi\n'
+            f'if [ "$1" = show ]; then cat "{self.root}/apache-umask" 2>/dev/null || echo 0022; exit 0; fi\n'
             f'[ "$*" = "is-active --quiet praho-tenant-repair.path" ] && [ ! -e {self.root}/trigger-stopped ]\n'
         )
         systemctl.chmod(0o755)
@@ -257,6 +255,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             # Fixture homes are not real directories; one test turns the real canonical-path check back on.
             "my $canonical = Cwd::realpath($path);": "my $canonical = $ENV{'PRAHO_REAL_PATHS'} ? Cwd::realpath($path) : $path;",
             "/usr/bin/dpkg-query": str(dpkg_query),
+            "my $proc_root = '/proc';": f"my $proc_root = '{self.root}/proc';",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
             "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
                 f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/var-log' => 0755, '{self.root}/logs' => 0751);"
@@ -509,6 +508,13 @@ class TenantPolicyProgramTests(SimpleTestCase):
         report = self.check()
         self.assertEqual((report["accounts"]["dirty"], report["accounts"]["drift"]), (0, []))
 
+    def logs(self, domain: str, extra: list[str] | None = None) -> dict[str, list[str]]:
+        logs = self.root / "logs"
+        return {
+            "customlog": [f"{logs}/{domain}_access_log combined", *(extra or [])],
+            "errorlog": [f"{logs}/{domain}_error_log"],
+        }
+
     def vhost(self, identity: str, port: int = 80, **members: object) -> Path:
         path = self.root / "vhosts" / f"{identity}-{port}.json"
         path.write_text(json.dumps(members, sort_keys=True))
@@ -628,7 +634,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_a_missing_expected_vhost_cannot_pass_or_converge(self) -> None:
         self.account("125", "rho", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", ssl="1", home="/home/rho")
         self.vhost("125", dirs=["/home/rho/public_html"], scriptalias=[])
-        self.assertEqual(self.check()["accounts"]["drift"], ["125:cgi", "125:htaccess"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["125:cgi", "125:htaccess", "125:logs"])
         refused = self.run_program("converge", "125")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("Missing hosting route", refused.stderr)
@@ -803,7 +809,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.account("138", "gammb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", ssl="1", home="/home/gammb")
         self.vhost("138", dirs=["/home/gammb/public_html"], scriptalias=[], allowoverride={"/home/gammb/public_html": ["All"]})
         report = self.check()
-        self.assertEqual(report["accounts"]["drift"], ["138:cgi", "138:htaccess"])
+        self.assertEqual(report["accounts"]["drift"], ["138:cgi", "138:htaccess", "138:logs"])
         (self.root / "vhosts/138-80.json").unlink()
         (self.native / "domains/138").unlink()
         (self.root / "tenant").mkdir(exist_ok=True)
@@ -1031,24 +1037,29 @@ class TenantPolicyProgramTests(SimpleTestCase):
             path.chmod(mode)
         (self.root / "apache-umask").write_text("0027\n")
         (self.root / "umask.conf").write_text("[Service]\nUMask=0027\n")
+        (self.root / "proc/4242").mkdir(parents=True, exist_ok=True)
+        (self.root / "proc/4242/status").write_text("Name:\tapache2\nUmask:\t0027\nState:\tS\n")
 
     def test_node_files_pass_only_with_every_mode_and_the_apache_umask(self) -> None:
         self.node_files()
         self.assertEqual(self.check()["controls"]["files"], "pass")
-        for breaks in ("home", "logs", "umask", "dropin"):
+        for breaks in ("home", "logs", "umask", "dropin", "running"):
             with self.subTest(breaks=breaks):
                 self.node_files()
                 if breaks == "umask":
                     (self.root / "apache-umask").write_text("0022\n")
                 elif breaks == "dropin":
                     (self.root / "umask.conf").unlink()
+                elif breaks == "running":
+                    # The unit says 0027, but the Apache parent was started before the drop-in landed.
+                    (self.root / "proc/4242/status").write_text("Name:\tapache2\nUmask:\t0022\n")
                 else:
                     (self.root / breaks).chmod(0o755)
                 self.assertEqual(self.check()["controls"]["files"], "fail")
 
     def test_a_log_apache_recreated_is_drift_queued_by_the_timer_and_handed_back(self) -> None:
         self.account("160", "chib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib")
-        self.vhost("160", dirs=[], scriptalias=[])
+        self.vhost("160", dirs=[], scriptalias=[], **self.logs("chib.test"))
         access = self.root / "logs/chib.test_access_log"
         access.write_text("")
         os.chown(access, -1, os.getegid())
@@ -1067,23 +1078,65 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("logs=0", self.run_program("retry-failed").stdout)
 
     def test_a_log_symlink_is_never_followed(self) -> None:
-        self.account("161", "psib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/psib")
-        self.vhost("161", dirs=[], scriptalias=[])
+        self.account(
+            "161", "psib", login_shell="/bin/bash", gecos="PRAHO=seed", owner="PRAHO=seed", web="1", home="/home/psib"
+        )
+        self.vhost("161", dirs=[], scriptalias=[], **self.logs("psib.test"))
+        pool = self.pool("161", "/home/psib", pm="dynamic")
         target = self.root / "shadow"
         target.write_text("secret")
         target.chmod(0o600)
         (self.root / "logs/psib.test_access_log").symlink_to(target)
-        self.assertEqual(self.check()["accounts"]["drift"], ["161:logs"])
+        self.assertEqual(self.check()["accounts"]["drift"], ["161:shell", "161:gecos", "161:php_pool", "161:logs"])
         refused = self.run_program("converge", "161")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("cannot be opened safely", refused.stderr)
         self.assertEqual(target.stat().st_mode & 0o7777, 0o600)
+        # The other repairs did not wait for the refused log.
+        self.assertEqual(self.passwd("psib")[6], "/bin/false")
+        self.assertEqual(self.passwd("psib")[4], "Hosting account")
+        self.assertIn("pm = ondemand", pool.read_text())
 
     def test_logs_outside_the_account_log_directory_are_not_managed(self) -> None:
         self.account("162", "omgb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/omgb")
-        self.vhost("162", dirs=[], scriptalias=[])
-        (self.root / "logs-elsewhere").write_text("")
+        self.vhost("162", dirs=[], scriptalias=[], customlog=["/srv/elsewhere/omgb.test combined", '"|/usr/bin/logger" x'])
         self.assertEqual(self.check()["accounts"]["drift"], [])
+
+    def test_every_log_directive_is_managed_and_a_log_named_for_another_site_is_refused(self) -> None:
+        self.account("163", "phib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/phib")
+        second = self.root / "logs/phib.test_extra_log"
+        second.write_text("")
+        second.chmod(0o644)
+        self.vhost("163", dirs=[], scriptalias=[], **self.logs("phib.test", extra=[f"{second} combined"]))
+        self.assertEqual(self.check()["accounts"]["drift"], ["163:logs"])
+        self.assertEqual(self.run_program("converge", "163").returncode, 0)
+        self.assertEqual(second.stat().st_mode & 0o7777, 0o640)
+        foreign = self.root / "logs/other.test_access_log"
+        foreign.write_text("")
+        foreign.chmod(0o600)
+        self.vhost("163", dirs=[], scriptalias=[], **self.logs("phib.test", extra=[f"{foreign} combined"]))
+        self.assertEqual(self.check()["accounts"]["drift"], ["163:logs"])
+        refused = self.run_program("converge", "163")
+        self.assertIn("not named for its site", refused.stderr)
+        self.assertEqual(foreign.stat().st_mode & 0o7777, 0o600)
+
+    def test_a_reload_pending_for_another_fpm_service_is_not_this_sites_drift(self) -> None:
+        self.account("164", "chib2", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib2")
+        self.vhost("164", dirs=[], scriptalias=[])
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/fpm-reload-pending-8.5").write_text("1\n")
+        self.assertEqual(self.check()["accounts"]["drift"], [])
+
+    def test_a_string_schema_is_not_a_released_journal(self) -> None:
+        self.account("165", "upsc", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/upsc")
+        self.vhost("165", dirs=[], scriptalias=[])
+        self.pool("165", "/home/upsc", pm="dynamic")
+        (self.root / "fences").mkdir()
+        (self.root / "fences/7.json").write_text('{"schema": "2", "phase": "released"}')
+        self.assertNotEqual(self.run_program("converge", "165").returncode, 0)
+        self.assertFalse((self.root / "fpm-reloads").exists())
+        (self.root / "fences/7.json").write_text('{"schema": 2, "phase": "released"}')
+        self.assertEqual(self.run_program("converge", "165").returncode, 0)
 
     def test_controls_not_yet_converged_by_this_program_report_fail(self) -> None:
         report = self.check()

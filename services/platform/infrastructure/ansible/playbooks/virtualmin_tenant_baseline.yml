@@ -58,12 +58,21 @@
       UMask=0027
   register: apache_umask
 
+# The running parent is what counts: a run interrupted after the drop-in landed restarts Apache on the next run.
+- name: Read the running Apache umask
+  ansible.builtin.shell: |
+    pid=$(systemctl show apache2.service -p MainPID --value) || exit 1
+    awk '/^Umask:/ { print $2 }' "/proc/${pid}/status"
+  register: apache_running_umask
+  changed_when: false
+  failed_when: false
+
 - name: Restart Apache so its new umask applies
   ansible.builtin.systemd:
     name: apache2
     state: restarted
     daemon_reload: true
-  when: apache_umask is changed
+  when: apache_umask is changed or (apache_running_umask.stdout | trim) != '0027'
 
 # The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
 - name: Install the tenant repair service

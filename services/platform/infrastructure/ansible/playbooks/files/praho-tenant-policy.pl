@@ -15,6 +15,7 @@
 # Converge never calls a native command, so it never re-enters the dispatcher.
 use strict;
 use warnings;
+use B ();
 use Cwd ();
 use Digest::SHA ();
 use Fcntl ();
@@ -74,14 +75,10 @@ my $fence_dir = '/var/lib/praho/component-fences';
 my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);
 my $account_logs = '/var/log/virtualmin';
 my $apache_umask_dropin = '/etc/systemd/system/apache2.service.d/praho-umask.conf';
+my $proc_root = '/proc';
 # One obligation per PHP-FPM service version, so reloading one service never discharges another's.
 sub tenant_fpm_marker { my ($conf) = @_; return "$state_root/fpm-reload-pending-$conf->{'shortversion'}"; }
-sub tenant_fpm_pending_any {
-    opendir(my $dir, $state_root) or return 0;
-    my @pending = grep { /\Afpm-reload-pending-/ } readdir($dir);
-    closedir($dir);
-    return scalar(@pending);
-}
+
 my $apachectl = '/usr/sbin/apache2ctl';
 my $dpkg_query = '/usr/bin/dpkg-query';
 # Set before any Apache change and cleared only after a successful reload, so an interrupted or failed reload
@@ -379,7 +376,7 @@ sub tenant_account_drift {
         my %issues = tenant_vhost_issues($site);
         $web{$_}++ for keys %issues;
         $web{'php_pool'}++ if eval { tenant_pool_drift($site, $domain) } // 1;
-        $web{'logs'}++ if grep { !tenant_log_ok($_, tenant_log_gid($user)) } tenant_site_logs($site);
+        $web{'logs'}++ if tenant_logs_drift($site, $user);
     }
     push @drift, grep { $web{$_} } qw(cgi htaccess php_pool logs);
     return @drift;
@@ -700,9 +697,9 @@ sub tenant_pool_wanted {
 
 sub tenant_pool_drift {
     my ($domain, $top) = @_;
-    return 1 if tenant_fpm_pending_any();
     return 1 unless (&get_domain_php_mode($domain) // '') eq 'fpm';
     my $conf = &get_php_fpm_config($domain) or return 1;
+    return 1 if -e tenant_fpm_marker($conf);
     return 1 unless -f "$conf->{'dir'}/$domain->{'id'}.conf";
     for my $pair (tenant_pool_wanted($domain, $top)) {
         return 1 unless (&get_php_fpm_config_value($domain, $pair->[0]) // '') eq $pair->[1];
@@ -711,6 +708,14 @@ sub tenant_pool_drift {
 }
 
 # A component fence holds a site's PHP writers still; reloading FPM restarts every pool, so it waits for all.
+# A decoded JSON integer, as the fence tool writes it; the string "2" is not schema 2.
+sub tenant_json_integer {
+    my ($value, $wanted) = @_;
+    return 0 unless defined($value) && !ref($value);
+    my $flags = B::svref_2object(\$value)->FLAGS;
+    return ($flags & B::SVf_IOK()) && !($flags & B::SVf_POK()) && $value == $wanted ? 1 : 0;
+}
+
 # Unreadable fence state counts as an active fence.
 sub tenant_fence_active {
     my $dir;
@@ -726,8 +731,8 @@ sub tenant_fence_active {
     for my $name (@journals) {
         my $text = &read_file_contents("$fence_dir/$name");
         my $state = defined($text) ? eval { JSON::PP::decode_json($text) } : undef;
-        return 1 unless ref($state) eq 'HASH' && defined($state->{'schema'}) && !ref($state->{'schema'})
-            && $state->{'schema'} =~ /\A2\z/ && ($state->{'phase'} // '') eq 'released';
+        return 1 unless ref($state) eq 'HASH' && tenant_json_integer($state->{'schema'}, 2)
+            && ($state->{'phase'} // '') eq 'released';
     }
     return 0;
 }
@@ -788,17 +793,33 @@ sub tenant_converge_pool {
     return scalar(@edits);
 }
 
-# The access and error logs one site writes under /var/log/virtualmin (logs inside a home belong to the owner).
+# Every file a site's vhosts log to under /var/log/virtualmin (logs elsewhere are not account logs).
 sub tenant_site_logs {
     my ($domain) = @_;
     my %logs;
-    for my $port ($domain->{'web'} ? ($domain->{'web_port'} || 80) : (), $domain->{'ssl'} ? ($domain->{'web_sslport'} || 443) : ()) {
-        for my $error (0, 1) {
-            my $log = &get_apache_log($domain->{'dom'}, $port, $error);
-            $logs{$log}++ if defined($log) && $log =~ m{\A\Q$account_logs\E/[^/]+\z};
+    for my $pair (tenant_vhosts($domain)) {
+        for my $name (qw(CustomLog TransferLog ErrorLog)) {
+            for my $value (&apache::find_directive($name, $pair->[1])) {
+                my ($path) = tenant_words($value);
+                $logs{$path}++ if defined($path) && $path =~ m{\A\Q$account_logs\E/[^/]+\z};
+            }
         }
     }
     return sort keys %logs;
+}
+
+# A site's logs carry its own name, so no account is ever handed a log another site writes to.
+sub tenant_log_named_for {
+    my ($domain, $path) = @_;
+    return File::Basename::basename($path) =~ /\A\Q$domain->{'dom'}\E_/ ? 1 : 0;
+}
+
+# Whether any of a site's logs is not as it must be (or cannot be evaluated).
+sub tenant_logs_drift {
+    my ($site, $owner) = @_;
+    my @logs = eval { tenant_site_logs($site) };
+    return 1 if $@;
+    return grep { !tenant_log_named_for($site, $_) || !tenant_log_ok($_, tenant_log_gid($owner)) } @logs;
 }
 
 # The group an account's logs belong to: the owner's primary group.
@@ -817,6 +838,7 @@ sub tenant_converge_logs {
     my ($domain, $owner) = @_;
     my $changes = 0;
     for my $path (tenant_site_logs($domain)) {
+        die "Log is not named for its site: $path\n" unless tenant_log_named_for($domain, $path);
         next if tenant_log_ok($path, tenant_log_gid($owner));
         # O_NOFOLLOW: a log path must never lead root to change another file.
         sysopen(my $file, $path, Fcntl::O_RDONLY() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK())
@@ -840,8 +862,19 @@ sub tenant_files_node_ok {
     open(my $umask, '-|', $systemctl, 'show', 'apache2.service', '-p', 'UMask', '--value') or return 0;
     my $value = do { local $/; <$umask> } // '';
     close($umask);
-    return 0 unless $? == 0 && $value =~ /\A0?027\s*\z/;
-    return -f $apache_umask_dropin ? 1 : 0;
+    return 0 unless $? == 0 && $value =~ /\A0?027\s*\z/ && -f $apache_umask_dropin;
+    # The unit's setting reaches Apache only at its next start: the running parent must have it too.
+    return tenant_apache_umask() eq '0027' ? 1 : 0;
+}
+
+sub tenant_apache_umask {
+    open(my $show, '-|', $systemctl, 'show', 'apache2.service', '-p', 'MainPID', '--value') or return '';
+    my $pid = do { local $/; <$show> } // '';
+    close($show);
+    return '' unless $? == 0 && $pid =~ /\A([1-9][0-9]*)\s*\z/;
+    open(my $status, '<', "$proc_root/$1/status") or return '';
+    while (my $line = <$status>) { return $1 if $line =~ /\AUmask:\s*([0-7]{4})\s*\z/; }
+    return '';
 }
 
 sub tenant_run {
@@ -879,7 +912,13 @@ sub tenant_converge_domain {
     tenant_apply_reload();
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
     my @deferred;
-    $changes += tenant_converge_logs($_, $owner) for tenant_web_domains($current);
+    my @log_errors;
+    for my $site (tenant_web_domains($current)) {
+        my $edits = eval { tenant_converge_logs($site, $owner) };
+        if (defined($edits)) { $changes += $edits; next; }
+        chomp(my $error = $@);
+        push @log_errors, "$site->{'dom'}: $error";
+    }
     for my $site (tenant_web_domains($current)) {
         my $edits = eval { tenant_converge_pool($site, $current) };
         if (defined($edits)) { $changes += $edits; next; }
@@ -938,6 +977,7 @@ sub tenant_converge_domain {
     &unlock_domain($domain);
     die $failure unless $ok;
     die "PHP-FPM pool not converged: @deferred\n" if @deferred;
+    die "Account logs not converged: @log_errors\n" if @log_errors;
     die "Refused .htaccess in @refusals\n" if @refusals;
     return $changes;
 }
@@ -1035,7 +1075,7 @@ if ($mode eq 'retry-failed') {
         next if $queue{$domain->{'id'}};
         my $owner = eval { tenant_user($domain) } or next;
         next unless tenant_owner_matches($domain, $owner);
-        next unless grep { !tenant_log_ok($_, tenant_log_gid($owner)) } map { tenant_site_logs($_) } tenant_web_domains($domain);
+        next unless grep { tenant_logs_drift($_, $owner) } tenant_web_domains($domain);
         $queue{$domain->{'id'}} = 1;
         $logs++;
     }
