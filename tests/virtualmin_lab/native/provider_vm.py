@@ -560,9 +560,37 @@ def verify(path: Path) -> None:
     print("UID, PHP, MariaDB, neighbor, reboot and update quota acceptance passed on the owned Ubuntu VM")
 
 
+def kernel_tier(path: Path) -> None:
+    """Kernel-tier acceptance (#771) on the owned VM, which must already be hardened with the tenant profile."""
+    manifest, _server = owned_server(path)
+    if manifest["phase"] not in {"prepared", "verifying", "verified"}:
+        raise ValueError("Prepare and harden the exact owned Ubuntu VM before kernel-tier acceptance")
+    connection = ssh(path)
+    try:
+        sftp = connection.open_sftp()
+        sftp.put(str(Path(__file__).with_name("kernel_tier_acceptance.py")), "/root/praho-kernel-tier.py")
+        sftp.chmod("/root/praho-kernel-tier.py", 0o700)
+        sftp.close()
+    finally:
+        connection.close()
+    initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=1800))
+    # The exact provider resource is rechecked before issuing the reboot that proves persistence.
+    reboot_and_wait(path, initial["boot_id"])
+    after = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py reboot", timeout=600))
+    if after.get("verified") is not True:
+        raise AssertionError("Kernel-tier acceptance did not publish its complete proof after the reboot")
+    manifest = read_manifest(path)
+    manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": after}
+    write_manifest(path, manifest)
+    print("Kernel tier passed on the owned Ubuntu VM: sysctls, hidepid with logind and polkit, reboot persistence,")
+    print("the SUID inventory and the apt-timer collision. Remaining SUID files:", ", ".join(initial["suid"]["remaining"]))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("create", "fresh-intent", "prepare", "verify", "fresh-proof", "destroy"))
+    parser.add_argument(
+        "action", choices=("create", "fresh-intent", "prepare", "verify", "kernel-tier", "fresh-proof", "destroy")
+    )
     parser.add_argument("--manifest", type=Path, required=True)
     arguments = parser.parse_args()
     if arguments.action == "prepare":
@@ -571,6 +599,7 @@ def main() -> None:
         "create": create,
         "fresh-intent": fresh_intent,
         "verify": verify,
+        "kernel-tier": kernel_tier,
         "fresh-proof": fresh_deployment_proof,
         "destroy": destroy,
     }[arguments.action](arguments.manifest.absolute())
