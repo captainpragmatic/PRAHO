@@ -45,7 +45,7 @@ def tenant_row(report: dict[str, object] | None = None) -> str:
 
 
 def tenant_evidence(report: dict[str, object] | None = None) -> dict[str, object]:
-    evidence = node_policy_evidence()
+    evidence = node_policy_evidence(tenant=False)
     evidence["services"] = [*evidence["services"], tenant_row(report)]
     return evidence
 
@@ -94,7 +94,7 @@ class TenantEvidenceTests(UnitTestCase):
 
     def test_the_tenant_profile_requires_exactly_one_tenant_report(self) -> None:
         with self.assertRaisesMessage(ValidationError, "missing tenant report"):
-            self.verify(node_policy_evidence())
+            self.verify(node_policy_evidence(tenant=False))
         evidence = tenant_evidence()
         evidence["services"].append(tenant_row())
         with self.assertRaisesMessage(ValidationError, "duplicate tenant reports"):
@@ -185,23 +185,28 @@ class TenantEvidenceTests(UnitTestCase):
 @override_settings(DISABLE_AUDIT_SIGNALS=True)
 class TenantProfileSelectionTests(TestCase):
     def setUp(self) -> None:
+        # An existing node still on the base profile, moving up to the tenant one.
         self.server = VirtualminServer.objects.create(
-            hostname="tenant.example.test", api_username="praho-api", last_health_check=timezone.now()
+            hostname="tenant.example.test",
+            api_username="praho-api",
+            last_health_check=timezone.now(),
+            security_policy_version=profiles.BASE_PROFILE,
         )
         self.admin = User.objects.create_superuser(email="tenant-admin@example.test", password=None)
+
+    def test_a_new_node_defaults_to_the_tenant_profile(self) -> None:
+        fresh = VirtualminServer.objects.create(hostname="fresh.example.test")
+        self.assertEqual(security.selected_profile(fresh), profiles.TENANT_PROFILE)
 
     def select(self, profile: str, digest: str = "") -> None:
         security.select_security_profile(self.server, profile, self.admin, configuration_digest=digest)
         self.server.refresh_from_db()
 
     def test_the_tenant_profile_is_selectable_and_binds_into_the_connection_identity(self) -> None:
-        VirtualminServer.objects.filter(pk=self.server.pk).update(legacy_security_admission=True)
-        self.server.refresh_from_db()
         base_identity = security.connection_identity(self.server)
         self.select(profiles.TENANT_PROFILE)
         self.assertEqual(security.selected_profile(self.server), profiles.TENANT_PROFILE)
         self.assertNotEqual(security.connection_identity(self.server), base_identity)
-        self.assertFalse(self.server.legacy_security_admission)
 
     def test_crowdsec_moves_to_the_tenant_crowdsec_profile_but_never_back_to_a_profile_without_it(self) -> None:
         self.select(profiles.CROWDSEC_PROFILE, "a" * 64)

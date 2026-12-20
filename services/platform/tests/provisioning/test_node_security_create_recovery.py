@@ -27,6 +27,7 @@ from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_security import connection_identity
 from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 SWEEP = "apps.provisioning.virtualmin_tasks.process_failed_virtualmin_jobs"
@@ -107,10 +108,10 @@ class NodeSecurityCreateRecoveryTests(TransactionTestCase):
             api_username="recovery-api",
             status="active",
             last_health_check=timezone.now(),
-            legacy_security_admission=True,
         )
         self.server.set_api_password("RecoveryServerPassword123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.assertIsNone(destination_refusal(self.server))
         self.actor = User.objects.create_user(
             email="recovery-operator@example.com", is_staff=True, staff_role="admin", is_active=True
@@ -136,8 +137,8 @@ class NodeSecurityCreateRecoveryTests(TransactionTestCase):
         self.assertEqual(self.server.current_domains, 0)
 
     def withdraw_admission(self) -> None:
-        self.server.legacy_security_admission = False
-        self.server.save(update_fields=["legacy_security_admission", "updated_at"])
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_state="unreviewed", verified_security_review=None)
+        self.server.refresh_from_db()
         self.assertIsNotNone(destination_refusal(self.server))
 
     def staff_retry(self) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -346,6 +347,8 @@ class NodeSecurityCreateRecoveryTests(TransactionTestCase):
             trust.write_text("Owned test-only transport fingerprint input\n")
             trust.chmod(0o600)
             with self.settings(VIRTUALMIN_IMPORTED_SSH_PRIVATE_KEY_PATH=str(trust)):
+                # The configured trust input is part of the identity: the node was verified with it in place.
+                attest_verified_destination(self.server)
                 self.produce_failed_create(accepted_unknown=True)
                 trust.unlink()
                 before = len(self.gateway.get_calls())

@@ -93,9 +93,6 @@ def _admission_context(server: VirtualminServer) -> dict[str, object]:
         preparation = [str(_("Inspect again for current NAT, forwarding and topology evidence."))]
     return {
         "verification_stale": server.security_state == "verified_web" and refusal is not None,
-        "legacy_admitted": server.security_state == "unreviewed"
-        and server.legacy_security_admission
-        and refusal is None,
         "admission_warning": refusal,
         "network_preparation": preparation,
         "network_ready": review is not None and not preparation,

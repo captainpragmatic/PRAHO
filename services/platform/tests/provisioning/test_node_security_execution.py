@@ -39,7 +39,10 @@ from tests.provisioning.test_node_security_policy import ADMIN_NETWORKS, OPERATO
 @override_settings(DISABLE_AUDIT_SIGNALS=True)
 class SecurityExecutionTests(TestCase):
     def setUp(self):
-        self.server = VirtualminServer.objects.create(hostname="apply.example.test", api_username="root")
+        # The hardening flow on the base profile; the tenant profile adds its report row (test_tenant_baseline_profile).
+        self.server = VirtualminServer.objects.create(
+            hostname="apply.example.test", api_username="root", security_policy_version="virtualmin-web-only-v2"
+        )
         self.operator = User.objects.create_superuser(email="apply@example.test", password="test-password")
         self.evidence = {
             "schema": 1,

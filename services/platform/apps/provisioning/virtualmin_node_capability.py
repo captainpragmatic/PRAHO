@@ -6,10 +6,8 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils.translation import gettext as _
 
-from apps.settings.services import SettingsService
-
 from .virtualmin_models import VirtualminServer
-from .virtualmin_security import POLICY_VERSION, _evidence_digest, connection_identity, selected_profile
+from .virtualmin_security import _evidence_digest, connection_identity, selected_profile
 from .virtualmin_security_models import NodeSecurityReview
 from .virtualmin_security_policy import verify_evidence
 
@@ -42,13 +40,7 @@ def destination_refusal(server: VirtualminServer) -> str | None:
             if valid
             else _("Node verification no longer matches its policy, credential or transport; inspect it again.")
         )
-    if (
-        current.legacy_security_admission
-        and profile == POLICY_VERSION
-        and current.verified_security_review_id is None
-        and not SettingsService.get_boolean_setting("provisioning.enforce_verified_web_nodes", False)
-    ):
-        return None
+    # Only a verified review confers destination authority (ADR-0078): no earlier rollout grant remains.
     return _("Inspect and verify this node's web-only policy before using it as a destination.")
 
 

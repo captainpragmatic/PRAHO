@@ -34,6 +34,7 @@ from apps.provisioning.virtualmin_models import (
 )
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.provisioning.virtualmin_tasks import process_failed_virtualmin_jobs, retry_virtualmin_job
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 if TYPE_CHECKING:
@@ -68,7 +69,6 @@ class VirtualminMigrationFoundationTests(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="migration-source",
-            legacy_security_admission=True,
             hostname="migration-source.example.com",
             api_username="praho-acl",
             api_port=10000,
@@ -80,9 +80,9 @@ class VirtualminMigrationFoundationTests(TestCase):
         )
         self.server.set_api_password("test_password")
         self.server.save()
+        attest_verified_destination(self.server)
         self.target = VirtualminServer.objects.create(
             name="migration-target",
-            legacy_security_admission=True,
             hostname="migration-target.example.com",
             api_username="praho-acl",
             api_port=10000,
@@ -94,6 +94,7 @@ class VirtualminMigrationFoundationTests(TestCase):
         )
         self.target.set_api_password("target_password")
         self.target.save()
+        attest_verified_destination(self.target)
         self.account = self._account_for("foundation.example.com")
 
     def _account_for(self, domain: str) -> VirtualminAccount:

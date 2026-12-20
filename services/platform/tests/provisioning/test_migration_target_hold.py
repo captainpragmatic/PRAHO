@@ -13,9 +13,9 @@ from django.test import TestCase
 from apps.common.types import Ok
 from apps.common.validators import SecureInputValidator
 from apps.provisioning import migration_target_hold as hold
-from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.provisioning.virtualmin_pair_restore import PairStepResult
 from apps.provisioning.virtualmin_validators import VirtualminValidator
+from tests.factories.node_security_factories import verified_destination_server
 
 
 class _ScriptedTokens:
@@ -33,7 +33,7 @@ class _ScriptedTokens:
 class HeldTargetRestoreTests(TestCase):
     def setUp(self):
         self.identity = uuid4()
-        target = VirtualminServer.objects.create(hostname="held-target.example.test", legacy_security_admission=True)
+        target = verified_destination_server(hostname="held-target.example.test")
         self.migration = SimpleNamespace(
             pk=self.identity,
             status="restoring",
@@ -69,6 +69,10 @@ class HeldTargetRestoreTests(TestCase):
         self.service._move.side_effect = move
         self.service._store_barrier_state.side_effect = store
         self.service._domain.return_value = {"username": "customer", "enabled": False, "attributes": {"ID": "123"}}
+        # The target is a verified destination, so its archive is inspected; that inspection has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
 
     def test_placeholder_and_original_credentials_are_held_until_native_unix_proof(self):
         def node(migration, action):

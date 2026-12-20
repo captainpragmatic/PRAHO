@@ -17,6 +17,7 @@ from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminPro
 from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.provisioning.virtualmin_tasks import process_failed_virtualmin_jobs, provision_virtualmin_account
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning import test_virtualmin_create_retry_policy as fixtures
 
 SWEEP = "apps.provisioning.virtualmin_tasks.process_failed_virtualmin_jobs"
@@ -226,7 +227,6 @@ class OriginalCreateOutcomeTests(fixtures.CreateRetryFixture):
         self.account.save()
         account_id = self.account.pk
         target = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name="Replacement retry node",
             hostname="replacement-retry-node.example.com",
             api_username="api",
@@ -237,6 +237,7 @@ class OriginalCreateOutcomeTests(fixtures.CreateRetryFixture):
         )
         target.set_api_password("replacement-node-fixture-password")
         target.save()
+        attest_verified_destination(target)
         self.assertIsNone(destination_refusal(target))
         source_gateway = self.gateway
         source_gateway.fail_first_create = False
@@ -337,7 +338,6 @@ class OriginalCreateOutcomeTests(fixtures.CreateRetryFixture):
 
     def _replacement_node(self, hostname: str) -> VirtualminServer:
         target = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name=hostname,
             hostname=hostname,
             api_username="api",
@@ -348,6 +348,7 @@ class OriginalCreateOutcomeTests(fixtures.CreateRetryFixture):
         )
         target.set_api_password("replacement-fixture-password")
         target.save()
+        attest_verified_destination(target)
         self.assertIsNone(destination_refusal(target))
         return target
 

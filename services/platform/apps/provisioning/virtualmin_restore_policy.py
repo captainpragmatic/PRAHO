@@ -100,10 +100,7 @@ def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identit
             account, current, metadata, live_domain_id=_live_source_domain_id(current, account), force=force
         )
         return {"domain": account.domain, "source": source, "all-features": "", "only-existing": ""}
-    if current.security_state == "unreviewed":
-        # destination_refusal already checked the explicit existing-row rollout
-        # exception and its enforcement flag. It never admits a new import here.
-        return {"domain": account.domain, "source": source, "all-features": ""}
+    # Every other admitted destination holds a verified review (ADR-0078), so its archive is inspected.
     inspect_web_archive(
         archive, account.domain, metadata.get("domain_features"), restore_configuration=restore_configuration
     )

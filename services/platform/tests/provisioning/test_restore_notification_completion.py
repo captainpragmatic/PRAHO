@@ -45,6 +45,7 @@ from apps.provisioning.virtualmin_service import (
 from apps.provisioning.virtualmin_tasks import retry_virtualmin_job, run_virtualmin_restore
 from apps.provisioning.virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.helpers.task_queue import quiet_task_queue
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning.test_hosting_node_policy import quota_evidence
@@ -141,6 +142,8 @@ class RestoreNotificationCompletionTests(TransactionTestCase):
         host_key = paramiko.RSAKey.generate(2048)
         self.server.imported_ssh_host_keys = f"{host_key.get_name()} {host_key.get_base64()}"
         self.server.save(update_fields=["imported_ssh_host_keys"])
+        # The imported key and host trust are part of the connection identity: attested as it stands now.
+        attest_verified_destination(self.server)
         self.archive = self.directory / f"virtualmin_backup_{uuid4().hex}.tar.gz"
         metadata = "\n".join(
             [f"dom={self.account.domain}", "id=12345", "uid=1001", "gid=1001", "letsencrypt_email=0"]

@@ -1,16 +1,13 @@
 """Security admission is independent of health and has an explicit legacy rollout."""
 
-from unittest.mock import patch
-
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.provisioning.virtualmin_node_capability import destination_refusal
-from apps.provisioning.virtualmin_security import POLICY_VERSION, _evidence_digest, connection_identity
-from apps.provisioning.virtualmin_security_models import NodeSecurityReview
-from apps.settings.services import SettingsService
+from apps.settings.catalog import CATALOG
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_node_security_policy import node_policy_evidence
 
 
@@ -25,43 +22,21 @@ class NodeCapabilityTests(TestCase):
         )
 
     def attest(self):
-        evidence = node_policy_evidence()
-        identity = connection_identity(self.server)
-        evidence["identity"] = identity
-        proof = NodeSecurityReview.objects.create(
-            server=self.server,
-            server_uuid=self.server.pk,
-            policy_version=POLICY_VERSION,
-            identity=identity,
-            digest=_evidence_digest(evidence),
-            evidence=evidence,
-        )
-        self.server.security_state = "verified_web"
-        self.server.verified_security_review = proof
-        self.server.save(update_fields=["security_state", "verified_security_review"])
-        return proof
+        return attest_verified_destination(self.server, node_policy_evidence())
 
-    def test_new_healthy_import_never_inherits_legacy_admission(self):
-        self.assertFalse(self.server.legacy_security_admission)
+    def test_new_healthy_import_is_not_a_destination_until_verified(self):
         self.assertTrue(self.server.can_host_domain())
         self.assertIsNotNone(destination_refusal(self.server))
 
-    def test_existing_unreviewed_node_retains_admission_until_rollout_is_enforced(self):
-        self.server.legacy_security_admission = True
-        self.server.save(update_fields=["legacy_security_admission"])
-        self.assertTrue(SettingsService.update_setting("provisioning.enforce_verified_web_nodes", False).is_ok())
-        self.assertIsNone(destination_refusal(self.server))
-        self.assertTrue(SettingsService.update_setting("provisioning.enforce_verified_web_nodes", True).is_ok())
-        self.assertIsNotNone(destination_refusal(self.server))
-
-    def test_source_acknowledgment_is_never_a_destination_even_during_rollout(self):
-        self.server.legacy_security_admission = True
-        self.server.security_state = "acknowledged_source_only"
-        self.server.save(update_fields=["legacy_security_admission", "security_state"])
-        with patch(
-            "apps.provisioning.virtualmin_node_capability.SettingsService.get_boolean_setting", return_value=False
-        ):
-            self.assertIsNotNone(destination_refusal(self.server))
+    def test_no_legacy_authority_remains_for_an_unreviewed_node(self):
+        # The rollout grant and its setting are gone (ADR-0078): nothing but a verified review admits a node.
+        self.assertFalse(hasattr(self.server, "legacy_security_admission"))
+        self.assertNotIn("provisioning.enforce_verified_web_nodes", {definition.key for definition in CATALOG})
+        for state in ("unreviewed", "acknowledged_source_only"):
+            with self.subTest(state=state):
+                VirtualminServer.objects.filter(pk=self.server.pk).update(security_state=state)
+                self.server.refresh_from_db()
+                self.assertIsNotNone(destination_refusal(self.server))
         self.assertTrue(self.server.can_host_domain(), "security refusal must not falsify health/capacity")
 
     def test_verified_label_without_bound_evidence_is_not_enough(self):

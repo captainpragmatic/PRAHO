@@ -26,6 +26,7 @@ from apps.infrastructure.models import NodeDeployment
 from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.infrastructure.test_deployment_service_pipeline import _create_deployment, _make_service
 
 
@@ -57,11 +58,13 @@ def make_node(name: str) -> tuple[VirtualminServer, NodeDeployment]:
         api_username="api",
         encrypted_api_password=b"",
         status="active",
-        legacy_security_admission=True,
     )
     deployment = _create_deployment("completed", external_node_id=f"{name}-vm")
     deployment.virtualmin_server = server
     deployment.save(update_fields=["virtualmin_server"])
+    # Attested as it stands now: the deployment is part of its connection identity.
+    server.refresh_from_db()
+    attest_verified_destination(server)
     return server, deployment
 
 

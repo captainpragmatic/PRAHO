@@ -116,7 +116,8 @@ class VirtualminServer(NaturalKeySecretsMixin, models.Model):
 
     # Server status and health
     is_draining = models.BooleanField(default=False)
-    security_policy_version = models.CharField(max_length=40, default="virtualmin-web-only-v2", editable=False)
+    # New nodes are qualified for the tenant isolation baseline (ADR-0078); earlier profiles stay selectable.
+    security_policy_version = models.CharField(max_length=40, default="virtualmin-web-only-v3", editable=False)
     security_configuration_digest = models.CharField(max_length=64, default="", blank=True, editable=False)
     security_state = models.CharField(
         max_length=32,
@@ -137,7 +138,6 @@ class VirtualminServer(NaturalKeySecretsMixin, models.Model):
         editable=False,
     )
     security_operation = models.UUIDField(null=True, blank=True, editable=False)
-    legacy_security_admission = models.BooleanField(default=False, editable=False)
     verified_security_review = models.ForeignKey(
         "provisioning.NodeSecurityReview",
         null=True,

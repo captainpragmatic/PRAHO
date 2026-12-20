@@ -14,6 +14,7 @@ from apps.provisioning.virtualmin_migration_models import MigrationBridge, Virtu
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from tests.common.postgres_locking import backend_pid, database_worker, wait_for_blocker
+from tests.factories.node_security_factories import verified_destination_server
 from tests.helpers.task_queue import quiet_task_queue
 from tests.provisioning import test_virtualmin_tasks as fixtures
 
@@ -23,8 +24,8 @@ class BridgeCleanupLockTests(TransactionTestCase):
     def setUp(self) -> None:
         quiet_task_queue(self)
         fixtures.VirtualminTaskTestBase.setUp(self)
-        self.target = VirtualminServer.objects.create(name="Bridge target", hostname="bridge-target.example.test",
-                                                     api_username="praho-acl", legacy_security_admission=True)
+        self.target = verified_destination_server(name="Bridge target", hostname="bridge-target.example.test",
+                                                     api_username="praho-acl")
         self.migration = VirtualminMigration.objects.create(account=self.account, source_server=self.server,
             target_server=self.target, status="completed", archive_name="bridge.tar.gz")
         self.bridge = MigrationBridge.objects.create(migration=self.migration, source_server=self.server,

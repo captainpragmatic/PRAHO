@@ -41,6 +41,7 @@ from apps.provisioning.virtualmin_tasks import (
 )
 from apps.settings.services import SettingsService
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.helpers.fsm_helpers import force_status
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
@@ -149,7 +150,6 @@ class CreateRetryFixture(TransactionTestCase):
             status="active",
         )
         self.server = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name="Retry node",
             hostname="retry-node.example.com",
             api_username="api",
@@ -160,6 +160,7 @@ class CreateRetryFixture(TransactionTestCase):
         )
         self.server.set_api_password("fixture-password")
         self.server.save()
+        attest_verified_destination(self.server)
         self.assertIsNone(destination_refusal(self.server))
         self.product = Product.objects.create(
             slug="retry-hosting",

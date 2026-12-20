@@ -28,6 +28,7 @@ from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminPro
 from apps.provisioning.virtualmin_tasks import reclaim_stalled_virtualmin_operations
 from apps.settings.models import SystemSetting
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.fixtures.virtualmin.responses import list_bandwidth, list_domains
 
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -62,11 +63,11 @@ class VirtualminQATestBase(TestCase):
             status="active",
         )
         self.server = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name="qa-node", hostname="qa-node.example.com", api_username="qa-api", status="active"
         )
         self.server.set_api_password("QA-Server-Password123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             server=self.server,
             service=self.service,

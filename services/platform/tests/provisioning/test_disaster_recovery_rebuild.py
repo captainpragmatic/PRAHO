@@ -20,6 +20,7 @@ from apps.customers.models import Customer
 from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.virtualmin_disaster_recovery import VirtualminDisasterRecoveryService
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
+from tests.factories.node_security_factories import attest_verified_destination
 
 
 class RebuildServerFromPrahoTests(TestCase):
@@ -44,7 +45,6 @@ class RebuildServerFromPrahoTests(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="dead-server",
-            legacy_security_admission=True,
             hostname="dead.example.com",
             api_username="api_user",
             max_domains=1000,
@@ -52,6 +52,7 @@ class RebuildServerFromPrahoTests(TestCase):
         )
         self.server.set_api_password("pw")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             domain="survivor.ro",
             service=self.service,
@@ -172,7 +173,6 @@ class ReprovisionAccountTests(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="reprov-server",
-            legacy_security_admission=True,
             hostname="reprov.example.com",
             api_username="api_user",
             max_domains=1000,
@@ -180,6 +180,7 @@ class ReprovisionAccountTests(TestCase):
         )
         self.server.set_api_password("pw")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             domain="reprov.ro",
             service=self.service,

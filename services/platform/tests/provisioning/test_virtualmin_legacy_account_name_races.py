@@ -15,8 +15,9 @@ from apps.provisioning import account_hostname_service as names
 from apps.provisioning.account_hostname_models import AccountHostname
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
-from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
+from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import verified_destination_server
 from tests.helpers.fake_dns_gateway import FakeDnsGateway
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning.test_account_hostname_service import AccountNameTransactionCase
@@ -41,10 +42,9 @@ class LegacyAccountNamePostgresRaceTests(AccountNameTransactionCase):
         self.name.save(update_fields=["target_server"])
         self.server.last_health_check = timezone.now()
         self.server.save(update_fields=["last_health_check"])
-        self.target = VirtualminServer.objects.create(
+        self.target = verified_destination_server(
             name="Legacy race target",
             # Existing rollout node, as in MigrationTestBase; new nodes remain unadmitted by default.
-            legacy_security_admission=True,
             hostname="legacy-target.example.com",
             api_username="praho-acl",
             ipv4_address="203.0.113.20",

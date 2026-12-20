@@ -508,8 +508,9 @@ def _domain_checkout_scenario(key: str) -> dict[str, Any]:
 
 def _virtualmin_scenario(key: str, *, server_name: str = "") -> dict[str, Any]:
     """A tracked account on a server in maintenance, so its pages read PRAHO's own records and never call a node."""
+    from apps.provisioning.attestation_fixtures import verified_destination_server  # noqa: PLC0415
     from apps.provisioning.models import Service, ServicePlan  # noqa: PLC0415 -- cross-domain fixture orchestration
-    from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer  # noqa: PLC0415
+    from apps.provisioning.virtualmin_models import VirtualminAccount  # noqa: PLC0415
 
     customer = _customer(f"virtualmin-{key}", name=f"E2E Virtualmin {key}")
     service = Service.objects.create(
@@ -522,8 +523,8 @@ def _virtualmin_scenario(key: str, *, server_name: str = "") -> dict[str, Any]:
         price=Decimal("100.00"),
         status="active",
     )
-    server = VirtualminServer.objects.create(
-        legacy_security_admission=True,
+    # A destination is a node with a verified review, built as production builds it (ADR-0078).
+    server = verified_destination_server(
         name=server_name or f"e2e-vm-{key}",
         hostname=f"vm-{key}.e2e.example",
         api_username="e2e-api",

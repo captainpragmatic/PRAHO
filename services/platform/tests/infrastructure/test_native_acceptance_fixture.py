@@ -53,6 +53,7 @@ from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.settings.services import SettingsService
 from apps.users.models import CustomerMembership, User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.helpers.task_queue import quiet_task_queue
 from tests.infrastructure import test_hosting_native_fresh_workflow as fresh
 from tests.infrastructure.native_dns_fixtures import published_dns
@@ -572,6 +573,9 @@ class NativeManagedCommercialRowsTests(HostingLimitWorkerFixture, TestCase):
         self.account.save(update_fields=["virtualmin_username", "status"])
         NodeDeployment.objects.filter(pk=self.primary.pk).update(virtualmin_server=self.server)
         self.primary.refresh_from_db()
+        # Attested as it stands now: the deployment is part of its connection identity.
+        self.server.refresh_from_db()
+        attest_verified_destination(self.server)
         self.setup_native_fixture()
         with (
             patch("apps.provisioning.hosting_limit_transport.probe_account_quota", return_value=self.receipt()),

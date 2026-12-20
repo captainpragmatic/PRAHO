@@ -31,6 +31,7 @@ from apps.provisioning.virtualmin_tasks import run_virtualmin_restore
 from apps.provisioning.virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
 from apps.tickets.models import Ticket
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.helpers.task_queue import quiet_task_queue
 from tests.provisioning import test_hosting_limit_surfaces as surface_fixtures
 from tests.provisioning.test_hosting_node_policy import quota_evidence
@@ -57,6 +58,8 @@ class ManagedSingleRestoreFixture:
         host_key = paramiko.RSAKey.generate(2048)
         self.server.imported_ssh_host_keys = f"{host_key.get_name()} {host_key.get_base64()}"
         self.server.save(update_fields=["imported_ssh_host_keys"])
+        # The imported key and host trust are part of the connection identity: attested as it stands now.
+        attest_verified_destination(self.server)
         evidence = quota_evidence()
         evidence["identity"] = connection_identity(self.server)
         NodeHostingPolicy.objects.create(

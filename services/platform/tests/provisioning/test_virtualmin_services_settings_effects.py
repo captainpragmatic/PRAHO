@@ -23,6 +23,7 @@ from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminPro
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.settings.models import SystemSetting
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 
 
 @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
@@ -51,10 +52,10 @@ class VirtualminServicesSettingsEffectsTests(TestCase):
             hostname="hosted-node.example.test",
             api_username="praho-api",
             status="active",
-            legacy_security_admission=True,
         )
         self.server.set_api_password("server-fixture-password")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             service=service,
             server=self.server,

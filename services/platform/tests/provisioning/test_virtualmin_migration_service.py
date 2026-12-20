@@ -32,6 +32,7 @@ from apps.provisioning.virtualmin_migration_service import VirtualminMigrationSe
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning import test_virtualmin_tasks as task_tests
 from tests.provisioning.test_node_security_policy import OPERATOR_KEY
@@ -52,7 +53,6 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
         self.server.refresh_from_db()
         self.target = VirtualminServer.objects.create(
             name="migration-target",
-            legacy_security_admission=True,
             hostname="migration-target.example.com",
             api_username="praho-acl",
             last_health_check=timezone.now(),
@@ -99,6 +99,7 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
                 ipv4_address=f"203.0.113.{number}",
                 virtualmin_server=server,
             )
+        self._attest_nodes()
         self.staff = User.objects.create_user(
             email="migration-staff@example.com", password="staff-test-password", staff_role="admin"
         )
@@ -221,6 +222,17 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
                 return_code=0 if playbook != self.failed_playbook else 2,
             )
         )
+
+    def _attest_nodes(self) -> None:
+        # Attested as they stand now: the deployment is part of the connection identity.
+        for node in (self.server, self.target):
+            node.refresh_from_db()
+            attest_verified_destination(node)
+        # A verified target inspects the migration archive before restoring it. These cases drive the migration
+        # around placeholder archives; the inspection has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
 
     def _start(self) -> VirtualminMigration:
         with self.captureOnCommitCallbacks(execute=True):

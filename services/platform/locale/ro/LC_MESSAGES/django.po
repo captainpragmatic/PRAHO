@@ -31989,14 +31989,6 @@ msgstr "Utilizare măsurată a găzduirii"
 msgid "Poll measured hosting usage from each node's collector. New nodes install it; nodes deployed before it need the usage playbook."
 msgstr "Preluați utilizarea măsurată a găzduirii de la colectorul fiecărui nod. Nodurile noi îl instalează; nodurile instalate anterior necesită playbook-ul de utilizare."
 
-#: apps/settings/catalog.py:2793
-msgid "Require verified web destinations for existing nodes"
-msgstr "Solicitați destinații web verificate pentru nodurile existente"
-
-#: apps/settings/catalog.py:2795
-msgid "Enable after qualifying existing nodes. New nodes and imports always need verification; acknowledged sources never accept destination work."
-msgstr "Activați după verificarea compatibilității nodurilor existente. Nodurile noi și importurile necesită întotdeauna verificare; sursele confirmate nu acceptă niciodată operațiuni de destinație."
-
 #: templates/billing/proforma_detail.html:402
 #| msgid "Only admin or billing staff can record registrar answers."
 msgid "Only billing staff can send proformas."
@@ -32413,10 +32405,6 @@ msgstr "Verificarea securității nodului"
 #| msgid "Verification code"
 msgid "Verification needs renewal"
 msgstr "Verificarea necesită reînnoire"
-
-#: templates/provisioning/virtualmin/security.html:9
-msgid "Existing destination placement remains enabled during qualification."
-msgstr "Alocarea la destinația existentă rămâne activată în timpul verificării compatibilității."
 
 #: templates/provisioning/virtualmin/security.html:12
 msgid "A hardening attempt holds this node. Some changes may already have happened. New mutations and teardown remain blocked until its outcome is reconciled."

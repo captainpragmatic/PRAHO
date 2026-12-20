@@ -31,6 +31,7 @@ from apps.provisioning.virtualmin_tasks import (
     provision_virtualmin_account,
     provision_virtualmin_account_async,
 )
+from tests.factories.node_security_factories import attest_verified_destination, verified_destination_server
 
 PROVISION_TASK = "apps.provisioning.virtualmin_tasks.provision_virtualmin_account"
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -61,7 +62,6 @@ class QueuedVirtualminProvisioningTestBase(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="queued-node",
-            legacy_security_admission=True,
             hostname="queued-node.example.com",
             api_username="queued-api",
             status="active",
@@ -69,6 +69,7 @@ class QueuedVirtualminProvisioningTestBase(TestCase):
         )
         self.server.set_api_password("QueuedServerPassword123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.sent: list[dict[str, object]] = []
 
     def http(self, method: str, url: str, **kwargs: object) -> Response:
@@ -158,9 +159,8 @@ class QueuedVirtualminServiceIdTests(QueuedVirtualminProvisioningTestBase):
 
     def test_integer_pk_packet_provisions_and_malformed_ids_never_reach_virtualmin(self) -> None:
         # A stronger placement candidate must not replace the explicitly requested UUID server.
-        VirtualminServer.objects.create(
+        verified_destination_server(
             name="fallback-node",
-            legacy_security_admission=True,
             hostname="fallback-node.example.com",
             api_username="fallback-api",
             status="active",

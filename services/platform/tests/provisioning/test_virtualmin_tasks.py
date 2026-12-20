@@ -46,6 +46,7 @@ from apps.provisioning.virtualmin_tasks import (
     retry_virtualmin_job,
     setup_virtualmin_scheduled_tasks,
 )
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.helpers.fsm_helpers import force_status
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
@@ -84,7 +85,6 @@ class VirtualminTaskTestBase(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="vm-test-1",
-            legacy_security_admission=True,
             hostname="vm1.example.com",
             api_username="praho-acl",
             api_port=10000,
@@ -94,6 +94,7 @@ class VirtualminTaskTestBase(TestCase):
         )
         self.server.set_api_password("test_password")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             id=getattr(self, "account_uuid", uuid.uuid4()),
             domain="test.example.com",

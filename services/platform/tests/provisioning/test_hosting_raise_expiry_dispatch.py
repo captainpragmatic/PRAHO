@@ -19,6 +19,7 @@ from apps.provisioning.hosting_raise_models import ServiceHostingRaise
 from apps.provisioning.hosting_raise_service import expire_hosting_raise, raise_public_state
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_security import connection_identity
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_hosting_node_policy import quota_evidence
 from tests.provisioning.test_hosting_raises import HostingRaiseFixture
 
@@ -40,10 +41,11 @@ class HostingRaiseExpiryDispatchTests(HostingRaiseFixture, TransactionTestCase):
             status="active",
         )
         lane.server = VirtualminServer.objects.create(
-            hostname=f"{name}-node.example.test", legacy_security_admission=True, status="active"
+            hostname=f"{name}-node.example.test",status="active"
         )
         lane.server.set_api_password("separate-fixture-native-credential")
         lane.server.save()
+        attest_verified_destination(lane.server)
         lane.account = VirtualminAccount.objects.create(
             service=lane.service,
             server=lane.server,

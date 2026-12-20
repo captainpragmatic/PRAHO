@@ -91,8 +91,7 @@ class CombinedRetryFixture(fixtures.CreateRetryFixture):
                 review, evidence, actor, "Retain original mail/DNS/Unix; no new web destination admission"
             )
         else:
-            self.server.legacy_security_admission = False
-            self.server.save(update_fields=["legacy_security_admission", "updated_at"])
+            VirtualminServer.objects.filter(pk=self.server.pk).update(security_state="unreviewed", verified_security_review=None)
         self.server.refresh_from_db()
         self.assertIsNotNone(destination_refusal(self.server))
 

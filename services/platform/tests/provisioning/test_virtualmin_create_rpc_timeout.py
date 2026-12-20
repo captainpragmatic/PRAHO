@@ -40,6 +40,7 @@ from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
 from apps.provisioning.virtualmin_tasks import process_failed_virtualmin_jobs
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 
 HOST = "rpc-budget.example.test"
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -164,10 +165,10 @@ class CreateRpcTimeoutTests(TransactionTestCase):
             status="active",
             ssl_verify=False,
             ssl_cert_fingerprint=fingerprint,
-            legacy_security_admission=True,
         )
         self.server.set_api_password(secrets.token_urlsafe(24))
         self.server.save(update_fields=["encrypted_api_password"])
+        attest_verified_destination(self.server)
         self.assertIsNone(destination_refusal(self.server), "The intended legacy fixture must be truly admitted")
         self.io_atomic: list[bool] = []
         self.timeouts: list[float] = []

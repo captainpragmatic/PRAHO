@@ -44,6 +44,7 @@ from apps.provisioning.management.commands._virtualmin_lab import (
     refuse_unless_lab_settings,
     write_private,
 )
+from apps.provisioning.node_security_profiles import LAB_PROFILE
 from apps.provisioning.virtualmin_validators import DEFAULT_VIRTUALMIN_TEMPLATE
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,9 @@ class Command(BaseCommand):
                 "ssl_verify": False,
                 "ssl_cert_fingerprint": _certificate_sha256(node.api_port),
                 "status": "disabled",
+                # A container node skips the kernel tier: it qualifies only for the lab profile (lab settings only).
+                "security_policy_version": LAB_PROFILE,
+                "security_configuration_digest": "",
                 "security_state": "unreviewed",
                 "verified_security_review": None,
                 "max_domains": 50,

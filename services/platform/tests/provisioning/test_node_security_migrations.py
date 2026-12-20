@@ -32,7 +32,7 @@ class MergedSecurityMigrationGraphTests(SimpleTestCase):
     def test_crowdsec_and_hosting_limits_have_one_final_migration(self):
         state = self._final_project_state()
         server = state.apps.get_model("provisioning", "VirtualminServer")
-        self.assertEqual(server._meta.get_field("security_policy_version").default, "virtualmin-web-only-v2")
+        self.assertEqual(server._meta.get_field("security_policy_version").default, "virtualmin-web-only-v3")  # 0048: new nodes select the tenant profile
         self.assertEqual(server._meta.get_field("security_configuration_digest").default, "")
         account = state.apps.get_model("provisioning", "VirtualminAccount")
         for field in ("effective_disk_quota_mb", "quota_generation", "quota_managed"):
@@ -218,3 +218,32 @@ class SecurityMigrationHostingFirstTests(_SecurityMigrationAssertions):
 class SecurityMigrationReviewIdentityGuardTests(_SecurityMigrationAssertions):
     def test_security_review_migration_keeps_identity_immutable_forward_and_backward(self):
         self.assert_security_roundtrip_is_guarded(("provisioning", "0020_node_security_review"))
+
+
+class TenantProfileMigrationTests(TransactionTestCase):
+    def test_existing_selections_move_to_the_tenant_profile_and_legacy_admission_is_removed(self):
+        executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        before = ("provisioning", "0047_staged_archive_cleanup")
+        after = ("provisioning", "0048_tenant_profile_default_and_no_legacy_admission")
+        try:
+            executor.migrate([before])
+            old_model = executor.loader.project_state([before]).apps.get_model("provisioning", "VirtualminServer")
+            base = old_model.objects.create(name="base", hostname="base.example.test", legacy_security_admission=True)
+            crowdsec = old_model.objects.create(
+                name="cs",
+                hostname="cs.example.test",
+                security_policy_version="virtualmin-web-only-v2+crowdsec-v1",
+                security_configuration_digest="d" * 64,
+            )
+            executor = MigrationExecutor(connection)
+            executor.migrate([after])
+            model = executor.loader.project_state([after]).apps.get_model("provisioning", "VirtualminServer")
+            self.assertEqual(model.objects.get(pk=base.pk).security_policy_version, "virtualmin-web-only-v3")
+            moved = model.objects.get(pk=crowdsec.pk)
+            self.assertEqual(moved.security_policy_version, "virtualmin-web-only-v3+crowdsec-v1")
+            self.assertEqual(moved.security_configuration_digest, "d" * 64)
+            self.assertFalse(hasattr(model.objects.get(pk=base.pk), "legacy_security_admission"))
+            self.assertEqual(model.objects.create(name="new", hostname="new.example.test").security_policy_version, "virtualmin-web-only-v3")
+        finally:
+            MigrationExecutor(connection).migrate(latest)

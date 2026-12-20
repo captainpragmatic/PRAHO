@@ -127,6 +127,8 @@ class BackupDispatchChainRoleTests(VirtualminTaskTestBase):
                 self.backups, "_download_backup_to_spool", return_value=Ok(("/nonexistent/x.tar.gz", metadata))
             ),
             patch.object(self.backups, "_target_domain_gate", return_value=Ok(True)),
+            # A verified destination inspects the archive first; that inspection has its own tests.
+            patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None),
             patch.object(VirtualminBackupService, "backup_domain", autospec=True, side_effect=safety),
         ):
             result = self.backups.restore_domain(self.account, RestoreConfig(backup_id="r", force_restore=True))

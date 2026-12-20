@@ -113,8 +113,6 @@ that timer or by the next run. A resume from an earlier generation never acts on
 
 - The Platform-side bounded converge-and-check call after create, restore, migration import, enable, recovery and
   lost-response adoption, which would keep a failed verification from activating.
-- The withdrawal of `legacy_security_admission` and of the v2 profiles' destination authority, with test fixtures
-  that hold a real verified tenant proof.
 - The kernel tier on a real host: written and statically tested only. No VM was approved, so sysctls, hidepid,
   persistence across reboot and the fence's namespace inspection under hidepid remain unproven.
 

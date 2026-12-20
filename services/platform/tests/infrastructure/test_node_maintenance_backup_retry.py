@@ -12,6 +12,7 @@ from apps.provisioning.virtualmin_models import VirtualminProvisioningJob
 from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService, VirtualminProvisioningService
 from apps.provisioning.virtualmin_tasks import run_virtualmin_backup, run_virtualmin_restore
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.infrastructure.test_node_maintenance_admission import MaintenanceAdmissionFixture
 
 
@@ -32,11 +33,9 @@ class NodeMaintenanceBackupRetryTests(MaintenanceAdmissionFixture, TestCase):
         self._assert_failed_job_stays_terminal(job, run_virtualmin_backup)
 
     def test_failed_restore_redelivery_and_staff_retry_cannot_revive_it_during_maintenance(self) -> None:
-        # This existing unmanaged node uses the explicit legacy admission policy;
-        # no generated-node verification is asserted by the retry fixture.
+        # This existing unmanaged node is a destination only with a verified review (ADR-0078).
         self.assertIsNone(getattr(self.node, "node_deployment", None))
-        self.node.legacy_security_admission = True
-        self.node.save(update_fields=["legacy_security_admission"])
+        attest_verified_destination(self.node)
         self.assertIsNone(destination_refusal(self.node))
         admitted = VirtualminBackupManagementService(self.node).create_restore_job(
             self.account, RestoreConfig(backup_id="missing-fixture-backup", restore_email=False)

@@ -79,6 +79,10 @@ class NativeMigrationEpisodeTests(_Episode, MigrationTestBase):
         patcher = patch("apps.provisioning.database_overage_tasks._gateway", side_effect=self.node.module)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The target is a verified destination, so the migration archive is inspected; that has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
 
     def test_an_episode_in_grace_is_suspended_for_the_move_and_resumes_after_it(self) -> None:
         migration = self._start()

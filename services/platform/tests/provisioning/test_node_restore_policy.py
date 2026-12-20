@@ -111,6 +111,24 @@ class NativeArchiveInspectionTests(TestCase):
                 restore_configuration=restore_configuration,
             )
 
+    def test_every_admitted_destination_inspects_the_archive_with_no_unreviewed_shortcut(self):
+        # Legacy admission let an unreviewed node restore without inspection (ADR-0078 withdrew it). Whatever admits a
+        # destination now, its archive is inspected: a foreign archive is refused.
+        server = VirtualminServer(security_state="unreviewed")
+        with (
+            patch("apps.provisioning.virtualmin_restore_policy.VirtualminServer.objects.get", return_value=server),
+            patch("apps.provisioning.virtualmin_restore_policy.restore_destination_refusal", return_value=None),
+            self.assertRaises(ValidationError),
+        ):
+            prepare_restore_params(
+                VirtualminAccount(domain=self.domain),
+                server,
+                self.archive(fields={"dom": "other.example.test"}),
+                {},
+                source="/private/backup.tar.gz",
+                force=True,
+            )
+
     def test_ordinary_restore_selects_core_configuration_before_web_components(self):
         params = self.prepare(self.archive(), restore_configuration=True)
         self.assertEqual(params["feature"], ["virtualmin", *WEB_ONLY_VIRTUALMIN_FEATURES])
@@ -233,13 +251,13 @@ class SourceRollbackAdmissionTests(VirtualminTaskTestBase):
 
     def test_force_does_not_admit_an_unreviewed_new_node(self):
         VirtualminServer.objects.filter(pk=self.server.pk).update(
-            security_state="unreviewed", legacy_security_admission=False
+            security_state="unreviewed", verified_security_review=None
         )
         self.assertIsNotNone(restore_destination_refusal(self.account, self.server, force=True))
 
     def test_unqualified_restore_is_refused_before_queue_and_chain_mutation(self):
         VirtualminServer.objects.filter(pk=self.server.pk).update(
-            security_state="unreviewed", legacy_security_admission=False
+            security_state="unreviewed", verified_security_review=None
         )
         with patch("django_q.tasks.async_task") as enqueue:
             result = VirtualminBackupManagementService(self.server).create_restore_job(
@@ -251,7 +269,7 @@ class SourceRollbackAdmissionTests(VirtualminTaskTestBase):
 
     def test_worker_rechecks_ordinary_and_pair_restores_before_reading_or_mutating(self):
         VirtualminServer.objects.filter(pk=self.server.pk).update(
-            security_state="unreviewed", legacy_security_admission=False
+            security_state="unreviewed", verified_security_review=None
         )
         for mode in ("ordinary", "pair"):
             with self.subTest(mode=mode):

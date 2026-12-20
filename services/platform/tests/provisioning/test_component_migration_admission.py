@@ -11,9 +11,9 @@ from apps.infrastructure.models import NodeDeployment
 from apps.provisioning.component_migration_models import SourceServiceObligation
 from apps.provisioning.component_migration_service import start_component_migration
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
-from apps.provisioning.virtualmin_security import POLICY_VERSION, _evidence_digest, connection_identity
-from apps.provisioning.virtualmin_security_models import NodeSecurityReview
+from apps.provisioning.virtualmin_security import connection_identity
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_component_migration_reviews import ComponentReviewTestBase
 from tests.provisioning.test_node_security_policy import OPERATOR_KEY, node_policy_evidence
 
@@ -40,17 +40,7 @@ class ComponentAdmissionTestBase(ComponentReviewTestBase):
         native.domain_id = self.facts["source"]["domain_id"]
         native.features = ["unix", "dir", "web", "ssl", "logrotate", "mysql", "mail", "dns"]
         evidence = node_policy_evidence()
-        evidence["identity"] = connection_identity(self.target)
-        proof = NodeSecurityReview.objects.create(
-            server=self.target,
-            server_uuid=self.target.pk,
-            policy_version=POLICY_VERSION,
-            identity=evidence["identity"],
-            digest=_evidence_digest(evidence),
-            evidence=evidence,
-        )
-        self.target.verified_security_review = proof
-        self.target.save(update_fields=["verified_security_review"])
+        attest_verified_destination(self.target, evidence)
 
     def start(self, approval, facts=None, *, enqueue=False):
         return start_component_migration(approval, self.facts if facts is None else facts, self.staff, enqueue=enqueue)

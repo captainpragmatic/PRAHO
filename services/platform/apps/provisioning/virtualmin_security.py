@@ -226,12 +226,9 @@ def select_security_profile(
     previous = {
         "security_policy_version": current,
         "security_configuration_digest": locked.security_configuration_digest,
-        "legacy_security_admission": locked.legacy_security_admission,
     }
     locked.security_policy_version = profile
     locked.security_configuration_digest = configuration_digest
-    if profile != POLICY_VERSION:
-        locked.legacy_security_admission = False
     locked.security_state = "unreviewed"
     locked.current_security_review = None
     locked.verified_security_review = None
@@ -239,7 +236,6 @@ def select_security_profile(
         update_fields=[
             "security_policy_version",
             "security_configuration_digest",
-            "legacy_security_admission",
             "security_state",
             "current_security_review",
             "verified_security_review",
@@ -257,7 +253,6 @@ def select_security_profile(
         new_values={
             "security_policy_version": profile,
             "security_configuration_digest": configuration_digest,
-            "legacy_security_admission": locked.legacy_security_admission,
         },
         metadata={"source_app": "provisioning"},
     )

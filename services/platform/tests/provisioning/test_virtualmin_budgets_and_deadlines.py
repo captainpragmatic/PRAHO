@@ -53,6 +53,7 @@ from apps.provisioning.virtualmin_views import (
 )
 from apps.settings.models import SystemSetting
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
@@ -88,7 +89,6 @@ class ProvisioningDeepReviewTests(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="review",
-            legacy_security_admission=True,
             hostname="review-node.example.test",
             api_username="review-api",
             status="active",
@@ -96,6 +96,7 @@ class ProvisioningDeepReviewTests(TestCase):
         )
         self.server.set_api_password("ReviewServerPassword123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             service=self.service,
             server=self.server,

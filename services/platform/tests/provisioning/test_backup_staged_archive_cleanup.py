@@ -35,7 +35,7 @@ from apps.provisioning.virtualmin_gateway import (
     VirtualminUnreachableError,
 )
 from apps.provisioning.virtualmin_migration_models import SpoolReservation, StagedArchiveCleanup
-from apps.provisioning.virtualmin_models import VirtualminServer
+from tests.factories.node_security_factories import verified_destination_server
 from tests.provisioning.test_virtualmin_backup_transport import ARCHIVE_BYTES, BackupNodeFixture, _response
 
 ARCHIVE = "virtualmin_backup_" + "b" * 32 + ".tar.gz"
@@ -209,8 +209,8 @@ class StagedArchiveLifecycleTests(BackupNodeFixture):
         self._assert_removed_at_once(self._dispatched())
 
     def test_a_gateway_refusal_before_sending_removes_the_archive_at_once(self) -> None:
-        fenced = VirtualminServer.objects.create(
-            hostname="fenced.example.com", api_username="praho-api", legacy_security_admission=True,
+        fenced = verified_destination_server(
+            hostname="fenced.example.com", api_username="praho-api",
             security_operation=uuid4(),
         )
         refused = VirtualminGateway(VirtualminConfig(server=fenced)).call("backup-domain", {"domain": "x.example.com"})

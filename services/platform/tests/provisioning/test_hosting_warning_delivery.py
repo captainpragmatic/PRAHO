@@ -35,6 +35,7 @@ from apps.provisioning.virtualmin_security import connection_identity
 from apps.provisioning.virtualmin_usage_models import UsageInterval, UsageReading
 from apps.settings.models import SystemSetting
 from apps.users.models import CustomerMembership, User, UserProfile
+from tests.factories.node_security_factories import attest_verified_destination
 
 
 class WarningFixture:
@@ -630,10 +631,10 @@ class HostingWarningDeliveryTests(WarningFixture, TestCase):
             hostname="legacy-warning.example.test",
             status="active",
             api_username="praho-warning",
-            legacy_security_admission=True,
         )
         native.set_api_password("legacy-warning-fixture-only")
         native.save()
+        attest_verified_destination(native)
         NodeHostingPolicy.objects.create(
             server=native, connection_identity=connection_identity(native), notification_owner="native"
         )
