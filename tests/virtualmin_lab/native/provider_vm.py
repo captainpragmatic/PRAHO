@@ -16,6 +16,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -650,6 +651,13 @@ def main() -> None:
     path = arguments.manifest.absolute()
     if arguments.action in {"verify", "kernel-tier", "destroy"}:
         with run_lock(path):
+            if arguments.action != "destroy":
+                # SSH actions refuse a key that is not a private, locally owned, parseable file (native_authority);
+                # destroy stays authority-free so an expired run can still be cleaned up.
+                sys.path.insert(0, str(ROOT / "services/platform"))
+                from apps.infrastructure.native_lab import native_authority  # noqa: PLC0415 -- CLI bootstrap
+
+                native_authority(path)
             action(path)
     else:
         action(path)
