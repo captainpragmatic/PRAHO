@@ -229,12 +229,13 @@ class LifecycleTaskEffectsTests(VirtualminCoverageCase):
             ],
         )
         packages = self._packages()
-        # The queued budget travels with each job so recovery can wait for it.
+        # The queued budget travels with each job so recovery can wait for it. The enable also budgets its tenant
+        # verify call (ADR-0078).
         self.assertEqual(
             [cast("dict[str, object]", package["kwargs"]) for package in packages],
-            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600}, {"task_budget_seconds": 900}],
+            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600 + 300}, {"task_budget_seconds": 900}],
         )
-        self.assertEqual([package["timeout"] for package in packages], [600, 600, 900])
+        self.assertEqual([package["timeout"] for package in packages], [600, 600 + 300, 900])
 
 
 class PeriodicTaskEffectsTests(VirtualminCoverageCase):

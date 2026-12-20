@@ -13,6 +13,7 @@ from django.utils.translation import gettext as _
 from apps.infrastructure.ansible_service import AnsibleService
 
 from .hosting_node_policy import MAX_EVIDENCE_BYTES
+from .tenant_verification import TENANT_VERIFY_TIMEOUT
 
 if TYPE_CHECKING:
     from .virtualmin_models import VirtualminServer
@@ -37,10 +38,6 @@ def _run(
     if not isinstance(evidence, dict):
         raise ValidationError(_("Native hosting operation returned invalid evidence."))
     return evidence
-
-
-# Outlasts the node's wait for an idle account (180 s, tenant_wait_idle) plus a full converge and the SSH around it.
-TENANT_VERIFY_TIMEOUT = 600
 
 
 def run_tenant_verification(server: VirtualminServer, request: dict[str, Any]) -> dict[str, Any]:

@@ -22,6 +22,7 @@ from apps.provisioning.virtualmin_migration_service import MigrationDeferredErro
 from apps.provisioning.virtualmin_pair_restore import PairStepResult
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
 from apps.provisioning.virtualmin_tasks import reconcile_virtualmin_service_state, run_virtualmin_migration
+from tests.factories.node_security_factories import tenant_node
 from tests.provisioning.test_migration_bridge_service import BridgeServiceCase
 from tests.provisioning.test_virtualmin_migration_service import MigrationTestBase
 
@@ -189,6 +190,25 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
         migration.refresh_from_db()
         self.assertEqual(migration.pre_migration_snapshot, snapshot)
         self.assertEqual(sum(action == "activate" for action, _enabled in self.native_calls), 1)
+
+    def test_a_committed_target_is_enabled_again_only_once_its_node_verifies_the_account(self):
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.assertTrue(
+            ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue").is_ok()
+        )
+        reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(ServiceManagementService.manage_service(str(self.service.pk), "resume").is_ok())
+        with tenant_node(verified=False, drift=["1001:php"], error=""):
+            refused = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertEqual(refused["action"], "migration_policy")
+        self.assertIn("did not converge", refused["error"])
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        # Disabling never waits on the node; enabling does once it verifies.
+        self.assertNotEqual(reconcile_virtualmin_service_state(str(self.service.pk))["action"], "migration_locked")
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
 
     def test_a_postactivation_review_hold_does_not_freeze_enabled_policy(self):
         migration, name = self._admit()

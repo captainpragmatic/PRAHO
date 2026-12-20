@@ -36,6 +36,7 @@ from .security_utils import (
     log_security_event_safe,
     sanitize_log_parameters,
 )
+from .tenant_verification import TENANT_VERIFY_TIMEOUT
 from .virtualmin_drain_service import NodeDrainService
 from .virtualmin_migration_models import NodeDrain, account_blocks_reconcile
 from .virtualmin_models import (
@@ -66,6 +67,8 @@ class RetryableProvisioningError(RuntimeError):
 _DEFAULT_TASK_SOFT_TIME_LIMIT = 600  # 10 minutes
 TASK_SOFT_TIME_LIMIT = _DEFAULT_TASK_SOFT_TIME_LIMIT
 _DEFAULT_TASK_TIME_LIMIT = 900  # 15 minutes
+# Retried operations that end in the tenant baseline's verify call before the account serves (ADR-0078).
+VERIFIED_OPERATIONS = frozenset({"create_domain", "unsuspend_domain", "restore_domain"})
 TASK_TIME_LIMIT = _DEFAULT_TASK_TIME_LIMIT
 
 
@@ -1412,7 +1415,11 @@ def reconcile_virtualmin_service_state(  # noqa: PLR0911  # Convergence matrix: 
 
         committed_policy = reconcile_committed_target(
             str(service_id),
-            task_budget_seconds=task_budget_seconds if task_budget_seconds is not None else get_task_soft_time_limit(),
+            task_budget_seconds=(
+                task_budget_seconds
+                if task_budget_seconds is not None
+                else get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+            ),
         )
         if committed_policy is not None:
             return committed_policy
@@ -1594,7 +1601,8 @@ def reconcile_divergent_services_task() -> dict[str, Any]:
 
 def reconcile_virtualmin_service_state_async(service_id: str) -> str:
     """Queue Virtualmin state reconciliation for a service."""
-    budget = get_task_soft_time_limit()
+    # An enable it issues is verified on the node before the account is active (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state",
         service_id,
@@ -2037,7 +2045,10 @@ def process_failed_virtualmin_jobs(*, observed_job_id: str = "") -> dict[str, An
                         # Resolve once per sweep and persist before a worker can receive the task.
                         if default_task_budget is None:
                             default_task_budget = get_task_time_limit()
-                        dispatch_timeout = default_task_budget
+                        # A retried create, enable or restore verifies its account on the node too (ADR-0078).
+                        dispatch_timeout = default_task_budget + (
+                            TENANT_VERIFY_TIMEOUT if job.operation in VERIFIED_OPERATIONS else 0
+                        )
                         job.parameters = {**job.parameters, "task_budget_seconds": dispatch_timeout}
                         if not VirtualminProvisioningJob.objects.filter(
                             pk=job.pk, status="pending", claimed_at=now
@@ -2114,7 +2125,8 @@ def provision_virtualmin_account_async(params: VirtualminProvisioningParams | Se
         # NOTE: no `retry=` — django-q2 1.9.0 has no such option; it would leak
         # into the task kwargs and TypeError on every dequeue. Retries are
         # DB-driven via VirtualminProvisioningJob + process_failed_virtualmin_jobs.
-        budget = get_task_time_limit()
+        # The created account is verified on the node before it is active (ADR-0078).
+        budget = get_task_time_limit() + TENANT_VERIFY_TIMEOUT
         return async_task(
             "apps.provisioning.virtualmin_tasks.provision_virtualmin_account",
             params,
@@ -2157,7 +2169,8 @@ def suspend_virtualmin_account_async(account_id: str, reason: str = "") -> str:
 
 def unsuspend_virtualmin_account_async(account_id: str) -> str:
     """Queue Virtualmin account unsuspension task."""
-    budget = get_task_soft_time_limit()
+    # The enable is verified on the node before the account is active (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.unsuspend_virtualmin_account",
         account_id,

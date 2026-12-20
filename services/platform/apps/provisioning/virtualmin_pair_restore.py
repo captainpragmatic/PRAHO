@@ -69,7 +69,8 @@ PAIR_PLAYBOOK = "virtualmin_pair_restore.yml"
 RESTORE_MODE_PAIR = "pair"
 PAIR_LOCK_WAIT_SECONDS = 60
 PAIR_NODE_MARGIN_SECONDS = 600
-PAIR_VERIFY_MARGIN_SECONDS = 300
+# Listing, native limits and the tenant baseline's verify call (hosting_node_transport.TENANT_VERIFY_TIMEOUT).
+PAIR_VERIFY_MARGIN_SECONDS = 600
 
 # Said to the operator wherever a pair restore can be chosen.
 PAIR_RESTORE_LABEL = _(

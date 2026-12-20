@@ -29,6 +29,7 @@ from apps.common.types import Result
 from apps.customers.models import Customer
 from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.security_utils import SecureTaskParameters
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_gateway import (
     VirtualminAPIError,
     VirtualminConfig,
@@ -181,24 +182,26 @@ class ProvisioningDeepReviewTests(TestCase):
                 self.account.refresh_from_db()
                 self.assertEqual(self.account.status, "active")
 
-    def run_queued(self, enqueue: Callable[[], str]) -> None:
+    def run_queued(self, enqueue: Callable[[], str], *, verified: bool = False) -> None:
+        # A step that ends in the tenant verify call budgets that call on top (ADR-0078).
+        expected = 7200 + (TENANT_VERIFY_TIMEOUT if verified else 0)
         self.set_value("provisioning.task_time_limit", 7200)
         self.set_value("provisioning.task_soft_time_limit", 7200)
         task_id = enqueue()
         packets = [cast("dict[str, object]", SignedPackage.loads(row.payload)) for row in OrmQ.objects.all()]
         packet = next(item for item in packets if item["id"] == task_id)
-        self.assertEqual(packet["timeout"], 7200)
+        self.assertEqual(packet["timeout"], expected)
         self.set_value("provisioning.task_time_limit", 3600)
         self.set_value("provisioning.task_soft_time_limit", 3600)
         worker = cast("Callable[..., dict[str, object]]", import_string(str(packet["func"])))
         self.observe_recovery = True
         with patch("apps.provisioning.virtualmin_gateway.safe_request", side_effect=self.http):
             outcome = worker(*cast("tuple[object, ...]", packet["args"]), **cast("dict[str, object]", packet["kwargs"]))
-        self.assertEqual(self.observed_budget, 7200, outcome)
+        self.assertEqual(self.observed_budget, expected, outcome)
         self.assertEqual(self.observed_recovery_status, "running")
         self.assertTrue(outcome["success"], outcome)
         job = VirtualminProvisioningJob.objects.get(account__domain=self.service.domain)
-        self.assertEqual(job.parameters["task_budget_seconds"], 7200)
+        self.assertEqual(job.parameters["task_budget_seconds"], expected)
         self.assertEqual(job.status, "completed")
 
     def test_provision_enqueue_budget_reaches_real_producer_before_recovery(self) -> None:
@@ -208,14 +211,14 @@ class ProvisioningDeepReviewTests(TestCase):
             "domain": self.service.domain,
             "server_id": str(self.server.pk),
         }
-        self.run_queued(lambda: provision_virtualmin_account_async(params))
+        self.run_queued(lambda: provision_virtualmin_account_async(params), verified=True)
 
     def test_secure_provision_enqueue_budget_reaches_real_producer(self) -> None:
         self.account.delete()
         params = SecureTaskParameters.create(
             {"service_id": str(self.service.pk), "domain": self.service.domain, "server_id": str(self.server.pk)}
         )
-        self.run_queued(lambda: provision_virtualmin_account_async(params))
+        self.run_queued(lambda: provision_virtualmin_account_async(params), verified=True)
 
     def test_queued_suspend_persists_enqueue_budget_before_recovery(self) -> None:
         self.run_queued(lambda: suspend_virtualmin_account_async(str(self.account.pk), "Review"))
@@ -223,7 +226,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_unsuspend_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)))
+        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)), verified=True)
 
     def test_queued_delete_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "error"
@@ -233,7 +236,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_reconciliation_persists_enqueue_budget(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)))
+        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)), verified=True)
 
     def test_reprovision_producer_persists_budget_before_recovery(self) -> None:
         self.set_value("provisioning.task_time_limit", 7200)

@@ -1874,6 +1874,22 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 self.assertIn("required hosting features", evidence["error"])
                 self.assertIn(f"{identity}:scope", self.check()["accounts"]["drift"])
 
+    def test_verify_accepts_the_domains_platform_accepts_and_refuses_an_ambiguous_name(self) -> None:
+        # Platform's rule allows 63-byte labels anywhere; one byte more is refused before any work.
+        label = "a" * 63
+        accepted = self.run_program("verify", f"host.{label}.test", "op-1", self.NODE)
+        self.assertIn("PRAHO_TENANT_VERIFY ", accepted.stdout)
+        self.assertIn('"error":"Unknown account"', accepted.stdout)
+        too_long = self.run_program("verify", f"host.{label}a.test", "op-1", self.NODE)
+        self.assertNotEqual(too_long.returncode, 0)
+        self.assertNotIn("PRAHO_TENANT_VERIFY ", too_long.stdout)
+        # Two top-level accounts claiming one name: neither is verified.
+        self.account("190", "twin", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/twin")
+        self.account("191", "twin2", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/twin2", dom="twin.test")
+        ambiguous = self.run_program("verify", "twin.test", "op-1", self.NODE)
+        self.assertNotEqual(ambiguous.returncode, 0)
+        self.assertIn('"error":"Unknown account"', ambiguous.stdout)
+
     def test_verify_refuses_an_unseeded_incomplete_account(self) -> None:
         self.account("183", "unseeded", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account")
         code, evidence = self.verify("183")

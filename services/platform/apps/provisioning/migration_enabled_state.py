@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 
 _READY_PHASES = frozenset({"bridging", "repointing"})
 _IDENTITY_READ_SECONDS = 90
-# Native policy action (300s), two bounded identity reads (180s), plus queue/DB margin.
-_MIN_POLICY_TASK_SECONDS = 600
+# Native policy action (300s), two bounded identity reads (180s), plus queue/DB margin, plus the tenant baseline's
+# verify call before a committed target is enabled again (hosting_node_transport.TENANT_VERIFY_TIMEOUT).
+_MIN_POLICY_TASK_SECONDS = 900
 
 
 @dataclass(frozen=True)
@@ -238,6 +239,17 @@ def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active o
             migration.refresh_from_db()
         migration.account = account
         policy = current_policy(account)
+        if (
+            policy.enabled
+            and account.status != "active"
+            and migration.contract != VirtualminMigration.Contract.IMPORTED_WEB
+        ):
+            from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+            # Enabling a committed target again is held to the same tenant gate as its activation (ADR-0078).
+            tenancy = verify_account_tenancy(migration.target_server, account.domain, f"{migration.pk}-policy")
+            if tenancy.is_err():
+                return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err()}
         try:
             apply_target_policy(migration, policy)
             _record_account_policy(account, policy)

@@ -102,16 +102,33 @@ Platform accepts the receipt only when all of these hold:
 - it has the program's exact keys;
 - it says verified, with no drift.
 
-Anything else leaves the account inactive: a refusal, a mismatch, a timeout (the call is bounded at 600 seconds), or
-a transport fault. It never counts as verified.
+Anything else leaves the account inactive: a refusal, a mismatch, a timeout, a transport fault, or a credential
+or endpoint that changed during the call. It never counts as verified. The call is bounded at 300 seconds: the
+node's 180-second wait for an idle account plus one converge. Every worker that runs the gate adds that to its
+budget. The node row is read afresh for each call, so a profile selected after the caller loaded the node is the
+one judged.
 
 | Path | Gate | When verification fails |
 |---|---|---|
 | Create, including a retry's settlement and a disaster-recovery rebuild (which re-runs create) | after native limits, before the account is active | the job parks in attention, and the domain is kept |
 | Lost-response adoption | before settlement | the job parks in attention |
-| Enable (unsuspend) | after `enable-domain`, before the account is active | the job goes to attention, and the account stays suspended |
+| Enable (unsuspend), first attempt and same-job retry | after `enable-domain`, before the account is active | the domain is disabled again, the job goes to attention, and the account stays suspended |
 | Restore, active or suspended, archive or pair | inside restore verification | the restore is uncertain and needs review |
-| Migration import and cutover, recovery, and a component (website) migration's target | after native limits, before target activation | the migration goes to review, and the target is never activated |
+| Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
+| A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target stays disabled, and the reconcile reports the refusal |
+
+A create retry whose intent was revoked takes the existing claim-bound OFF path whatever the verdict. The policy is
+read after the node answers. If the intent is restored later, the account must verify before it serves.
+
+Not gated:
+
+- **A component (website) migration's target.** Its vhost bytes are sealed for the ingress fence at restoration, and
+  a converge could rewrite them and strand the forward-only move. Its account is still converged by the node's
+  dispatcher.
+- **Rollback re-enables.** A failed suspend's rollback and a migration rollback's source re-enable restore a state the
+  account held, verified, before the failed step.
+- **An account hostname's sub-server.** It follows its parent account, whose converge covers every web domain it
+  owns.
 
 Two cases are not node receipts:
 

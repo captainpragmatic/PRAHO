@@ -570,6 +570,27 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
         self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
 
+    def test_a_cancellation_during_verification_still_turns_the_created_domain_off(self) -> None:
+        # The policy is read after the node answers: a cancellation that lands during a refused verification takes
+        # the existing OFF path instead of parking a serving domain (ADR-0078).
+        self._failed_public_create()
+
+        def cancel_while_verifying(_server: object, request: dict[str, str]) -> dict[str, object]:
+            result = OrderService.update_order_status(self.order, StatusChangeData("cancelled", changed_by=self.operator))
+            self.assertTrue(result.is_ok(), result)
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["1001"], "drift": ["1001:php"], "error": "", "verified": False,
+            }
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=cancel_while_verifying):
+            self._retry_through_public_sweep()
+            self.assertTrue(reconcile_divergent_services_task()["success"])
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
+        self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
+
     def test_periodic_backstop_still_corrects_suspended_family_after_late_success(self) -> None:
         self._failed_public_create()
         self.gateway.after_accepted_create = self._cancel_and_run_normal_reconcile

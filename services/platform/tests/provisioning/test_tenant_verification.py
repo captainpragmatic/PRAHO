@@ -16,7 +16,6 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from apps.common.types import Ok, Retriability
-from apps.provisioning.component_migration_worker import ComponentMigrationWorker
 from apps.provisioning.models import Service
 from apps.provisioning.node_security_profiles import BASE_PROFILE
 from apps.provisioning.tenant_verification import receipt_refusal, verify_account_tenancy
@@ -80,6 +79,13 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             ("missing key", missing),
             ("no domain id", self.receipt(domain_id="")),
             ("verified with drift", self.receipt(drift=["1001:php"])),
+            ("boolean schema", self.receipt(schema=True)),
+            ("null drift", self.receipt(drift=None)),
+            ("boolean error", self.receipt(error=False)),
+            ("null sites", self.receipt(sites=None)),
+            ("numeric drift on a refusal", self.receipt(verified=False, drift=1)),
+            ("no owner", self.receipt(owner="")),
+            ("negative uid", self.receipt(uid=-1)),
         ):
             with self.subTest(receipt=name):
                 self.assertIsNotNone(self.refusal(receipt))
@@ -127,6 +133,63 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         self.assertIn("virtualmin_tenant_verify.yml", AnsibleService.ALLOWED_PLAYBOOKS)
         self.assertTrue(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "verify"}))
         self.assertFalse(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "converge"}))
+
+    def test_the_node_row_is_read_afresh_so_a_newly_selected_profile_is_asked(self) -> None:
+        stale = VirtualminServer.objects.get(pk=self.server.pk)
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version=BASE_PROFILE)
+        with tenant_node() as node:
+            verify_account_tenancy(VirtualminServer.objects.get(pk=self.server.pk), self.account.domain, "op-1")
+        node.assert_not_called()
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version=stale.security_policy_version)
+        loaded_as_base = VirtualminServer.objects.get(pk=self.server.pk)
+        loaded_as_base.security_policy_version = BASE_PROFILE  # the caller's copy is stale; the row says tenant
+        with tenant_node() as node:
+            verify_account_tenancy(loaded_as_base, self.account.domain, "op-1")
+        node.assert_called_once()
+
+    def test_a_credential_rotated_during_the_call_voids_the_receipt(self) -> None:
+        def rotate(_server: object, request: dict[str, str]) -> dict[str, object]:
+            self.server.set_api_password("rotated-mid-call")
+            self.server.save()
+            return self.receipt(identity=request["identity"])
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=rotate):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.UNKNOWN)
+        self.assertIn("another node or credential", result.unwrap_err())
+
+    def test_unreadable_identity_inputs_are_never_verified(self) -> None:
+        with (
+            patch(
+                "apps.provisioning.tenant_verification.connection_identity",
+                side_effect=ValidationError("Configured SSH identity or trust cannot be read."),
+            ),
+            tenant_node() as node,
+        ):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.UNKNOWN)
+        node.assert_not_called()
+
+    def test_every_worker_that_runs_the_gate_budgets_for_it(self) -> None:
+        from apps.provisioning import (  # noqa: PLC0415
+            migration_enabled_state,
+            virtualmin_pair_restore,
+            virtualmin_tasks,
+        )
+        from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
+
+        # The node waits up to 180 s for an idle account before it converges.
+        self.assertGreater(TENANT_VERIFY_TIMEOUT, 180)
+        with patch.object(virtualmin_tasks, "async_task", return_value="t") as enqueue:
+            virtualmin_tasks.unsuspend_virtualmin_account_async(str(self.account.pk))
+            virtualmin_tasks.reconcile_virtualmin_service_state_async(str(self.service.pk))
+        for call in enqueue.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], virtualmin_tasks.get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT)
+        self.assertGreaterEqual(virtualmin_pair_restore.PAIR_VERIFY_MARGIN_SECONDS, 300 + TENANT_VERIFY_TIMEOUT)
+        self.assertGreaterEqual(migration_enabled_state._MIN_POLICY_TASK_SECONDS, 600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(
+            virtualmin_tasks.VERIFIED_OPERATIONS, frozenset({"create_domain", "unsuspend_domain", "restore_domain"})
+        )
 
     def test_a_base_profile_node_has_no_tenant_program_to_ask(self) -> None:
         VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version=BASE_PROFILE)
@@ -211,6 +274,33 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
         self.assertEqual(job.status, "attention")
 
+    def test_a_refused_enable_is_disabled_again_on_the_node(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            reconcile_virtualmin_service_state(str(self.service.id))
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertIs(job.result["re_disabled"], True)
+
+    def test_a_retried_enable_is_gated_and_contained_like_the_first(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        job = self._failed_job(operation="unsuspend_domain", status="pending", retry_count=1, claimed_at=timezone.now())
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            result = retry_virtualmin_job(str(job.id))
+        self.assertFalse(result["success"])
+        job.refresh_from_db()
+        self.account.refresh_from_db()
+        self.assertEqual(job.status, "attention")
+        self.assertEqual(self.account.status, "suspended")
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        self.assertEqual(len(gateway.get_calls("enable-domain")), 1)
+
     def test_a_restore_is_never_verified_without_the_node_receipt(self) -> None:
         listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
         with (
@@ -239,7 +329,6 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         for name, service, module in (
             ("migration", VirtualminMigrationService(), "virtualmin_migration_service"),
             ("recovery", VirtualminRecoveryService(), "virtualmin_recovery_service"),
-            ("component", ComponentMigrationWorker(), "component_migration_worker"),
         ):
             with (
                 self.subTest(path=name),

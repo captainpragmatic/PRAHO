@@ -26,6 +26,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The node's wait for an idle account (180 s, tenant_wait_idle), one account's converge and the SSH around it. Every
+# worker that runs a gated step budgets this on top of its own work (virtualmin_tasks, migration_enabled_state,
+# virtualmin_pair_restore).
+TENANT_VERIFY_TIMEOUT = 300
+
 RECEIPT_KEYS = frozenset(
     {
         "schema",
@@ -46,29 +51,36 @@ RECEIPT_KEYS = frozenset(
 
 
 def verify_account_tenancy(server: VirtualminServer, domain: str, operation: str) -> Result[dict[str, Any], str]:
-    """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation."""
+    """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation.
+
+    The node row is read afresh, so a profile or credential changed since the caller loaded it is the one judged, and
+    its identity is read again after the call: a credential or endpoint that changed meanwhile voids the receipt.
+    """
     from .hosting_node_transport import run_tenant_verification  # noqa: PLC0415 -- transport boundary
+    from .virtualmin_models import VirtualminServer as ServerRow  # noqa: PLC0415 -- app cycle
 
     try:
-        profile = selected_profile(server)
+        current = ServerRow.objects.select_related("node_deployment").get(pk=server.pk)
+        if not has_tenant_baseline(selected_profile(current)):
+            # A node on an earlier profile carries no tenant program; its admission says what it guarantees.
+            return Ok({"verified": True, "skipped": "profile"})
+        identity = connection_identity(current)
+        receipt = run_tenant_verification(current, {"domain": domain, "operation": operation, "identity": identity})
+        after = connection_identity(ServerRow.objects.select_related("node_deployment").get(pk=server.pk))
     except ValidationError as error:
-        return Err(str(error), retriability=Retriability.NOT_RETRIABLE)
-    if not has_tenant_baseline(profile):
-        # A node on an earlier profile carries no tenant program; its admission says what it guarantees.
-        return Ok({"verified": True, "skipped": "profile"})
-    identity = connection_identity(server)
-    request = {"domain": domain, "operation": operation, "identity": identity}
-    try:
-        receipt = run_tenant_verification(server, request)
-    except ValidationError as error:
-        # Timed out, unreachable, refused by the transport or unreadable: unknown, so never verified.
+        # Unreadable identity inputs, a timeout, an unreachable node or a transport refusal: never verified.
         return Err(
             _("Tenant baseline verification did not complete: %(error)s") % {"error": "; ".join(error.messages)},
             retriability=Retriability.UNKNOWN,
         )
-    except Exception:  # any other transport fault is equally "not verified"
+    except Exception:  # any other fault is equally "not verified"
         logger.exception("🔥 [Tenancy] Verification of %s on %s raised", domain, server.hostname)
         return Err(_("Tenant baseline verification did not complete."), retriability=Retriability.UNKNOWN)
+    if after != identity:
+        return Err(
+            _("The tenant verification receipt belongs to another node or credential."),
+            retriability=Retriability.UNKNOWN,
+        )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation):
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
     return Ok(receipt)
@@ -82,11 +94,30 @@ def restore_operation(account: VirtualminAccount, server: VirtualminServer) -> s
     return "restore-" + hashlib.sha256(seed.encode()).hexdigest()[:40]
 
 
+def _well_formed(receipt: object) -> bool:
+    """The node program's exact receipt shape and JSON types; anything else is never interpreted."""
+    if not isinstance(receipt, dict) or set(receipt) != RECEIPT_KEYS:
+        return False
+    strings = ("identity", "operation", "domain", "domain_id", "owner", "home", "error")
+    return bool(
+        type(receipt["schema"]) is int
+        and receipt["schema"] == 1
+        and all(type(receipt[key]) is str for key in strings)
+        and type(receipt["uid"]) is int
+        and type(receipt["gid"]) is int
+        and type(receipt["verified"]) is bool
+        and isinstance(receipt["sites"], list)
+        and all(type(site) is str for site in receipt["sites"])
+        and isinstance(receipt["drift"], list)
+        and all(type(entry) is str for entry in receipt["drift"])
+    )
+
+
 def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail to bind
     receipt: dict[str, Any], *, identity: str, domain: str, operation: str
 ) -> str | None:
     """Why this receipt does not verify this account for this operation on this node, if it does not."""
-    if set(receipt) != RECEIPT_KEYS or receipt["schema"] != 1:
+    if not _well_formed(receipt):
         return _("The node returned an unsupported tenant verification receipt.")
     if receipt["identity"] != identity:
         return _("The tenant verification receipt belongs to another node or credential.")
@@ -95,8 +126,16 @@ def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail 
     if receipt["operation"] != operation:
         return _("The tenant verification receipt belongs to another operation.")
     if receipt["verified"] is not True:
-        detail = str(receipt["error"] or ", ".join(map(str, receipt["drift"] or [])))[:200]
+        detail = (receipt["error"] or ", ".join(receipt["drift"]))[:200]
         return _("The account did not converge to the tenant baseline: %(detail)s") % {"detail": detail}
-    if not re.fullmatch(r"[0-9]{1,20}", str(receipt["domain_id"])) or receipt["drift"] or receipt["error"]:
+    if (
+        not re.fullmatch(r"[0-9]{1,20}", receipt["domain_id"])
+        or receipt["drift"]
+        or receipt["error"]
+        or receipt["uid"] < 0
+        or receipt["gid"] < 0
+        or not receipt["owner"]
+        or not receipt["home"]
+    ):
         return _("The node returned an unsupported tenant verification receipt.")
     return None

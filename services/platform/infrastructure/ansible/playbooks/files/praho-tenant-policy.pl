@@ -149,7 +149,9 @@ die "Unsupported tenant operation\n"
     unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
         || ($mode eq 'apply-modules' && @ARGV == 1)
-        || ($mode eq 'verify' && @ARGV == 4 && $ARGV[1] =~ /\A[a-z0-9](?:[a-z0-9-]{0,62}\.)+[a-z0-9-]{1,63}\z/
+        # The domain rule Platform validates with (VirtualminValidator.DOMAIN_PATTERN, lowercased): 63-byte labels.
+        || ($mode eq 'verify' && @ARGV == 4
+            && $ARGV[1] =~ /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\z/
             && length($ARGV[1]) <= 253 && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/
             && $ARGV[3] =~ /\A[0-9a-f]{64}\z/);
 
@@ -1675,7 +1677,9 @@ elsif ($mode eq 'converge') {
 }
 elsif ($mode eq 'verify') {
     my ($name, $operation, $identity) = @ARGV[1, 2, 3];
-    my ($top) = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
+    # Exactly one top-level account may hold the name; an ambiguous match is refused like an unknown one.
+    my @tops = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
+    my $top = @tops == 1 ? $tops[0] : undef;
     my $id = $top ? $top->{'id'} : '';
     unless ($top) {
         print "PRAHO_TENANT_VERIFY ", $json->encode({
@@ -1704,7 +1708,10 @@ elsif ($mode eq 'verify') {
     my $domain = &get_domain($id, undef, 1);
     my $owner = $domain ? tenant_user($domain) : [];
     my @drift = $ok && $domain ? tenant_account_drift($domain) : ();
-    my $verified = $ok && $domain && !@drift && !tenant_missing_features($domain) ? JSON::PP::true : JSON::PP::false;
+    # The account must still be the top-level domain PRAHO named: a rename during the converge voids the receipt.
+    my $same = $domain && $domain->{'dom'} eq $name && !$domain->{'parent'} && !$domain->{'alias'};
+    $error ||= 'The account changed name during verification' if $ok && $domain && !$same;
+    my $verified = $ok && $same && !@drift && !tenant_missing_features($domain) ? JSON::PP::true : JSON::PP::false;
     # Evidence bound to this account, its owner and hosting scope, and the operation that asked.
     print "PRAHO_TENANT_VERIFY ", $json->encode({
         schema => 1,

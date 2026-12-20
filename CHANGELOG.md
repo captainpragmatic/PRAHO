@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On real hosts, kernel sysctls are hardened and `/proc` hides other accounts' processes.
   - Package runs pause the apt timers and always bring them back.
   - The new `virtualmin-web-only-v3` profiles qualify a node only when its checked report passes.
-  - Each account serves only once its node shows it converged. This applies to create, lost-response adoption, enable, restore, migration import and cutover, recovery and component targets. A refusal, mismatch or timeout leaves the job in attention and the account inactive.
+  - Each account serves only once its node shows it converged. This applies to create, lost-response adoption, enable and its retries, restore, migration import and cutover, recovery, and a committed target enabled again. A refusal, mismatch or timeout leaves the job in attention and the account inactive.
   - Only a verified review admits a destination: legacy admission and the `provisioning.enforce_verified_web_nodes` setting are removed. New nodes select the tenant profile. Existing nodes keep theirs until an operator moves them (ADR-0078 section 6).
   - The kernel tier on a real host runs from `make test-virtualmin-kernel-tier`. It has not run yet.
 
