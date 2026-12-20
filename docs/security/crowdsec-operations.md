@@ -91,7 +91,8 @@ and new extension qualification. Setting `crowdsec_enabled: false` leaves the ro
 untouched; to withdraw enforcement, apply `crowdsec_simulation: true` instead.
 
 The Virtualmin profile selection is persistent. Explicitly select
-`virtualmin-web-only-v2+crowdsec-v1` with the reviewed configuration digest before
+`virtualmin-web-only-v3+crowdsec-v1` (or `virtualmin-web-only-v2+crowdsec-v1` on a
+node still on the base profile; a tenant node is never moved back) with the reviewed configuration digest before
 requesting fresh inspection/review. This withdraws prior admission; disabling
 synchronization cannot return the host to an older base-profile attestation.
 

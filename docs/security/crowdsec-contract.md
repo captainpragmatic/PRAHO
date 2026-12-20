@@ -211,8 +211,10 @@ they prioritize CRITICAL warnings and preserve the recorded ban's fixed expiry.
 
 ## Qualification integration
 
-Base profile remains `virtualmin-web-only-v2`. Adoption explicitly selects
-`virtualmin-web-only-v2+crowdsec-v1` and requires fresh evidence. Profile choice
+New nodes select the tenant profile `virtualmin-web-only-v3` (ADR-0078); the base
+profile `virtualmin-web-only-v2` remains for nodes not yet moved. Adoption explicitly
+selects the matching extension, `virtualmin-web-only-v3+crowdsec-v1` or
+`virtualmin-web-only-v2+crowdsec-v1`, and requires fresh evidence. Profile choice
 must persist independently from synchronization enablement; never downgrade
 automatically. Every inspection, digest, review, admission and execution consumer
 must agree. Extension admits only the above owned schema, loopback 8080 and the

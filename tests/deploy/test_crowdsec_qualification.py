@@ -455,7 +455,7 @@ def qualified_node(request: pytest.FixtureRequest, configuration_facts: tuple[li
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    evidence = module.node_policy_evidence()
+    evidence = module.node_policy_evidence(tenant=False)  # the tenant profile's report is added below
     services = evidence["services"]
     for index, row in enumerate(services):
         tag, _, raw = row.partition(" ")

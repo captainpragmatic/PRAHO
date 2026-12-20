@@ -221,7 +221,7 @@ class SecurityMigrationReviewIdentityGuardTests(_SecurityMigrationAssertions):
 
 
 class TenantProfileMigrationTests(TransactionTestCase):
-    def test_existing_selections_move_to_the_tenant_profile_and_legacy_admission_is_removed(self):
+    def test_existing_selections_stay_and_legacy_admission_is_removed(self):
         executor = MigrationExecutor(connection)
         latest = executor.loader.graph.leaf_nodes()
         before = ("provisioning", "0047_staged_archive_cleanup")
@@ -239,10 +239,11 @@ class TenantProfileMigrationTests(TransactionTestCase):
             executor = MigrationExecutor(connection)
             executor.migrate([after])
             model = executor.loader.project_state([after]).apps.get_model("provisioning", "VirtualminServer")
-            self.assertEqual(model.objects.get(pk=base.pk).security_policy_version, "virtualmin-web-only-v3")
-            moved = model.objects.get(pk=crowdsec.pk)
-            self.assertEqual(moved.security_policy_version, "virtualmin-web-only-v3+crowdsec-v1")
-            self.assertEqual(moved.security_configuration_digest, "d" * 64)
+            # Existing nodes keep their selection (and every identity bound to it); only an operator moves them.
+            self.assertEqual(model.objects.get(pk=base.pk).security_policy_version, "virtualmin-web-only-v2")
+            kept = model.objects.get(pk=crowdsec.pk)
+            self.assertEqual(kept.security_policy_version, "virtualmin-web-only-v2+crowdsec-v1")
+            self.assertEqual(kept.security_configuration_digest, "d" * 64)
             self.assertFalse(hasattr(model.objects.get(pk=base.pk), "legacy_security_admission"))
             self.assertEqual(model.objects.create(name="new", hostname="new.example.test").security_policy_version, "virtualmin-web-only-v3")
         finally:
