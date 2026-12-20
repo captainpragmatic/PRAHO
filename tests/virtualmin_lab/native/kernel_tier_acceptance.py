@@ -5,14 +5,18 @@ Uploaded and run by provider_vm.py's kernel-tier action on a node already harden
 phase prints one JSON object; the caller reboots between "initial" and "reboot".
 
   initial  the sysctls, /proc hidepid with the proc group, logind and polkit still working, the SUID inventory, the
-           tenant report's kernel and update_safety verdicts, and the apt-timer collision (a PRAHO pause while an
-           unattended upgrade holds dpkg)
-  reboot   the same kernel checks after a real reboot (persistence), and the timers back as they were
+           tenant report's kernel, suid and update_safety verdicts, and the apt-timer collision: an apt-daily-upgrade
+           run deterministically holds the dpkg frontend lock while PRAHO pauses, the production wait
+           (/root/praho-apt-wait.sh, the apt-pause role's own task text) waits for it, and PRAHO's package step then
+           gets the lock
+  reboot   the same kernel checks after a real reboot (persistence), and the timers back exactly as the initial
+           phase found them (argument: that snapshot as JSON)
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -24,8 +28,29 @@ PAUSE = "/usr/local/libexec/praho-apt-pause"
 KERNEL_DROPIN = Path("/etc/sysctl.d/99-praho-kernel.conf")
 HIDEPID_UNITS = ("systemd-logind.service", "polkit.service")
 # The binaries the tenant baseline strips (virtualmin_tenant_baseline.yml); any other SUID file is reported for review.
-STRIPPED = ("/usr/bin/chfn", "/usr/bin/chsh", "/usr/bin/newgrp", "/usr/bin/gpasswd", "/usr/bin/wall", "/usr/bin/at")
+STRIPPED = (
+    "/usr/bin/chfn",
+    "/usr/bin/chsh",
+    "/usr/bin/newgrp",
+    "/usr/bin/gpasswd",
+    "/usr/bin/wall",
+    "/usr/bin/at",
+    "/usr/lib/apache2/suexec-custom",
+)
 TIMERS = ("apt-daily.timer", "apt-daily-upgrade.timer")
+# Filesystems that can hold an installed binary; each mount of one is scanned on its own (-xdev).
+SCANNED_FSTYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat"}
+WAIT_SCRIPT = Path("/root/praho-apt-wait.sh")
+HOLD_SCRIPT = Path("/root/praho-hold-dpkg.py")
+HOLD_DROPIN = Path("/run/systemd/system/apt-daily-upgrade.service.d/praho-kernel-tier.conf")
+HOLD_SECONDS = 45
+# Holds the dpkg frontend lock the way apt does (an fcntl write lock), for a fixed time, inside the upgrade service.
+HOLD_PROGRAM = f"""import fcntl, os, time
+fd = os.open("/var/lib/dpkg/lock-frontend", os.O_RDWR | os.O_CREAT, 0o640)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+open("/run/praho-kernel-tier-held", "w").write(str(os.getpid()))
+time.sleep({HOLD_SECONDS})
+"""
 
 
 def run(argv: list[str], *, timeout: int = 120, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -57,31 +82,54 @@ def hidepid() -> dict[str, object]:
     proc_gid = run(["/usr/bin/getent", "group", "proc"]).stdout.split(":")[2]
     assert f"gid={proc_gid}" in options.split(","), options
     assert any(line.split()[1:2] == ["/proc"] and "hidepid" in line for line in Path("/etc/fstab").read_text().splitlines())
-    # An unprivileged identity sees no process but its own; PID 1 is hidden from it.
-    hidden = run(["/usr/sbin/runuser", "-u", "nobody", "--", "/usr/bin/test", "-e", "/proc/1/cmdline"], check=False)
-    assert hidden.returncode != 0, "nobody can see PID 1 under hidepid"
+    # An unprivileged identity that provably runs (it names itself and sees its own process) cannot see PID 1.
+    probe = run(
+        [
+            "/usr/sbin/runuser", "-u", "nobody", "--", "/bin/sh", "-c",
+            "id -un; test -r /proc/self/status && echo self; if test -e /proc/1/cmdline; then echo pid1; else echo hidden; fi",
+        ]
+    ).stdout.split()
+    assert probe == ["nobody", "self", "hidden"], probe
     units = {}
     for unit in HIDEPID_UNITS:
-        if run(["/usr/bin/systemctl", "is-active", unit], check=False).stdout.strip() != "active":
+        installed = run(["/usr/bin/systemctl", "show", unit, "-p", "LoadState", "--value"]).stdout.strip() == "loaded"
+        if not installed:
+            assert unit != "systemd-logind.service", "logind is not installed"
             continue
-        groups = run(["/usr/bin/systemctl", "show", unit, "-p", "SupplementaryGroups", "--value"]).stdout.split()
-        assert "proc" in groups, (unit, groups)
-        units[unit] = groups
-    assert "systemd-logind.service" in units, "logind is not running with the proc group"
-    # Both still answer: logind lists sessions, polkit (when present) answers an authorisation check.
+        assert run(["/usr/bin/systemctl", "is-active", unit], check=False).stdout.strip() == "active", f"{unit} is not running"
+        configured = run(["/usr/bin/systemctl", "show", unit, "-p", "SupplementaryGroups", "--value"]).stdout.split()
+        pid = run(["/usr/bin/systemctl", "show", unit, "-p", "MainPID", "--value"]).stdout.strip()
+        assert pid.isdigit() and pid != "0", (unit, pid)
+        # The running process, not only its unit file, carries the proc group.
+        live = next(line.split()[1:] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Groups:"))
+        assert "proc" in configured and proc_gid in live, (unit, configured, live)
+        units[unit] = {"configured": configured, "live_groups": live}
+    # Both still answer: logind lists sessions, and an installed polkit answers an authorisation check
+    # (0 authorised, 1 not authorised, 2 needs authentication; anything else is an authority or transport error).
     run(["/usr/bin/loginctl", "list-sessions", "--no-legend"])
     if "polkit.service" in units:
-        run(["/usr/bin/pkcheck", "--action-id", "org.freedesktop.login1.reboot", "--process", "1"], check=False)
+        answer = run(["/usr/bin/pkcheck", "--action-id", "org.freedesktop.login1.reboot", "--process", str(os.getpid())], check=False)
+        assert answer.returncode in {0, 1, 2} and "Error" not in answer.stderr, (answer.returncode, answer.stderr[-500:])
+        units["polkit.service"]["pkcheck"] = answer.returncode
     return {"options": options, "units": units}
 
 
 def suid_inventory() -> dict[str, object]:
-    found = run(
-        ["/usr/bin/find", "/", "-xdev", "-type", "f", "-perm", "/6000", "-printf", "%m %u %p\n"], timeout=600, check=False
-    ).stdout.splitlines()
-    paths = sorted(line.split(" ", 2)[2] for line in found if line.count(" ") >= 2)
-    assert not set(STRIPPED) & set(paths), sorted(set(STRIPPED) & set(paths))
-    return {"remaining": paths, "os": Path("/etc/os-release").read_text().split("PRETTY_NAME=")[1].splitlines()[0]}
+    mounts = sorted(
+        {line.split()[1] for line in Path("/proc/mounts").read_text().splitlines() if line.split()[2] in SCANNED_FSTYPES}
+    )
+    assert "/" in mounts, mounts
+    paths: set[str] = set()
+    for mount in mounts:
+        # A scan that reports an error is incomplete, never "nothing found".
+        found = run(["/usr/bin/find", mount, "-xdev", "-type", "f", "-perm", "/6000", "-print0"], timeout=600)
+        paths.update(path for path in found.stdout.split("\0") if path)
+    assert not set(STRIPPED) & paths, sorted(set(STRIPPED) & paths)
+    return {
+        "mounts": mounts,
+        "remaining": sorted(paths),
+        "os": Path("/etc/os-release").read_text().split("PRETTY_NAME=")[1].splitlines()[0],
+    }
 
 
 def timer_states() -> dict[str, list[str]]:
@@ -94,33 +142,61 @@ def timer_states() -> dict[str, list[str]]:
     }
 
 
+def dpkg_lock_free() -> bool:
+    probe = (
+        "import fcntl, os\nfd = os.open('/var/lib/dpkg/lock-frontend', os.O_RDWR | os.O_CREAT, 0o640)\n"
+        "fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    )
+    return run(["/usr/bin/python3", "-c", probe], check=False).returncode == 0
+
+
 def apt_collision() -> dict[str, object]:
     before = timer_states()
-    # An unattended upgrade starts and holds dpkg while PRAHO pauses for a package run.
-    run(["/usr/bin/systemctl", "start", "--no-block", "apt-daily-upgrade.service"])
-    run([PAUSE, "pause", "30min"])
-    deadline = time.monotonic() + 900
-    while run(["/usr/bin/systemctl", "is-active", "apt-daily-upgrade.service"], check=False).stdout.strip() in {
-        "active",
-        "activating",
-    }:
-        assert time.monotonic() < deadline, "the running upgrade never finished"
-        time.sleep(5)
-    # PRAHO's own package step then gets the lock within its timeout, and nothing starts behind it.
-    run(["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600", "-y", "install", "--reinstall", "apt-utils"], timeout=900)
-    paused = timer_states()
-    assert all(state[1] == "inactive" for state in paused.values()), paused
-    run([PAUSE, "resume"])
+    assert WAIT_SCRIPT.is_file(), "the production wait script was not uploaded"
+    held = Path("/run/praho-kernel-tier-held")
+    held.unlink(missing_ok=True)
+    HOLD_SCRIPT.write_text(HOLD_PROGRAM)
+    HOLD_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    # A runtime drop-in (gone at reboot) makes this upgrade run hold dpkg for a known time before it upgrades.
+    HOLD_DROPIN.write_text(f"[Service]\nExecStartPre=/usr/bin/python3 {HOLD_SCRIPT}\n")
+    try:
+        run(["/usr/bin/systemctl", "daemon-reload"])
+        run(["/usr/bin/systemctl", "reset-failed", "apt-daily-upgrade.service"], check=False)
+        run(["/usr/bin/systemctl", "start", "--no-block", "apt-daily-upgrade.service"])
+        deadline = time.monotonic() + 60
+        while not held.exists():
+            assert time.monotonic() < deadline, "the upgrade run never took the dpkg lock"
+            time.sleep(1)
+        assert not dpkg_lock_free(), "the upgrade run does not hold the dpkg lock"
+        state = run(["/usr/bin/systemctl", "show", "apt-daily-upgrade.service", "-p", "ActiveState", "--value"])
+        assert state.stdout.strip() == "activating", state.stdout
+        # PRAHO pauses while the upgrade holds dpkg, then the role's own wait task waits for that run to finish.
+        run([PAUSE, "pause", "30min"])
+        started = time.monotonic()
+        run(["/bin/sh", str(WAIT_SCRIPT)], timeout=2000)
+        waited = round(time.monotonic() - started, 1)
+        result = run(["/usr/bin/systemctl", "show", "apt-daily-upgrade.service", "-p", "Result", "--value"]).stdout.strip()
+        assert result == "success", f"the upgrade run ended with {result}"
+        assert dpkg_lock_free(), "dpkg is still locked after the wait"
+        # PRAHO's own package step then gets the lock within its timeout, and no timer starts behind it.
+        run(["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600", "-y", "install", "--reinstall", "apt-utils"], timeout=900)
+        paused = timer_states()
+        assert all(state[1] == "inactive" for state in paused.values()), paused
+        run([PAUSE, "resume"])
+    finally:
+        HOLD_DROPIN.unlink(missing_ok=True)
+        run(["/usr/bin/systemctl", "daemon-reload"], check=False)
     after = timer_states()
     assert after == before, (before, after)
-    return {"before": before, "paused": paused, "after": after}
+    assert waited >= HOLD_SECONDS / 3, f"the wait returned after {waited}s while the upgrade held dpkg"
+    return {"before": before, "paused": paused, "after": after, "waited_seconds": waited, "upgrade_result": result}
 
 
 def kernel_checks() -> dict[str, object]:
     verdicts = report()
     controls = verdicts["controls"]
-    assert controls["kernel"] == "pass", controls
-    assert controls["update_safety"] == "pass", controls
+    for control in ("kernel", "suid", "update_safety"):
+        assert controls[control] == "pass", controls
     return {
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "controls": controls,
@@ -130,13 +206,19 @@ def kernel_checks() -> dict[str, object]:
 
 
 def main() -> None:
-    phase = sys.argv[1] if len(sys.argv) == 2 else ""
-    if phase == "initial":
+    phase = sys.argv[1] if len(sys.argv) in {2, 3} else ""
+    if phase == "initial" and len(sys.argv) == 2:
         result = {**kernel_checks(), "suid": suid_inventory(), "apt_collision": apt_collision()}
-    elif phase == "reboot":
-        result = {**kernel_checks(), "timers": timer_states(), "verified": True}
+    elif phase == "reboot" and len(sys.argv) == 3:
+        expected = json.loads(sys.argv[2])
+        # Timers settle shortly after boot; they must come back exactly as the initial phase found them.
+        deadline = time.monotonic() + 180
+        while (timers := timer_states()) != expected:
+            assert time.monotonic() < deadline, ("timers changed across the reboot", expected, timers)
+            time.sleep(5)
+        result = {**kernel_checks(), "timers": timers, "verified": True}
     else:
-        raise SystemExit("usage: kernel_tier_acceptance.py initial|reboot")
+        raise SystemExit("usage: kernel_tier_acceptance.py initial | reboot TIMERS_JSON")
     print(json.dumps(result, sort_keys=True))
 
 

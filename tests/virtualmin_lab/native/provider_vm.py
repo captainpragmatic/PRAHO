@@ -12,9 +12,11 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -560,28 +562,51 @@ def verify(path: Path) -> None:
     print("UID, PHP, MariaDB, neighbor, reboot and update quota acceptance passed on the owned Ubuntu VM")
 
 
+def apt_pause_wait_script() -> str:
+    """The apt-pause role's own wait task, byte for byte, so the acceptance exercises the production wait."""
+    import yaml  # noqa: PLC0415 -- only this action needs it
+
+    tasks = yaml.safe_load((ROOT / "deploy/ansible/roles/apt-pause/tasks/pause.yml").read_text())
+    (task,) = [task for task in tasks if task.get("name") == "Wait for a running apt or unattended-upgrades job"]
+    return str(task["ansible.builtin.shell"])
+
+
 def kernel_tier(path: Path) -> None:
     """Kernel-tier acceptance (#771) on the owned VM, which must already be hardened with the tenant profile."""
-    manifest, _server = owned_server(path)
-    if manifest["phase"] not in {"prepared", "verifying", "verified"}:
-        raise ValueError("Prepare and harden the exact owned Ubuntu VM before kernel-tier acceptance")
-    connection = ssh(path)
-    try:
-        sftp = connection.open_sftp()
-        sftp.put(str(Path(__file__).with_name("kernel_tier_acceptance.py")), "/root/praho-kernel-tier.py")
-        sftp.chmod("/root/praho-kernel-tier.py", 0o700)
-        sftp.close()
-    finally:
-        connection.close()
-    initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=1800))
-    # The exact provider resource is rechecked before issuing the reboot that proves persistence.
-    reboot_and_wait(path, initial["boot_id"])
-    after = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py reboot", timeout=600))
-    if after.get("verified") is not True:
-        raise AssertionError("Kernel-tier acceptance did not publish its complete proof after the reboot")
-    manifest = read_manifest(path)
-    manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": after}
-    write_manifest(path, manifest)
+    sys.path.insert(0, str(ROOT / "services/platform"))
+    from apps.infrastructure.native_lab import native_authority, native_run_lock  # noqa: PLC0415 -- CLI bootstrap
+
+    # The same per-run controller lock as the other native workflows: nothing else drives this VM while it pauses
+    # apt and reboots.
+    with native_run_lock(native_authority(path)):
+        manifest, _server = owned_server(path)
+        if manifest["phase"] not in {"prepared", "verifying", "verified"}:
+            raise ValueError("Prepare and harden the exact owned Ubuntu VM before kernel-tier acceptance")
+        connection = ssh(path)
+        try:
+            sftp = connection.open_sftp()
+            for local, remote_path in (
+                (Path(__file__).with_name("kernel_tier_acceptance.py").read_text(), "/root/praho-kernel-tier.py"),
+                (apt_pause_wait_script(), "/root/praho-apt-wait.sh"),
+            ):
+                with sftp.open(remote_path, "w") as handle:
+                    handle.write(local)
+                sftp.chmod(remote_path, 0o700)
+            sftp.close()
+        finally:
+            connection.close()
+        initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=3600))
+        # The exact provider resource is rechecked before issuing the reboot that proves persistence.
+        reboot_and_wait(path, initial["boot_id"])
+        expected = json.dumps(initial["apt_collision"]["before"], sort_keys=True)
+        after = json.loads(
+            remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py reboot " + shlex.quote(expected), timeout=900)
+        )
+        if after.get("verified") is not True or after.get("boot_id") == initial["boot_id"]:
+            raise AssertionError("Kernel-tier acceptance did not publish its complete proof after a real reboot")
+        manifest = read_manifest(path)
+        manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": after}
+        write_manifest(path, manifest)
     print("Kernel tier passed on the owned Ubuntu VM: sysctls, hidepid with logind and polkit, reboot persistence,")
     print("the SUID inventory and the apt-timer collision. Remaining SUID files:", ", ".join(initial["suid"]["remaining"]))
 
