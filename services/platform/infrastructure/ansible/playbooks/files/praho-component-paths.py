@@ -88,6 +88,7 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O
 def _open_below(home_descriptor: int, parts: tuple[str, ...]) -> int:
     """A directory below the home, reached one component at a time and never through a link."""
     descriptor = os.dup(home_descriptor)
+    reached = False
     try:
         for part in parts:
             try:
@@ -96,9 +97,11 @@ def _open_below(home_descriptor: int, parts: tuple[str, ...]) -> int:
                 raise ValueError("Selected application changed during qualification") from error
             os.close(descriptor)
             descriptor = child
-    except BaseException:
-        os.close(descriptor)
-        raise
+        reached = True
+    finally:
+        # Whatever stops the walk, the descriptor it held is released; only a reached directory is handed back.
+        if not reached:
+            os.close(descriptor)
     return descriptor
 
 

@@ -35904,3 +35904,34 @@ msgstr "E2E Stripe are nevoie de %(name)s exportat"
 #, python-format
 msgid "E2E Stripe setting %(key)s could not be seeded: %(error)s"
 msgstr "Setarea E2E Stripe %(key)s nu a putut fi configurată: %(error)s"
+
+#: apps/provisioning/tenant_verification.py:66
+#, python-format
+msgid "Tenant baseline verification did not complete: %(error)s"
+msgstr "Verificarea bazei de izolare a contului nu s-a încheiat: %(error)s"
+
+#: apps/provisioning/tenant_verification.py:71
+msgid "Tenant baseline verification did not complete."
+msgstr "Verificarea bazei de izolare a contului nu s-a încheiat."
+
+#: apps/provisioning/tenant_verification.py:90
+#: apps/provisioning/tenant_verification.py:101
+msgid "The node returned an unsupported tenant verification receipt."
+msgstr "Nodul a returnat o confirmare de verificare a izolării neacceptată."
+
+#: apps/provisioning/tenant_verification.py:92
+msgid "The tenant verification receipt belongs to another node or credential."
+msgstr "Confirmarea de verificare a izolării aparține altui nod sau altor credențiale."
+
+#: apps/provisioning/tenant_verification.py:94
+msgid "The tenant verification receipt belongs to another account."
+msgstr "Confirmarea de verificare a izolării aparține altui cont."
+
+#: apps/provisioning/tenant_verification.py:96
+msgid "The tenant verification receipt belongs to another operation."
+msgstr "Confirmarea de verificare a izolării aparține altei operațiuni."
+
+#: apps/provisioning/tenant_verification.py:99
+#, python-format
+msgid "The account did not converge to the tenant baseline: %(detail)s"
+msgstr "Contul nu a ajuns la baza de izolare: %(detail)s"
