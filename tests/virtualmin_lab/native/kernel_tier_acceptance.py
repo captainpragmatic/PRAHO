@@ -38,12 +38,16 @@ STRIPPED = (
     "/usr/lib/apache2/suexec-custom",
 )
 TIMERS = ("apt-daily.timer", "apt-daily-upgrade.timer")
-# Filesystems that can hold an installed binary; each mount of one is scanned on its own (-xdev).
-SCANNED_FSTYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat"}
+# Kernel and runtime pseudo-filesystems hold no installed binary; every other mount is scanned on its own (-xdev).
+PSEUDO_FSTYPES = {
+    "autofs", "binfmt_misc", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts", "devtmpfs", "efivarfs",
+    "fusectl", "hugetlbfs", "mqueue", "nsfs", "proc", "pstore", "ramfs", "rpc_pipefs", "securityfs", "sysfs",
+    "tmpfs", "tracefs",
+}
 WAIT_SCRIPT = Path("/root/praho-apt-wait.sh")
 HOLD_SCRIPT = Path("/root/praho-hold-dpkg.py")
 HOLD_DROPIN = Path("/run/systemd/system/apt-daily-upgrade.service.d/praho-kernel-tier.conf")
-HOLD_SECONDS = 45
+HOLD_SECONDS = 150
 # Holds the dpkg frontend lock the way apt does (an fcntl write lock), for a fixed time, inside the upgrade service.
 HOLD_PROGRAM = f"""import fcntl, os, time
 fd = os.open("/var/lib/dpkg/lock-frontend", os.O_RDWR | os.O_CREAT, 0o640)
@@ -92,10 +96,11 @@ def hidepid() -> dict[str, object]:
     assert probe == ["nobody", "self", "hidden"], probe
     units = {}
     for unit in HIDEPID_UNITS:
-        installed = run(["/usr/bin/systemctl", "show", unit, "-p", "LoadState", "--value"]).stdout.strip() == "loaded"
-        if not installed:
-            assert unit != "systemd-logind.service", "logind is not installed"
+        load = run(["/usr/bin/systemctl", "show", unit, "-p", "LoadState", "--value"]).stdout.strip()
+        # Only a unit systemd cannot find is absent; masked, broken or failed-to-load units fail.
+        if load == "not-found" and unit != "systemd-logind.service":
             continue
+        assert load == "loaded", (unit, load)
         assert run(["/usr/bin/systemctl", "is-active", unit], check=False).stdout.strip() == "active", f"{unit} is not running"
         configured = run(["/usr/bin/systemctl", "show", unit, "-p", "SupplementaryGroups", "--value"]).stdout.split()
         pid = run(["/usr/bin/systemctl", "show", unit, "-p", "MainPID", "--value"]).stdout.strip()
@@ -115,8 +120,13 @@ def hidepid() -> dict[str, object]:
 
 
 def suid_inventory() -> dict[str, object]:
+    # /proc/mounts escapes space, tab, newline and backslash in mount points as octal.
     mounts = sorted(
-        {line.split()[1] for line in Path("/proc/mounts").read_text().splitlines() if line.split()[2] in SCANNED_FSTYPES}
+        {
+            re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), line.split()[1])
+            for line in Path("/proc/mounts").read_text().splitlines()
+            if line.split()[2] not in PSEUDO_FSTYPES
+        }
     )
     assert "/" in mounts, mounts
     paths: set[str] = set()
@@ -144,10 +154,14 @@ def timer_states() -> dict[str, list[str]]:
 
 def dpkg_lock_free() -> bool:
     probe = (
-        "import fcntl, os\nfd = os.open('/var/lib/dpkg/lock-frontend', os.O_RDWR | os.O_CREAT, 0o640)\n"
-        "fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "import fcntl, os, sys\nfd = os.open('/var/lib/dpkg/lock-frontend', os.O_RDWR | os.O_CREAT, 0o640)\n"
+        "try:\n    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "except (BlockingIOError, PermissionError):\n    sys.exit(3)\n"
     )
-    return run(["/usr/bin/python3", "-c", probe], check=False).returncode == 0
+    # 0 free, 3 held; anything else is a probe failure, never an answer.
+    answer = run(["/usr/bin/python3", "-c", probe], check=False).returncode
+    assert answer in {0, 3}, f"the dpkg lock probe failed ({answer})"
+    return answer == 0
 
 
 def apt_collision() -> dict[str, object]:
@@ -170,8 +184,11 @@ def apt_collision() -> dict[str, object]:
         assert not dpkg_lock_free(), "the upgrade run does not hold the dpkg lock"
         state = run(["/usr/bin/systemctl", "show", "apt-daily-upgrade.service", "-p", "ActiveState", "--value"])
         assert state.stdout.strip() == "activating", state.stdout
+        holder = held.read_text().strip()
         # PRAHO pauses while the upgrade holds dpkg, then the role's own wait task waits for that run to finish.
         run([PAUSE, "pause", "30min"])
+        # The same holder still owns the lock as the wait begins, so the wait provably overlaps the collision.
+        assert Path(f"/proc/{holder}").exists() and not dpkg_lock_free(), "the holder exited before the wait began"
         started = time.monotonic()
         run(["/bin/sh", str(WAIT_SCRIPT)], timeout=2000)
         waited = round(time.monotonic() - started, 1)
@@ -179,7 +196,13 @@ def apt_collision() -> dict[str, object]:
         assert result == "success", f"the upgrade run ended with {result}"
         assert dpkg_lock_free(), "dpkg is still locked after the wait"
         # PRAHO's own package step then gets the lock within its timeout, and no timer starts behind it.
-        run(["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600", "-y", "install", "--reinstall", "apt-utils"], timeout=900)
+        run(
+            [
+                "/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600", "-o", "Debug::NoLocking=false",
+                "-o", "APT::Get::Simulate=false", "-y", "install", "--reinstall", "apt-utils",
+            ],
+            timeout=900,
+        )
         paused = timer_states()
         assert all(state[1] == "inactive" for state in paused.values()), paused
         run([PAUSE, "resume"])
@@ -188,7 +211,7 @@ def apt_collision() -> dict[str, object]:
         run(["/usr/bin/systemctl", "daemon-reload"], check=False)
     after = timer_states()
     assert after == before, (before, after)
-    assert waited >= HOLD_SECONDS / 3, f"the wait returned after {waited}s while the upgrade held dpkg"
+    assert waited > 0, "the wait did not run"
     return {"before": before, "paused": paused, "after": after, "waited_seconds": waited, "upgrade_result": result}
 
 

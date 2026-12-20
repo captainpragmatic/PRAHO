@@ -606,15 +606,15 @@ def test_verify_binds_evidence_and_refuses_an_account_that_lost_its_website(lab:
     with lab.domain("contract-tenant-verify.praho.test", "contracttx") as domain:
         identity = lab.exec("virtualmin", "list-domains", "--domain", domain, "--id-only").strip()
         node = "cd" * 32
-        out = lab.exec("perl", POLICY, "verify", identity, "lab-op-1", node)
+        out = lab.exec("perl", POLICY, "verify", domain, "lab-op-1", node)
         evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         assert evidence["verified"] is True and evidence["operation"] == "lab-op-1" and evidence["domain_id"] == identity
-        assert evidence["identity"] == node
+        assert evidence["identity"] == node and evidence["domain"] == domain
         assert evidence["owner"] == "contracttx" and evidence["sites"] == [identity]
         try:
             # Feature loss (as an incomplete restore leaves it): the gate refuses instead of passing what remains.
             lab.exec("virtualmin", "disable-feature", "--domain", domain, "--web")
-            out = lab.exec("sh", "-c", f"perl {POLICY} verify {identity} lab-op-2 {node}; echo rc=$?")
+            out = lab.exec("sh", "-c", f"perl {POLICY} verify {domain} lab-op-2 {node}; echo rc=$?")
             evidence = json.loads(next(line for line in out.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
             assert evidence["verified"] is False and "rc=1" in out
             assert "required hosting features" in evidence["error"]
@@ -783,3 +783,37 @@ def test_a_pause_refuses_a_running_masked_timer_before_stopping_anything(lab: La
         assert lab.exec("sh", "-c", "test -e /var/lib/praho/apt-pause/timers || echo none").strip() == "none"
     finally:
         lab.exec("sh", "-c", "systemctl unmask --runtime apt-daily.timer; systemctl start apt-daily.timer")
+
+
+def test_platform_verifies_an_account_through_the_real_transport_and_refuses_a_drifted_one(lab: Lab) -> None:
+    # The whole lifecycle gate: Platform's call, the verify playbook over enrolled SSH, the node program, the receipt.
+    from apps.provisioning.tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- needs lab settings
+    from apps.provisioning.virtualmin_models import VirtualminServer  # noqa: PLC0415
+
+    harden_webmin(lab)
+    # The lab node runs the tenant program; select its lab profile for this test only, so the gate asks the node.
+    previous = lab.server.security_policy_version
+    VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=LAB_PROFILE)
+    lab.server.refresh_from_db()
+    try:
+        _gate_round_trip(lab, verify_account_tenancy)
+    finally:
+        VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=previous)
+        lab.server.refresh_from_db()
+
+
+def _gate_round_trip(lab: Lab, verify_account_tenancy: object) -> None:
+    assert callable(verify_account_tenancy)
+    with lab.domain("contract-tenant-gate.praho.test", "contracttg") as domain:
+        verified = verify_account_tenancy(lab.server, domain, "lab-gate-1")
+        assert verified.is_ok(), verified
+        receipt = verified.unwrap()
+        assert receipt["verified"] is True and receipt["domain"] == domain and receipt["operation"] == "lab-gate-1"
+        identity = receipt["domain_id"]
+        try:
+            lab.exec("virtualmin", "disable-feature", "--domain", domain, "--web")
+            refused = verify_account_tenancy(lab.server, domain, "lab-gate-2")
+            assert refused.is_err() and "required hosting features" in refused.unwrap_err(), refused
+        finally:
+            lab.exec("sh", "-c", f"virtualmin enable-feature --domain {domain} --web || true")
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")

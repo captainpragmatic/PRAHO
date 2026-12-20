@@ -46,6 +46,7 @@ ANCHORS: dict[str, str] = {
     "virtualmin_quota.yml": "Validate fixed quota action",
     "virtualmin_recovery.yml": "Require a single recovery target",
     "virtualmin_security_enroll.yml": "Require explicit reviewed enrollment inputs",
+    "virtualmin_tenant_verify.yml": "Validate the fixed verify request",
     "virtualmin_write_barrier.yml": "Validate write barrier inputs",
     "common_base.yml": FIRST,
     "blesta_backup.yml": FIRST,

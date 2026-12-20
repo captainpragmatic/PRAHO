@@ -23,13 +23,14 @@ from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminPro
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.settings.models import SystemSetting
 from apps.settings.services import SettingsService
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 
 
 @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
 class VirtualminServicesSettingsEffectsTests(TestCase):
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         customer = Customer.objects.create(

@@ -218,7 +218,7 @@ def prepare_node(
         health=state.health, last_decision_sync_at=fixture.now, last_published_generation=1, outcome="ok"
     )
     server.refresh_from_db()
-    evidence = node_policy_evidence()
+    evidence = node_policy_evidence(tenant=False)  # a base-profile node reports no tenant row
     evidence["identity"] = connection_identity(server)
     evidence["services"] += [
         "PRAHO_CROWDSEC_CONFIG "

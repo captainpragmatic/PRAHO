@@ -10,8 +10,9 @@
 #   apply-reload      validate and reload Apache if an earlier change is still pending
 #   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
 #                     account whose log Apache or logrotate recreated (timer; no native event marks those)
-#   verify ID OP IDENTITY
-#                     a PRAHO lifecycle step's gate: converge ID, then print evidence bound to the account, the
+#   verify DOMAIN OP IDENTITY
+#                     a PRAHO lifecycle step's gate: converge the top-level account DOMAIN names (PRAHO knows the
+#                     name, the node knows the id), then print evidence bound to the account, its domain id, the
 #                     operation OP and Platform's connection IDENTITY for this node (echoed, so a receipt from another
 #                     node or run cannot be replayed); exits non-zero unless the account is a complete hosting account
 #                     with no drift
@@ -148,7 +149,8 @@ die "Unsupported tenant operation\n"
     unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
         || ($mode eq 'apply-modules' && @ARGV == 1)
-        || ($mode eq 'verify' && @ARGV == 4 && $ARGV[1] =~ /\A[0-9]{1,20}\z/ && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/
+        || ($mode eq 'verify' && @ARGV == 4 && $ARGV[1] =~ /\A[a-z0-9](?:[a-z0-9-]{0,62}\.)+[a-z0-9-]{1,63}\z/
+            && length($ARGV[1]) <= 253 && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/
             && $ARGV[3] =~ /\A[0-9a-f]{64}\z/);
 
 $ENV{'WEBMIN_CONFIG'} = '/etc/webmin';
@@ -1672,7 +1674,17 @@ elsif ($mode eq 'converge') {
     print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
 }
 elsif ($mode eq 'verify') {
-    my ($id, $operation, $identity) = @ARGV[1, 2, 3];
+    my ($name, $operation, $identity) = @ARGV[1, 2, 3];
+    my ($top) = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
+    my $id = $top ? $top->{'id'} : '';
+    unless ($top) {
+        print "PRAHO_TENANT_VERIFY ", $json->encode({
+            schema => 1, identity => $identity, operation => $operation, domain => $name, domain_id => '',
+            owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => 'Unknown account',
+            verified => JSON::PP::false,
+        }), "\n";
+        exit(1);
+    }
     tenant_claim($id);
     my $changes;
     my $ok = eval {
@@ -1698,6 +1710,7 @@ elsif ($mode eq 'verify') {
         schema => 1,
         identity => $identity,
         operation => $operation,
+        domain => $name,
         domain_id => $id,
         owner => $domain ? ($domain->{'user'} // '') : '',
         uid => ($owner->[2] // -1) + 0,

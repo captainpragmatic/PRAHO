@@ -25,7 +25,7 @@ from apps.provisioning.virtualmin_gateway import VirtualminGateway
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.users.models import User
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 
@@ -76,6 +76,7 @@ class _WireNode(MockVirtualminGateway):
 )
 class LabCreateRetryContractTests(TransactionTestCase):
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         Currency.objects.get_or_create(code="RON", defaults={"symbol": "lei", "decimals": 2})

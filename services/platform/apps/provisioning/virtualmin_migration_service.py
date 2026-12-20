@@ -1205,6 +1205,13 @@ class VirtualminMigrationService:
         limits = ensure_managed_limits(migration.account, migration=migration, native_server=migration.target_server)
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
+        from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        # The imported account is held to the tenant baseline before the target serves it (ADR-0078). A failed or
+        # unknown verification is never deferred into a retry loop: the migration waits for an operator.
+        tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
+        if tenancy.is_err():
+            raise ValueError(f"Tenant baseline not verified on the target: {tenancy.unwrap_err()}")
         if migration.contract == VirtualminMigration.Contract.CUTOVER:
             if migration.cutover_committed_at is None:
                 raise ValueError("The ownership commit must precede target activation")

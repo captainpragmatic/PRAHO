@@ -2,9 +2,9 @@
 
 ## Status
 
-**Accepted** — 2026-12-19 (#771, the node baseline). Shared with #772, which builds on the same profile and report.
-Not yet built: the Platform-side verification call after create, restore, migration import, enable and recovery,
-and the withdrawal of legacy destination authority (see "Not yet built").
+**Accepted** — 2026-12-19 (#771, the node baseline), amended 2026-12-20 (lifecycle verification, legacy admission
+withdrawn). Shared with #772, which builds on the same profile and report. Not yet proven: the kernel tier on a real
+host (see "Not yet built").
 
 ## Date
 
@@ -58,7 +58,7 @@ an account no other process holds a Virtualmin lock on: a restore fires `post_co
 | shell | Owners get `/bin/false` (template `defushell`). Disable and enable preserve it through `disabled_shell`. |
 | gecos | GECOS is a neutral "Hosting account". Recovery seeds live in a root-only custom field `praho_seed`, never in the description Virtualmin copies into GECOS. |
 | cgi | CGI mode none; the `cgi-bin` Directory blocks are removed from templates and existing vhosts; fcgiwrap and suexec are purged; `cgi`, `cgid`, `fcgid`, `suexec` and `userdir` are disabled. |
-| htaccess | `AllowOverride AuthConfig FileInfo Limit Options=MultiViews,SymLinksIfOwnerMatch` on every site. An inspection walk, run as the account owner, reports any `.htaccess` (a symlinked one read through its link, as Apache does) that asks for more. |
+| htaccess | `AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch` on every site (Indexes: see "Deviations"). An inspection walk, run as the account owner, reports any `.htaccess` (a symlinked one read through its link, as Apache does) that asks for more. |
 | php_pool | Each pool sets `open_basedir`, a `disable_functions` list, `allow_url_include`/`expose_php` off, `sys_temp_dir` in the home, `.php`-only, no core dumps, a 120s request limit and `pm = ondemand`. PHP-FPM reloads wait while a component fence is active, and a shared `fpm.lock` stops a fence from starting between the check and the reload. |
 | files | `/home` 0711, `/var/log` 0755, `/var/log/virtualmin` 0751, and Apache running with `UMask=0027`. |
 | logs | Every site's logs are `root:<owner group>` 0640, handed to an account only when no other account's site writes to the same file. |
@@ -89,6 +89,70 @@ waits on the dpkg lock (`lock_timeout: 600`).
 that generation before stopping anything, and waits through running oneshot apt jobs. A run that dies is resumed by
 that timer or by the next run. A resume from an earlier generation never acts on a later pause.
 
+### 5. Platform verifies each account before it serves
+
+Admission covers the node. Each lifecycle step that makes one account serve also asks the node about that account:
+`praho-tenant-policy verify DOMAIN OPERATION IDENTITY`, run through `virtualmin_tenant_verify.yml`
+(`apps/provisioning/tenant_verification.py`). The step converges the account under the tenant lock, as a repair does.
+It never marks the account dirty, so it never re-triggers the dispatcher. Then it prints one receipt.
+
+Platform accepts the receipt only when all of these hold:
+
+- it names this node's current connection identity, this domain and this operation;
+- it has the program's exact keys;
+- it says verified, with no drift.
+
+Anything else leaves the account inactive: a refusal, a mismatch, a timeout (the call is bounded at 600 seconds), or
+a transport fault. It never counts as verified.
+
+| Path | Gate | When verification fails |
+|---|---|---|
+| Create, including a retry's settlement and a disaster-recovery rebuild (which re-runs create) | after native limits, before the account is active | the job parks in attention, and the domain is kept |
+| Lost-response adoption | before settlement | the job parks in attention |
+| Enable (unsuspend) | after `enable-domain`, before the account is active | the job goes to attention, and the account stays suspended |
+| Restore, active or suspended, archive or pair | inside restore verification | the restore is uncertain and needs review |
+| Migration import and cutover, recovery, and a component (website) migration's target | after native limits, before target activation | the migration goes to review, and the target is never activated |
+
+Two cases are not node receipts:
+
+- A node on a base profile (`virtualmin-web-only-v2`, with or without CrowdSec) has no tenant program. Its admission
+  says what it guarantees, so verification returns `skipped: profile`.
+- While a hosting-policy execution holds the node, the transport fences every other playbook. Verification then fails
+  as "not completed", so the job waits in attention and is never activated.
+
+### 6. Admission comes only from a verified review
+
+Legacy destination admission (`legacy_security_admission`, the `provisioning.enforce_verified_web_nodes` setting) is
+withdrawn. A node is a destination only through a verified review whose policy version, identity and evidence digest
+match the node as it is now.
+
+New nodes select the tenant profile by default. Existing nodes keep the profile they selected. Moving a node changes
+its connection identity, and four things are bound to that identity: a committed cutover waiting to activate, a
+component bridge's cleanup authority, a parked hosting-policy execution, and a notification handover. A blanket
+relabel would strand each of them. An operator moves each node, in this order:
+
+1. Reconcile the node's operations:
+   - let committed cutovers finish;
+   - let component bridges be cleaned up;
+   - resolve hosting-policy executions;
+   - confirm notification ownership.
+   The profile selector refuses only while a hardening attempt is unresolved, so this step is the operator's job.
+2. Select the tenant profile of the same family (`virtualmin-web-only-v3`, or `virtualmin-web-only-v3+crowdsec-v1`
+   with the reviewed CrowdSec digest).
+3. Harden the node and request a fresh inspection and review.
+4. For an enrolled CrowdSec node, reconfigure its Security source in place against the new identity. Approve coverage
+   and scenario sharing again, and confirm synchronisation is fresh. A source bound to the old identity is refused,
+   not resynchronised.
+
+A tenant node is never moved back to a base profile.
+
+### Deviations from #771
+
+- The `Indexes` override class is granted (with `Options=Indexes`), against the issue's acceptance 4. `DirectoryIndex`
+  belongs to that class, and WordPress and most PHP applications set it from `.htaccess`. Directory listings expose
+  only what the account already serves.
+- Existing nodes are not moved to the tenant profile automatically (section 6).
+
 ## Consequences
 
 ### Positive
@@ -102,7 +166,7 @@ that timer or by the next run. A resume from an earlier generation never acts on
 - The first hardening run on an existing node:
   - restarts Apache and PHP-FPM;
   - sets every owner to `/bin/false`;
-  - narrows every `.htaccess` override, so sites that asked for `ExecCGI`, `Includes` or `Indexes` answer 500 until
+  - narrows every `.htaccess` override, so sites that asked for `ExecCGI` or `Includes` answer 500 until
     the file is changed;
   - rewrites every pool.
 - WordPress plugins that shell out (ImageMagick through `exec`) stop working.
@@ -111,10 +175,10 @@ that timer or by the next run. A resume from an earlier generation never acts on
 
 ## Not yet built
 
-- The Platform-side bounded converge-and-check call after create, restore, migration import, enable, recovery and
-  lost-response adoption, which would keep a failed verification from activating.
-- The kernel tier on a real host: written and statically tested only. No VM was approved, so sysctls, hidepid,
-  persistence across reboot and the fence's namespace inspection under hidepid remain unproven.
+- The kernel tier on a real host. One entrypoint runs it on an owned, hardened VM:
+  `NATIVE_VM_MANIFEST=<manifest> make test-virtualmin-kernel-tier`. It covers sysctls, hidepid with logind and polkit,
+  persistence across a reboot, the SUID inventory and the apt-timer collision. Until it has run, these remain
+  unproven, and so does the fence's namespace inspection under hidepid.
 
 ## References
 

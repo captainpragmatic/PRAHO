@@ -39,6 +39,20 @@ def _run(
     return evidence
 
 
+# Outlasts the node's wait for an idle account (180 s, tenant_wait_idle) plus a full converge and the SSH around it.
+TENANT_VERIFY_TIMEOUT = 600
+
+
+def run_tenant_verification(server: VirtualminServer, request: dict[str, Any]) -> dict[str, Any]:
+    return _run(
+        server,
+        "virtualmin_tenant_verify.yml",
+        {"tenant_action": "verify", "tenant_request": request},
+        "PRAHO_TENANT_VERIFY_RESULT",
+        timeout=TENANT_VERIFY_TIMEOUT,
+    )
+
+
 def run_quota_operation(server: VirtualminServer, action: str, request: dict[str, Any]) -> dict[str, Any]:
     if action not in {"probe", "apply", "fence"}:
         raise ValidationError(_("Unsupported native quota action."))

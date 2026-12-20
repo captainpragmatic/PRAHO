@@ -1,0 +1,264 @@
+"""The tenant baseline's lifecycle gate (ADR-0078): an account serves only once its node shows it converged.
+
+Every path that makes an account serve asks the node to converge and verify it, and accepts only a receipt bound to
+this node's identity, this account's domain and this operation. A refusal, a mismatch, a timeout or a transport fault
+leaves the job in attention (or the migration in review) and the account inactive.
+"""
+
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+
+from apps.common.types import Ok, Retriability
+from apps.provisioning.component_migration_worker import ComponentMigrationWorker
+from apps.provisioning.models import Service
+from apps.provisioning.node_security_profiles import BASE_PROFILE
+from apps.provisioning.tenant_verification import receipt_refusal, verify_account_tenancy
+from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
+from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
+from apps.provisioning.virtualmin_models import VirtualminProvisioningJob, VirtualminServer
+from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
+from apps.provisioning.virtualmin_security import connection_identity
+from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
+from apps.provisioning.virtualmin_tasks import reconcile_virtualmin_service_state, retry_virtualmin_job
+from tests.factories.node_security_factories import attest_verified_destination, tenant_node
+from tests.mocks.virtualmin_mock import MockVirtualminGateway
+from tests.provisioning.test_virtualmin_tasks import VirtualminTaskTestBase
+
+REFUSED = {"verified": False, "drift": ["1001:php"], "error": ""}
+GATEWAY = "apps.provisioning.virtualmin_service.VirtualminGateway"
+
+
+class TenantReceiptTests(VirtualminTaskTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tenant_node.stop()  # these tests drive the transport and each answer themselves
+
+    def receipt(self, **fields: object) -> dict[str, object]:
+        return {
+            "schema": 1,
+            "identity": connection_identity(self.server),
+            "operation": "op-1",
+            "domain": self.account.domain,
+            "domain_id": "1001",
+            "owner": "tenant",
+            "uid": 1001,
+            "gid": 2001,
+            "home": "/home/tenant",
+            "sites": ["1001"],
+            "drift": [],
+            "error": "",
+            "verified": True,
+            **fields,
+        }
+
+    def refusal(self, receipt: dict[str, object]) -> str | None:
+        return receipt_refusal(
+            receipt, identity=connection_identity(self.server), domain=self.account.domain, operation="op-1"
+        )
+
+    def test_only_a_receipt_bound_to_this_node_account_and_operation_verifies(self) -> None:
+        self.assertIsNone(self.refusal(self.receipt()))
+        for field, value in (("identity", "cd" * 32), ("domain", "other.example.com"), ("operation", "op-2")):
+            with self.subTest(mismatch=field):
+                self.assertIsNotNone(self.refusal(self.receipt(**{field: value})))
+
+    def test_an_unverified_or_malformed_receipt_never_verifies(self) -> None:
+        extra = {**self.receipt(), "trusted": True}
+        missing = {key: value for key, value in self.receipt().items() if key != "drift"}
+        for name, receipt in (
+            ("refused", self.receipt(verified=False, error="Account lacks required hosting features")),
+            ("truthy, not true", self.receipt(verified="true")),
+            ("schema", self.receipt(schema=2)),
+            ("extra key", extra),
+            ("missing key", missing),
+            ("no domain id", self.receipt(domain_id="")),
+            ("verified with drift", self.receipt(drift=["1001:php"])),
+        ):
+            with self.subTest(receipt=name):
+                self.assertIsNotNone(self.refusal(receipt))
+
+    def test_the_request_names_this_nodes_identity_domain_and_operation(self) -> None:
+        with tenant_node() as node:
+            self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1").is_ok())
+        (_server, request), _ = node.call_args
+        self.assertEqual(
+            request, {"domain": self.account.domain, "operation": "op-1", "identity": connection_identity(self.server)}
+        )
+
+    def test_a_timeout_or_transport_fault_is_unknown_and_never_verified(self) -> None:
+        target = "apps.provisioning.hosting_node_transport.run_tenant_verification"
+        for fault in (ValidationError("Native hosting policy operation did not complete"), RuntimeError("ssh reset")):
+            with self.subTest(fault=type(fault).__name__), patch(target, side_effect=fault):
+                result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+            self.assertTrue(result.is_err())
+            self.assertIs(result.retriability, Retriability.UNKNOWN)
+
+    def test_the_transport_bounds_the_call_with_a_hard_timeout(self) -> None:
+        from apps.provisioning import hosting_node_transport  # noqa: PLC0415
+
+        with patch.object(hosting_node_transport, "_run", return_value={}) as run:
+            hosting_node_transport.run_tenant_verification(self.server, {"domain": "d", "operation": "o", "identity": "i"})
+        self.assertEqual(run.call_args.args[1:4][0], "virtualmin_tenant_verify.yml")
+        self.assertEqual(run.call_args.kwargs["timeout"], hosting_node_transport.TENANT_VERIFY_TIMEOUT)
+        self.assertGreater(hosting_node_transport.TENANT_VERIFY_TIMEOUT, 180)
+
+    def test_a_running_hosting_policy_execution_fences_verification_into_attention(self) -> None:
+        # The transport refuses before any SSH: the result is "not completed", never verified.
+        with (
+            patch("apps.provisioning.hosting_node_execution.hosting_transport_allowed", return_value=False),
+            patch("apps.infrastructure.ansible_service.AnsibleService.run_playbook") as ssh,
+        ):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.UNKNOWN)
+        self.assertIn("did not complete", result.unwrap_err())
+        ssh.assert_not_called()
+
+    def test_only_the_verify_action_of_the_playbook_is_allowed(self) -> None:
+        from apps.infrastructure.ansible_service import AnsibleService  # noqa: PLC0415
+        from apps.infrastructure.imported_backup_transport import transport_allows  # noqa: PLC0415
+
+        self.assertIn("virtualmin_tenant_verify.yml", AnsibleService.ALLOWED_PLAYBOOKS)
+        self.assertTrue(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "verify"}))
+        self.assertFalse(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "converge"}))
+
+    def test_a_base_profile_node_has_no_tenant_program_to_ask(self) -> None:
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version=BASE_PROFILE)
+        self.server.refresh_from_db()
+        with tenant_node() as node:
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertEqual(result.unwrap(), {"verified": True, "skipped": "profile"})
+        node.assert_not_called()
+
+
+class TenantLifecycleGateTests(VirtualminTaskTestBase):
+    """One revert test per path: a refused check keeps the account from serving."""
+
+    def test_a_fresh_create_parks_for_review_and_stays_inactive(self) -> None:
+        service = Service.objects.create(
+            customer=self.customer,
+            service_plan=self.plan,
+            currency=self.currency,
+            service_name="new.example.com",
+            domain="new.example.com",
+            username="newuser",
+            billing_cycle="monthly",
+            price=Decimal("10.00"),
+            status="active",
+        )
+        data = VirtualminAccountCreationData(
+            service=service, domain="new.example.com", template="Default Settings", server=self.server
+        )
+        gateway = MockVirtualminGateway()
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            result = VirtualminProvisioningService(self.server).create_virtualmin_account(data)
+        self.assertTrue(result.is_err())
+        job = VirtualminProvisioningJob.objects.get(account__domain="new.example.com", operation="create_domain")
+        self.assertEqual(job.status, "attention")
+        self.assertIn("did not converge", job.status_message)
+        self.assertNotEqual(job.account.status, "active")
+        # The created domain is kept for the operator, never deleted or re-created.
+        self.assertEqual(len(gateway.get_calls("create-domain")), 1)
+        self.assertEqual(len(gateway.get_calls("delete-domain")), 0)
+
+    def test_the_same_create_activates_once_the_node_verifies(self) -> None:
+        service = Service.objects.create(
+            customer=self.customer,
+            service_plan=self.plan,
+            currency=self.currency,
+            service_name="ok.example.com",
+            domain="ok.example.com",
+            username="okuser",
+            billing_cycle="monthly",
+            price=Decimal("10.00"),
+            status="active",
+        )
+        data = VirtualminAccountCreationData(
+            service=service, domain="ok.example.com", template="Default Settings", server=self.server
+        )
+        with patch(GATEWAY, return_value=MockVirtualminGateway()), tenant_node():
+            result = VirtualminProvisioningService(self.server).create_virtualmin_account(data)
+        self.assertEqual(result.unwrap().status, "active")
+
+    def test_a_lost_response_adoption_parks_for_review_and_stays_inactive(self) -> None:
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        job = self._failed_job(status="pending", retry_count=1, claimed_at=timezone.now())
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            result = retry_virtualmin_job(str(job.id))
+        self.assertFalse(result["success"])
+        job.refresh_from_db()
+        self.account.refresh_from_db()
+        self.assertEqual(job.status, "attention")
+        self.assertNotEqual(self.account.status, "active")
+        self.assertEqual(len(gateway.get_calls("create-domain")), 0)
+
+    def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            reconcile_virtualmin_service_state(str(self.service.id))
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertEqual(job.status, "attention")
+
+    def test_a_restore_is_never_verified_without_the_node_receipt(self) -> None:
+        listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        with (
+            patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+        ):
+            with tenant_node(**REFUSED):
+                refused = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
+            with tenant_node(operation="restore-stale"):
+                replayed = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
+            with tenant_node():
+                verified = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
+        self.assertIs(refused.retriability, Retriability.UNKNOWN)
+        self.assertIn("did not converge", refused.unwrap_err())
+        self.assertIn("another operation", replayed.unwrap_err())
+        self.assertTrue(verified.is_ok())
+
+    def test_a_migration_import_recovery_or_component_target_never_activates_unverified(self) -> None:
+        migration = SimpleNamespace(
+            pk=uuid.uuid4(),
+            account=self.account,
+            target_server=self.server,
+            cutover_committed_at=timezone.now(),
+            contract="cutover",
+        )
+        for name, service, module in (
+            ("migration", VirtualminMigrationService(), "virtualmin_migration_service"),
+            ("recovery", VirtualminRecoveryService(), "virtualmin_recovery_service"),
+            ("component", ComponentMigrationWorker(), "component_migration_worker"),
+        ):
+            with (
+                self.subTest(path=name),
+                patch(f"apps.provisioning.{module}.destination_refusal", return_value=None, create=True),
+                patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+                patch.object(type(service), "_move", autospec=True) as moved,
+                tenant_node(**REFUSED),
+                self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+            ):
+                service._activate(migration, uuid.uuid4())
+            moved.assert_not_called()
+
+
+class TenantNodeAttestationTests(VirtualminTaskTestBase):
+    def test_a_reattested_node_binds_its_new_identity(self) -> None:
+        before = connection_identity(self.server)
+        self.server.set_api_password("rotated")
+        self.server.save()
+        attest_verified_destination(self.server)
+        with tenant_node(identity=before):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIn("another node or credential", result.unwrap_err())

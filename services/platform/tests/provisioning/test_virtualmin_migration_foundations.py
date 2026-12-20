@@ -34,7 +34,7 @@ from apps.provisioning.virtualmin_models import (
 )
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.provisioning.virtualmin_tasks import process_failed_virtualmin_jobs, retry_virtualmin_job
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 if TYPE_CHECKING:
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 )
 class VirtualminMigrationFoundationTests(TestCase):
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         self.customer = Customer.objects.create(
             name="Migration SRL",
             customer_type="company",

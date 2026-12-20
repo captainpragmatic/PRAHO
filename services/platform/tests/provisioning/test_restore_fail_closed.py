@@ -31,7 +31,11 @@ from apps.provisioning.virtualmin_gateway import (
 )
 from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminServer
-from tests.factories.node_security_factories import attest_verified_destination, verified_destination_server
+from tests.factories.node_security_factories import (
+    answer_tenant_verification,
+    attest_verified_destination,
+    verified_destination_server,
+)
 
 
 def _listing_row(domain: str, username: str, enabled: bool | None) -> dict[str, Any]:
@@ -56,6 +60,7 @@ class RestoreFailClosedTests(TestCase):
     """The real restore workflow refuses everything it cannot prove safe."""
 
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         self.server = verified_destination_server(
             hostname="vm.example.com", api_username="praho-api"
         )

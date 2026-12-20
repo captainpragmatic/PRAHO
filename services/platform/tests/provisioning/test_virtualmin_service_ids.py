@@ -31,7 +31,11 @@ from apps.provisioning.virtualmin_tasks import (
     provision_virtualmin_account,
     provision_virtualmin_account_async,
 )
-from tests.factories.node_security_factories import attest_verified_destination, verified_destination_server
+from tests.factories.node_security_factories import (
+    answer_tenant_verification,
+    attest_verified_destination,
+    verified_destination_server,
+)
 
 PROVISION_TASK = "apps.provisioning.virtualmin_tasks.provision_virtualmin_account"
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -41,6 +45,7 @@ LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"
 class QueuedVirtualminProvisioningTestBase(TestCase):
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         self.customer = Customer.objects.create(

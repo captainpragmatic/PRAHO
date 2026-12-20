@@ -24,6 +24,7 @@ from apps.provisioning.virtualmin_migration_models import account_has_active_ope
 from apps.provisioning.virtualmin_migration_service import MigrationDeferredError, VirtualminMigrationService
 from apps.provisioning.virtualmin_usage_models import AccountUsageState, UsageInterval
 from apps.settings.models import SystemSetting
+from tests.factories.node_security_factories import answer_tenant_verification
 from tests.provisioning.database_hold_fake import HELD_DIGEST, FakeNode
 from tests.provisioning.database_overage_fixtures import make_overage_account
 from tests.provisioning.test_component_migration_admission import ComponentAdmissionTestBase
@@ -152,6 +153,7 @@ class ActivationHoldTests(_Episode, TestCase):
     """A cutover's activation holds the target again, when the episode was held at the start."""
 
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         _flag_on()
         self.fixture = make_overage_account("activate")
         self.target = make_overage_account("target").server
@@ -403,6 +405,7 @@ class RecoveryEpisodeTests(_Episode, TestCase):
     """Recovery from a fenced node: the source journal is abandoned, the target held before it is enabled."""
 
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         _flag_on()
         self.fixture = make_overage_account("recover")
         self.target = make_overage_account("rescue").server

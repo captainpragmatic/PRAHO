@@ -1831,7 +1831,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
     NODE = "ab" * 32
 
     def verify(self, identity: str, operation: str = "op-1") -> tuple[int, dict[str, object]]:
-        result = self.run_program("verify", identity, operation, self.NODE)
+        # PRAHO names the account by its domain; the node resolves the id.
+        result = self.run_program("verify", self.domain(identity)["dom"], operation, self.NODE)
         lines = [line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")]
         self.assertEqual(len(lines), 1, result.stderr)
         return result.returncode, json.loads(lines[0].partition(" ")[2])
@@ -1842,9 +1843,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         code, evidence = self.verify("176", "restore-9")
         self.assertEqual(code, 0, evidence)
         self.assertEqual(
-            {key: evidence[key] for key in ("identity", "operation", "domain_id", "owner", "home", "sites", "drift", "verified")},
+            {key: evidence[key] for key in ("identity", "operation", "domain", "domain_id", "owner", "home", "sites", "drift", "verified")},
             {
-                "identity": self.NODE, "operation": "restore-9", "domain_id": "176", "owner": "nub2",
+                "identity": self.NODE, "operation": "restore-9", "domain": "nub2.test", "domain_id": "176", "owner": "nub2",
                 "home": "/home/nub2", "sites": ["176"], "drift": [], "verified": True,
             },
         )
@@ -1852,6 +1853,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual((evidence["uid"], evidence["gid"]), (1001, 2176))
         # The repair happened inside the gate.
         self.assertEqual(self.passwd("nub2")[6], "/bin/false")
+        # Platform accepts this exact output, and only for this node, account and operation.
+        from apps.provisioning.tenant_verification import receipt_refusal  # noqa: PLC0415
+
+        self.assertIsNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-9"))
+        self.assertIsNotNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-8"))
 
     def test_verify_refuses_a_praho_account_that_lost_hosting_features(self) -> None:
         for missing in ("unix", "web", "dir"):
@@ -1875,8 +1881,18 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIs(evidence["verified"], False)
         self.assertIn("required hosting features", evidence["error"])
         # Argument shape: the node identity is required and must be a digest.
-        self.assertNotEqual(self.run_program("verify", "183", "op-1").returncode, 0)
-        self.assertNotEqual(self.run_program("verify", "183", "op-1", "not-a-digest").returncode, 0)
+        self.assertNotEqual(self.run_program("verify", "unseeded.test", "op-1").returncode, 0)
+        self.assertNotEqual(self.run_program("verify", "unseeded.test", "op-1", "not-a-digest").returncode, 0)
+        # A name no account holds is refused with evidence that says so.
+        missing = self.run_program("verify", "nobody-here.test", "op-1", self.NODE)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('"error":"Unknown account"', missing.stdout)
+        # Platform reads both refusals as refusals, with the node's reason.
+        from apps.provisioning.tenant_verification import receipt_refusal  # noqa: PLC0415
+
+        unknown = json.loads(missing.stdout.partition(" ")[2])
+        self.assertIn("Unknown account", receipt_refusal(unknown, identity=self.NODE, domain="nobody-here.test", operation="op-1") or "")
+        self.assertIn("required hosting features", receipt_refusal(evidence, identity=self.NODE, domain="unseeded.test", operation="op-1") or "")
 
     def test_bulk_repairs_refuse_a_seeded_account_that_lost_unix_and_still_fix_its_shell(self) -> None:
         self.account("184", "lostunix", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/lostunix", field_praho_seed="PRAHO=x")

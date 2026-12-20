@@ -41,7 +41,7 @@ from apps.provisioning.virtualmin_tasks import (
 )
 from apps.settings.services import SettingsService
 from apps.users.models import User
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination, tenant_node
 from tests.helpers.fsm_helpers import force_status
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
@@ -125,6 +125,7 @@ class CreateRetryFixture(TransactionTestCase):
     """Real public writers, on_commit publications, claimed jobs and ORM queue payloads."""
 
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         self.customer = Customer.objects.create(
@@ -555,6 +556,18 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         )
         self.assertFalse(result["success"], result)
         self.assertIsNone(self.job.next_retry_at)
+        self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
+
+    def test_a_revoked_retry_is_turned_off_even_while_its_node_refuses_tenant_verification(self) -> None:
+        # The tenant gate holds back an account that would serve; a revoked one is settled and turned off instead,
+        # so a refusing node can never keep it serving (ADR-0078).
+        self._failed_public_create()
+        self.gateway.after_accepted_create = self._cancel_and_run_normal_reconcile
+        with tenant_node(verified=False, drift=["1001:php"]):
+            self._retry_through_public_sweep()
+            self.assertTrue(reconcile_divergent_services_task()["success"])
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
         self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
 
     def test_periodic_backstop_still_corrects_suspended_family_after_late_success(self) -> None:

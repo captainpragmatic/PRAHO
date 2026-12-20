@@ -11,14 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tenant isolation on Virtualmin nodes (#771, [ADR-0078](docs/ADRs/ADR-0078-tenant-isolation-on-virtualmin-nodes.md)): hardening installs a node program that keeps every hosting account apart from the others and repairs it after any Virtualmin change.
   - Owners get no login shell and a neutral GECOS; recovery seeds move to a root-only custom field.
-  - CGI is gone, and `.htaccess` can no longer switch on `ExecCGI`, `Includes` or `Indexes`.
+  - CGI is gone, and `.htaccess` can no longer switch on `ExecCGI` or `Includes` (`Indexes` stays allowed, since `DirectoryIndex` needs it).
   - Each PHP-FPM pool keeps PHP inside the home, with shell functions disabled and a private temp directory.
   - Logs are readable only by their owner, and `/home` is no longer listable.
   - Named SUID binaries lose their bits through dpkg statoverrides.
   - On real hosts, kernel sysctls are hardened and `/proc` hides other accounts' processes.
   - Package runs pause the apt timers and always bring them back.
   - The new `virtualmin-web-only-v3` profiles qualify a node only when its checked report passes.
-  - Not yet included: the Platform-side check after each lifecycle step, and the withdrawal of legacy destination authority.
+  - Each account serves only once its node shows it converged. This applies to create, lost-response adoption, enable, restore, migration import and cutover, recovery and component targets. A refusal, mismatch or timeout leaves the job in attention and the account inactive.
+  - Only a verified review admits a destination: legacy admission and the `provisioning.enforce_verified_web_nodes` setting are removed. New nodes select the tenant profile. Existing nodes keep theirs until an operator moves them (ADR-0078 section 6).
+  - The kernel tier on a real host runs from `make test-virtualmin-kernel-tier`. It has not run yet.
 
 - /etc history on every PRAHO host (#777): nodes, Platform and Portal hosts keep `/etc` in a root-only etckeeper git history with apt and daily commits. Every mutating node playbook and `native.yml` commit before and after their run, labelled with the run id Platform now logs (`Running: … (run <id>)`), and keep a node journal of each run's boundaries, so uncertain attribution is named as uncertain. Private-key files never enter the history: the ignore rules are proven before the package's first commit, and a commit guard keeps any other key out and reports it without failing apt or the run. Password-bearing files stay tracked, root-only. Marker files no longer change on every run. Panel-operation commits, the Node status card and drift annotation remain open in #777. See [ADR-0077](docs/ADRs/ADR-0077-etckeeper-configuration-history.md).
 - A wrong-calendar clock lint (#778, [ADR-0071](docs/ADRs/ADR-0071-utc-clocks-operator-fiscal-dates-viewer-display.md)): `make lint` phase 15 and a pre-commit hook reject UTC-day reads (`timezone.now().date()`, `.year`, `.month`, `.day`), naive or deprecated clocks, and zone-less `localdate`/`localtime`/`make_aware` in billing and the tax service.

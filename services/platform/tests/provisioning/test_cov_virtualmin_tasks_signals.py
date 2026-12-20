@@ -20,7 +20,7 @@ from apps.provisioning.models import ProvisioningTask, Server, Service, ServiceD
 from apps.provisioning.virtualmin_gateway import VirtualminGateway
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from tests.factories.core_factories import create_full_customer
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 from tests.fixtures.virtualmin.responses import info, list_domains
 from tests.helpers.service_domains import ServiceDomainsFixture
 from tests.helpers.task_queue import quiet_task_queue
@@ -39,6 +39,7 @@ class VirtualminCoverageCase(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         self.broker = quiet_task_queue(self)

@@ -1262,6 +1262,12 @@ class VirtualminBackupService:
         )
         if repaired.is_err():
             return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+        from .tenant_verification import restore_operation, verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        # A restored account (active or suspended) is held to the tenant baseline before the restore completes.
+        tenancy = verify_account_tenancy(target_server, account.domain, restore_operation(account, target_server))
+        if tenancy.is_err():
+            return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
         return Ok(None)
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:

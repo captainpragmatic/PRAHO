@@ -33,6 +33,7 @@ from .account_hostname_lifecycle import on_account_ready
 from .domain_veto import domain_disables_hosting
 from .placement import order_placement_candidates
 from .security_utils import IdempotencyManager
+from .tenant_verification import verify_account_tenancy
 from .virtualmin_backup_service import (
     CHAIN_ROLE_BASE,
     CHAIN_ROLE_DIFFERENTIAL,
@@ -639,7 +640,7 @@ class VirtualminProvisioningService:
             )
         return params
 
-    def _execute_domain_creation(  # noqa: PLR0911, PLR0915 -- Verified create, native quota and canonical ownership commit.
+    def _execute_domain_creation(  # noqa: PLR0911, PLR0912, PLR0915 -- Verified create, native quota, tenant gate and canonical ownership commit.
         self,
         account: VirtualminAccount,
         job: VirtualminProvisioningJob,
@@ -712,6 +713,23 @@ class VirtualminProvisioningService:
                             response_data=response.data,
                         )
                         return Err(quotas.unwrap_err(), retriability=Retriability.UNKNOWN)
+                    # The account serves only once its node shows it converged to the tenant baseline (ADR-0078).
+                    # The domain is kept: a failed or unknown verification parks the job for an operator. A retry
+                    # whose intent was revoked meanwhile is settled and turned off, never held back from that.
+                    tenancy = (
+                        verify_account_tenancy(account.server, account.domain, str(job.pk))
+                        if settle_created is None or create_retry_policy(account, job).allowed
+                        else Ok({"verified": False, "skipped": "revoked"})
+                    )
+                    if tenancy.is_err():
+                        park_changed_binding(
+                            created_binding,
+                            job.pk,
+                            native_outcome="created",
+                            reason=tenancy.unwrap_err(),
+                            response_data=response.data,
+                        )
+                        return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
                     if settle_created is not None:
                         # Retry settlement owns its fresh binding/claim checks.
                         # A post-acceptance bookkeeping failure must never delete
@@ -1253,7 +1271,7 @@ class VirtualminProvisioningService:
             logger.exception(f"Error suspending account {account.domain}: {e}")
             return Err(str(e))
 
-    def unsuspend_account(  # Complexity: multi-step workflow with rollback + cache self-heal + migration lock  # noqa: PLR0911, PLR0912, PLR0915  # Complexity: cohesive workflow
+    def unsuspend_account(  # Complexity: multi-step workflow with rollback + cache self-heal + migration lock  # noqa: C901, PLR0911, PLR0912, PLR0915  # Complexity: cohesive workflow, tenant gate
         self, account: VirtualminAccount
     ) -> Result[bool, str]:  # Complexity: Virtualmin workflow  # Complexity: multi-step business logic
         """
@@ -1333,6 +1351,13 @@ class VirtualminProvisioningService:
                 response = result.unwrap()
 
                 if response.success:
+                    # Enabling restores the owner's shell and serving; the account is active only once its node
+                    # shows it converged to the tenant baseline (ADR-0078). Otherwise the job waits for an operator.
+                    tenancy = verify_account_tenancy(account.server, account.domain, str(job.pk))
+                    if tenancy.is_err():
+                        job.mark_attention(tenancy.unwrap_err(), response.data)
+                        _clear_idempotency_key(idempotency_key, operation="unsuspend", domain=account.domain)
+                        return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
                     # Prepare rollback operation in case DB update fails
                     rollback_operations = [
                         {
@@ -1716,6 +1741,16 @@ class VirtualminProvisioningService:
             if verified.is_err() and create_retry_policy(account, job).allowed:
                 park_changed_binding(binding, job.pk, native_outcome="adopted", reason=verified.unwrap_err())
                 return Err(verified.unwrap_err(), retriability=Retriability.UNKNOWN)
+        # An adopted domain is held to the same tenant baseline as a fresh one before it serves (ADR-0078). A revoked
+        # intent is settled and turned off instead, so a verification can never keep it serving.
+        tenancy = (
+            verify_account_tenancy(job.server, account.domain, str(job.pk))
+            if create_retry_policy(account, job).allowed
+            else Ok({"verified": False, "skipped": "revoked"})
+        )
+        if tenancy.is_err():
+            park_changed_binding(binding, job.pk, native_outcome="adopted", reason=tenancy.unwrap_err())
+            return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
         with transaction.atomic():
             target = lock_create_retry_node(account, job)
             if target.is_err():

@@ -16,9 +16,9 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -573,42 +573,61 @@ def apt_pause_wait_script() -> str:
 
 def kernel_tier(path: Path) -> None:
     """Kernel-tier acceptance (#771) on the owned VM, which must already be hardened with the tenant profile."""
-    sys.path.insert(0, str(ROOT / "services/platform"))
-    from apps.infrastructure.native_lab import native_authority, native_run_lock  # noqa: PLC0415 -- CLI bootstrap
-
-    # The same per-run controller lock as the other native workflows: nothing else drives this VM while it pauses
-    # apt and reboots.
-    with native_run_lock(native_authority(path)):
-        manifest, _server = owned_server(path)
-        if manifest["phase"] not in {"prepared", "verifying", "verified"}:
-            raise ValueError("Prepare and harden the exact owned Ubuntu VM before kernel-tier acceptance")
-        connection = ssh(path)
-        try:
-            sftp = connection.open_sftp()
-            for local, remote_path in (
-                (Path(__file__).with_name("kernel_tier_acceptance.py").read_text(), "/root/praho-kernel-tier.py"),
-                (apt_pause_wait_script(), "/root/praho-apt-wait.sh"),
-            ):
-                with sftp.open(remote_path, "w") as handle:
-                    handle.write(local)
-                sftp.chmod(remote_path, 0o700)
-            sftp.close()
-        finally:
-            connection.close()
-        initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=3600))
-        # The exact provider resource is rechecked before issuing the reboot that proves persistence.
-        reboot_and_wait(path, initial["boot_id"])
-        expected = json.dumps(initial["apt_collision"]["before"], sort_keys=True)
-        after = json.loads(
-            remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py reboot " + shlex.quote(expected), timeout=900)
-        )
-        if after.get("verified") is not True or after.get("boot_id") == initial["boot_id"]:
-            raise AssertionError("Kernel-tier acceptance did not publish its complete proof after a real reboot")
-        manifest = read_manifest(path)
-        manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": after}
-        write_manifest(path, manifest)
+    # Held by main() for the whole action: nothing else drives this VM while it pauses apt and reboots.
+    manifest, _server = owned_server(path)
+    if manifest["phase"] not in {"prepared", "verifying", "verified"}:
+        raise ValueError("Prepare and harden the exact owned Ubuntu VM before kernel-tier acceptance")
+    connection = ssh(path)
+    try:
+        sftp = connection.open_sftp()
+        for local, remote_path in (
+            (Path(__file__).with_name("kernel_tier_acceptance.py").read_text(), "/root/praho-kernel-tier.py"),
+            (apt_pause_wait_script(), "/root/praho-apt-wait.sh"),
+        ):
+            with sftp.open(remote_path, "w") as handle:
+                handle.write(local)
+            sftp.chmod(remote_path, 0o700)
+        sftp.close()
+    finally:
+        connection.close()
+    initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=3600))
+    # The exact provider resource is rechecked before issuing the reboot that proves persistence.
+    reboot_and_wait(path, initial["boot_id"])
+    expected = json.dumps(initial["apt_collision"]["before"], sort_keys=True)
+    after = json.loads(
+        remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py reboot " + shlex.quote(expected), timeout=900)
+    )
+    if after.get("verified") is not True or after.get("boot_id") == initial["boot_id"]:
+        raise AssertionError("Kernel-tier acceptance did not publish its complete proof after a real reboot")
+    manifest = read_manifest(path)
+    manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": after}
+    write_manifest(path, manifest)
     print("Kernel tier passed on the owned Ubuntu VM: sysctls, hidepid with logind and polkit, reboot persistence,")
     print("the SUID inventory and the apt-timer collision. Remaining SUID files:", ", ".join(initial["suid"]["remaining"]))
+
+
+@contextmanager
+def run_lock(path: Path) -> Iterator[None]:
+    """The per-run controller lock native_lab.native_run_lock takes (same file), without needing a live authority.
+
+    verify, kernel-tier and destroy reboot, upgrade or delete the VM, so each holds it for its whole action and is
+    refused while any other controller (these or a native workflow) owns the run.
+    """
+    import fcntl  # noqa: PLC0415 -- POSIX-only, and only these actions need it
+
+    lock = path.parent / (read_manifest(path)["run"] + ".platform.lock")
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+            raise ValueError("Native controller lock is not private and locally owned")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another controller owns this exact native VM workflow") from error
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def main() -> None:
@@ -620,14 +639,20 @@ def main() -> None:
     arguments = parser.parse_args()
     if arguments.action == "prepare":
         parser.error("Use make native-vm-prepare to bind the exact Platform deployment and encrypted credential")
-    {
+    action = {
         "create": create,
         "fresh-intent": fresh_intent,
         "verify": verify,
         "kernel-tier": kernel_tier,
         "fresh-proof": fresh_deployment_proof,
         "destroy": destroy,
-    }[arguments.action](arguments.manifest.absolute())
+    }[arguments.action]
+    path = arguments.manifest.absolute()
+    if arguments.action in {"verify", "kernel-tier", "destroy"}:
+        with run_lock(path):
+            action(path)
+    else:
+        action(path)
 
 
 if __name__ == "__main__":

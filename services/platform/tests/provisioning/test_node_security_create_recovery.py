@@ -27,7 +27,7 @@ from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_security import connection_identity
 from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
 from apps.users.models import User
-from tests.factories.node_security_factories import attest_verified_destination
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 SWEEP = "apps.provisioning.virtualmin_tasks.process_failed_virtualmin_jobs"
@@ -82,6 +82,7 @@ class OriginalCreateFaultGateway(MockVirtualminGateway):
 @override_settings(CACHES=LOCMEM, Q_CLUSTER=QUEUE)
 class NodeSecurityCreateRecoveryTests(TransactionTestCase):
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         customer = Customer.objects.create(
