@@ -210,6 +210,28 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
         self.assertNotEqual(reconcile_virtualmin_service_state(str(self.service.pk))["action"], "migration_locked")
         self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
 
+    def test_a_hold_that_lands_during_verification_is_applied_instead_of_the_enable(self):
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.assertTrue(
+            ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue").is_ok()
+        )
+        reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(ServiceManagementService.manage_service(str(self.service.pk), "resume").is_ok())
+
+        def suspend_while_verifying(_server: object, request: dict[str, str]) -> dict[str, object]:
+            suspended = ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue")
+            self.assertTrue(suspended.is_ok())
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
+            }
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=suspend_while_verifying):
+            reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+
     def test_a_postactivation_review_hold_does_not_freeze_enabled_policy(self):
         migration, name = self._admit()
         self._resume_committed_target(migration, name)

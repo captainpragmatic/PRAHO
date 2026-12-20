@@ -86,6 +86,10 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             ("numeric drift on a refusal", self.receipt(verified=False, drift=1)),
             ("no owner", self.receipt(owner="")),
             ("negative uid", self.receipt(uid=-1)),
+            ("root uid", self.receipt(uid=0)),
+            ("root gid", self.receipt(gid=0)),
+            ("no hosting scope", self.receipt(sites=[])),
+            ("scope without the account", self.receipt(sites=["1002"])),
         ):
             with self.subTest(receipt=name):
                 self.assertIsNotNone(self.refusal(receipt))
@@ -110,7 +114,9 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         from apps.provisioning import hosting_node_transport  # noqa: PLC0415
 
         with patch.object(hosting_node_transport, "_run", return_value={}) as run:
-            hosting_node_transport.run_tenant_verification(self.server, {"domain": "d", "operation": "o", "identity": "i"})
+            hosting_node_transport.run_tenant_verification(
+                self.server, {"domain": "d", "operation": "o", "identity": "i"}
+            )
         self.assertEqual(run.call_args.args[1:4][0], "virtualmin_tenant_verify.yml")
         self.assertEqual(run.call_args.kwargs["timeout"], hosting_node_transport.TENANT_VERIFY_TIMEOUT)
         self.assertGreater(hosting_node_transport.TENANT_VERIFY_TIMEOUT, 180)
@@ -184,9 +190,15 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             virtualmin_tasks.unsuspend_virtualmin_account_async(str(self.account.pk))
             virtualmin_tasks.reconcile_virtualmin_service_state_async(str(self.service.pk))
         for call in enqueue.call_args_list:
-            self.assertEqual(call.kwargs["timeout"], virtualmin_tasks.get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT)
+            self.assertEqual(
+                call.kwargs["timeout"], virtualmin_tasks.get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+            )
         self.assertGreaterEqual(virtualmin_pair_restore.PAIR_VERIFY_MARGIN_SECONDS, 300 + TENANT_VERIFY_TIMEOUT)
-        self.assertGreaterEqual(migration_enabled_state._MIN_POLICY_TASK_SECONDS, 600 + TENANT_VERIFY_TIMEOUT)
+        self.assertGreaterEqual(migration_enabled_state._MIN_POLICY_TASK_SECONDS, 600)
+        # The reconcile's default budget covers an enabled committed target's policy and its verify call.
+        self.assertGreaterEqual(
+            virtualmin_tasks.get_task_soft_time_limit(), migration_enabled_state._MIN_POLICY_TASK_SECONDS
+        )
         self.assertEqual(
             virtualmin_tasks.VERIFIED_OPERATIONS, frozenset({"create_domain", "unsuspend_domain", "restore_domain"})
         )

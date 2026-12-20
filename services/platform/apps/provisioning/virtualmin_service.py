@@ -1820,6 +1820,12 @@ class VirtualminProvisioningService:
                     VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
                         status="error", status_message=tenancy.unwrap_err()[:255], updated_at=timezone.now()
                     )
+                    # Contain the exact created domain while it waits for an operator; the domain itself is kept.
+                    contained = VirtualminGateway(VirtualminConfig(server=account.server)).call(
+                        "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
+                    )
+                    if contained.is_err() or not contained.unwrap().success:
+                        logger.error("🔥 [VirtualminService] Unverified create %s stays enabled", account.domain)
                     logger.error(
                         "🔥 [VirtualminService] Restored create %s not verified: %s",
                         account.domain,

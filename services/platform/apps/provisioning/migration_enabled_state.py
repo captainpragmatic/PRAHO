@@ -24,9 +24,9 @@ if TYPE_CHECKING:
 
 _READY_PHASES = frozenset({"bridging", "repointing"})
 _IDENTITY_READ_SECONDS = 90
-# Native policy action (300s), two bounded identity reads (180s), plus queue/DB margin, plus the tenant baseline's
-# verify call before a committed target is enabled again (hosting_node_transport.TENANT_VERIFY_TIMEOUT).
-_MIN_POLICY_TASK_SECONDS = 900
+# Native policy action (300s), two bounded identity reads (180s), plus queue/DB margin. An enabled policy on a gated
+# contract adds the tenant baseline's verify call (tenant_verification.TENANT_VERIFY_TIMEOUT).
+_MIN_POLICY_TASK_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -205,7 +205,7 @@ def _other_operation(account: VirtualminAccount) -> bool:
     )
 
 
-def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active operation, budget and native outcomes
+def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct ownership, active operation, budget, tenant and native outcomes
     service_id: str, *, task_budget_seconds: int
 ) -> dict[str, Any] | None:
     """A dedicated reconciler branch; no general lifecycle writer gains migration permission."""
@@ -224,7 +224,10 @@ def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active o
             return None
         if _other_operation(account):
             return {"success": True, "action": "operation_active"}
-        required = _MIN_POLICY_TASK_SECONDS
+        from .tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415 -- app cycle
+
+        gated = migration.contract != VirtualminMigration.Contract.IMPORTED_WEB and current_policy(account).enabled
+        required = _MIN_POLICY_TASK_SECONDS + (TENANT_VERIFY_TIMEOUT if gated else 0)
         if task_budget_seconds < required:
             return {
                 "success": False,
@@ -239,16 +242,19 @@ def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active o
             migration.refresh_from_db()
         migration.account = account
         policy = current_policy(account)
-        if (
-            policy.enabled
-            and account.status != "active"
-            and migration.contract != VirtualminMigration.Contract.IMPORTED_WEB
-        ):
+        if policy.enabled and migration.contract != VirtualminMigration.Contract.IMPORTED_WEB:
             from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
-            # Enabling a committed target again is held to the same tenant gate as its activation (ADR-0078).
+            # Any enabled policy may enable the native target, whatever the database last recorded, so each is held
+            # to the same tenant gate as activation (ADR-0078). The committed identity is checked before the node
+            # converges anything, and the policy is read again afterwards: a hold that landed meanwhile is applied.
+            try:
+                _target(migration)
+            except (ValueError, RuntimeError) as error:
+                return {"success": False, "action": "migration_policy", "error": str(error)}
             tenancy = verify_account_tenancy(migration.target_server, account.domain, f"{migration.pk}-policy")
-            if tenancy.is_err():
+            policy = current_policy(account)
+            if tenancy.is_err() and policy.enabled:
                 return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err()}
         try:
             apply_target_policy(migration, policy)

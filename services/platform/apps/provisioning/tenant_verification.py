@@ -132,10 +132,11 @@ def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail 
         not re.fullmatch(r"[0-9]{1,20}", receipt["domain_id"])
         or receipt["drift"]
         or receipt["error"]
-        or receipt["uid"] < 0
-        or receipt["gid"] < 0
+        or receipt["uid"] <= 0
+        or receipt["gid"] <= 0
         or not receipt["owner"]
         or not receipt["home"]
+        or receipt["domain_id"] not in receipt["sites"]
     ):
         return _("The node returned an unsupported tenant verification receipt.")
     return None
