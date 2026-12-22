@@ -40,13 +40,20 @@ changes, so a one-time hardening run decays.
 - `apply-templates` sets PRAHO's raw template keys;
 - `converge ID` repairs one account; `converge-pending` and `converge-all` repair many;
 - `retry-failed` queues failed accounts again;
-- `check` prints one JSON report and changes nothing;
+- `check` prints one JSON report and changes nothing; `check-node` prints the same report with no account's drift folded
+  in, the node's own verdicts;
 - `mark-dirty` only records an account id.
 
 Virtualmin's `post_command` dispatcher (`praho-usage-hook`, extended, never replaced) calls `mark-dirty` on every
 native change. A systemd path unit converges dirty accounts within seconds. A 15-minute timer re-queues failed accounts
 and accounts whose logs Apache or logrotate recreated, since those fire no event. Failures are durable state, never
 silent drift.
+
+`converge-all` exits 1 when only accounts failed (each one is recorded as that account's failed repair) and 2 for the
+node's own failure (an Apache reload still pending). Hardening fails only on the node's own failure and judges its
+controls from `check-node`, so one customer's site never stops a node's hardening; the full report still withholds
+admission until that account is fixed. Hardening converges the baseline only on a node whose selected profile carries
+it: the reviewed transport policy always names that profile, so a re-harden of a base-profile node moves no account.
 
 Lock order everywhere: the usage lock, then the tenant lock, then Virtualmin's own locks. A repair waits, bounded, for
 an account no other process holds a Virtualmin lock on: a restore fires `post_command` while it still holds the vhost.
@@ -87,7 +94,12 @@ waits on the dpkg lock (`lock_timeout: 600`).
 
 `praho-apt-pause` records which timers to restore, under one lock, with a generation. It arms a resume timer bound to
 that generation before stopping anything, and waits through running oneshot apt jobs. A run that dies is resumed by
-that timer or by the next run. A resume from an earlier generation never acts on a later pause.
+that timer or by the next run.
+
+Overlapping runs each hold the pause under their own generation, and the timers come back only when the last holder
+releases. Holds live in `/run`, as long as the transient resumes that release them, so a reboot never leaves a hold
+nothing will release; the record of what to restore stays durable. A last release that cannot restore keeps a resume
+armed. A timer that is masked or not loaded is left alone, and a state systemd cannot report stops the pause.
 
 ### 5. Platform verifies each account before it serves
 
@@ -100,23 +112,30 @@ Platform accepts the receipt only when all of these hold:
 
 - it names this node's current connection identity, this domain and this operation;
 - it has the program's exact keys;
-- it says verified, with no drift.
+- it says verified, with no drift;
+- its node-wide verdicts (`check-node`) all pass. Nothing re-inspects a node on a schedule, so this is how a node
+  whose own baseline broke since its inspection (a stopped repair path, a re-enabled CGI module) stops taking
+  accounts: the next lifecycle step on it is refused.
 
 Anything else leaves the account inactive: a refusal, a mismatch, a timeout, a transport fault, or a credential
-or endpoint that changed during the call. It never counts as verified. The call is bounded at 300 seconds: the
-node's 180-second wait for an idle account plus one converge. Every worker that runs the gate adds that to its
+or endpoint that changed during the call. It never counts as verified. The call is bounded at 600 seconds: the
+node waits up to 300 seconds for the tenant lock behind the repair the step itself fired (an ordinary repair waits
+30), then up to 180 seconds for an idle account, then one converge. Every worker that runs the gate adds that to its
 budget. The node row is read afresh for each call, so a profile selected after the caller loaded the node is the
 one judged.
 
 | Path | Gate | When verification fails |
 |---|---|---|
-| Create, including a retry's settlement and a disaster-recovery rebuild (which re-runs create) | after native limits, before the account is active | the job parks in attention, and the domain is kept |
-| Lost-response adoption | before settlement | the job parks in attention |
+| Create, including a retry's settlement and a disaster-recovery rebuild (which re-runs create) | after native limits, before the account is active | the domain is kept but disabled, and the job parks in attention |
+| Lost-response adoption | before settlement | the domain is disabled and the job parks in attention |
 | Enable (unsuspend), first attempt and same-job retry | after `enable-domain`, before the account is active | the domain is disabled again, the job goes to attention, and the account stays suspended |
-| Restore, active or suspended, archive or pair | inside restore verification | the restore is uncertain and needs review |
+| Restore, active or suspended, archive or pair | inside restore verification | the restored domain is disabled, and the restore is uncertain and needs review |
 | Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
-| A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target stays disabled, and the reconcile reports the refusal |
-| A component (website) migration's target | a read-only `check-account` once `target_activate` has released the ingress fence, before activation is recorded | the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again |
+| A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
+| A component (website) migration's target | a read-only `check-account` (its own playbook, `virtualmin_tenant_check.yml`, with no etckeeper bracket) once `target_activate` has released the ingress fence, before activation is recorded | the activation decision and the node's confirmed activation are kept, the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again without repeating the node step |
+
+Every disable here counts as done only on the node's explicit success. An ambiguous answer is recorded as not
+contained (`re_disabled: false`) for the operator.
 
 A create retry whose intent was revoked takes the existing claim-bound OFF path whatever the verdict. The policy is
 read after the node answers. If the intent is restored later, the account must verify before it serves.
