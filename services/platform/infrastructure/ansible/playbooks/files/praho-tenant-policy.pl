@@ -1695,7 +1695,7 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         print "PRAHO_TENANT_VERIFY ", $json->encode({
             schema => 1, identity => $identity, operation => $operation, domain => $name, domain_id => '',
             owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => 'Unknown account',
-            verified => JSON::PP::false,
+            verified => JSON::PP::false, node => tenant_check()->{'controls'},
         }), "\n";
         exit(1);
     }
@@ -1739,6 +1739,9 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         drift => [@drift],
         error => substr($error, 0, 200),
         verified => $verified,
+        # The node-wide verdicts as `check` reports them: Platform refuses the account while the node's own baseline
+        # (dispatcher, update safety, CGI modules, kernel, files) no longer holds, between inspections.
+        node => tenant_check()->{'controls'},
     }), "\n";
     exit($verified ? 0 : 1);
 }

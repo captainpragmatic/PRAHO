@@ -824,6 +824,13 @@ def _gate_round_trip(lab: Lab, verify_account_tenancy: object) -> None:
         receipt = verified.unwrap()
         assert receipt["verified"] is True and receipt["domain"] == domain and receipt["operation"] == "lab-gate-1"
         identity = receipt["domain_id"]
+        # The node's own baseline breaking between inspections (its repair path stopped) refuses a healthy account.
+        lab.exec("systemctl", "stop", "praho-tenant-repair.path")
+        try:
+            stale = verify_account_tenancy(lab.server, domain, "lab-gate-3")
+            assert stale.is_err() and "no longer holds" in stale.unwrap_err() and "dispatcher" in stale.unwrap_err(), stale
+        finally:
+            lab.exec("systemctl", "start", "praho-tenant-repair.path")
         try:
             lab.exec("virtualmin", "disable-feature", "--domain", domain, "--web")
             refused = verify_account_tenancy(lab.server, domain, "lab-gate-2")

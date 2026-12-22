@@ -17,7 +17,8 @@ from django.utils import timezone
 
 from apps.common.types import Ok, Retriability
 from apps.provisioning.models import Service
-from apps.provisioning.node_security_profiles import BASE_PROFILE
+from apps.provisioning.node_security_profiles import BASE_PROFILE, LAB_PROFILE, TENANT_PROFILE
+from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.tenant_verification import receipt_refusal, verify_account_tenancy
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
@@ -54,13 +55,32 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             "drift": [],
             "error": "",
             "verified": True,
+            "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
             **fields,
         }
 
-    def refusal(self, receipt: dict[str, object]) -> str | None:
+    def refusal(self, receipt: dict[str, object], profile: str = TENANT_PROFILE) -> str | None:
         return receipt_refusal(
-            receipt, identity=connection_identity(self.server), domain=self.account.domain, operation="op-1"
+            receipt,
+            identity=connection_identity(self.server),
+            domain=self.account.domain,
+            operation="op-1",
+            profile=profile,
         )
+
+    def test_the_node_wide_baseline_must_still_hold_between_inspections(self) -> None:
+        # A verified account on a node whose own baseline broke since its last inspection still waits.
+        for control, verdict in (("dispatcher", "fail"), ("cgi", "fail"), ("update_safety", "fail"), ("kernel", "skipped")):
+            with self.subTest(control=control):
+                receipt = self.receipt(node={**dict.fromkeys(TENANT_CONTROLS, "pass"), control: verdict})
+                self.assertIn("no longer holds", self.refusal(receipt) or "")
+        # Only the lab profile may skip the kernel tier.
+        skipped = self.receipt(node={**dict.fromkeys(TENANT_CONTROLS, "pass"), "kernel": "skipped"})
+        self.assertIsNone(self.refusal(skipped, profile=LAB_PROFILE))
+        # An unknown control set or verdict is not a receipt.
+        for node in ({}, {**dict.fromkeys(TENANT_CONTROLS, "pass"), "extra": "pass"}, dict.fromkeys(TENANT_CONTROLS, "ok")):
+            with self.subTest(node=sorted(node)[:2]):
+                self.assertIn("unsupported", self.refusal(self.receipt(node=node)) or "")
 
     def test_only_a_receipt_bound_to_this_node_account_and_operation_verifies(self) -> None:
         self.assertIsNone(self.refusal(self.receipt()))

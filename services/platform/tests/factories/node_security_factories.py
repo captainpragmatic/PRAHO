@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import _patch, patch
 
 from apps.provisioning.attestation_fixtures import attest_verified_destination, verified_destination_server
+from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 
 __all__ = ["answer_tenant_verification", "attest_verified_destination", "tenant_node", "verified_destination_server"]
 
@@ -35,6 +36,7 @@ def tenant_node(**receipt: Any) -> _patch[Any]:
             "drift": [],
             "error": "",
             "verified": True,
+            "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
             **receipt,
         }
 

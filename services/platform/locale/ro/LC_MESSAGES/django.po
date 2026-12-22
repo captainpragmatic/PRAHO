@@ -35944,3 +35944,8 @@ msgstr ""
 "Acest nod nu are baza de izolare a conturilor: treceți-l pe profilul de "
 "izolare, securizați-l și inspectați-l înainte de conturi noi, migrări sau "
 "restaurări."
+
+#: apps/provisioning/tenant_verification.py:150
+#, python-format
+msgid "The node's tenant isolation baseline no longer holds: %(detail)s"
+msgstr "Baza de izolare a conturilor pe nod nu mai este respectată: %(detail)s"

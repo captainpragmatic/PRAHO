@@ -1858,8 +1858,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
         # Platform accepts this exact output, and only for this node, account and operation.
         from apps.provisioning.tenant_verification import receipt_refusal  # noqa: PLC0415
 
-        self.assertIsNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-9"))
-        self.assertIsNotNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-8"))
+        # The node-wide verdicts it carries are exactly what `check` reports for the node.
+        self.assertEqual(evidence["node"], self.check()["controls"])
+        healthy = {**evidence, "node": dict.fromkeys(evidence["node"], "pass")}
+        refuse = {"identity": self.NODE, "domain": "nub2.test", "profile": "virtualmin-web-only-v3"}
+        self.assertIsNone(receipt_refusal(healthy, operation="restore-9", **refuse))
+        self.assertIsNotNone(receipt_refusal(healthy, operation="restore-8", **refuse))
 
     def test_verify_waits_for_the_repair_its_own_step_fired_where_a_repair_gives_up(self) -> None:
         # The step's own post_command queued a repair that holds the tenant lock; verify waits it out (scaled down here
@@ -1951,8 +1955,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
         from apps.provisioning.tenant_verification import receipt_refusal  # noqa: PLC0415
 
         unknown = json.loads(missing.stdout.partition(" ")[2])
-        self.assertIn("Unknown account", receipt_refusal(unknown, identity=self.NODE, domain="nobody-here.test", operation="op-1") or "")
-        self.assertIn("required hosting features", receipt_refusal(evidence, identity=self.NODE, domain="unseeded.test", operation="op-1") or "")
+        passing = dict.fromkeys(evidence["node"], "pass")
+        unknown = {**unknown, "node": passing}
+        refused = {**evidence, "node": passing}
+        profile = "virtualmin-web-only-v3"
+        self.assertIn("Unknown account", receipt_refusal(unknown, identity=self.NODE, domain="nobody-here.test", operation="op-1", profile=profile) or "")
+        self.assertIn("required hosting features", receipt_refusal(refused, identity=self.NODE, domain="unseeded.test", operation="op-1", profile=profile) or "")
 
     def test_converge_all_records_one_accounts_failure_and_still_converges_the_others(self) -> None:
         self.account("192", "broken", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/broken", field_praho_seed="PRAHO=x")

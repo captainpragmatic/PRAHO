@@ -16,6 +16,7 @@ from apps.provisioning.account_hostname_models import AccountHostname
 from apps.provisioning.domain_veto import domain_disables_hosting
 from apps.provisioning.relationship_models import ServiceDomain
 from apps.provisioning.services import HostingAccountStaffActions, ServiceManagementService
+from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.virtualmin_domain_state import domain_state_params
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import MigrationDeferredError, VirtualminMigrationService
@@ -230,6 +231,7 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
                 "schema": 1, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
             }
 
         with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=suspend_while_verifying):

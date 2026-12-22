@@ -24,6 +24,7 @@ from apps.orders.models import Order, OrderItem
 from apps.orders.services import OrderService, StatusChangeData
 from apps.products.models import Product
 from apps.provisioning.models import Service, ServicePlan
+from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.virtualmin_backup_service import RestoreConfig
 from apps.provisioning.virtualmin_gateway import VirtualminAPIError
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
@@ -582,6 +583,7 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
                 "schema": 1, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["1001"], "drift": ["1001:php"], "error": "", "verified": False,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
             }
 
         with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=cancel_while_verifying):

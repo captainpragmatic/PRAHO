@@ -18,7 +18,8 @@ from django.utils.translation import gettext as _
 
 from apps.common.types import Err, Ok, Result, Retriability
 
-from .node_security_profiles import has_tenant_baseline
+from .node_security_profiles import has_tenant_baseline, is_lab_profile
+from .tenant_baseline_policy import TENANT_CONTROLS, VERDICTS
 from .virtualmin_security import connection_identity, selected_profile
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ RECEIPT_KEYS = frozenset(
         "drift",
         "error",
         "verified",
+        "node",
     }
 )
 
@@ -63,7 +65,8 @@ def verify_account_tenancy(
 
     try:
         current = ServerRow.objects.select_related("node_deployment").get(pk=server.pk)
-        if not has_tenant_baseline(selected_profile(current)):
+        profile = selected_profile(current)
+        if not has_tenant_baseline(profile):
             # A node on an earlier profile carries no tenant program; its admission says what it guarantees.
             return Ok({"verified": True, "skipped": "profile"})
         identity = connection_identity(current)
@@ -89,7 +92,7 @@ def verify_account_tenancy(
             _("The tenant verification receipt belongs to another node or credential."),
             retriability=Retriability.UNKNOWN,
         )
-    if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation):
+    if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
     return Ok(receipt)
 
@@ -118,11 +121,14 @@ def _well_formed(receipt: object) -> bool:
         and all(type(site) is str for site in receipt["sites"])
         and isinstance(receipt["drift"], list)
         and all(type(entry) is str for entry in receipt["drift"])
+        and isinstance(receipt["node"], dict)
+        and set(receipt["node"]) == TENANT_CONTROLS
+        and all(verdict in VERDICTS for verdict in receipt["node"].values())
     )
 
 
 def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail to bind
-    receipt: dict[str, Any], *, identity: str, domain: str, operation: str
+    receipt: dict[str, Any], *, identity: str, domain: str, operation: str, profile: str
 ) -> str | None:
     """Why this receipt does not verify this account for this operation on this node, if it does not."""
     if not _well_formed(receipt):
@@ -133,6 +139,15 @@ def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail 
         return _("The tenant verification receipt belongs to another account.")
     if receipt["operation"] != operation:
         return _("The tenant verification receipt belongs to another operation.")
+    # Between inspections the node's own baseline can break (a stopped repair path, a re-enabled CGI module); the
+    # account then waits, whatever its own state. Only the lab profile may skip the kernel tier.
+    broken = [
+        f"{name}: {verdict}"
+        for name, verdict in sorted(receipt["node"].items())
+        if verdict != "pass" and not (name == "kernel" and verdict == "skipped" and is_lab_profile(profile))
+    ]
+    if broken:
+        return _("The node's tenant isolation baseline no longer holds: %(detail)s") % {"detail": ", ".join(broken)}
     if receipt["verified"] is not True:
         detail = (receipt["error"] or ", ".join(receipt["drift"]))[:200]
         return _("The account did not converge to the tenant baseline: %(detail)s") % {"detail": detail}
