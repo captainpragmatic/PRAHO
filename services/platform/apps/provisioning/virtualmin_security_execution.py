@@ -73,11 +73,13 @@ def reviewed_transport_policy(server: VirtualminServer, token: str) -> dict[str,
         "ssh_operator_public_keys": list(keys),
     }
     profile = selected_profile(server)
+    # Always named: hardening converges the tenant baseline only for a tenant profile, and an imported node has no
+    # registered deployment to supply it otherwise (ADR-0078 section 6).
+    policy["security_policy_version"] = profile
     if has_crowdsec(profile):
         policy.update(
             ssh_crowdsec_gateway_enabled=True,
             crowdsec_gateway_public_key=gateway_public_key(),
-            security_policy_version=profile,
             security_configuration_digest=server.security_configuration_digest,
         )
     return policy

@@ -848,6 +848,10 @@ def test_re_hardening_a_base_profile_node_leaves_its_accounts_alone(lab: Lab) ->
 
     harden_webmin(lab)
     with lab.domain("contract-tenant-base.praho.test", "contracttbase"):
+        # The program a tenant run installed is still on this node: keep its own repair from racing the probe, so
+        # only the hardening run could change the shell.
+        lab.exec("sh", "-c", f"perl {POLICY} converge-pending >/dev/null 2>&1 || true")
+        lab.exec("systemctl", "stop", "praho-tenant-repair.path", "praho-tenant-retry.timer")
         lab.exec("usermod", "-s", "/bin/bash", "contracttbase")
         previous = lab.server.security_policy_version
         VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=BASE_PROFILE)
@@ -858,6 +862,7 @@ def test_re_hardening_a_base_profile_node_leaves_its_accounts_alone(lab: Lab) ->
         finally:
             VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=previous)
             lab.server.refresh_from_db()
+            lab.exec("systemctl", "start", "praho-tenant-repair.path", "praho-tenant-retry.timer")
         # Back on the tenant profile, the same re-harden converges it.
         harden_webmin(lab)
         assert lab.exec("getent", "passwd", "contracttbase").strip().endswith(":/bin/false")

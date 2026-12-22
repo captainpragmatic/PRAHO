@@ -157,6 +157,8 @@ class SecurityExecutionTests(TestCase):
         ):
             self.assertEqual(frozen_transport_policy()["node_admin_allowed_cidrs"], ["192.0.2.1/32"])
             self.assertEqual(frozen_transport_policy()["ssh_operator_public_keys"], [key])
+            # Named even without CrowdSec, so hardening an imported base-profile node never converges its accounts.
+            self.assertEqual(frozen_transport_policy()["security_policy_version"], "virtualmin-web-only-v2")
             with self.assertRaises(ValidationError):
                 reviewed_transport_policy(self.server, str(run.pk))
         self.assertIsNone(frozen_transport_policy())
