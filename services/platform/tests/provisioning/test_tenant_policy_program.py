@@ -303,6 +303,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/bin/systemctl": str(systemctl),
             "/usr/sbin/apache2ctl": str(apachectl),
             "/var/lib/praho/component-fences": str(self.root / "fences"),
+            "/var/lib/praho/component-targets": str(self.root / "component-targets"),
             "my $idle_seconds = 180;": "my $idle_seconds = 2;",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
@@ -1193,6 +1194,67 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.run_program("converge-pending").returncode, 0)
         self.assertIn("pm = ondemand", path.read_text())
         self.assertEqual(self.check()["accounts"]["failed"], 0)
+
+    def assert_deferred_until_released(self, identity: str, user: str, hold: object, release: object) -> None:
+        vhost = self.vhost(identity, dirs=[f"/home/{user}/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        assert callable(hold) and callable(release)
+        hold()
+        # A restore's post_command (or any other event) marks the account; the path unit runs the async converge.
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty").mkdir(exist_ok=True)
+        (self.root / f"tenant/dirty/{identity}").write_text("1\n")
+        deferred = self.run_program("converge-pending")
+        self.assertEqual(deferred.returncode, 0, deferred.stderr)
+        self.assertIn(f"deferred: account {identity}", deferred.stderr)
+        # The sealed vhost is untouched, the account is not repaired, and its repair is pending, never failed.
+        self.assertEqual(vhost.read_text(), sealed)
+        self.assertEqual(self.passwd(user)[6], "/bin/bash")
+        self.assertFalse((self.root / f"tenant/failed/{identity}").exists())
+        self.assertGreaterEqual(self.check()["accounts"]["dirty"], 1)
+        self.assertEqual(self.check()["accounts"]["failed"], 0)
+        # The retry timer finds it still sealed and leaves it waiting, without a path-unit loop on the dirty queue.
+        self.run_program("retry-failed")
+        self.assertFalse((self.root / f"tenant/dirty/{identity}").exists())
+        release()
+        self.assertIn("queued=1", self.run_program("retry-failed").stdout)
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertEqual(self.passwd(user)[6], "/bin/false")
+        self.assertNotEqual(vhost.read_text(), sealed)
+        self.assertEqual(self.check()["accounts"]["dirty"], 0)
+
+    def test_the_async_converge_defers_an_account_under_its_ingress_fence(self) -> None:
+        self.account("195", "fenced", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/fenced", field_praho_seed="PRAHO=x")
+        fences = self.root / "fences"
+        fences.mkdir()
+        self.assert_deferred_until_released(
+            "195",
+            "fenced",
+            lambda: (fences / "195.json").write_text(json.dumps({"schema": 2, "phase": "held"})),
+            lambda: (fences / "195.json").write_text(json.dumps({"schema": 2, "phase": "released"})),
+        )
+
+    def test_the_async_converge_defers_a_sealed_component_target(self) -> None:
+        self.account("196", "sealed", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/sealed", field_praho_seed="PRAHO=x")
+        journal = self.root / "component-targets/op-7/41.json"
+        journal.parent.mkdir(parents=True)
+
+        def phase(name: str) -> None:
+            journal.write_text(json.dumps({"policy": "x", "phase": name, "target_domain_id": "196"}))
+
+        self.assert_deferred_until_released("196", "sealed", lambda: phase("sealed"), lambda: phase("active"))
+
+    def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
+        self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
+        vhost = self.vhost("197", dirs=["/home/hardseal/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        (self.root / "fences").mkdir()
+        (self.root / "fences/197.json").write_text(json.dumps({"schema": 2, "phase": "held"}))
+        result = self.run_program("converge-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deferred: account 197", result.stderr)
+        self.assertEqual(vhost.read_text(), sealed)
+        self.assertTrue((self.root / "tenant/deferred/197").exists())
 
     def test_a_repair_waits_for_a_native_operation_and_never_deadlocks_with_it(self) -> None:
         self.account("144", "iotb", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", home="/home/iotb")

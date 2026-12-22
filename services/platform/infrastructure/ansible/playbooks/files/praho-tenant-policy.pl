@@ -8,8 +8,9 @@
 #   apply-modules     disable the script and userdir modules, record the reload, validate and reload Apache, all under
 #                     the tenant lock, so no repair can reload in between and clear the record early
 #   apply-reload      validate and reload Apache if an earlier change is still pending
-#   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
-#                     account whose log Apache or logrotate recreated (timer; no native event marks those)
+#   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, every account
+#                     whose deferred repair is no longer under a fence or seal, and every account whose log Apache
+#                     or logrotate recreated (timer; no native event marks those)
 #   check-account DOMAIN OP IDENTITY
 #                     the same receipt as verify from a read-only judgement: no converge, no lock, nothing recorded
 #   verify DOMAIN OP IDENTITY
@@ -104,6 +105,9 @@ my @pool_directives = (
     ['pm', 'ondemand'],
 );
 my $fence_dir = '/var/lib/praho/component-fences';
+# Component (website) migration targets, one journal per operation; until activation the restored vhost is sealed.
+my $component_targets = '/var/lib/praho/component-targets';
+my %target_unsealed = map { $_ => 1 } qw(active policy_changing removed);
 # Node paths: account names stay unlisted, account logs stay private to their owner.
 my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);
 my $account_logs = '/var/log/virtualmin';
@@ -208,7 +212,7 @@ sub tenant_locks {
     # The usage reconciler snapshots and rolls back the same templates and vhosts; hold its lock first.
     my @held;
     push @held, tenant_lock($usage_lock_path) if -d File::Basename::dirname($usage_lock_path);
-    for my $dir ($state_root, "$state_root/dirty", "$state_root/processing", "$state_root/failed") {
+    for my $dir ($state_root, "$state_root/dirty", "$state_root/processing", "$state_root/failed", "$state_root/deferred") {
         mkdir($dir, 0700) or die "Tenant state cannot be created\n" unless -d $dir;
     }
     push @held, tenant_lock("$state_root/lock");
@@ -920,6 +924,69 @@ sub tenant_fence_active {
     return 0;
 }
 
+# The accounts a component move holds still: an ingress fence not yet released, or a target whose restored vhost is
+# sealed until activation. A converge would rewrite those bytes and strand the forward-only move (ADR-0078 section 5).
+# State that cannot be read holds everything: (\%ids, 1).
+sub tenant_held_ids {
+    my (%ids, $unknown);
+    my $read = sub {
+        my ($path) = @_;
+        my $text = &read_file_contents($path);
+        my $state = defined($text) ? eval { JSON::PP::decode_json($text) } : undef;
+        return ref($state) eq 'HASH' ? $state : undef;
+    };
+    if (opendir(my $dir, $fence_dir)) {
+        for my $name (readdir($dir)) {
+            next unless $name =~ /\A([0-9]{1,30})\.json\z/;
+            my $id = $1;
+            my $state = $read->("$fence_dir/$name");
+            $ids{$id} = 1 unless $state && tenant_json_integer($state->{'schema'}, 2)
+                && ($state->{'phase'} // '') eq 'released';
+        }
+        closedir($dir);
+    }
+    elsif (!$!{ENOENT}) { $unknown = 1; }
+    if (opendir(my $operations, $component_targets)) {
+        for my $operation (readdir($operations)) {
+            next if $operation =~ /\A\./;
+            my $path = "$component_targets/$operation";
+            next unless -d $path;
+            opendir(my $journals, $path) or do { $unknown = 1; next };
+            for my $name (readdir($journals)) {
+                next unless $name =~ /\A[0-9]{1,30}\.json\z/;
+                my $state = $read->("$path/$name") or do { $unknown = 1; next };
+                my $phase = $state->{'phase'} // '';
+                next if $target_unsealed{$phase};
+                my $target = $state->{'target_domain_id'};
+                if (defined($target) && !ref($target) && $target =~ /\A[0-9]{1,30}\z/) { $ids{$target} = 1; }
+                # Before creation names its target there is no account of it to protect.
+                elsif ($phase ne 'creating') { $unknown = 1; }
+            }
+            closedir($journals);
+        }
+        closedir($operations);
+    }
+    elsif (!$!{ENOENT}) { $unknown = 1; }
+    return (\%ids, $unknown);
+}
+
+# Why an async repair of this top-level account must wait, or undef when it may run.
+sub tenant_deferral {
+    my ($id, $held, $unknown) = @_;
+    return 'component state cannot be read' if $unknown;
+    my $domain = &get_domain($id, undef, 1);
+    my @ids = ($id, $domain ? map { $_->{'id'} } tenant_web_domains($domain) : ());
+    return grep({ $held->{$_} } @ids) ? 'a component fence or seal is active' : undef;
+}
+
+# Park the repair in deferred/, outside the queue the path unit watches: left in dirty/ it would re-trigger the unit
+# in a loop. The retry timer queues it again once nothing holds the account.
+sub tenant_defer {
+    my ($id, $reason) = @_;
+    tenant_private_write("$state_root/deferred/$id", time()."\n");
+    print STDERR "PRAHO tenant repair deferred: account $id ($reason)\n";
+}
+
 # The component fence publishes a new fence only under this lock; a reload holds it from its check to its end.
 sub tenant_fpm_lock {
     unless (-d $fence_dir) { mkdir($fence_dir, 0700) or die "Component fence state cannot be created\n"; }
@@ -1600,7 +1667,9 @@ sub tenant_check {
     my %present = map { $_->{'id'} => 1 } @domains;
     my (@dirty, @failed);
     my $state_ok = eval {
-        my %pending = map { $_ => 1 } (tenant_list_dir("$state_root/dirty"), tenant_list_dir("$state_root/processing"));
+        # A repair deferred under a fence or seal is still awaiting repair, never failed.
+        my %pending = map { $_ => 1 } (tenant_list_dir("$state_root/dirty"), tenant_list_dir("$state_root/processing"),
+            -e "$state_root/deferred" ? tenant_list_dir("$state_root/deferred") : ());
         @dirty = keys %pending;
         # A failure recorded for an account since deleted no longer serves anyone.
         @failed = grep { $present{$_} } tenant_list_dir("$state_root/failed");
@@ -1633,6 +1702,14 @@ $lock_seconds = $verify_lock_seconds if $mode eq 'verify';
 my @locks = $mode eq 'check-account' ? () : tenant_locks();
 if ($mode eq 'retry-failed') {
     my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");
+    my ($held, $unknown) = tenant_held_ids();
+    for my $id (-e "$state_root/deferred" ? tenant_list_dir("$state_root/deferred") : ()) {
+        # Still held: it keeps waiting where it is. An account since deleted needs nothing.
+        my $gone = !&get_domain($id, undef, 1);
+        next if !$gone && tenant_deferral($id, $held, $unknown);
+        unlink("$state_root/deferred/$id");
+        $queue{$id} = 1 unless $gone;
+    }
     my $logs = 0;
     for my $domain (tenant_top_domains()) {
         next if $queue{$domain->{'id'}};
@@ -1765,9 +1842,11 @@ elsif ($mode eq 'converge-pending') {
     my $errors = 0;
     # A claim left in processing by an interrupted run is redone before new markers.
     tenant_claim($_) for tenant_list_dir("$state_root/dirty");
+    my ($held, $held_unknown) = tenant_held_ids();
     for my $marker (tenant_list_dir("$state_root/processing")) {
         my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_repair_domains() : ($marker);
         for my $id (@ids) {
+            if (my $reason = tenant_deferral($id, $held, $held_unknown)) { tenant_defer($id, $reason); next; }
             my $ok = eval { tenant_converge_id($id); 1 };
             next if !$ok && $@ eq "Unknown account\n";
             tenant_record($id, $ok ? undef : $@);
@@ -1782,7 +1861,14 @@ elsif ($mode eq 'converge-pending') {
 }
 elsif ($mode eq 'converge-all') {
     my ($errors, $count, $changed) = (0, 0, 0);
+    my ($held, $held_unknown) = tenant_held_ids();
     for my $domain (tenant_repair_domains()) {
+        # A held account waits for the retry timer, as an async repair does; it is not this run's failure.
+        if (my $reason = tenant_deferral($domain->{'id'}, $held, $held_unknown)) {
+            tenant_defer($domain->{'id'}, $reason);
+            $count++;
+            next;
+        }
         my $changes;
         my $ok = eval { $changes = tenant_converge_id($domain->{'id'}); 1 };
         tenant_record($domain->{'id'}, $ok ? undef : $@);
