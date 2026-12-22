@@ -752,20 +752,24 @@ class VirtualminProvisioningService:
                         return Err(quotas.unwrap_err(), retriability=Retriability.UNKNOWN)
                     # The account serves only once its node shows it converged to the tenant baseline (ADR-0078).
                     # The domain is kept: a failed or unknown verification parks the job for an operator.
-                    refusal, unverified = self._created_tenancy(
+                    tenancy_refusal, unverified = self._created_tenancy(
                         account, job, account.server, retry=settle_created is not None
                     )
-                    if refusal is not None:
+                    if tenancy_refusal is not None:
                         # Kept for the operator, but not serving while it waits.
                         contained = contain_unverified_domain(account.server, account.domain, job.correlation_id)
                         park_changed_binding(
                             created_binding,
                             job.pk,
                             native_outcome="created",
-                            reason=refusal,
-                            response_data={**response.data, "tenant_refused": refusal, "re_disabled": contained},
+                            reason=tenancy_refusal,
+                            response_data={
+                                **response.data,
+                                "tenant_refused": tenancy_refusal,
+                                "re_disabled": contained,
+                            },
                         )
-                        return Err(refusal, retriability=Retriability.UNKNOWN)
+                        return Err(tenancy_refusal, retriability=Retriability.UNKNOWN)
                     if settle_created is not None:
                         # Retry settlement owns its fresh binding/claim checks.
                         # A post-acceptance bookkeeping failure must never delete
