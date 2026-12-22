@@ -420,3 +420,16 @@ esac""",
             self.assertEqual(paused.returncode, 0, paused.stderr)
             self.assertEqual(self.run_pause_program(root, "resume", paused.stdout.strip()).returncode, 0)
             self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+
+
+class BaselineScopeTests(SimpleTestCase):
+    def test_hardening_imports_the_tenant_baseline_only_for_the_tenant_profiles(self) -> None:
+        from apps.provisioning.node_security_profiles import _TENANT_PROFILES  # noqa: PLC0415
+
+        play = yaml.safe_load((PLAYBOOKS / "virtualmin_harden.yml").read_text())[0]
+        (task,) = [task for task in play["tasks"] if task.get("ansible.builtin.import_tasks") == "virtualmin_tenant_baseline.yml"]
+        condition = task["when"]
+        # A node not yet registered gets the default profile, which is the tenant one.
+        self.assertIn("default('virtualmin-web-only-v3')", condition)
+        named = set(condition.split("[", 1)[1].rsplit("]", 1)[0].replace("'", "").replace(" ", "").split(","))
+        self.assertEqual(named, set(_TENANT_PROFILES))

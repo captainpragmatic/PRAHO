@@ -431,9 +431,14 @@
         group: root
         mode: '0644'
 
-    # Tenant isolation baseline (#771, ADR-0078): owner shell, account descriptions, templates and repairs.
+    # Tenant isolation baseline (#771, ADR-0078): owner shell, account descriptions, templates and repairs. Only a
+    # node whose selected profile carries it: re-hardening a base-profile node (an SSH rotation, say) never moves its
+    # accounts. A generated deploy of a node not yet registered gets the default profile, which is the tenant one.
     - name: Converge the tenant isolation baseline
       ansible.builtin.import_tasks: virtualmin_tenant_baseline.yml
+      when: >-
+        security_policy_version | default('virtualmin-web-only-v3') in
+        ['virtualmin-web-only-v3', 'virtualmin-web-only-v3+crowdsec-v1', 'virtualmin-web-only-v3+lab-v1']
 
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers

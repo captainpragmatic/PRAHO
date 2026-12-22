@@ -831,3 +831,26 @@ def _gate_round_trip(lab: Lab, verify_account_tenancy: object) -> None:
         finally:
             lab.exec("sh", "-c", f"virtualmin enable-feature --domain {domain} --web || true")
             lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+
+
+def test_re_hardening_a_base_profile_node_leaves_its_accounts_alone(lab: Lab) -> None:
+    # Only an operator's move to the tenant profile converges accounts; an SSH-rotation re-harden on a base node
+    # never changes an owner's shell, CGI or overrides (ADR-0078 section 6).
+    from apps.provisioning.node_security_profiles import BASE_PROFILE  # noqa: PLC0415 -- needs lab settings
+    from apps.provisioning.virtualmin_models import VirtualminServer  # noqa: PLC0415
+
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-base.praho.test", "contracttbase"):
+        lab.exec("usermod", "-s", "/bin/bash", "contracttbase")
+        previous = lab.server.security_policy_version
+        VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=BASE_PROFILE)
+        lab.server.refresh_from_db()
+        try:
+            harden_webmin(lab)
+            assert lab.exec("getent", "passwd", "contracttbase").strip().endswith(":/bin/bash")
+        finally:
+            VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=previous)
+            lab.server.refresh_from_db()
+        # Back on the tenant profile, the same re-harden converges it.
+        harden_webmin(lab)
+        assert lab.exec("getent", "passwd", "contracttbase").strip().endswith(":/bin/false")
