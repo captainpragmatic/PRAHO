@@ -26,10 +26,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The node's wait for an idle account (180 s, tenant_wait_idle), one account's converge and the SSH around it. Every
-# worker that runs a gated step budgets this on top of its own work (virtualmin_tasks, migration_enabled_state,
-# virtualmin_pair_restore).
-TENANT_VERIFY_TIMEOUT = 300
+# The node's wait for the tenant lock behind the repair the step itself fired (300 s), its wait for an idle account
+# (180 s, tenant_wait_idle), one account's converge and the SSH around it. Every worker that runs a gated step budgets
+# this on top of its own work (virtualmin_tasks, migration_enabled_state, virtualmin_pair_restore).
+TENANT_VERIFY_TIMEOUT = 600
 
 RECEIPT_KEYS = frozenset(
     {

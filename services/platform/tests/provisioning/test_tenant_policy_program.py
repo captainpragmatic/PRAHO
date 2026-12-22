@@ -1859,6 +1859,32 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIsNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-9"))
         self.assertIsNotNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-8"))
 
+    def test_verify_waits_for_the_repair_its_own_step_fired_where_a_repair_gives_up(self) -> None:
+        # The step's own post_command queued a repair that holds the tenant lock; verify waits it out (scaled down here
+        # from 30 s and 300 s), while an ordinary repair still gives up at its own bound.
+        import fcntl  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        source = self.program.read_text()
+        self.assertIn("my $lock_seconds = 30;", source)
+        self.assertIn("my $verify_lock_seconds = 300;", source)
+        self.program.write_text(
+            source.replace("my $lock_seconds = 30;", "my $lock_seconds = 1;").replace(
+                "my $verify_lock_seconds = 300;", "my $verify_lock_seconds = 8;"
+            )
+        )
+        self.account("188", "waited", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/waited", field_praho_seed="PRAHO=x")
+        self.vhost("188", dirs=[], scriptalias=[])
+        (self.root / "tenant").mkdir(exist_ok=True)
+        lock = (self.root / "tenant/lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        threading.Timer(3, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), lock.close())).start()
+        busy = self.run_program("converge", "188")
+        self.assertIn("Lock busy", busy.stderr)
+        code, evidence = self.verify("188")
+        self.assertEqual(code, 0, evidence)
+        self.assertIs(evidence["verified"], True)
+
     def test_check_account_judges_without_repairing_or_recording(self) -> None:
         self.account("187", "judged", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/judged", field_praho_seed="PRAHO=x")
         self.vhost("187", dirs=[], scriptalias=[])

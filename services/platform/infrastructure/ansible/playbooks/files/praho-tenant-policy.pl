@@ -57,6 +57,9 @@ my $seed_field = 'praho_seed';
 # name:type:opts:desc:show:visible. Not listed (show 0), hidden from domain owners (visible 2).
 my $seed_declaration = "$seed_field:0::PRAHO recovery seed:0:2";
 my $lock_seconds = 30;
+# A lifecycle verify queues behind the repair its own step fired (post_command marks the account dirty and the
+# repair unit can hold the locks for its 300 s TimeoutStartSec); Platform's call allows for this wait.
+my $verify_lock_seconds = 300;
 # A native operation (a restore, say) can hold an account's vhost while it waits for the domain lock. A repair
 # that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
 my $idle_seconds = 180;
@@ -1621,6 +1624,7 @@ if ($mode eq 'check') {
     exit(0);
 }
 # check-account takes no lock: it only reads, and must never wait behind a holder (ADR-0078 section 5).
+$lock_seconds = $verify_lock_seconds if $mode eq 'verify';
 my @locks = $mode eq 'check-account' ? () : tenant_locks();
 if ($mode eq 'retry-failed') {
     my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");

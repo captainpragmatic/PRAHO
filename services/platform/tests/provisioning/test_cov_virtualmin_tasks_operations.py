@@ -14,6 +14,7 @@ from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from apps.common.types import Retriability
 from apps.provisioning import virtualmin_tasks
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_gateway import VirtualminGateway
 from apps.provisioning.virtualmin_migration_models import NodeDrain, VirtualminMigration
 from apps.provisioning.virtualmin_models import VirtualminProvisioningJob, VirtualminServer
@@ -233,9 +234,9 @@ class LifecycleTaskEffectsTests(VirtualminCoverageCase):
         # verify call (ADR-0078).
         self.assertEqual(
             [cast("dict[str, object]", package["kwargs"]) for package in packages],
-            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600 + 300}, {"task_budget_seconds": 900}],
+            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600 + TENANT_VERIFY_TIMEOUT}, {"task_budget_seconds": 900}],
         )
-        self.assertEqual([package["timeout"] for package in packages], [600, 600 + 300, 900])
+        self.assertEqual([package["timeout"] for package in packages], [600, 600 + TENANT_VERIFY_TIMEOUT, 900])
 
 
 class PeriodicTaskEffectsTests(VirtualminCoverageCase):
