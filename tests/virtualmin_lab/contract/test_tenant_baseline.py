@@ -878,3 +878,19 @@ def test_one_customers_refused_site_never_stops_hardening_the_node(lab: Lab) -> 
         finally:
             lab.exec("rm", "-f", htaccess)
     harden_webmin(lab)
+
+
+def test_create_domain_refuses_a_custom_field_the_node_never_declared(lab: Lab) -> None:
+    # Why the seed field goes only to tenant-profile nodes: Virtualmin prints its usage and creates nothing.
+    name = "contract-undeclared-field.praho.test"
+    try:
+        out = lab.exec(
+            "sh", "-c",
+            f"virtualmin create-domain --domain {name} --pass 'Probe-fixture42!' --unix --dir --web"
+            " --field-praho_undeclared x 2>&1; echo rc=$?",
+        )
+        assert "rc=0" not in out or "usage" in out.lower(), out
+        listed = lab.exec("sh", "-c", f"virtualmin list-domains --domain {name} --name-only 2>&1 || true")
+        assert "does not exist" in listed, listed
+    finally:
+        lab.exec("sh", "-c", f"virtualmin delete-domain --domain {name} >/dev/null 2>&1 || true")
