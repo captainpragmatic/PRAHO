@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -288,7 +289,7 @@ class UpdateSafetyTests(SimpleTestCase):
 
     def test_the_pause_program_owns_its_record_and_starts_only_the_two_apt_timers(self) -> None:
         program = (ROLES / "apt-pause/files/praho-apt-pause").read_text()
-        self.assertIn("apt-daily.timer|apt-daily-upgrade.timer) systemctl start", program)
+        self.assertIn("apt-daily.timer|apt-daily-upgrade.timer)\n        if managed \"$timer\"; then systemctl start", program)
         # One lock for both modes, and a resume bound to the pause that armed it.
         self.assertIn("flock 9", program)
         self.assertIn('/usr/local/libexec/praho-apt-pause resume "$generation"', program)
@@ -341,7 +342,12 @@ class UpdateSafetyTests(SimpleTestCase):
         program.chmod(0o700)
         return subprocess.run(  # noqa: S603 -- a copy of the program under test and stand-in tools
             ["/bin/sh", str(program), *arguments],
-            env={**os.environ, "PATH": f"{root}/bin:/usr/bin:/bin", "UNITS": str(root / "units")},
+            env={
+                **os.environ,
+                "PATH": f"{root}/bin:/usr/bin:/bin",
+                "UNITS": str(root / "units"),
+                "PRAHO_APT_PAUSE_RUN": str(root / "run"),
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -362,11 +368,11 @@ class UpdateSafetyTests(SimpleTestCase):
             "systemd-run": 'for a; do case "$a" in --unit=*) u=${a#--unit=};; esac; done; '
             'echo "loaded active" > "$UNITS/$u.timer"',
             "systemctl": """case "$1" in
-  show) for f; do :; done; f="$UNITS/$f"; [ -f "$f" ] && cut -d' ' -f1 "$f" || echo not-found ;;
+  show) for f; do :; done; [ -e "$UNITS/../show-fails" ] && exit 1; f="$UNITS/$f"; [ -f "$f" ] && cut -d' ' -f1 "$f" || echo not-found ;;
   is-enabled) f="$UNITS/$2"; [ "$(cut -d' ' -f1 "$f" 2>/dev/null)" = masked ] && echo masked || echo enabled ;;
   is-active) [ "$2" = --quiet ] && u=$3 || u=$2; s=$(cut -d' ' -f2 "$UNITS/$u" 2>/dev/null || echo inactive);
     [ "$2" = --quiet ] || echo "$s"; [ "$s" = active ] ;;
-  start) l=$(cut -d' ' -f1 "$UNITS/$2"); [ "$l" = loaded ] && echo "loaded active" > "$UNITS/$2" ;;
+  start) [ -e "$UNITS/../start-fails" ] && exit 1; l=$(cut -d' ' -f1 "$UNITS/$2"); [ "$l" = loaded ] && echo "loaded active" > "$UNITS/$2" ;;
   stop) [ -f "$UNITS/$2" ] && { l=$(cut -d' ' -f1 "$UNITS/$2"); echo "$l inactive" > "$UNITS/$2"; }; exit 0 ;;
   list-units) for f in "$UNITS"/praho-apt-resume-*; do [ -e "$f" ] && echo "${f##*/} loaded active waiting"; done ;;
 esac""",
@@ -420,6 +426,64 @@ esac""",
             self.assertEqual(paused.returncode, 0, paused.stderr)
             self.assertEqual(self.run_pause_program(root, "resume", paused.stdout.strip()).returncode, 0)
             self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+
+    def two_running_timers(self) -> Path:
+        """Reboots, failed restores, unreadable states and timers masked after recording (ADR-0078)."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.pause_fixture(root, **{"apt-daily.timer": "loaded active", "apt-daily-upgrade.timer": "loaded active"})
+        return root
+
+    def test_a_hold_from_before_a_reboot_never_keeps_the_timers_off_afterwards(self) -> None:
+        root = self.two_running_timers()
+        stale = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        # A reboot: transient resume timers and /run are gone; the timers start again as enabled; the record stays.
+        shutil.rmtree(root / "run")
+        (root / f"units/praho-apt-resume-{stale}.timer").unlink()
+        for timer in ("apt-daily.timer", "apt-daily-upgrade.timer"):
+            (root / "units" / timer).write_text("loaded active")
+        run = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "inactive")
+        self.assertEqual(self.run_pause_program(root, "resume", run).returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+        self.assertFalse((root / "state/timers").exists())
+
+    def test_a_last_release_that_cannot_restore_keeps_a_resume_armed(self) -> None:
+        root = self.two_running_timers()
+        generation = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        (root / "start-fails").write_text("")
+        failed = self.run_pause_program(root, "resume", generation)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue((root / "state/timers").exists())
+        self.assertTrue((root / "state/resume-failed").exists())
+        armed = [unit.name for unit in (root / "units").glob("praho-apt-resume-*") if "active" in unit.read_text()]
+        self.assertTrue(armed, "no resume stays armed after a failed restore")
+        (root / "start-fails").unlink()
+        self.assertEqual(self.run_pause_program(root, "resume").returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+        self.assertFalse((root / "state/resume-failed").exists())
+
+    def test_an_unreadable_timer_state_stops_the_pause_instead_of_dropping_the_timer(self) -> None:
+        root = self.two_running_timers()
+        (root / "show-fails").write_text("")
+        paused = self.run_pause_program(root, "pause", "3h")
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertFalse((root / "state/timers").exists())
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+
+    def test_a_timer_masked_after_it_was_recorded_does_not_fail_the_restore(self) -> None:
+        root = self.two_running_timers()
+        generation = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        (root / "units/apt-daily.timer").write_text("masked inactive")
+        self.assertEqual(self.run_pause_program(root, "resume", generation).returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+        self.assertFalse((root / "state/resume-failed").exists())
+
+    def test_a_dry_run_remembers_no_generation_and_a_real_run_requires_one(self) -> None:
+        tasks = yaml.safe_load((ROLES / "apt-pause/tasks/pause.yml").read_text())
+        (remember,) = [task for task in tasks if task.get("name") == "Remember this run's apt pause generation"]
+        self.assertEqual(remember["when"], "praho_apt_pause is not skipped")
+        self.assertIn("is not match('^[0-9]{1,30}$')", remember["failed_when"])
 
 
 class BaselineScopeTests(SimpleTestCase):

@@ -37,9 +37,12 @@
 
 # A stack: a playbook that imports another (harden imports ssh-hardening) pauses twice in one run, and each
 # resume releases the innermost hold.
+# A dry run (--check) pauses nothing and has no generation to remember; a real run must print exactly one.
 - name: Remember this run's apt pause generation
   ansible.builtin.set_fact:
-    praho_apt_pause_stack: "{{ (praho_apt_pause_stack | default([])) + [praho_apt_pause.stdout_lines | last] }}"
+    praho_apt_pause_stack: "{{ (praho_apt_pause_stack | default([])) + [praho_apt_pause.stdout | trim] }}"
+  when: praho_apt_pause is not skipped
+  failed_when: praho_apt_pause.stdout | trim is not match('^[0-9]{1,30}$')
 
 # A run the timers already started is waited for, never interrupted. Any other holder of the dpkg lock is waited
 # for by each apt task's lock_timeout.
