@@ -1298,6 +1298,28 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("component move", evidence["error"])
         self.assertEqual(vhost.read_text(), sealed)
 
+    def test_a_released_repair_is_never_lost_when_queueing_it_is_interrupted(self) -> None:
+        self.account("207", "requeue", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/requeue", field_praho_seed="PRAHO=x")
+        self.vhost("207", dirs=[], scriptalias=[])
+        (self.root / "fences").mkdir()
+        (self.root / "fences/207.json").write_text(json.dumps({"schema": 2, "phase": "held"}))
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty/207").write_text("1\n")
+        self.run_program("converge-pending")
+        self.assertTrue((self.root / "tenant/deferred/207").exists())
+        (self.root / "fences/207.json").write_text(json.dumps({"schema": 2, "phase": "released"}))
+        # The queue cannot be written: the retry fails, and the deferred repair is still there for the next one.
+        (self.root / "tenant/dirty").chmod(0o500)
+        try:
+            self.assertNotEqual(self.run_program("retry-failed").returncode, 0)
+        finally:
+            (self.root / "tenant/dirty").chmod(0o700)
+        self.assertTrue((self.root / "tenant/deferred/207").exists())
+        self.assertIn("queued=1", self.run_program("retry-failed").stdout)
+        self.assertFalse((self.root / "tenant/deferred/207").exists())
+        self.assertTrue((self.root / "tenant/dirty/207").exists())
+
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
         vhost = self.vhost("197", dirs=["/home/hardseal/cgi-bin"], scriptalias=[])

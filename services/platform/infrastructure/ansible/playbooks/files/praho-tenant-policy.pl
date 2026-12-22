@@ -1756,6 +1756,8 @@ if ($mode eq 'retry-failed') {
         # Still held: it keeps waiting where it is. An account since deleted needs nothing.
         my $gone = !&get_domain($id, undef, 1);
         next if !$gone && tenant_deferral($id, $held, $unknown);
+        # Queued before the deferral is forgotten: an interruption in between leaves it in one place or both.
+        tenant_private_write("$state_root/dirty/$id", time()."\n") unless $gone;
         unlink("$state_root/deferred/$id");
         $queue{$id} = 1 unless $gone;
     }
