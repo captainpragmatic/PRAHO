@@ -437,11 +437,15 @@
   register: tenant_templates
   changed_when: "'changed=0' not in tenant_templates.stdout"
 
+# One customer's site (say an .htaccess asking for ExecCGI) is recorded as that account's failed repair (rc 1) and
+# never stops the node-wide steps below; the tenant report then withholds admission until it is fixed. Only the
+# node's own failure (rc 2, or anything else) stops the play.
 - name: Bring every existing account to the tenant baseline
   ansible.builtin.command:
     argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, converge-all]
   register: tenant_accounts
   changed_when: "'changed=0' not in tenant_accounts.stdout"
+  failed_when: tenant_accounts.rc not in [0, 1]
 
 # Accounts are off fcgiwrap now, so nothing serves from these any more.
 - name: Remove the CGI runners

@@ -1771,8 +1771,10 @@ elsif ($mode eq 'converge-all') {
         $changed += $changes if $ok;
         $errors++ unless $ok;
     }
-    # An Apache change still waiting for its reload is not converged, whatever the accounts say.
-    $errors++ if -e $reload_pending;
-    print "PRAHO_TENANT_ALL accounts=$count changed=$changed errors=$errors\n";
-    exit($errors ? 1 : 0);
+    # An Apache change still waiting for its reload is not converged, whatever the accounts say: that is the node's
+    # own failure (2). Accounts that failed are recorded one by one (1), so the report, not this run, decides
+    # whether the node qualifies, and the node-wide steps after it still run.
+    my $pending = -e $reload_pending ? 1 : 0;
+    print "PRAHO_TENANT_ALL accounts=$count changed=$changed errors=$errors reload_pending=$pending\n";
+    exit($pending ? 2 : $errors ? 1 : 0);
 }

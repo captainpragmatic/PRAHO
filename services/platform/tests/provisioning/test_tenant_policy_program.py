@@ -778,6 +778,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         for mode in ("converge-pending", "converge-all"):
             with self.subTest(mode=mode):
                 self.assertNotEqual(self.run_program(mode).returncode, 0)
+        # For converge-all that is the node's own failure (2), which stops a hardening play; an account's is 1.
+        self.assertEqual(self.run_program("converge-all").returncode, 2)
         (self.root / "reload-fails").unlink()
         self.assertEqual(self.run_program("converge-pending").returncode, 0)
         self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
@@ -1951,6 +1953,19 @@ class TenantPolicyProgramTests(SimpleTestCase):
         unknown = json.loads(missing.stdout.partition(" ")[2])
         self.assertIn("Unknown account", receipt_refusal(unknown, identity=self.NODE, domain="nobody-here.test", operation="op-1") or "")
         self.assertIn("required hosting features", receipt_refusal(evidence, identity=self.NODE, domain="unseeded.test", operation="op-1") or "")
+
+    def test_converge_all_records_one_accounts_failure_and_still_converges_the_others(self) -> None:
+        self.account("192", "broken", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/broken", field_praho_seed="PRAHO=x")
+        (self.native / "domains/192").write_text((self.native / "domains/192").read_text().replace("unix=1", "unix=0"))
+        self.account("193", "healthy", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/healthy", field_praho_seed="PRAHO=x")
+        self.vhost("193", dirs=[], scriptalias=[])
+        result = self.run_program("converge-all")
+        # One customer's account (rc 1) is not the node's failure (rc 2): the play goes on, the report decides.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("errors=1 reload_pending=0", result.stdout)
+        self.assertTrue((self.root / "tenant/failed/192").exists())
+        self.assertEqual(self.passwd("healthy")[6], "/bin/false")
+        self.assertIn("192:scope", self.check()["accounts"]["drift"])
 
     def test_bulk_repairs_refuse_a_seeded_account_that_lost_unix_and_still_fix_its_shell(self) -> None:
         self.account("184", "lostunix", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/lostunix", field_praho_seed="PRAHO=x")

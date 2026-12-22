@@ -433,3 +433,14 @@ class BaselineScopeTests(SimpleTestCase):
         self.assertIn("default('virtualmin-web-only-v3')", condition)
         named = set(condition.split("[", 1)[1].rsplit("]", 1)[0].replace("'", "").replace(" ", "").split(","))
         self.assertEqual(named, set(_TENANT_PROFILES))
+
+
+class ConvergeAllScopeTests(SimpleTestCase):
+    def test_one_accounts_failed_repair_never_stops_the_node_wide_steps(self) -> None:
+        tasks = yaml.safe_load((PLAYBOOKS / "virtualmin_tenant_baseline.yml").read_text())
+        (step,) = [task for task in tasks if task.get("name") == "Bring every existing account to the tenant baseline"]
+        self.assertEqual(step["failed_when"], "tenant_accounts.rc not in [0, 1]")
+        names = [task.get("name") for task in tasks]
+        # The steps a failed account must not skip all come after it.
+        for later in ("Remove the CGI runners", "Read the tenant baseline report"):
+            self.assertLess(names.index(step["name"]), names.index(later))

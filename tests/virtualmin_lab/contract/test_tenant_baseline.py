@@ -854,3 +854,20 @@ def test_re_hardening_a_base_profile_node_leaves_its_accounts_alone(lab: Lab) ->
         # Back on the tenant profile, the same re-harden converges it.
         harden_webmin(lab)
         assert lab.exec("getent", "passwd", "contracttbase").strip().endswith(":/bin/false")
+
+
+def test_one_customers_refused_site_never_stops_hardening_the_node(lab: Lab) -> None:
+    # A site whose .htaccess asks for more than the baseline allows is that account's failed repair; the node still
+    # finishes hardening (CGI runners, modules, the report), and the report withholds admission until it is fixed.
+    harden_webmin(lab)
+    with lab.domain("contract-tenant-refused.praho.test", "contracttref"):
+        htaccess = "/home/contracttref/public_html/.htaccess"
+        lab.exec("sh", "-c", f"printf 'Options +ExecCGI\\n' > {htaccess} && chown contracttref: {htaccess}")
+        try:
+            harden_webmin(lab)  # asserts the play completed
+            broken = report(lab)
+            assert broken["accounts"]["drift"] or broken["accounts"]["failed"], broken
+            assert lab.exec("sh", "-c", "a2query -m cgid >/dev/null 2>&1 && echo on || echo off").strip() == "off"
+        finally:
+            lab.exec("rm", "-f", htaccess)
+    harden_webmin(lab)
