@@ -921,10 +921,11 @@ def test_the_async_repair_waits_out_a_component_fence_and_converges_after_releas
     harden_webmin(lab)
     with lab.domain("contract-tenant-fenced.praho.test", "contracttfence"):
         identity = lab.exec("virtualmin", "list-domains", "--domain", "contract-tenant-fenced.praho.test", "--id-only").strip()
-        fence = f"/var/lib/praho/component-fences/{identity}.json"
+        # The web ingress hold, the first a component move applies and the last it releases.
+        fence = f"/var/lib/praho/component-web-fences/{identity}.json"
         conf = lab.exec("sh", "-c", "grep -l 'contract-tenant-fenced.praho.test' /etc/apache2/sites-available/*.conf | head -1").strip()
         try:
-            lab.exec("sh", "-c", f"mkdir -p -m 0700 /var/lib/praho/component-fences && printf '{{\"schema\": 2, \"phase\": \"held\"}}' > {fence}")
+            lab.exec("sh", "-c", f"mkdir -p -m 0700 /var/lib/praho/component-web-fences && printf '{{\"schema\": 1, \"phase\": \"held\"}}' > {fence}")
             lab.exec("usermod", "-s", "/bin/bash", "contracttfence")
             before = lab.exec("sha256sum", conf)
             lab.exec("sh", "-c", f"printf '1\\n' > /var/lib/praho/tenant/dirty/{identity}")
@@ -938,7 +939,7 @@ def test_the_async_repair_waits_out_a_component_fence_and_converges_after_releas
             assert lab.exec("getent", "passwd", "contracttfence").strip().endswith(":/bin/bash")
             assert lab.exec("sha256sum", conf) == before
             assert lab.exec("sh", "-c", f"test -e /var/lib/praho/tenant/failed/{identity} && echo failed || true").strip() == ""
-            lab.exec("sh", "-c", f"printf '{{\"schema\": 2, \"phase\": \"released\"}}' > {fence}")
+            lab.exec("sh", "-c", f"printf '{{\"schema\": 1, \"phase\": \"released\"}}' > {fence}")
             lab.exec("systemctl", "start", "praho-tenant-retry.service")
             for _ in range(60):
                 if lab.exec("getent", "passwd", "contracttfence").strip().endswith(":/bin/false"):

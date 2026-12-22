@@ -107,6 +107,9 @@ my @pool_directives = (
 my $fence_dir = '/var/lib/praho/component-fences';
 # Component (website) migration targets, one journal per operation; until activation the restored vhost is sealed.
 my $component_targets = '/var/lib/praho/component-targets';
+# A component move's web ingress hold, a component journal (schema 1) per website; applied first, released last.
+my $web_fence_dir = '/var/lib/praho/component-web-fences';
+my %web_hold_over = map { $_ => 1 } qw(released retired);
 my %target_unsealed = map { $_ => 1 } qw(active policy_changing removed);
 # Node paths: account names stay unlisted, account logs stay private to their owner.
 my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);
@@ -946,6 +949,17 @@ sub tenant_held_ids {
         closedir($dir);
     }
     elsif (!$!{ENOENT}) { $unknown = 1; }
+    if (opendir(my $dir, $web_fence_dir)) {
+        for my $name (readdir($dir)) {
+            next unless $name =~ /\A([0-9]{1,30})\.json\z/;
+            my $id = $1;
+            my $state = $read->("$web_fence_dir/$name");
+            # Applying (an interrupted apply), held, releasing and retiring all still need the original vhost.
+            $ids{$id} = 1 unless $state && $web_hold_over{$state->{'phase'} // ''};
+        }
+        closedir($dir);
+    }
+    elsif (!$!{ENOENT}) { $unknown = 1; }
     if (opendir(my $operations, $component_targets)) {
         for my $operation (readdir($operations)) {
             next if $operation =~ /\A\./;
@@ -970,13 +984,48 @@ sub tenant_held_ids {
     return (\%ids, $unknown);
 }
 
+# The top-level account and every website it owns: a component move can hold any of them.
+sub tenant_account_ids {
+    my ($id) = @_;
+    my $domain = &get_domain($id, undef, 1);
+    my %ids = map { $_ => 1 } ($id, $domain ? map { $_->{'id'} } tenant_web_domains($domain) : ());
+    return sort keys %ids;
+}
+
 # Why an async repair of this top-level account must wait, or undef when it may run.
 sub tenant_deferral {
     my ($id, $held, $unknown) = @_;
     return 'component state cannot be read' if $unknown;
-    my $domain = &get_domain($id, undef, 1);
-    my @ids = ($id, $domain ? map { $_->{'id'} } tenant_web_domains($domain) : ());
-    return grep({ $held->{$_} } @ids) ? 'a component fence or seal is active' : undef;
+    return grep({ $held->{$_} } tenant_account_ids($id)) ? 'a component fence or seal is active' : undef;
+}
+
+# Take each website's fence journal locks without waiting, then judge again under them. A component move publishes
+# and releases its holds under these locks, so one that begins after the first scan is seen here, and it waits for
+# this repair to finish instead of racing it. A busy lock is a hold being changed: the repair waits too. The tenant
+# program never blocks on a component lock, so no lock cycle can form. Returns (reason, handles).
+sub tenant_hold_still {
+    my ($id) = @_;
+    my @handles;
+    for my $dir ($fence_dir, $web_fence_dir) {
+        unless (-d $dir) { mkdir($dir, 0700) or return ('component state cannot be read', []) unless -d $dir; }
+        for my $site (tenant_account_ids($id)) {
+            sysopen(my $handle, "$dir/$site.lock", Fcntl::O_CREAT() | Fcntl::O_RDWR() | Fcntl::O_NOFOLLOW(), 0600)
+                or return ('component state cannot be read', []);
+            flock($handle, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) or return ('a component fence is being changed', []);
+            push @handles, $handle;
+        }
+    }
+    my ($held, $unknown) = tenant_held_ids();
+    my $reason = tenant_deferral($id, $held, $unknown);
+    return $reason ? ($reason, []) : (undef, \@handles);
+}
+
+# An explicit repair or a lifecycle verify never rewrites an account a component move holds still.
+sub tenant_refuse_held {
+    my ($id) = @_;
+    my ($held, $unknown) = tenant_held_ids();
+    my $reason = tenant_deferral($id, $held, $unknown);
+    die "Held by a component move: $reason\n" if $reason;
 }
 
 # Park the repair in deferred/, outside the queue the path unit watches: left in dirty/ it would re-trigger the unit
@@ -1757,6 +1806,8 @@ if ($mode eq 'apply-templates') {
 }
 elsif ($mode eq 'converge') {
     my $id = $ARGV[1];
+    # Refused before anything is claimed or recorded: the move's release leads to its repair.
+    tenant_refuse_held($id);
     # Claim this account's marker before repairing: an event that arrives meanwhile writes a new one.
     tenant_claim($id);
     my $changes;
@@ -1787,6 +1838,8 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     tenant_claim($id) if $converge;
     my $changes;
     my $ok = eval {
+        # A held account is not rewritten, and not recorded as failed: the move's release repairs it.
+        tenant_refuse_held($id) if $converge;
         # A lifecycle gate certifies only a complete hosting account, whether or not PRAHO's seed is in place yet.
         my $before = &get_domain($id, undef, 1);
         if ($before && (my @missing = tenant_missing_features($before))) {
@@ -1798,7 +1851,8 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     };
     my $error = $ok ? '' : $@;
     if ($converge) {
-        tenant_record($id, $ok ? undef : $error) unless !$ok && $error eq "Unknown account\n";
+        tenant_record($id, $ok ? undef : $error)
+            unless !$ok && ($error eq "Unknown account\n" || $error =~ /\AHeld by a component move/);
         unlink("$state_root/processing/$id");
     }
     chomp($error);
@@ -1847,7 +1901,10 @@ elsif ($mode eq 'converge-pending') {
         my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_repair_domains() : ($marker);
         for my $id (@ids) {
             if (my $reason = tenant_deferral($id, $held, $held_unknown)) { tenant_defer($id, $reason); next; }
+            my ($reason, $still) = tenant_hold_still($id);
+            if ($reason) { tenant_defer($id, $reason); next; }
             my $ok = eval { tenant_converge_id($id); 1 };
+            undef $still;
             next if !$ok && $@ eq "Unknown account\n";
             tenant_record($id, $ok ? undef : $@);
             $errors++ unless $ok;
@@ -1864,7 +1921,9 @@ elsif ($mode eq 'converge-all') {
     my ($held, $held_unknown) = tenant_held_ids();
     for my $domain (tenant_repair_domains()) {
         # A held account waits for the retry timer, as an async repair does; it is not this run's failure.
-        if (my $reason = tenant_deferral($domain->{'id'}, $held, $held_unknown)) {
+        my ($reason, $still) = tenant_deferral($domain->{'id'}, $held, $held_unknown);
+        ($reason, $still) = tenant_hold_still($domain->{'id'}) unless $reason;
+        if ($reason) {
             tenant_defer($domain->{'id'}, $reason);
             $count++;
             next;

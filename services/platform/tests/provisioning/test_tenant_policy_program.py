@@ -304,6 +304,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/usr/sbin/apache2ctl": str(apachectl),
             "/var/lib/praho/component-fences": str(self.root / "fences"),
             "/var/lib/praho/component-targets": str(self.root / "component-targets"),
+            "/var/lib/praho/component-web-fences": str(self.root / "web-fences"),
             "my $idle_seconds = 180;": "my $idle_seconds = 2;",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
@@ -1243,6 +1244,59 @@ class TenantPolicyProgramTests(SimpleTestCase):
             journal.write_text(json.dumps({"policy": "x", "phase": name, "target_domain_id": "196"}))
 
         self.assert_deferred_until_released("196", "sealed", lambda: phase("sealed"), lambda: phase("active"))
+
+    def test_the_async_converge_defers_an_account_under_its_web_ingress_hold(self) -> None:
+        # The source coordinator applies the web hold first and releases it last: in between, only this journal
+        # (a component journal, schema 1) says the account is held. Applying (an interrupted apply), held and
+        # retiring all keep its original vhost digest; released and retired do not.
+        web = self.root / "web-fences"
+        web.mkdir()
+        for index, phase in enumerate(("held", "applying", "retiring")):
+            with self.subTest(phase=phase):
+                identity, user = str(201 + index), f"webheld{index}"
+                self.account(identity, user, login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home=f"/home/{user}", field_praho_seed="PRAHO=x")
+                journal = web / f"{identity}.json"
+                self.assert_deferred_until_released(
+                    identity,
+                    user,
+                    lambda journal=journal, phase=phase: journal.write_text(json.dumps({"schema": 1, "phase": phase})),
+                    lambda journal=journal: journal.write_text(json.dumps({"schema": 1, "phase": "retired"})),
+                )
+
+    def test_a_hold_published_while_the_repair_runs_is_seen_under_its_lock(self) -> None:
+        # The repair takes the hold's own journal lock without waiting and reads the journal again under it: a
+        # publisher holding the lock (mid-apply, its journal not written yet) defers the account, never races it.
+        import fcntl  # noqa: PLC0415
+
+        self.account("205", "racing", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/racing", field_praho_seed="PRAHO=x")
+        vhost = self.vhost("205", dirs=["/home/racing/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        web = self.root / "web-fences"
+        web.mkdir(mode=0o700)
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty/205").write_text("1\n")
+        with (web / "205.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_program("converge-pending")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deferred: account 205", result.stderr)
+        self.assertEqual(vhost.read_text(), sealed)
+        self.assertTrue((self.root / "tenant/deferred/205").exists())
+
+    def test_an_explicit_repair_or_verify_refuses_a_held_account(self) -> None:
+        self.account("206", "heldop", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/heldop", field_praho_seed="PRAHO=x")
+        vhost = self.vhost("206", dirs=["/home/heldop/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        (self.root / "web-fences").mkdir()
+        (self.root / "web-fences/206.json").write_text(json.dumps({"schema": 1, "phase": "held"}))
+        converge = self.run_program("converge", "206")
+        self.assertNotEqual(converge.returncode, 0)
+        self.assertIn("component move", converge.stderr)
+        code, evidence = self.verify("206")
+        self.assertNotEqual(code, 0)
+        self.assertIn("component move", evidence["error"])
+        self.assertEqual(vhost.read_text(), sealed)
 
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
