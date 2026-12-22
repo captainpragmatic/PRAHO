@@ -824,6 +824,19 @@ def _gate_round_trip(lab: Lab, verify_account_tenancy: object) -> None:
         receipt = verified.unwrap()
         assert receipt["verified"] is True and receipt["domain"] == domain and receipt["operation"] == "lab-gate-1"
         identity = receipt["domain_id"]
+        # The read-only check (a component target's) answers the same receipt through its own playbook, records
+        # nothing under /etc and leaves a drifted shell as it found it.
+        commits = lab.exec("sh", "-c", "cd /etc && git rev-list --count HEAD 2>/dev/null || echo none").strip()
+        # usermod does not pass through Virtualmin's post_command, so no repair is queued behind the probe.
+        lab.exec("usermod", "-s", "/bin/bash", "contracttg")
+        try:
+            judged = verify_account_tenancy(lab.server, domain, "lab-gate-4", converge=False)
+            assert judged.is_err() and "shell" in judged.unwrap_err(), judged
+            assert lab.exec("getent", "passwd", "contracttg").strip().endswith(":/bin/bash")
+            assert lab.exec("sh", "-c", "cd /etc && git rev-list --count HEAD 2>/dev/null || echo none").strip() == commits
+        finally:
+            lab.exec("sh", "-c", f"perl {POLICY} converge {identity} || true")
+        assert verify_account_tenancy(lab.server, domain, "lab-gate-5", converge=False).is_ok()
         # The node's own baseline breaking between inspections (its repair path stopped) refuses a healthy account.
         lab.exec("systemctl", "stop", "praho-tenant-repair.path")
         try:
