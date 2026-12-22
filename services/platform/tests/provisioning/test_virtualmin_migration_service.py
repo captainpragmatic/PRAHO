@@ -809,3 +809,53 @@ class MigrationAnsibleTimeoutTests(SimpleTestCase):
             self.assertIn("3600", result.unwrap().stderr)
             recover.assert_not_called()
         self.assertEqual(service.timeout, 30)
+
+
+class BaseProfileDestinationTests(MigrationTestBase):
+    """A node still on the base profile finishes committed work but takes no new work (ADR-0078 section 6)."""
+
+    def _to_base_profile(self) -> None:
+        from apps.provisioning.node_security_profiles import BASE_PROFILE  # noqa: PLC0415
+
+        # Its selection and identity are kept as they were before the tenant profile existed.
+        VirtualminServer.objects.filter(pk=self.target.pk).update(security_policy_version=BASE_PROFILE)
+        self.target.refresh_from_db()
+        attest_verified_destination(self.target)
+
+    def test_a_move_already_admitted_to_a_base_profile_node_still_completes(self) -> None:
+        migration = self._start()
+        self._to_base_profile()
+        migration = self._run(migration)
+        self.assertEqual(migration.status, "completed")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.server_id, self.target.pk)
+
+    def test_the_same_base_profile_node_is_refused_as_a_new_destination(self) -> None:
+        from apps.provisioning.virtualmin_node_capability import (  # noqa: PLC0415
+            destination_refusal,
+            new_destination_refusal,
+        )
+        from apps.provisioning.virtualmin_restore_policy import restore_destination_refusal  # noqa: PLC0415
+
+        self._to_base_profile()
+        self.assertIsNone(destination_refusal(self.target))  # committed work keeps its authority
+        self.assertIn("tenant isolation baseline", new_destination_refusal(self.target) or "")
+        result = VirtualminMigrationService().start_migration(self.account, self.target, initiated_by=self.staff)
+        self.assertTrue(result.is_err())
+        self.assertIn("tenant isolation baseline", result.unwrap_err())
+        self.assertIn("tenant isolation baseline", restore_destination_refusal(self.account, self.target, force=False) or "")
+        self.assertNotIn(self.target, VirtualminMigrationService.eligible_targets(self.account))
+
+    def test_moved_to_the_tenant_profile_hardened_and_inspected_it_is_admitted_again(self) -> None:
+        from apps.provisioning.node_security_profiles import TENANT_PROFILE  # noqa: PLC0415
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+        from apps.provisioning.virtualmin_security import select_security_profile  # noqa: PLC0415
+
+        self._to_base_profile()
+        select_security_profile(self.target, TENANT_PROFILE, self.staff)
+        self.target.refresh_from_db()
+        # Selecting withdraws the old proof: not admitted until hardened and inspected under the tenant profile.
+        self.assertIsNotNone(new_destination_refusal(self.target))
+        attest_verified_destination(self.target)
+        self.assertIsNone(new_destination_refusal(self.target))
+        self.assertTrue(self._start().pk)

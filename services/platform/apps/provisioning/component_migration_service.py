@@ -27,7 +27,7 @@ from .virtualmin_gateway import is_customer_domain_row, listing_attribute
 from .virtualmin_migration_models import VirtualminMigration
 from .virtualmin_migration_service import VirtualminMigrationService, list_migration_domains
 from .virtualmin_models import VirtualminAccount, VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 from .virtualmin_security import connection_identity
 
 if TYPE_CHECKING:
@@ -132,7 +132,7 @@ def _review_scope(
         raise ValidationError(_("Acknowledge the source services and responsibilities before component migration."))
     if source.security_operation or target.security_operation or source.status != "active" or target.status != "active":
         raise ValidationError(_("Resolve source and target lifecycle operations before accepting component migration."))
-    if target.security_state != "verified_web" or destination_refusal(target) is not None:
+    if target.security_state != "verified_web" or new_destination_refusal(target) is not None:
         raise ValidationError(_("Component migration requires a currently verified web destination."))
     account.server = source
     return account, source, target, current

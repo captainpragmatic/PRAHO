@@ -48,7 +48,7 @@ from .virtualmin_migration_models import (
     account_has_active_operation,
 )
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal
 
 if TYPE_CHECKING:
     from apps.infrastructure.ansible_service import AnsibleService as AnsibleRunner
@@ -294,7 +294,7 @@ class VirtualminMigrationService:
             if hasattr(server, "node_deployment")
             and server.node_deployment is not None
             and server.can_host_domain()
-            and destination_refusal(server) is None
+            and new_destination_refusal(server) is None
             and server.current_domains + VirtualminMigration.active_reservations(server) < server.max_domains
         ]
         return order_placement_candidates(candidates, preferred_region)
@@ -456,7 +456,7 @@ class VirtualminMigrationService:
 
     def _admission_preflight(self, target: VirtualminServer) -> None:
         """Target-capacity and operator-configuration admission checks."""
-        if refusal := destination_refusal(target):
+        if refusal := new_destination_refusal(target):
             raise ValueError(refusal)
         if not target.can_host_domain():
             raise ValueError("Target is unhealthy or full")
@@ -1048,6 +1048,7 @@ class VirtualminMigrationService:
             {},
             source=f"{REMOTE_ARCHIVE_DIR}/{migration.archive_name}",
             force=False,
+            admitted_migration=True,
         )
         self._move(migration, token, "restoring", restore_issued=True)
         try:

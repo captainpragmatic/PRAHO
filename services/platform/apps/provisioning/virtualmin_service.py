@@ -68,7 +68,7 @@ from .virtualmin_models import (
     VirtualminProvisioningJob,
     VirtualminServer,
 )
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 from .virtualmin_revoked_create import (
     OFF_SOURCE_KEY,
     OffClaim,
@@ -297,7 +297,7 @@ class VirtualminProvisioningService:
             return Err("Target server is draining", retriability=Retriability.RETRIABLE)
         if locked.status != "active":
             return Err(f"Server {locked.name} is not accepting new accounts")
-        if refusal := destination_refusal(locked):
+        if refusal := new_destination_refusal(locked):
             return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
         return Ok(locked)
 
@@ -546,7 +546,7 @@ class VirtualminProvisioningService:
             return Err("Target server is draining", retriability=Retriability.RETRIABLE)
         from apps.infrastructure.node_maintenance_gate import begin_account_job  # noqa: PLC0415  # Native admission
 
-        capability_refusal = destination_refusal(account.server)
+        capability_refusal = new_destination_refusal(account.server)
         if refusal := capability_refusal or begin_account_job(account, job, preserve_claim=retry):
             retriability = Retriability.NOT_RETRIABLE if capability_refusal else Retriability.RETRIABLE
             return self._creation_refusal(account, job, refusal, retry=retry, retriability=retriability)
@@ -591,7 +591,7 @@ class VirtualminProvisioningService:
         target = lock_create_retry_node(account, job)
         if target.is_err():
             return Err(target.unwrap_err())
-        if refusal := destination_refusal(target.unwrap()):
+        if refusal := new_destination_refusal(target.unwrap()):
             return self._creation_refusal(
                 account,
                 job,
@@ -2182,7 +2182,7 @@ class VirtualminProvisioningService:
             .exclude(pk__in=exclude_server_ids)
         )
         for server in order_placement_candidates(available_servers, preferred_region, required_tags):
-            if server.can_host_domain() and destination_refusal(server) is None:
+            if server.can_host_domain() and new_destination_refusal(server) is None:
                 return Ok(server)
 
         return Err(str(_("No available servers can host new domains")))

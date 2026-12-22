@@ -6,6 +6,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils.translation import gettext as _
 
+from .node_security_profiles import has_tenant_baseline
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import _evidence_digest, connection_identity, selected_profile
 from .virtualmin_security_models import NodeSecurityReview
@@ -42,6 +43,24 @@ def destination_refusal(server: VirtualminServer) -> str | None:
         )
     # Only a verified review confers destination authority (ADR-0078): no earlier rollout grant remains.
     return _("Inspect and verify this node's web-only policy before using it as a destination.")
+
+
+def new_destination_refusal(server: VirtualminServer) -> str | None:
+    """Destination authority for NEW work: a new account, a migration target or a restore (ADR-0078 section 6).
+
+    A node still on a base profile keeps its selection and identity, so committed work bound to it (in-flight
+    cutovers, bridges, recovery, notifications) carries on through destination_refusal. It takes no new work until it
+    is moved to the tenant profile, hardened and inspected again. Only the profile is read; the identity is untouched.
+    """
+    if refusal := destination_refusal(server):
+        return refusal
+    current = VirtualminServer.objects.get(pk=server.pk)
+    if not has_tenant_baseline(selected_profile(current)):
+        return _(
+            "This node has no tenant isolation baseline: move it to the tenant profile, harden and inspect it before "
+            "new accounts, migrations or restores."
+        )
+    return None
 
 
 @transaction.atomic

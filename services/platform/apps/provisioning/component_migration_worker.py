@@ -168,8 +168,6 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         limits = ensure_managed_limits(migration.account, migration=migration, native_server=migration.target_server)
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
-        # Not gated on the tenant verify call (ADR-0078 section 5): the target's vhost bytes are sealed for its ingress
-        # fence at restoration, and a converge here could rewrite them and strand the forward-only move.
         with activation_guard(migration, token):
             if not migration.barrier_state.get("component_target_activation_issued"):
                 self._state(
@@ -184,9 +182,26 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             if migration.barrier_state.get("component_target_activation_native_complete") is not True:
                 run_target_operation(migration, token, "target_activate", enabled=enabled)
                 self._state(migration, token, component_target_activation_native_complete=True)
+            self._check_target_tenancy(migration)
             policy = self._converge_policy(migration, token)
             self._state(migration, token, component_target_activation_complete=True)
             record_activation(self, migration, token, policy, "bridging")
+
+    @staticmethod
+    def _check_target_tenancy(migration: VirtualminMigration) -> None:
+        """A read-only tenant check of the target account once its ingress fence is released (ADR-0078 section 5).
+
+        The restored vhost is sealed for the fence until target_activate releases it, so a converge before that could
+        strand the forward-only move. The check never writes or locks; drift sends the move to review, the operator
+        converges the now-unfenced account, and the resumed activation checks again.
+        """
+        from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        checked = verify_account_tenancy(
+            migration.target_server, migration.account.domain, f"{migration.pk}-check", converge=False
+        )
+        if checked.is_err():
+            raise ValueError(f"Tenant baseline not verified on the target: {checked.unwrap_err()}")
 
     def _bridge(self, migration: VirtualminMigration, token: UUID) -> None:
         self._converge_policy(migration, token)

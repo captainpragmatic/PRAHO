@@ -10,6 +10,8 @@
 #   apply-reload      validate and reload Apache if an earlier change is still pending
 #   retry-failed      queue every account whose last repair failed, e.g. after a fence is released, and every
 #                     account whose log Apache or logrotate recreated (timer; no native event marks those)
+#   check-account DOMAIN OP IDENTITY
+#                     the same receipt as verify from a read-only judgement: no converge, no lock, nothing recorded
 #   verify DOMAIN OP IDENTITY
 #                     a PRAHO lifecycle step's gate: converge the top-level account DOMAIN names (PRAHO knows the
 #                     name, the node knows the id), then print evidence bound to the account, its domain id, the
@@ -150,7 +152,7 @@ die "Unsupported tenant operation\n"
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
         || ($mode eq 'apply-modules' && @ARGV == 1)
         # The domain rule Platform validates with (VirtualminValidator.DOMAIN_PATTERN, lowercased): 63-byte labels.
-        || ($mode eq 'verify' && @ARGV == 4
+        || (($mode eq 'verify' || $mode eq 'check-account') && @ARGV == 4
             && $ARGV[1] =~ /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\z/
             && length($ARGV[1]) <= 253 && $ARGV[2] =~ /\A[A-Za-z0-9-]{1,64}\z/
             && $ARGV[3] =~ /\A[0-9a-f]{64}\z/);
@@ -1618,7 +1620,8 @@ if ($mode eq 'check') {
     print $json->encode(tenant_check()), "\n";
     exit(0);
 }
-my @locks = tenant_locks();
+# check-account takes no lock: it only reads, and must never wait behind a holder (ADR-0078 section 5).
+my @locks = $mode eq 'check-account' ? () : tenant_locks();
 if ($mode eq 'retry-failed') {
     my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");
     my $logs = 0;
@@ -1675,8 +1678,11 @@ elsif ($mode eq 'converge') {
     die "Tenant baseline could not be applied to account $id: $error" unless $ok;
     print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
 }
-elsif ($mode eq 'verify') {
+elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my ($name, $operation, $identity) = @ARGV[1, 2, 3];
+    # check-account only reads: no claim, no converge, no lock wait and no recorded failure, so it can judge an account
+    # whose files another owner holds still (a sealed component target) without disturbing them.
+    my $converge = $mode eq 'verify';
     # Exactly one top-level account may hold the name; an ambiguous match is refused like an unknown one.
     my @tops = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
     my $top = @tops == 1 ? $tops[0] : undef;
@@ -1689,21 +1695,23 @@ elsif ($mode eq 'verify') {
         }), "\n";
         exit(1);
     }
-    tenant_claim($id);
+    tenant_claim($id) if $converge;
     my $changes;
     my $ok = eval {
         # A lifecycle gate certifies only a complete hosting account, whether or not PRAHO's seed is in place yet.
         my $before = &get_domain($id, undef, 1);
         if ($before && (my @missing = tenant_missing_features($before))) {
-            eval { tenant_converge_id($id) };
+            eval { tenant_converge_id($id) } if $converge;
             die "Account lacks required hosting features: @missing\n";
         }
-        $changes = tenant_converge_id($id);
+        $changes = tenant_converge_id($id) if $converge;
         1;
     };
     my $error = $ok ? '' : $@;
-    tenant_record($id, $ok ? undef : $error) unless !$ok && $error eq "Unknown account\n";
-    unlink("$state_root/processing/$id");
+    if ($converge) {
+        tenant_record($id, $ok ? undef : $error) unless !$ok && $error eq "Unknown account\n";
+        unlink("$state_root/processing/$id");
+    }
     chomp($error);
     my $domain = &get_domain($id, undef, 1);
     my $owner = $domain ? tenant_user($domain) : [];

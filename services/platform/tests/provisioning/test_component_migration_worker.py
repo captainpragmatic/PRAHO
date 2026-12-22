@@ -14,6 +14,7 @@ from django.utils import timezone
 from apps.infrastructure.dns_agreement import Agreement
 from apps.provisioning.virtualmin_migration_models import MigrationBridge, VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService, resolve_migration
+from tests.factories.node_security_factories import answer_tenant_verification, tenant_node
 from tests.provisioning.acme_fakes import issue_chain
 from tests.provisioning.test_component_migration_admission import ComponentAdmissionTestBase
 
@@ -21,6 +22,7 @@ from tests.provisioning.test_component_migration_admission import ComponentAdmis
 class ComponentWorkerTests(ComponentAdmissionTestBase):
     def setUp(self):
         super().setUp()
+        self.tenant_node = answer_tenant_verification(self)  # a clean target passes the read-only tenant check
         self.migration = self.start(self.approve(self.review()))
         self.token = uuid4()
         self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
@@ -211,6 +213,46 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertEqual(self.migration.status, "bridging")
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
         self.assertFalse(self.migration.barrier_state["target_activation"]["enabled"])
+
+    def test_activation_checks_the_released_target_read_only_and_stops_on_drift(self):
+        # The vhost is sealed for the ingress fence until target_activate releases it, so the target is judged
+        # read-only after that release; drift stops before policy or the activation record (ADR-0078 section 5).
+        self.phase(
+            "activating",
+            cutover_committed_at=timezone.now(),
+            barrier_state={
+                "target_domain_id": "987654321",
+                "component_target_activation_enabled": True,
+                "component_target_activation_issued": True,
+                "component_source_sealed": True,
+                "component_target_sealed": True,
+            },
+        )
+        self.account.server = self.target
+        self.account.save(update_fields=["server"])
+        self.migration.refresh_from_db()
+        order = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            order.append(action)
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node,
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order, ["target_activate"])
+        self.assertEqual(node.call_args.kwargs, {"converge": False})
+        self.migration.refresh_from_db()
+        self.assertNotIn("target_activation", self.migration.barrier_state)
+        # The node's activation is idempotent once active, so a resumed activation re-issues it and checks again.
+        with patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order[1:], ["target_activate", "target_policy"])
+        self.migration.refresh_from_db()
+        self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 
     def test_completed_component_cleanup_dispatch_never_enters_whole_source_deletion(self):
         self.phase("completed", cutover_committed_at=timezone.now())

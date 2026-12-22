@@ -7,7 +7,7 @@
     - name: Validate the fixed verify request
       ansible.builtin.assert:
         that:
-          - tenant_action == 'verify'
+          - tenant_action in ['verify', 'check']
           - tenant_request is mapping
           - tenant_request.keys() | sort == ['domain', 'identity', 'operation']
           - tenant_request.domain is string and tenant_request.domain is match('^[a-z0-9][a-z0-9.-]{0,252}$')
@@ -41,7 +41,8 @@
         argv:
           - /usr/bin/perl
           - /usr/local/libexec/praho-tenant-policy
-          - verify
+          # check judges without converging or locking (a sealed component target); verify converges first.
+          - "{{ 'check-account' if tenant_action == 'check' else 'verify' }}"
           - "{{ tenant_request.domain }}"
           - "{{ tenant_request.operation }}"
           - "{{ tenant_request.identity }}"

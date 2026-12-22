@@ -10,6 +10,7 @@ from django.db import transaction
 
 from apps.provisioning import virtualmin_tasks
 from apps.provisioning.security_utils import ProvisioningParametersValidator, SecureTaskParameters
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 from tests.provisioning.test_cov_virtualmin_tasks_signals import VirtualminCoverageCase
 
@@ -113,5 +114,6 @@ class ProvisioningParameterEffectsTests(VirtualminCoverageCase):
         )
         package = self._packages()[0]
         self.assertEqual(package["id"], task_id)
-        self.assertEqual(package["timeout"], 900)
-        self.assertEqual(package["kwargs"], {"task_budget_seconds": 900})
+        # The task limit plus the created account's tenant verify call (ADR-0078).
+        self.assertEqual(package["timeout"], 900 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(package["kwargs"], {"task_budget_seconds": 900 + TENANT_VERIFY_TIMEOUT})

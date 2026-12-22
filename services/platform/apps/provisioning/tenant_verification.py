@@ -50,7 +50,9 @@ RECEIPT_KEYS = frozenset(
 )
 
 
-def verify_account_tenancy(server: VirtualminServer, domain: str, operation: str) -> Result[dict[str, Any], str]:
+def verify_account_tenancy(
+    server: VirtualminServer, domain: str, operation: str, *, converge: bool = True
+) -> Result[dict[str, Any], str]:
     """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation.
 
     The node row is read afresh, so a profile or credential changed since the caller loaded it is the one judged, and
@@ -65,7 +67,13 @@ def verify_account_tenancy(server: VirtualminServer, domain: str, operation: str
             # A node on an earlier profile carries no tenant program; its admission says what it guarantees.
             return Ok({"verified": True, "skipped": "profile"})
         identity = connection_identity(current)
-        receipt = run_tenant_verification(current, {"domain": domain, "operation": operation, "identity": identity})
+        request = {"domain": domain, "operation": operation, "identity": identity}
+        # converge=False judges without writing or locking (a sealed component target); the receipt is the same.
+        receipt = (
+            run_tenant_verification(current, request)
+            if converge
+            else run_tenant_verification(current, request, converge=False)
+        )
         after = connection_identity(ServerRow.objects.select_related("node_deployment").get(pk=server.pk))
     except ValidationError as error:
         # Unreadable identity inputs, a timeout, an unreachable node or a transport refusal: never verified.

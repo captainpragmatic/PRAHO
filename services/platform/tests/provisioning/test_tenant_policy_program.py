@@ -1859,6 +1859,22 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIsNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-9"))
         self.assertIsNotNone(receipt_refusal(evidence, identity=self.NODE, domain="nub2.test", operation="restore-8"))
 
+    def test_check_account_judges_without_repairing_or_recording(self) -> None:
+        self.account("187", "judged", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/judged", field_praho_seed="PRAHO=x")
+        self.vhost("187", dirs=[], scriptalias=[])
+        result = self.run_program("check-account", "judged.test", "op-c", self.NODE)
+        evidence = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIs(evidence["verified"], False)
+        self.assertTrue(evidence["drift"], evidence)
+        # Nothing was repaired, claimed or recorded: the shell is still the drifted one.
+        self.assertEqual(self.passwd("judged")[6], "/bin/bash")
+        self.assertFalse((self.root / "tenant/failed/187").exists())
+        self.assertFalse((self.root / "tenant/processing/187").exists())
+        # After a real verify (which converges), the same read-only check passes.
+        self.assertEqual(self.verify("187")[0], 0)
+        self.assertEqual(self.run_program("check-account", "judged.test", "op-c", self.NODE).returncode, 0)
+
     def test_verify_refuses_a_praho_account_that_lost_hosting_features(self) -> None:
         for missing in ("unix", "web", "dir"):
             with self.subTest(missing=missing):

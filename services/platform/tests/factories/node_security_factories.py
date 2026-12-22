@@ -20,7 +20,7 @@ __all__ = ["answer_tenant_verification", "attest_verified_destination", "tenant_
 def tenant_node(**receipt: Any) -> _patch[Any]:
     """Patch the node's verify answer; keyword arguments override receipt fields (e.g. verified=False)."""
 
-    def answer(_server: object, request: dict[str, str]) -> dict[str, Any]:
+    def answer(_server: object, request: dict[str, str], **_options: object) -> dict[str, Any]:
         return {
             "schema": 1,
             "identity": request["identity"],

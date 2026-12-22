@@ -14,7 +14,7 @@ from apps.ui.widgets import PRAHOCheckboxWidget, PRAHOSelectWidget
 
 from .component_migration_manifest import MAX_COMPONENTS, MAX_PATH_LENGTH
 from .virtualmin_models import VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 
 if TYPE_CHECKING:
     from .virtualmin_models import VirtualminAccount
@@ -67,7 +67,7 @@ class ComponentSelectionForm(forms.Form):
         candidates = VirtualminServer.objects.filter(status="active", security_state="verified_web").exclude(
             pk=account.server_id
         )
-        eligible = [server.pk for server in candidates if destination_refusal(server) is None]
+        eligible = [server.pk for server in candidates if new_destination_refusal(server) is None]
         target_field = cast("forms.ModelChoiceField[VirtualminServer]", self.fields["target_server"])
         target_field.queryset = VirtualminServer.objects.filter(pk__in=eligible).order_by("name")
 

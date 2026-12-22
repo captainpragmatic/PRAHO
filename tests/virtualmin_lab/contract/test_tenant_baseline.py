@@ -786,7 +786,8 @@ def test_a_pause_refuses_a_running_masked_timer_before_stopping_anything(lab: La
 
 
 def test_platform_verifies_an_account_through_the_real_transport_and_refuses_a_drifted_one(lab: Lab) -> None:
-    # The whole lifecycle gate: Platform's call, the verify playbook over enrolled SSH, the node program, the receipt.
+    # The whole lifecycle gate: Platform's call, virtualmin_tenant_verify.yml over enrolled SSH, the node program, the
+    # receipt.
     from apps.provisioning.tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- needs lab settings
     from apps.provisioning.virtualmin_models import VirtualminServer  # noqa: PLC0415
 

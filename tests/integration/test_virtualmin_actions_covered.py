@@ -319,7 +319,7 @@ class TestScannerSeesTheRealCode:
             for site in sites
         )
         # 52 since #428: the full and config backups share one backup-domain dispatch (_dispatch_standalone_backup).
-        assert len([site for site in sites if site.program]) == 52, (
+        assert len([site for site in sites if site.program]) == 54, (
             "call sites changed: review them, then update this count"
         )
 
@@ -362,7 +362,7 @@ class TestEveryActionIsCovered:
 
     def test_every_node_playbook_is_named_by_a_lab_test(self) -> None:
         playbooks = [path.name for path in PLAYBOOKS.glob("virtualmin_*.yml")] + ["virtualmin.yml"]
-        assert len(playbooks) == 31, "a new playbook: it needs a lab test, then update this count"
+        assert len(playbooks) == 32, "a new playbook: it needs a lab test, then update this count"
         assert "virtualmin_api_user_tasks.yml" in playbooks
         assert "virtualmin_account_name_neutral.yml" in playbooks
         assert {"virtualmin_firewall.yml", "virtualmin_security_read.yml", "virtualmin_security_enroll.yml"} <= set(
@@ -377,6 +377,7 @@ class TestEveryActionIsCovered:
             "virtualmin_hosting_tasks.yml",
             "virtualmin_quota.yml",
             "virtualmin_database_hold.yml",
+            "virtualmin_tenant_verify.yml",
         } <= set(playbooks)
         assert unreferenced_playbooks(playbooks, lab_test_sources()) == []
 

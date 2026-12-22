@@ -40,11 +40,13 @@ def _run(
     return evidence
 
 
-def run_tenant_verification(server: VirtualminServer, request: dict[str, Any]) -> dict[str, Any]:
+def run_tenant_verification(
+    server: VirtualminServer, request: dict[str, Any], *, converge: bool = True
+) -> dict[str, Any]:
     return _run(
         server,
         "virtualmin_tenant_verify.yml",
-        {"tenant_action": "verify", "tenant_request": request},
+        {"tenant_action": "verify" if converge else "check", "tenant_request": request},
         "PRAHO_TENANT_VERIFY_RESULT",
         timeout=TENANT_VERIFY_TIMEOUT,
     )

@@ -172,6 +172,7 @@ def restore_held_target(
             {},
             source="/var/lib/praho-transfer/" + archive["archive_name"],
             force=False,
+            admitted_migration=True,
         )
     service._move(
         migration,

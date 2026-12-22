@@ -116,15 +116,16 @@ one judged.
 | Restore, active or suspended, archive or pair | inside restore verification | the restore is uncertain and needs review |
 | Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target stays disabled, and the reconcile reports the refusal |
+| A component (website) migration's target | a read-only `check-account` once `target_activate` has released the ingress fence, before activation is recorded | the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again |
 
 A create retry whose intent was revoked takes the existing claim-bound OFF path whatever the verdict. The policy is
 read after the node answers. If the intent is restored later, the account must verify before it serves.
 
 Not gated:
 
-- **A component (website) migration's target.** Its vhost bytes are sealed for the ingress fence at restoration, and
-  a converge could rewrite them and strand the forward-only move. Its account is still converged by the node's
-  dispatcher.
+- **A converge on a component (website) migration's target.** Its vhost bytes are sealed for the ingress fence at
+  restoration, and a converge could rewrite them and strand the forward-only move. It gets the read-only check
+  above instead: no converge, no lock, nothing recorded, so it can neither disturb the seal nor wait behind it.
 - **Rollback re-enables.** A failed suspend's rollback and a migration rollback's source re-enable restore a state the
   account held, verified, before the failed step.
 - **An account hostname's sub-server.** It follows its parent account, whose converge covers every web domain it
@@ -143,7 +144,11 @@ Legacy destination admission (`legacy_security_admission`, the `provisioning.enf
 withdrawn. A node is a destination only through a verified review whose policy version, identity and evidence digest
 match the node as it is now.
 
-New nodes select the tenant profile by default. Existing nodes keep the profile they selected. Moving a node changes
+New nodes select the tenant profile by default. Existing nodes keep the profile they selected, and with it their
+connection identity, so committed work bound to it carries on: in-flight cutovers, bridges, recovery and
+notifications. A node without the tenant baseline takes no NEW work, though: `new_destination_refusal` refuses it as
+the target of a new account, a migration or a restore until it is moved, hardened and inspected. That check reads
+the profile only. Moving a node changes
 its connection identity, and four things are bound to that identity: a committed cutover waiting to activate, a
 component bridge's cleanup authority, a parked hosting-policy execution, and a notification handover. A blanket
 relabel would strand each of them. An operator moves each node, in this order:

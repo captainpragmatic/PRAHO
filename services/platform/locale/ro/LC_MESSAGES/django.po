@@ -35935,3 +35935,12 @@ msgstr "Confirmarea de verificare a izolării aparține altei operațiuni."
 #, python-format
 msgid "The account did not converge to the tenant baseline: %(detail)s"
 msgstr "Contul nu a ajuns la baza de izolare: %(detail)s"
+
+#: apps/provisioning/virtualmin_node_capability.py:59
+msgid ""
+"This node has no tenant isolation baseline: move it to the tenant profile, "
+"harden and inspect it before new accounts, migrations or restores."
+msgstr ""
+"Acest nod nu are baza de izolare a conturilor: treceți-l pe profilul de "
+"izolare, securizați-l și inspectați-l înainte de conturi noi, migrări sau "
+"restaurări."
