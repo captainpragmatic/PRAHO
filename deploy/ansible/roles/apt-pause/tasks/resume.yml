@@ -1,14 +1,26 @@
 ---
-# Resume what tasks/pause.yml paused (ADR-0078): the recorded timers come back, and every armed resume timer is
-# retired. The program itself keeps the record and the armed resume, and leaves a durable resume-failed marker, when
-# any timer cannot be started; the next successful resume (explicit or armed) clears it.
+# Release what tasks/pause.yml held for this run (ADR-0078). The recorded timers come back once no overlapping run
+# still holds the pause; this run's armed resume is retired. The program keeps the record, and leaves a durable
+# resume-failed marker, when any timer cannot be started; the next successful resume (explicit or armed) clears it.
 #
 # praho_apt_resume_fatal: false keeps a resume failure from failing a play whose real work already completed, such
 # as an SSH handoff Platform must record. The program and its path are fixed on a node; only the role's own fault
 # test points praho_apt_pause_program elsewhere.
+#
+# Only this run's own hold is released; the timers come back once no overlapping run still holds them. A run that
+# never paused (no generation) releases nothing.
 - name: Resume the apt timers PRAHO paused
   ansible.builtin.command:
-    argv: ["{{ praho_apt_pause_program | default('/usr/local/libexec/praho-apt-pause') }}", resume]
+    argv:
+      - "{{ praho_apt_pause_program | default('/usr/local/libexec/praho-apt-pause') }}"
+      - resume
+      - "{{ praho_apt_pause_stack | last }}"
+  when: praho_apt_pause_stack | default([]) | length > 0
   register: praho_apt_resume
   changed_when: false
   failed_when: praho_apt_resume.rc != 0 and (praho_apt_resume_fatal | default(true) | bool)
+
+- name: Forget the hold this run released
+  ansible.builtin.set_fact:
+    praho_apt_pause_stack: "{{ praho_apt_pause_stack[:-1] }}"
+  when: praho_apt_pause_stack | default([]) | length > 0

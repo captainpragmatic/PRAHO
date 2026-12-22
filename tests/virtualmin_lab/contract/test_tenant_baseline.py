@@ -532,13 +532,20 @@ def test_the_pause_program_survives_a_retry_and_restores_every_recorded_timer(la
     pause = "/usr/local/libexec/praho-apt-pause"
     armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'"
     try:
-        # A retry after an interrupted run keeps every recorded timer, and exactly its own resume stays armed.
-        lab.exec(pause, "pause", "3h")
-        lab.exec(pause, "pause", "3h")
+        # A second hold (a retry after an interrupted run, or an overlapping run) keeps every recorded timer; each
+        # hold keeps its own armed resume, and the record names the latest.
+        first = lab.exec(pause, "pause", "3h").strip()
+        second = lab.exec(pause, "pause", "3h").strip()
         assert apt_timer_state(lab)[2] == "apt-daily.timer apt-daily-upgrade.timer"
         generation = lab.exec("head", "-n", "1", "/var/lib/praho/apt-pause/timers").strip()
-        assert lab.exec("sh", "-c", armed).split() == [f"praho-apt-resume-{generation}.timer"]
+        assert generation == second
+        assert sorted(lab.exec("sh", "-c", armed).split()) == sorted(
+            [f"praho-apt-resume-{first}.timer", f"praho-apt-resume-{second}.timer"]
+        )
         assert report(lab)["controls"]["update_safety"] == "pass"
+        # The first run releasing its own hold leaves the second one's pause in place.
+        lab.exec(pause, "resume", first)
+        assert apt_timer_state(lab)[0] == "inactive inactive"
         lab.exec(pause, "resume")
         assert apt_timer_state(lab) == ("active active", "inactive", "")
         # With only the upgrade timer enabled, a retry still restores it.
@@ -770,19 +777,25 @@ def test_a_resume_that_cannot_restore_keeps_its_record_and_armed_resume_and_mark
         lab.exec("sh", "-c", f"sed -i '/bogus.timer/d' {record} 2>/dev/null; {pause} resume || true; rm -f {marker}")
 
 
-def test_a_pause_refuses_a_running_masked_timer_before_stopping_anything(lab: Lab) -> None:
+def test_a_pause_leaves_a_masked_timer_alone_and_still_pauses_the_other(lab: Lab) -> None:
     harden_webmin(lab)
     pause = "/usr/local/libexec/praho-apt-pause"
     try:
         lab.exec("systemctl", "start", "apt-daily.timer")
         lab.exec("systemctl", "mask", "--runtime", "apt-daily.timer")
-        out = lab.exec("sh", "-c", f"{pause} pause 3h 2>&1; echo rc=$?")
-        assert "rc=1" in out and "masked" in out, out
-        # Nothing was stopped, recorded or armed.
+        masked = "systemctl is-active apt-daily.timer || true"
+        before = lab.exec("sh", "-c", masked).strip()
+        generation = lab.exec(pause, "pause", "3h").strip()
+        # The masked timer could never be started again, so it is neither stopped nor recorded; the run goes on.
+        assert lab.exec("sh", "-c", masked).strip() == before
+        assert lab.exec("sh", "-c", "systemctl is-active apt-daily-upgrade.timer || true").strip() == "inactive"
+        assert "apt-daily.timer" not in lab.exec("tail", "-n", "+2", "/var/lib/praho/apt-pause/timers")
+        lab.exec(pause, "resume", generation)
         assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
-        assert lab.exec("sh", "-c", "test -e /var/lib/praho/apt-pause/timers || echo none").strip() == "none"
     finally:
-        lab.exec("sh", "-c", "systemctl unmask --runtime apt-daily.timer; systemctl start apt-daily.timer")
+        lab.exec(
+            "sh", "-c", f"systemctl unmask --runtime apt-daily.timer; {pause} resume || true; systemctl start apt-daily.timer"
+        )
 
 
 def test_platform_verifies_an_account_through_the_real_transport_and_refuses_a_drifted_one(lab: Lab) -> None:

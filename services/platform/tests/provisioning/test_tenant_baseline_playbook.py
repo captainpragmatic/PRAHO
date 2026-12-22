@@ -214,7 +214,11 @@ class UpdateSafetyTests(SimpleTestCase):
                         "tasks": [
                             {
                                 "ansible.builtin.import_role": {"name": "apt-pause", "tasks_from": "resume"},
-                                "vars": {"praho_apt_resume_fatal": fatal, "praho_apt_pause_program": str(program)},
+                                "vars": {
+                                    "praho_apt_resume_fatal": fatal,
+                                    "praho_apt_pause_program": str(program),
+                                    "praho_apt_pause_stack": ["1700000000000000001"],
+                                },
                             }
                         ],
                     }
@@ -264,8 +268,9 @@ class UpdateSafetyTests(SimpleTestCase):
         self.assertIs(resume["vars"]["praho_apt_resume_fatal"], False)
         tasks = yaml.safe_load((ROLES / "apt-pause/tasks/resume.yml").read_text())
         self.assertIn("praho_apt_resume_fatal | default(true)", tasks[0]["failed_when"])
-        # The marker is the locked program's own: no Ansible file step that could itself fail the handoff.
-        self.assertEqual(len(tasks), 1)
+        # The marker is the locked program's own: no Ansible file step that could itself fail the handoff. The only
+        # other step forgets the released hold.
+        self.assertEqual([task["name"] for task in tasks][1:], ["Forget the hold this run released"])
         self.assertIn('failed_marker=$state_dir/resume-failed', (ROLES / "apt-pause/files/praho-apt-pause").read_text())
         # Every other entrypoint keeps a failed resume fatal.
         for name in PACKAGE_ENTRYPOINTS:
@@ -287,4 +292,131 @@ class UpdateSafetyTests(SimpleTestCase):
         # One lock for both modes, and a resume bound to the pause that armed it.
         self.assertIn("flock 9", program)
         self.assertIn('/usr/local/libexec/praho-apt-pause resume "$generation"', program)
-        self.assertIn('[ "${content%%\n*}" != "$2" ]', program)
+        # The role releases only its own run's hold.
+        tasks = yaml.safe_load((ROLES / "apt-pause/tasks/resume.yml").read_text())
+        self.assertEqual(tasks[0]["ansible.builtin.command"]["argv"][2], "{{ praho_apt_pause_stack | last }}")
+
+    def test_nested_pauses_in_one_run_are_released_innermost_first(self) -> None:
+        # harden imports ssh-hardening: two holds in one run. Each resume releases its own, never the outer one.
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            log = state / "calls"
+            program = state / "praho-apt-pause"
+            program.write_text(f'#!/bin/sh\necho "$*" >> {log}\n')
+            program.chmod(0o700)
+            resume = {"ansible.builtin.import_role": {"name": "apt-pause", "tasks_from": "resume"}}
+            play = state / "play.yml"
+            play.write_text(
+                yaml.safe_dump(
+                    [
+                        {
+                            "hosts": "localhost",
+                            "connection": "local",
+                            "gather_facts": False,
+                            "vars": {"praho_apt_pause_program": str(program), "praho_apt_pause_stack": ["111", "222"]},
+                            "tasks": [resume, resume, resume],
+                        }
+                    ]
+                )
+            )
+            (state / "ansible.cfg").write_text("[defaults]\n")
+            env = {**os.environ, "ANSIBLE_ROLES_PATH": str(ROLES), "ANSIBLE_NOCOLOR": "1", "ANSIBLE_CONFIG": str(state / "ansible.cfg")}
+            result = subprocess.run(  # noqa: S603 -- fixed ansible-playbook and a test playbook
+                [str(Path(sys.executable).parent / "ansible-playbook"), "-i", "localhost,", "-e",
+                 f"ansible_python_interpreter={sys.executable}", str(play)],
+                env=env, capture_output=True, text=True, check=False, timeout=300,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+            # The third resume has nothing left to release.
+            self.assertEqual(log.read_text().splitlines(), ["resume 222", "resume 111"])
+
+    def run_pause_program(self, root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """The real program against stand-in systemd tools whose timer states live in ROOT/units."""
+        program = root / "praho-apt-pause"
+        program.write_text(
+            (ROLES / "apt-pause/files/praho-apt-pause").read_text().replace(
+                "state_dir=/var/lib/praho/apt-pause", f"state_dir={root}/state"
+            )
+        )
+        program.chmod(0o700)
+        return subprocess.run(  # noqa: S603 -- a copy of the program under test and stand-in tools
+            ["/bin/sh", str(program), *arguments],
+            env={**os.environ, "PATH": f"{root}/bin:/usr/bin:/bin", "UNITS": str(root / "units")},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+
+    def pause_fixture(self, root: Path, **units: str) -> None:
+        """units: name -> 'loaded active', 'loaded inactive' or 'masked inactive'."""
+        (root / "state").mkdir()
+        (root / "units").mkdir()
+        (root / "bin").mkdir()
+        for name, spec in units.items():
+            (root / "units" / name).write_text(spec)
+        tools = {
+            "flock": "exit 0",
+            "date": 'n=$(cat "$UNITS/../counter" 2>/dev/null || echo 1700000000000000000); n=$((n+1)); '
+            'echo $n > "$UNITS/../counter"; echo $n',
+            "systemd-run": 'for a; do case "$a" in --unit=*) u=${a#--unit=};; esac; done; '
+            'echo "loaded active" > "$UNITS/$u.timer"',
+            "systemctl": """case "$1" in
+  show) for f; do :; done; f="$UNITS/$f"; [ -f "$f" ] && cut -d' ' -f1 "$f" || echo not-found ;;
+  is-enabled) f="$UNITS/$2"; [ "$(cut -d' ' -f1 "$f" 2>/dev/null)" = masked ] && echo masked || echo enabled ;;
+  is-active) [ "$2" = --quiet ] && u=$3 || u=$2; s=$(cut -d' ' -f2 "$UNITS/$u" 2>/dev/null || echo inactive);
+    [ "$2" = --quiet ] || echo "$s"; [ "$s" = active ] ;;
+  start) l=$(cut -d' ' -f1 "$UNITS/$2"); [ "$l" = loaded ] && echo "loaded active" > "$UNITS/$2" ;;
+  stop) [ -f "$UNITS/$2" ] && { l=$(cut -d' ' -f1 "$UNITS/$2"); echo "$l inactive" > "$UNITS/$2"; }; exit 0 ;;
+  list-units) for f in "$UNITS"/praho-apt-resume-*; do [ -e "$f" ] && echo "${f##*/} loaded active waiting"; done ;;
+esac""",
+        }
+        for name, body in tools.items():
+            tool = root / "bin" / name
+            tool.write_text("#!/bin/sh\n" + body + "\n")
+            tool.chmod(0o755)
+
+    def state(self, root: Path, unit: str) -> str:
+        return (root / "units" / unit).read_text().split()[1]
+
+    def test_overlapping_runs_keep_the_timers_paused_until_the_last_one_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.pause_fixture(root, **{"apt-daily.timer": "loaded active", "apt-daily-upgrade.timer": "loaded active"})
+            first = self.run_pause_program(root, "pause", "3h")
+            second = self.run_pause_program(root, "pause", "3h")
+            self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+            generation_a, generation_b = first.stdout.strip(), second.stdout.strip()
+            self.assertNotEqual(generation_a, generation_b)
+            # The first run finishes while the second still installs packages: nothing comes back yet.
+            self.assertEqual(self.run_pause_program(root, "resume", generation_a).returncode, 0)
+            self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "inactive")
+            # The record now names the live hold, whose own resume is armed.
+            self.assertEqual((root / "state/timers").read_text().splitlines()[0], generation_b)
+            self.assertEqual(self.state(root, f"praho-apt-resume-{generation_b}.timer"), "active")
+            # The last hold releases: exactly what was running comes back, and the pause is forgotten.
+            self.assertEqual(self.run_pause_program(root, "resume", generation_b).returncode, 0)
+            self.assertEqual(self.state(root, "apt-daily.timer"), "active")
+            self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+            self.assertFalse((root / "state/timers").exists())
+
+    def test_a_masked_or_missing_timer_is_left_alone_and_never_fails_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.pause_fixture(root, **{"apt-daily.timer": "masked inactive", "apt-daily-upgrade.timer": "loaded active"})
+            paused = self.run_pause_program(root, "pause", "3h")
+            self.assertEqual(paused.returncode, 0, paused.stderr)
+            self.assertNotIn("apt-daily.timer", (root / "state/timers").read_text())
+            self.assertEqual(self.state(root, "apt-daily.timer"), "inactive")
+            self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "inactive")
+            self.assertEqual(self.run_pause_program(root, "resume", paused.stdout.strip()).returncode, 0)
+            # The masked timer stays as the operator left it; the other comes back.
+            self.assertEqual((root / "units/apt-daily.timer").read_text().split()[0], "masked")
+            self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.pause_fixture(root, **{"apt-daily-upgrade.timer": "loaded active"})  # apt-daily.timer not installed
+            paused = self.run_pause_program(root, "pause", "3h")
+            self.assertEqual(paused.returncode, 0, paused.stderr)
+            self.assertEqual(self.run_pause_program(root, "resume", paused.stdout.strip()).returncode, 0)
+            self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")

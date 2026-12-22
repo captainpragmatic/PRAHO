@@ -1,15 +1,19 @@
 #!/bin/sh
 # Managed by PRAHO (ADR-0078): pause the apt timers for a package-mutating run, and bring them back.
 #
-#   praho-apt-pause pause AFTER   record the timers to restore, arm a resume after AFTER, stop the timers
-#   praho-apt-pause resume [GEN]  start the recorded timers and forget the pause; with GEN, only that pause's own
+#   praho-apt-pause pause AFTER   hold the timers for this run: print its generation, arm a resume for it after AFTER
+#   praho-apt-pause resume GEN    release that run's hold; the timers come back only when no other run holds them
+#   praho-apt-pause resume        release every hold and bring the timers back (an operator's or a legacy resume)
 #
-# The record's first line is the generation of the pause that owns it. Every pause takes a new generation and arms
-# a resume bound to it, so a resume armed by an earlier, interrupted run can never act on a later pause, even if it
-# was already running when the later pause began. Both modes hold one lock for their whole critical section.
+# Overlapping runs each hold the pause under their own generation, in holders/GEN, with their own armed resume, so
+# the first run to finish never restarts the timers under another one still installing packages. The record's first
+# line is the generation of a live holder whose resume is armed; the rest is what to restore, decided by the first
+# hold only. A timer that is not loaded or is masked is left alone: nothing to pause or restore (update_safety in the
+# tenant report judges it). Both modes hold one lock for their whole critical section.
 set -eu
 state_dir=/var/lib/praho/apt-pause
 record=$state_dir/timers
+holders=$state_dir/holders
 # Left by a resume that could not bring every recorded timer back; cleared by the next resume that does. The tenant
 # report fails update_safety while it exists.
 failed_marker=$state_dir/resume-failed
@@ -17,6 +21,8 @@ timers="apt-daily.timer apt-daily-upgrade.timer"
 
 exec 9>"$state_dir/lock"
 flock 9
+mkdir -p "$holders"
+chmod 0700 "$holders"
 
 # recorded_timers CONTENT : the timers a record restores. A record without a numeric generation line holds only names.
 recorded_timers() {
@@ -28,72 +34,97 @@ recorded_timers() {
   esac
 }
 
+# managed TIMER : true for a timer this program may stop and start (loaded, not masked).
+managed() {
+  load=$(systemctl show -p LoadState --value "$1" 2>/dev/null) || load=""
+  [ "$load" = loaded ] || return 1
+  enabled=$(systemctl is-enabled "$1" 2>/dev/null) || true
+  case "$enabled" in masked|masked-runtime) return 1 ;; esac
+  return 0
+}
+
+# write_record GENERATION RESTORE : publish the record atomically.
+write_record() {
+  printf '%s\n%s\n' "$1" "$2" > "$record.new"
+  chmod 0600 "$record.new"
+  mv -f "$record.new" "$record"
+}
+
+# restore_all : start the recorded timers; on success forget the pause, else keep it and leave the marker.
+restore_all() {
+  [ -f "$record" ] || { rm -f "$failed_marker"; return 0; }
+  # Read in full before anything changes: a record that cannot be read is kept, never deleted.
+  content=$(cat "$record") || { echo "praho-apt-pause: cannot read the pause record" >&2; return 1; }
+  failures=""
+  for timer in $(recorded_timers "$content"); do
+    case "$timer" in
+      apt-daily.timer|apt-daily-upgrade.timer) systemctl start "$timer" || failures="$failures $timer" ;;
+      *) failures="$failures $timer" ;;
+    esac
+  done
+  # Every recorded timer is attempted. If any did not come back, the record stays for the next resume.
+  if [ -n "$failures" ]; then
+    printf 'praho-apt-pause: could not restore:%s\n' "$failures" | tee "$failed_marker.new" >&2
+    chmod 0600 "$failed_marker.new"
+    mv -f "$failed_marker.new" "$failed_marker"
+    return 1
+  fi
+  rm -f "$record" "$failed_marker"
+}
+
 case "${1:-}" in
   pause)
     after=${2:?usage: praho-apt-pause pause AFTER}
     generation=$(date +%s%N)
-    # Only the first pause decides what to restore: after an interrupted run the timers read stopped, which is not
-    # their real state. What comes back is exactly what was running; whether a timer is enabled is never changed.
+    # Only the first hold decides what to restore: under another hold, or after an interrupted run, the timers read
+    # stopped, which is not their real state. Whether a timer is enabled is never changed.
     if [ -f "$record" ]; then
       content=$(cat "$record") || { echo "praho-apt-pause: cannot read the pause record" >&2; exit 1; }
       restore=$(recorded_timers "$content")
     else
       restore=""
       for timer in $timers; do
-        # A timer that is not installed, or running while masked, could never be started again: refuse before
-        # anything is stopped.
-        load=$(systemctl show -p LoadState --value "$timer" 2>/dev/null) || load=""
-        [ "$load" = loaded ] || { echo "praho-apt-pause: $timer is not loaded ($load)" >&2; exit 1; }
+        managed "$timer" || continue
         state=$(systemctl is-active "$timer" 2>/dev/null) || true
         case "$state" in
-          active|activating|reloading|refreshing)
-            enabled=$(systemctl is-enabled "$timer" 2>/dev/null) || true
-            case "$enabled" in
-              masked|masked-runtime) echo "praho-apt-pause: $timer is running but masked" >&2; exit 1 ;;
-            esac
-            restore="$restore$timer
+          active|activating|reloading|refreshing) restore="$restore$timer
 " ;;
           inactive|failed|deactivating) ;;
           *) echo "praho-apt-pause: cannot read whether $timer is running" >&2; exit 1 ;;
         esac
       done
     fi
-    # Staged, then published only once its own resume is armed: until then the previous pause's resume stays valid.
-    printf '%s\n%s\n' "$generation" "$restore" > "$record.new"
-    chmod 0600 "$record.new"
     unit="praho-apt-resume-$generation"
+    # The hold exists only once its own resume is armed, so a run that dies here leaves nothing behind.
     systemd-run --quiet --unit="$unit" --on-active="$after" --timer-property=AccuracySec=1min \
       /usr/local/libexec/praho-apt-pause resume "$generation"
     systemctl is-active --quiet "$unit.timer"
-    mv -f "$record.new" "$record"
-    # Only now, with this pause's resume armed and owning the record, are older ones retired.
-    for old in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'); do
-      [ "$old" = "$unit.timer" ] || systemctl stop "$old" || true
+    : > "$holders/$generation"
+    write_record "$generation" "$restore"
+    for timer in $timers; do
+      if managed "$timer"; then systemctl stop "$timer"; fi
     done
-    for timer in $timers; do systemctl stop "$timer"; done
+    printf '%s\n' "$generation"
     ;;
   resume)
-    [ -f "$record" ] || exit 0
-    # Read in full before anything changes: a record that cannot be read is kept, never deleted.
-    content=$(cat "$record") || { echo "praho-apt-pause: cannot read the pause record" >&2; exit 1; }
-    if [ -n "${2:-}" ] && [ "${content%%
-*}" != "$2" ]; then exit 0; fi
-    failures=""
-    for timer in $(recorded_timers "$content"); do
-      case "$timer" in
-        apt-daily.timer|apt-daily-upgrade.timer) systemctl start "$timer" || failures="$failures $timer" ;;
-        *) failures="$failures $timer" ;;
-      esac
-    done
-    # Every recorded timer is attempted. If any did not come back, the record (and this pause's armed resume) stays.
-    if [ -n "$failures" ]; then
-      printf 'praho-apt-pause: could not restore:%s\n' "$failures" | tee "$failed_marker.new" >&2
-      chmod 0600 "$failed_marker.new"
-      mv -f "$failed_marker.new" "$failed_marker"
-      exit 1
-    fi
-    rm -f "$record" "$failed_marker"
-    if [ -z "${2:-}" ]; then
+    if [ -n "${2:-}" ]; then
+      case "$2" in ''|*[!0-9]*) echo "praho-apt-pause: bad generation" >&2; exit 2 ;; esac
+      rm -f "$holders/$2"
+      systemctl stop "praho-apt-resume-$2.timer" 2>/dev/null || true
+      # Another run still holds the pause: it keeps the timers stopped, and the record names its armed resume.
+      for other in "$holders"/*; do
+        [ -e "$other" ] || continue
+        if [ -f "$record" ]; then
+          content=$(cat "$record") || { echo "praho-apt-pause: cannot read the pause record" >&2; exit 1; }
+          write_record "${other##*/}" "$(recorded_timers "$content")"
+        fi
+        exit 0
+      done
+      restore_all
+    else
+      # An operator's resume releases every hold.
+      rm -f "$holders"/*
+      restore_all || exit 1
       for unit in $(systemctl list-units --all --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'); do
         systemctl stop "$unit" || true
       done

@@ -28,10 +28,18 @@
     mode: '0700'
 
 # One locked step records what to restore, arms a resume bound to this pause and stops the timers (see the program).
+# It prints this run's generation: the run later releases only its own hold (tasks/resume.yml).
 - name: Pause the apt timers
   ansible.builtin.command:
     argv: [/usr/local/libexec/praho-apt-pause, pause, "{{ praho_apt_resume_after | default('3h') }}"]
+  register: praho_apt_pause
   changed_when: false
+
+# A stack: a playbook that imports another (harden imports ssh-hardening) pauses twice in one run, and each
+# resume releases the innermost hold.
+- name: Remember this run's apt pause generation
+  ansible.builtin.set_fact:
+    praho_apt_pause_stack: "{{ (praho_apt_pause_stack | default([])) + [praho_apt_pause.stdout_lines | last] }}"
 
 # A run the timers already started is waited for, never interrupted. Any other holder of the dpkg lock is waited
 # for by each apt task's lock_timeout.
