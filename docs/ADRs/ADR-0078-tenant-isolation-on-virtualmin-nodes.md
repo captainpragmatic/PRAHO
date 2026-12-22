@@ -221,6 +221,23 @@ A tenant node is never moved back to a base profile.
 - Hardening refuses a node whose apt blacklist holds anything beyond the three panel packages, or whose upgrade timer
   is disabled.
 
+### Deploying and rolling back
+
+Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
+drops `legacy_security_admission`. Deploy order:
+
+1. Stop the Platform workers, so no old worker reads the server table while its column is dropped.
+2. Re-harden every node that is on a tenant profile, so it runs the node program this Platform expects (receipts with
+   node verdicts, `check-account`, `check-node`). A Platform ahead of its nodes refuses their receipts, and the
+   affected accounts wait in attention.
+3. Migrate and start Platform and its workers.
+
+Rollback is a forward fix, not a revert. The previous code still reads `legacy_security_admission` and does not
+know the tenant profiles, so reverting the code alone breaks every server query, and its hardening cannot serve a
+node selected for the tenant profile. A revert would need the reverse migration, which cannot recover the dropped
+admission grants, and every tenant selection moved back to a base profile, which would silently downgrade verified
+nodes. Neither is supported. A fault in this baseline is fixed by a new release on top of it.
+
 ## Not yet built
 
 - The kernel tier on a real host. One entrypoint runs it on an owned, hardened VM:
