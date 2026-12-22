@@ -217,13 +217,12 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
     def test_activation_checks_the_released_target_read_only_and_stops_on_drift(self):
         # The vhost is sealed for the ingress fence until target_activate releases it, so the target is judged
         # read-only after that release; drift stops before policy or the activation record (ADR-0078 section 5).
+        # First attempt: nothing about the activation is recorded yet, so the refusal must not lose what it decided.
         self.phase(
             "activating",
             cutover_committed_at=timezone.now(),
             barrier_state={
                 "target_domain_id": "987654321",
-                "component_target_activation_enabled": True,
-                "component_target_activation_issued": True,
                 "component_source_sealed": True,
                 "component_target_sealed": True,
             },
@@ -246,11 +245,19 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertEqual(order, ["target_activate"])
         self.assertEqual(node.call_args.kwargs, {"converge": False})
         self.migration.refresh_from_db()
-        self.assertNotIn("target_activation", self.migration.barrier_state)
-        # The node's activation is idempotent once active, so a resumed activation re-issues it and checks again.
+        # The decision and the node's confirmed activation survive the refusal; the activation record does not exist.
+        state = self.migration.barrier_state
+        self.assertIs(state["component_target_activation_issued"], True)
+        self.assertIs(state["component_target_activation_enabled"], True)
+        self.assertIs(state["component_target_activation_native_complete"], True)
+        self.assertNotIn("component_target_activation_complete", state)
+        # The policy changes while the move waits for review: the resumed activation keeps what the node already did,
+        # skips the native step, checks again and only then converges policy.
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
         with patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(order[1:], ["target_activate", "target_policy"])
+        self.assertEqual(order[1:], ["target_policy"])
         self.migration.refresh_from_db()
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 

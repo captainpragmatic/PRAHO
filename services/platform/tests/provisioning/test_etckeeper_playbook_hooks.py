@@ -13,7 +13,15 @@ from django.test import SimpleTestCase
 from apps.infrastructure.ansible_service import AnsibleService
 from tests.provisioning.test_virtualmin_transfer_playbooks import PLAYBOOKS, load
 
-READ_ONLY = frozenset({"virtualmin_usage_read.yml", "virtualmin_security_read.yml", "virtualmin_hosting_read.yml"})
+READ_ONLY = frozenset(
+    {
+        "virtualmin_usage_read.yml",
+        "virtualmin_security_read.yml",
+        "virtualmin_hosting_read.yml",
+        # A component target's read-only tenant check: no converge, no lock, nothing under /etc (ADR-0078 section 5).
+        "virtualmin_tenant_check.yml",
+    }
+)
 BEFORE = "Record configuration changes made before this run"
 CHOOSE = "Choose this run's etckeeper id"
 RUN_ID = (

@@ -469,9 +469,18 @@
   changed_when: false
   check_mode: false
 
+# The play is judged on the node's own verdicts; an account's drift or failed repair stays in the full report above,
+# which withholds admission until that account is fixed.
+- name: Read the node-wide tenant verdicts
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, check-node]
+  register: tenant_node_report
+  changed_when: false
+  check_mode: false
+
 - name: Require the tenant controls this play converges
   vars:
-    tenant_verdicts: "{{ (tenant_report.stdout | from_json).controls }}"
+    tenant_verdicts: "{{ (tenant_node_report.stdout | from_json).controls }}"
   ansible.builtin.assert:
     that:
       - tenant_verdicts[item] == 'pass'

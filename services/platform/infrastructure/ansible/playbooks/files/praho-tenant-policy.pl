@@ -19,6 +19,7 @@
 #                     node or run cannot be replayed); exits non-zero unless the account is a complete hosting account
 #                     with no drift
 #   check             one JSON report for the inspector and the health poll; changes nothing
+#   check-node        the same report with no account's drift folded in: the node's own verdicts
 #   mark-dirty        the dispatcher's only work: record which account changed; never waits
 #
 # Lock order, everywhere: the usage lock, then the tenant lock, then Virtualmin's own file locks.
@@ -151,7 +152,8 @@ if ($mode eq 'mark-dirty') {
     exit(0);
 }
 die "Unsupported tenant operation\n"
-    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check)\z/ && @ARGV == 1)
+    unless ($mode =~ /\A(?:apply-templates|converge-pending|converge-all|apply-reload|retry-failed|check|check-node)\z/
+            && @ARGV == 1)
         || ($mode eq 'converge' && @ARGV == 2 && $ARGV[1] =~ /\A[0-9]{1,20}\z/)
         || ($mode eq 'apply-modules' && @ARGV == 1)
         # The domain rule Platform validates with (VirtualminValidator.DOMAIN_PATTERN, lowercased): 63-byte labels.
@@ -1564,20 +1566,23 @@ sub tenant_dispatcher_ok {
     return 1;
 }
 
+# node_only: the node-wide verdicts alone, with no account's drift folded into the account-derived controls (shell,
+# gecos, cgi, htaccess, php_pool, logs): one customer's site is that account's problem, not the node's.
 sub tenant_check {
+    my ($node_only) = @_;
     my (%accounts, @drift);
     my %verdict = map { $_ => 'fail' } @controls;
     my @domains = tenant_top_domains();
     my %account_controls = map { $_ => 1 } qw(shell gecos cgi htaccess php_pool logs);
     my %failing;
-    for my $domain (@domains) {
+    for my $domain ($node_only ? () : @domains) {
         for my $control (tenant_account_drift($domain)) {
             $failing{$control}++;
             push @drift, "$domain->{'id'}:$control";
         }
     }
     # A PRAHO account that lost hosting features is not hidden by leaving the hosting set.
-    for my $domain (grep { !$_->{'parent'} && !$_->{'alias'} } &list_domains()) {
+    for my $domain ($node_only ? () : grep { !$_->{'parent'} && !$_->{'alias'} } &list_domains()) {
         push @drift, "$domain->{'id'}:scope" if tenant_missing_scope($domain);
     }
     $verdict{$_} = $failing{$_} ? 'fail' : 'pass' for keys %account_controls;
@@ -1619,8 +1624,8 @@ sub tenant_check {
 }
 
 my $json = JSON::PP->new->canonical;
-if ($mode eq 'check') {
-    print $json->encode(tenant_check()), "\n";
+if ($mode eq 'check' || $mode eq 'check-node') {
+    print $json->encode(tenant_check($mode eq 'check-node')), "\n";
     exit(0);
 }
 # check-account takes no lock: it only reads, and must never wait behind a holder (ADR-0078 section 5).
@@ -1695,7 +1700,7 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         print "PRAHO_TENANT_VERIFY ", $json->encode({
             schema => 1, identity => $identity, operation => $operation, domain => $name, domain_id => '',
             owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => 'Unknown account',
-            verified => JSON::PP::false, node => tenant_check()->{'controls'},
+            verified => JSON::PP::false, node => tenant_check(1)->{'controls'},
         }), "\n";
         exit(1);
     }
@@ -1720,6 +1725,14 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my $domain = &get_domain($id, undef, 1);
     my $owner = $domain ? tenant_user($domain) : [];
     my @drift = $ok && $domain ? tenant_account_drift($domain) : ();
+    if (!$converge && $ok && $domain) {
+        # A converge would refuse restored content that asks for more than the baseline allows; a read-only judgement
+        # must refuse it too, and so must a walk it could not finish.
+        for my $site (tenant_web_domains($domain)) {
+            my @refused = eval { tenant_htaccess_refusals($site, $owner) };
+            if ($@ || @refused) { push @drift, 'htaccess' unless grep { $_ eq 'htaccess' } @drift; }
+        }
+    }
     # The account must still be the top-level domain PRAHO named: a rename during the converge voids the receipt.
     my $same = $domain && $domain->{'dom'} eq $name && !$domain->{'parent'} && !$domain->{'alias'};
     $error ||= 'The account changed name during verification' if $ok && $domain && !$same;
@@ -1741,7 +1754,7 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         verified => $verified,
         # The node-wide verdicts as `check` reports them: Platform refuses the account while the node's own baseline
         # (dispatcher, update safety, CGI modules, kernel, files) no longer holds, between inspections.
-        node => tenant_check()->{'controls'},
+        node => tenant_check(1)->{'controls'},
     }), "\n";
     exit($verified ? 0 : 1);
 }

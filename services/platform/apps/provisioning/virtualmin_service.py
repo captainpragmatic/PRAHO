@@ -61,6 +61,7 @@ from .virtualmin_gateway import (
     classify_virtualmin_application_error,
     get_virtualmin_config,
     get_virtualmin_timeouts,
+    has_explicit_success,
     is_customer_domain_row,
 )
 from .virtualmin_models import (
@@ -177,7 +178,8 @@ def contain_unverified_domain(server: VirtualminServer, domain: str, correlation
     except Exception:
         logger.exception("🔥 [VirtualminService] Unverified %s could not be disabled", domain)
         return False
-    contained = result.is_ok() and result.unwrap().success
+    # Only an explicit success counts as contained: an ambiguous answer leaves the domain for an operator.
+    contained = result.is_ok() and result.unwrap().success and has_explicit_success(result.unwrap())
     if not contained:
         logger.error("🔥 [VirtualminService] Unverified %s stays enabled; an operator must contain it", domain)
     return contained

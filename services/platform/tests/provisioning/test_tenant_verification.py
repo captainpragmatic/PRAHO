@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import uuid
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
@@ -21,11 +23,16 @@ from apps.provisioning.node_security_profiles import BASE_PROFILE, LAB_PROFILE, 
 from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.tenant_verification import receipt_refusal, verify_account_tenancy
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
+from apps.provisioning.virtualmin_gateway import VirtualminResponse
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_models import VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
 from apps.provisioning.virtualmin_security import connection_identity
-from apps.provisioning.virtualmin_service import VirtualminAccountCreationData, VirtualminProvisioningService
+from apps.provisioning.virtualmin_service import (
+    VirtualminAccountCreationData,
+    VirtualminProvisioningService,
+    contain_unverified_domain,
+)
 from apps.provisioning.virtualmin_tasks import reconcile_virtualmin_service_state, retry_virtualmin_job
 from tests.factories.node_security_factories import attest_verified_destination, tenant_node
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
@@ -77,8 +84,14 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         # Only the lab profile may skip the kernel tier.
         skipped = self.receipt(node={**dict.fromkeys(TENANT_CONTROLS, "pass"), "kernel": "skipped"})
         self.assertIsNone(self.refusal(skipped, profile=LAB_PROFILE))
-        # An unknown control set or verdict is not a receipt.
-        for node in ({}, {**dict.fromkeys(TENANT_CONTROLS, "pass"), "extra": "pass"}, dict.fromkeys(TENANT_CONTROLS, "ok")):
+        # An unknown control set or verdict, or a verdict that is not a string, is not a receipt.
+        for node in (
+            {},
+            {**dict.fromkeys(TENANT_CONTROLS, "pass"), "extra": "pass"},
+            dict.fromkeys(TENANT_CONTROLS, "ok"),
+            {**dict.fromkeys(TENANT_CONTROLS, "pass"), "cgi": ["pass"]},
+            {**dict.fromkeys(TENANT_CONTROLS, "pass"), "cgi": {"pass": 1}},
+        ):
             with self.subTest(node=sorted(node)[:2]):
                 self.assertIn("unsupported", self.refusal(self.receipt(node=node)) or "")
 
@@ -141,6 +154,20 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         self.assertEqual(run.call_args.kwargs["timeout"], hosting_node_transport.TENANT_VERIFY_TIMEOUT)
         self.assertGreater(hosting_node_transport.TENANT_VERIFY_TIMEOUT, 180)
 
+    def test_a_read_only_check_runs_the_playbook_that_records_nothing(self) -> None:
+        from apps.provisioning import hosting_node_transport  # noqa: PLC0415
+
+        with patch.object(hosting_node_transport, "_run", return_value={}) as run:
+            hosting_node_transport.run_tenant_verification(
+                self.server, {"domain": "d", "operation": "o", "identity": "i"}, converge=False
+            )
+        self.assertEqual(run.call_args.args[1], "virtualmin_tenant_check.yml")
+        self.assertEqual(run.call_args.args[2]["tenant_action"], "check")
+        playbook = (Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/virtualmin_tenant_check.yml").read_text()
+        self.assertNotIn("praho-etckeeper-commit", playbook)
+        self.assertIn("check-account", playbook)
+        self.assertNotIn("- verify", playbook)
+
     def test_a_running_hosting_policy_execution_fences_verification_into_attention(self) -> None:
         # The transport refuses before any SSH: the result is "not completed", never verified.
         with (
@@ -159,6 +186,11 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         self.assertIn("virtualmin_tenant_verify.yml", AnsibleService.ALLOWED_PLAYBOOKS)
         self.assertTrue(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "verify"}))
         self.assertFalse(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "converge"}))
+        # Each playbook takes only its own action: the recorded one never runs a check, the check never converges.
+        self.assertFalse(transport_allows("virtualmin_tenant_verify.yml", {"tenant_action": "check"}))
+        self.assertIn("virtualmin_tenant_check.yml", AnsibleService.ALLOWED_PLAYBOOKS)
+        self.assertTrue(transport_allows("virtualmin_tenant_check.yml", {"tenant_action": "check"}))
+        self.assertFalse(transport_allows("virtualmin_tenant_check.yml", {"tenant_action": "verify"}))
 
     def test_the_node_row_is_read_afresh_so_a_newly_selected_profile_is_asked(self) -> None:
         stale = VirtualminServer.objects.get(pk=self.server.pk)
@@ -263,6 +295,20 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(len(gateway.get_calls("delete-domain")), 0)
         self.assertFalse(gateway.domain_state_of("new.example.com").enabled)
         self.assertIs(job.result["re_disabled"], True)
+
+    def test_only_an_explicit_disable_counts_as_contained(self) -> None:
+        # A bare JSON answer with no success marker is ambiguous: the domain is left for an operator, never recorded
+        # as contained.
+        def answer(data: dict[str, object]) -> SimpleNamespace:
+            response = VirtualminResponse(
+                success=True, data=data, raw_response="{}", http_status=200, execution_time=0.0,
+                program="disable-domain", server_hostname=self.server.hostname,
+            )
+            return SimpleNamespace(call=lambda *_args, **_kwargs: Ok(response))
+
+        for data, contained in (({}, False), ({"status": "success"}, True)):
+            with self.subTest(data=data), patch(GATEWAY, return_value=answer(data)):
+                self.assertIs(contain_unverified_domain(self.server, "new.example.com"), contained)
 
     def test_the_same_create_activates_once_the_node_verifies(self) -> None:
         service = Service.objects.create(

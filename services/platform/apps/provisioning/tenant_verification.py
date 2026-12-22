@@ -123,7 +123,7 @@ def _well_formed(receipt: object) -> bool:
         and all(type(entry) is str for entry in receipt["drift"])
         and isinstance(receipt["node"], dict)
         and set(receipt["node"]) == TENANT_CONTROLS
-        and all(verdict in VERDICTS for verdict in receipt["node"].values())
+        and all(type(verdict) is str and verdict in VERDICTS for verdict in receipt["node"].values())
     )
 
 

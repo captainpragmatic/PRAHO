@@ -846,6 +846,22 @@ class BaseProfileDestinationTests(MigrationTestBase):
         self.assertIn("tenant isolation baseline", restore_destination_refusal(self.account, self.target, force=False) or "")
         self.assertNotIn(self.target, VirtualminMigrationService.eligible_targets(self.account))
 
+    def test_a_base_profile_proof_never_combines_with_a_tenant_selection_read_a_moment_later(self) -> None:
+        # The proof is judged and the profile read from one row: with two reads, a selection landing between them
+        # would pair the v2 proof with the v3 profile.
+        from django.db import connection  # noqa: PLC0415
+        from django.test.utils import CaptureQueriesContext  # noqa: PLC0415
+
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+
+        self._to_base_profile()
+        table = VirtualminServer._meta.db_table
+        with CaptureQueriesContext(connection) as queries:
+            refusal = new_destination_refusal(self.target)
+        self.assertIn("tenant isolation baseline", refusal or "")
+        reads = [query["sql"] for query in queries.captured_queries if f'FROM "{table}"' in query["sql"]]
+        self.assertEqual(len(reads), 1, reads)
+
     def test_moved_to_the_tenant_profile_hardened_and_inspected_it_is_admitted_again(self) -> None:
         from apps.provisioning.node_security_profiles import TENANT_PROFILE  # noqa: PLC0415
         from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415

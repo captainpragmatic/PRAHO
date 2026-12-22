@@ -1907,6 +1907,33 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.verify("187")[0], 0)
         self.assertEqual(self.run_program("check-account", "judged.test", "op-c", self.NODE).returncode, 0)
 
+    def test_check_account_refuses_restored_content_a_converge_would_refuse(self) -> None:
+        home = self.root / "homes/restored"
+        (home / "public_html/blog").mkdir(parents=True)
+        self.account("189", "restored", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home=str(home), field_praho_seed="PRAHO=x")
+        self.vhost("189", dirs=[f"{home}/public_html"], scriptalias=[])
+        self.assertEqual(self.verify("189")[0], 0)
+        # The vhost is compliant; only the restored content asks for more than the baseline allows.
+        (home / "public_html/blog/.htaccess").write_text("Options +ExecCGI\n")
+        result = self.run_program("check-account", self.domain("189")["dom"], "op-c", self.NODE)
+        evidence = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        self.assertIs(evidence["verified"], False)
+        self.assertIn("htaccess", evidence["drift"])
+        self.assertFalse((self.root / "tenant/failed/189").exists())
+
+    def test_the_node_verdicts_leave_out_one_accounts_drift_and_keep_the_nodes_own(self) -> None:
+        self.account("190", "drifted", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/drifted", field_praho_seed="PRAHO=x")
+        self.vhost("190", dirs=[], scriptalias=[])
+        self.assertEqual(self.check()["controls"]["shell"], "fail")
+        node = self.run_program("check-node")
+        self.assertEqual(node.returncode, 0, node.stderr)
+        self.assertEqual(json.loads(node.stdout)["controls"]["shell"], "pass")
+        self.assertEqual(json.loads(node.stdout)["accounts"]["drift"], [])
+        # An Apache reload still pending is the node's own: it fails htaccess in the node verdicts too.
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/apache-reload-pending").write_text("1\n")
+        self.assertEqual(json.loads(self.run_program("check-node").stdout)["controls"]["htaccess"], "fail")
+
     def test_verify_refuses_a_praho_account_that_lost_hosting_features(self) -> None:
         for missing in ("unix", "web", "dir"):
             with self.subTest(missing=missing):

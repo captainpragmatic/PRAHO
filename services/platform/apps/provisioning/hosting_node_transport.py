@@ -43,9 +43,10 @@ def _run(
 def run_tenant_verification(
     server: VirtualminServer, request: dict[str, Any], *, converge: bool = True
 ) -> dict[str, Any]:
+    # A read-only check has its own playbook: it changes nothing under /etc, so it carries no etckeeper bracket.
     return _run(
         server,
-        "virtualmin_tenant_verify.yml",
+        "virtualmin_tenant_verify.yml" if converge else "virtualmin_tenant_check.yml",
         {"tenant_action": "verify" if converge else "check", "tenant_request": request},
         "PRAHO_TENANT_VERIFY_RESULT",
         timeout=TENANT_VERIFY_TIMEOUT,

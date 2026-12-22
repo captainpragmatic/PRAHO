@@ -1,0 +1,34 @@
+---
+- name: Judge one account's tenant isolation baseline read-only, with no converge, lock or /etc change (ADR-0078)
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    # A read-only judgement for an account whose files another owner holds still (a component target's sealed
+    # vhost): nothing under /etc changes, so it carries no etckeeper bracket (ADR-0077 covers mutating runs).
+    - name: Validate the fixed check request
+      ansible.builtin.assert:
+        that:
+          - tenant_action == 'check'
+          - tenant_request is mapping
+          - tenant_request.keys() | sort == ['domain', 'identity', 'operation']
+          - tenant_request.domain is string and tenant_request.domain is match('^[a-z0-9][a-z0-9.-]{0,252}$')
+          - tenant_request.operation is string and tenant_request.operation is match('^[A-Za-z0-9-]{1,64}$')
+          - tenant_request.identity is string and tenant_request.identity is match('^[0-9a-f]{64}$')
+    # The same receipt as verify, from a judgement that never converges, locks or records anything. A refusal still
+    # prints its evidence; Platform alone decides.
+    - name: Judge the account read-only
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/perl
+          - /usr/local/libexec/praho-tenant-policy
+          - check-account
+          - "{{ tenant_request.domain }}"
+          - "{{ tenant_request.operation }}"
+          - "{{ tenant_request.identity }}"
+      register: tenant_verify
+      changed_when: false
+      failed_when: tenant_verify.stdout_lines | select('match', '^PRAHO_TENANT_VERIFY ') | list | length != 1
+    - name: Return the bounded verify receipt
+      ansible.builtin.debug:
+        msg: "PRAHO_TENANT_VERIFY_RESULT={{ (tenant_verify.stdout_lines | select('match', '^PRAHO_TENANT_VERIFY ') | first)[20:] | b64encode }}"
