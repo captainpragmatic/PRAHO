@@ -1669,8 +1669,11 @@ if ($mode eq 'apply-reload') {
     print "PRAHO_TENANT_RELOAD reloaded=$reloaded\n";
     exit(0);
 }
-# A reload an earlier run could not finish comes first.
-eval { &require_apache(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
+# A reload an earlier run could not finish comes first, except in a read-only judgement: that reports the pending
+# reload (htaccess fails) and leaves it for a repair.
+if ($mode ne 'check-account') {
+    eval { &require_apache(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
+}
 if ($mode eq 'apply-templates') {
     my $changed = tenant_apply_templates();
     print "PRAHO_TENANT_TEMPLATES changed=$changed\n";

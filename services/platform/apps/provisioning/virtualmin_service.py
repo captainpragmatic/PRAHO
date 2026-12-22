@@ -1831,7 +1831,7 @@ class VirtualminProvisioningService:
         disabled = gateway.call(
             "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
         )
-        contained = disabled.is_ok() and disabled.unwrap().success
+        contained = disabled.is_ok() and disabled.unwrap().success and has_explicit_success(disabled.unwrap())
         job.mark_attention(
             tenancy.unwrap_err(), {**response_data, "tenant_refused": tenancy.unwrap_err(), "re_disabled": contained}
         )

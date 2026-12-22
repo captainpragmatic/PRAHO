@@ -824,7 +824,8 @@ def _gate_round_trip(lab: Lab, verify_account_tenancy: object) -> None:
         receipt = verified.unwrap()
         assert receipt["verified"] is True and receipt["domain"] == domain and receipt["operation"] == "lab-gate-1"
         identity = receipt["domain_id"]
-        # The read-only check (a component target's) answers the same receipt through its own playbook, records
+        # The read-only check (a component target's) answers the same receipt through its own playbook, the one in
+        # virtualmin_tenant_check.yml; it records
         # nothing under /etc and leaves a drifted shell as it found it.
         commits = lab.exec("sh", "-c", "cd /etc && git rev-list --count HEAD 2>/dev/null || echo none").strip()
         # usermod does not pass through Virtualmin's post_command, so no repair is queued behind the probe.

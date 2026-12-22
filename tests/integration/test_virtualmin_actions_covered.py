@@ -362,7 +362,7 @@ class TestEveryActionIsCovered:
 
     def test_every_node_playbook_is_named_by_a_lab_test(self) -> None:
         playbooks = [path.name for path in PLAYBOOKS.glob("virtualmin_*.yml")] + ["virtualmin.yml"]
-        assert len(playbooks) == 33, "a new playbook: it needs a lab test, then update this count"
+        assert len(playbooks) == 34, "a new playbook: it needs a lab test, then update this count"
         assert "virtualmin_api_user_tasks.yml" in playbooks
         assert "virtualmin_account_name_neutral.yml" in playbooks
         assert {"virtualmin_firewall.yml", "virtualmin_security_read.yml", "virtualmin_security_enroll.yml"} <= set(

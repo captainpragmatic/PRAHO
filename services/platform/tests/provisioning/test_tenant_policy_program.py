@@ -1921,6 +1921,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("htaccess", evidence["drift"])
         self.assertFalse((self.root / "tenant/failed/189").exists())
 
+    def test_check_account_reports_a_pending_reload_and_leaves_it_for_a_repair(self) -> None:
+        self.account("191", "pending", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/pending", field_praho_seed="PRAHO=x")
+        self.vhost("191", dirs=[], scriptalias=[])
+        self.assertEqual(self.verify("191")[0], 0)
+        (self.root / "tenant/apache-reload-pending").write_text("1\n")
+        result = self.run_program("check-account", self.domain("191")["dom"], "op-c", self.NODE)
+        evidence = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        # Judged, never repaired: the obligation stays and the node verdicts carry it.
+        self.assertTrue((self.root / "tenant/apache-reload-pending").exists())
+        self.assertEqual(evidence["node"]["htaccess"], "fail")
+
     def test_the_node_verdicts_leave_out_one_accounts_drift_and_keep_the_nodes_own(self) -> None:
         self.account("190", "drifted", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/drifted", field_praho_seed="PRAHO=x")
         self.vhost("190", dirs=[], scriptalias=[])

@@ -477,6 +477,8 @@
   register: tenant_node_report
   changed_when: false
   check_mode: false
+  # A dry run may face the previous program, which has no check-node; its assertion below is skipped there anyway.
+  when: not ansible_check_mode
 
 - name: Require the tenant controls this play converges
   vars:

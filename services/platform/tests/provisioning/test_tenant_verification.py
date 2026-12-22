@@ -367,6 +367,26 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
         self.assertIs(job.result["re_disabled"], True)
 
+    def test_an_ambiguous_disable_after_a_refused_enable_is_not_recorded_as_contained(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        real = gateway._handle_disable_domain
+
+        def bare(params: dict[str, object]) -> dict[str, object]:
+            real(params)
+            return {}  # a JSON answer with no success marker
+
+        with (
+            patch.object(gateway, "_handle_disable_domain", side_effect=bare),
+            patch(GATEWAY, return_value=gateway),
+            tenant_node(**REFUSED),
+        ):
+            reconcile_virtualmin_service_state(str(self.service.id))
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertIs(job.result["re_disabled"], False)
+
     def test_a_retried_enable_is_gated_and_contained_like_the_first(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])

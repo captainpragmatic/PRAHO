@@ -289,7 +289,8 @@ class UpdateSafetyTests(SimpleTestCase):
 
     def test_the_pause_program_owns_its_record_and_starts_only_the_two_apt_timers(self) -> None:
         program = (ROLES / "apt-pause/files/praho-apt-pause").read_text()
-        self.assertIn("apt-daily.timer|apt-daily-upgrade.timer)\n        if managed \"$timer\"; then systemctl start", program)
+        self.assertIn("apt-daily.timer|apt-daily-upgrade.timer)\n        case \"$(timer_state \"$timer\")\" in", program)
+        self.assertIn('managed) systemctl start "$timer" || failures="$failures $timer" ;;', program)
         # One lock for both modes, and a resume bound to the pause that armed it.
         self.assertIn("flock 9", program)
         self.assertIn('/usr/local/libexec/praho-apt-pause resume "$generation"', program)
@@ -448,20 +449,46 @@ esac""",
         self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
         self.assertFalse((root / "state/timers").exists())
 
+    @staticmethod
+    def armed_retries(root: Path, generation: str) -> list[str]:
+        return [
+            unit.name
+            for unit in (root / "units").glob(f"praho-apt-resume-{generation}-retry-*.timer")
+            if unit.read_text().split()[1] == "active"
+        ]
+
     def test_a_last_release_that_cannot_restore_keeps_a_resume_armed(self) -> None:
         root = self.two_running_timers()
-        generation = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        first = self.run_pause_program(root, "pause", "3h").stdout.strip()
         (root / "start-fails").write_text("")
-        failed = self.run_pause_program(root, "resume", generation)
+        failed = self.run_pause_program(root, "resume", first)
         self.assertNotEqual(failed.returncode, 0)
         self.assertTrue((root / "state/timers").exists())
         self.assertTrue((root / "state/resume-failed").exists())
-        armed = [unit.name for unit in (root / "units").glob("praho-apt-resume-*") if "active" in unit.read_text()]
-        self.assertTrue(armed, "no resume stays armed after a failed restore")
+        self.assertEqual(len(self.armed_retries(root, first)), 1, "no resume stays armed after a failed restore")
+        # A second failed retry arms the next one.
+        self.assertNotEqual(self.run_pause_program(root, "resume", first).returncode, 0)
+        self.assertEqual(len(self.armed_retries(root, first)), 2)
+        # A newer run holds the pause when the retry finally can restore: the retry never releases that newer hold.
         (root / "start-fails").unlink()
-        self.assertEqual(self.run_pause_program(root, "resume").returncode, 0)
+        second = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        self.assertEqual(self.run_pause_program(root, "resume", first).returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "inactive")
+        self.assertEqual(self.run_pause_program(root, "resume", second).returncode, 0)
         self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
         self.assertFalse((root / "state/resume-failed").exists())
+
+    def test_an_unreadable_timer_during_a_restore_is_a_failure_that_keeps_its_retry(self) -> None:
+        root = self.two_running_timers()
+        generation = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        (root / "show-fails").write_text("")
+        self.assertNotEqual(self.run_pause_program(root, "resume", generation).returncode, 0)
+        self.assertTrue((root / "state/resume-failed").exists())
+        self.assertTrue((root / "state/timers").exists())
+        self.assertEqual(len(self.armed_retries(root, generation)), 1)
+        (root / "show-fails").unlink()
+        self.assertEqual(self.run_pause_program(root, "resume", generation).returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
 
     def test_an_unreadable_timer_state_stops_the_pause_instead_of_dropping_the_timer(self) -> None:
         root = self.two_running_timers()

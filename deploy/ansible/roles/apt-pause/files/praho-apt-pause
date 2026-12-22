@@ -36,18 +36,28 @@ recorded_timers() {
   esac
 }
 
-# managed TIMER : true for a timer this program may stop and start, false for one confirmed missing or masked. A
-# state systemd cannot report is never taken as "missing": the run stops instead.
-managed() {
-  load=$(systemctl show -p LoadState --value "$1") || { echo "praho-apt-pause: cannot read $1" >&2; exit 1; }
+# timer_state TIMER : "managed" for a timer this program may stop and start, "absent" for one confirmed missing or
+# masked, "unknown" when systemd cannot say. Unknown is never taken as absent: a pause stops, a restore counts it as a
+# failure and keeps its retry.
+timer_state() {
+  load=$(systemctl show -p LoadState --value "$1" 2>/dev/null) || { echo unknown; return 0; }
   case "$load" in
     loaded) ;;
-    not-found|masked) return 1 ;;
-    *) echo "praho-apt-pause: $1 is $load" >&2; exit 1 ;;
+    not-found|masked) echo absent; return 0 ;;
+    *) echo unknown; return 0 ;;
   esac
   enabled=$(systemctl is-enabled "$1" 2>/dev/null) || true
-  case "$enabled" in masked|masked-runtime) return 1 ;; esac
-  return 0
+  case "$enabled" in masked|masked-runtime) echo absent ;; *) echo managed ;; esac
+}
+
+# managed TIMER : for a pause; an unknown state stops the run.
+managed() {
+  state=$(timer_state "$1")
+  case "$state" in
+    managed) return 0 ;;
+    absent) return 1 ;;
+    *) echo "praho-apt-pause: cannot read $1" >&2; exit 1 ;;
+  esac
 }
 
 # write_record GENERATION RESTORE : publish the record atomically.
@@ -67,7 +77,11 @@ restore_all() {
     case "$timer" in
       # One masked or removed since it was recorded has nothing to come back to.
       apt-daily.timer|apt-daily-upgrade.timer)
-        if managed "$timer"; then systemctl start "$timer" || failures="$failures $timer"; fi ;;
+        case "$(timer_state "$timer")" in
+          managed) systemctl start "$timer" || failures="$failures $timer" ;;
+          absent) ;;
+          *) failures="$failures $timer" ;;
+        esac ;;
       *) failures="$failures $timer" ;;
     esac
   done
@@ -132,9 +146,14 @@ case "${1:-}" in
       if restore_all; then
         systemctl stop "praho-apt-resume-$2.timer" 2>/dev/null || true
       else
-        # The last hold could not bring the timers back: a fresh resume stays armed until one does.
-        systemd-run --quiet --unit="praho-apt-resume-retry-$(date +%s%N)" --on-active=15min \
-          --timer-property=AccuracySec=1min /usr/local/libexec/praho-apt-pause resume || true
+        # The last hold could not bring the timers back. It is held again under its own generation with a fresh
+        # resume, so the retry goes through this same holder-aware release (never past a newer run's hold) and arms
+        # the next retry if it fails too.
+        : > "$holders/$2"
+        retry="praho-apt-resume-$2-retry-$(date +%s%N)"
+        systemd-run --quiet --unit="$retry" --on-active=15min --timer-property=AccuracySec=1min \
+          /usr/local/libexec/praho-apt-pause resume "$2"
+        systemctl is-active --quiet "$retry.timer"
         exit 1
       fi
     else
