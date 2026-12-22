@@ -199,10 +199,14 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
         )
         reconcile_virtualmin_service_state(str(self.service.pk))
         self.assertTrue(ServiceManagementService.manage_service(str(self.service.pk), "resume").is_ok())
+        # A lost disable response can leave the native target enabled whatever the database says.
+        self.target_gateway.call("enable-domain", domain_state_params(self.account.domain))
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
         with tenant_node(verified=False, drift=["1001:php"], error=""):
             refused = reconcile_virtualmin_service_state(str(self.service.pk))
         self.assertEqual(refused["action"], "migration_policy")
         self.assertIn("did not converge", refused["error"])
+        self.assertIs(refused["re_disabled"], True)
         self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")

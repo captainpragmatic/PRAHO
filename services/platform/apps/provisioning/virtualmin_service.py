@@ -135,16 +135,26 @@ def create_domain_params(  # noqa: PLR0913  # One keyword per remote.cgi paramet
     recovery_seed: str,
     disk_quota_mb: int | None,
     bandwidth_quota_mb: int | None,
+    seed_field: bool = True,
 ) -> dict[str, str]:
-    """The create-domain parameters for one account (the contract suite sends exactly these)."""
+    """The create-domain parameters for one account (the contract suite sends exactly these).
+
+    seed_field: the node runs the tenant program, whose apply-templates declares the root-only custom field. A node
+    without it (a base profile finishing an admitted migration) never declared the field, so the seed stays in the
+    description there, as before the tenant baseline.
+    """
+    seed: dict[str, str] = (
+        # GECOS carries the description; the seed goes to the root-only custom field (ADR-0078).
+        {"desc": NEUTRAL_ACCOUNT_DESCRIPTION, "field-" + RECOVERY_SEED_FIELD: recovery_seed}
+        if seed_field
+        else {"desc": recovery_seed}
+    )
     params = {
         "domain": domain,
         "user": username,
         "pass": password,
         "template": template,
-        # GECOS carries the description; the seed goes to the root-only custom field (ADR-0078).
-        "desc": NEUTRAL_ACCOUNT_DESCRIPTION,
-        "field-" + RECOVERY_SEED_FIELD: recovery_seed,
+        **seed,
         "no-email": "",
         # Explicit flags prevent mutable templates/defaults from introducing
         # customer Webmin, mail/DNS or additional plugins on a web destination.
@@ -153,6 +163,32 @@ def create_domain_params(  # noqa: PLR0913  # One keyword per remote.cgi paramet
     # Disk in KiB and bandwidth in bytes; zero and the -1 sentinel mean unlimited (shared with recovery).
     params.update(quota_parameters(disk_quota_mb, bandwidth_quota_mb))
     return params
+
+
+def contain_unverified_domain(server: VirtualminServer, domain: str, correlation_id: str = "") -> bool:
+    """Disable one exact domain that failed its tenant verification; True only when the node confirmed it.
+
+    The domain and its content are kept for the operator; it only stops serving while it waits (ADR-0078).
+    """
+    try:
+        result = VirtualminGateway(VirtualminConfig(server=server)).call(
+            "disable-domain", domain_state_params(domain), correlation_id=correlation_id
+        )
+    except Exception:
+        logger.exception("🔥 [VirtualminService] Unverified %s could not be disabled", domain)
+        return False
+    contained = result.is_ok() and result.unwrap().success
+    if not contained:
+        logger.error("🔥 [VirtualminService] Unverified %s stays enabled; an operator must contain it", domain)
+    return contained
+
+
+def declares_seed_field(server: VirtualminServer) -> bool:
+    """Whether the node's selected profile runs the tenant program that declares the recovery-seed field."""
+    from .node_security_profiles import has_tenant_baseline  # noqa: PLC0415 -- light module
+    from .virtualmin_security import selected_profile  # noqa: PLC0415 -- app cycle
+
+    return has_tenant_baseline(selected_profile(VirtualminServer.objects.get(pk=server.pk)))
 
 
 def _clear_idempotency_key(idempotency_key: str | None, *, operation: str, domain: str) -> None:
@@ -617,6 +653,7 @@ class VirtualminProvisioningService:
     @staticmethod
     def _creation_parameters(account: VirtualminAccount, job: VirtualminProvisioningJob) -> dict[str, Any]:
         params = create_domain_params(
+            seed_field=declares_seed_field(account.server),
             domain=account.domain,
             username=account.virtualmin_username,
             password=account.get_password(),
@@ -719,12 +756,14 @@ class VirtualminProvisioningService:
                         account, job, account.server, retry=settle_created is not None
                     )
                     if refusal is not None:
+                        # Kept for the operator, but not serving while it waits.
+                        contained = contain_unverified_domain(account.server, account.domain, job.correlation_id)
                         park_changed_binding(
                             created_binding,
                             job.pk,
                             native_outcome="created",
                             reason=refusal,
-                            response_data=response.data,
+                            response_data={**response.data, "tenant_refused": refusal, "re_disabled": contained},
                         )
                         return Err(refusal, retriability=Retriability.UNKNOWN)
                     if settle_created is not None:
@@ -1739,7 +1778,14 @@ class VirtualminProvisioningService:
         # An adopted domain is held to the same tenant baseline as a fresh one before it serves (ADR-0078).
         refusal, unverified = VirtualminProvisioningService._created_tenancy(account, job, job.server, retry=True)
         if refusal is not None:
-            park_changed_binding(binding, job.pk, native_outcome="adopted", reason=refusal)
+            contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+            park_changed_binding(
+                binding,
+                job.pk,
+                native_outcome="adopted",
+                reason=refusal,
+                response_data={"tenant_refused": refusal, "re_disabled": contained},
+            )
             return Err(refusal, retriability=Retriability.UNKNOWN)
         with transaction.atomic():
             target = lock_create_retry_node(account, job)
@@ -1821,11 +1867,7 @@ class VirtualminProvisioningService:
                         status="error", status_message=tenancy.unwrap_err()[:255], updated_at=timezone.now()
                     )
                     # Contain the exact created domain while it waits for an operator; the domain itself is kept.
-                    contained = VirtualminGateway(VirtualminConfig(server=account.server)).call(
-                        "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
-                    )
-                    if contained.is_err() or not contained.unwrap().success:
-                        logger.error("🔥 [VirtualminService] Unverified create %s stays enabled", account.domain)
+                    contain_unverified_domain(account.server, account.domain, job.correlation_id)
                     logger.error(
                         "🔥 [VirtualminService] Restored create %s not verified: %s",
                         account.domain,

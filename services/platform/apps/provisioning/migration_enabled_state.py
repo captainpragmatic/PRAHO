@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -255,7 +255,18 @@ def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct owne
             tenancy = verify_account_tenancy(migration.target_server, account.domain, f"{migration.pk}-policy")
             policy = current_policy(account)
             if tenancy.is_err() and policy.enabled:
-                return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err()}
+                # The native target may already be enabled (a lost disable response): apply OFF, keep the record.
+                try:
+                    apply_target_policy(migration, replace(policy, enabled=False))
+                    contained = True
+                except (ValueError, RuntimeError):
+                    contained = False
+                return {
+                    "success": False,
+                    "action": "migration_policy",
+                    "error": tenancy.unwrap_err(),
+                    "re_disabled": contained,
+                }
         try:
             apply_target_policy(migration, policy)
             _record_account_policy(account, policy)

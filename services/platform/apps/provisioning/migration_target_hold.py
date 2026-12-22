@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .virtualmin_gateway import listing_attribute
 from .virtualmin_pair_restore import run_pair_step
 from .virtualmin_restore_policy import prepare_restore_params
-from .virtualmin_service import create_domain_params, generate_virtualmin_parameter_secret
+from .virtualmin_service import create_domain_params, declares_seed_field, generate_virtualmin_parameter_secret
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -184,6 +184,7 @@ def restore_held_target(
     recorded_id = migration.barrier_state.get("target_domain_id")
     if not recorded_id:
         params = create_domain_params(
+            seed_field=declares_seed_field(migration.target_server),
             domain=migration.account.domain,
             username=migration.account.virtualmin_username,
             password=generate_virtualmin_parameter_secret(lambda: secrets.token_urlsafe(48)),

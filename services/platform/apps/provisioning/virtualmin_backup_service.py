@@ -1267,7 +1267,12 @@ class VirtualminBackupService:
         # A restored account (active or suspended) is held to the tenant baseline before the restore completes.
         tenancy = verify_account_tenancy(target_server, account.domain, restore_operation(account, target_server))
         if tenancy.is_err():
-            return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
+            from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
+
+            # The restored content is kept for review, but does not serve while it waits.
+            contained = contain_unverified_domain(target_server, account.domain)
+            suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
+            return Err(tenancy.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         return Ok(None)
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:

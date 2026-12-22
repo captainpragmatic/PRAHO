@@ -238,9 +238,11 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(job.status, "attention")
         self.assertIn("did not converge", job.status_message)
         self.assertNotEqual(job.account.status, "active")
-        # The created domain is kept for the operator, never deleted or re-created.
+        # The created domain is kept for the operator, never deleted or re-created, and does not serve meanwhile.
         self.assertEqual(len(gateway.get_calls("create-domain")), 1)
         self.assertEqual(len(gateway.get_calls("delete-domain")), 0)
+        self.assertFalse(gateway.domain_state_of("new.example.com").enabled)
+        self.assertIs(job.result["re_disabled"], True)
 
     def test_the_same_create_activates_once_the_node_verifies(self) -> None:
         service = Service.objects.create(
@@ -273,6 +275,8 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(job.status, "attention")
         self.assertNotEqual(self.account.status, "active")
         self.assertEqual(len(gateway.get_calls("create-domain")), 0)
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        self.assertIs(job.result["re_disabled"], True)
 
     def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
         self.account.status = "suspended"
@@ -315,7 +319,10 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
 
     def test_a_restore_is_never_verified_without_the_node_receipt(self) -> None:
         listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
         with (
+            patch(GATEWAY, return_value=gateway),
             patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
             patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
         ):
@@ -327,6 +334,8 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
                 verified = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
         self.assertIs(refused.retriability, Retriability.UNKNOWN)
         self.assertIn("did not converge", refused.unwrap_err())
+        # The restored content is kept for review but stops serving.
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         self.assertIn("another operation", replayed.unwrap_err())
         self.assertTrue(verified.is_ok())
 
@@ -363,3 +372,37 @@ class TenantNodeAttestationTests(VirtualminTaskTestBase):
         with tenant_node(identity=before):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1")
         self.assertIn("another node or credential", result.unwrap_err())
+
+
+class RecoverySeedFieldTests(VirtualminTaskTestBase):
+    """The root-only seed field exists only where the tenant program declared it (ADR-0078)."""
+
+    def params(self) -> dict[str, str]:
+        from apps.provisioning.virtualmin_service import create_domain_params, declares_seed_field  # noqa: PLC0415
+
+        return create_domain_params(
+            domain="seed.example.com",
+            username="seed",
+            password="Seed-fixture42!",
+            template="Default",
+            recovery_seed="PRAHO=abc|CID=7",
+            disk_quota_mb=None,
+            bandwidth_quota_mb=None,
+            seed_field=declares_seed_field(self.server),
+        )
+
+    def test_a_tenant_node_gets_the_field_and_a_neutral_description(self) -> None:
+        params = self.params()
+        self.assertEqual(params["field-praho_seed"], "PRAHO=abc|CID=7")
+        self.assertEqual(params["desc"], "Hosting account")
+
+    def test_a_base_profile_node_never_gets_an_undeclared_field(self) -> None:
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version=BASE_PROFILE)
+        self.server.refresh_from_db()
+        # It takes no new accounts at all; a migration admitted before it went base keeps the old description seed.
+        self.assertIsNotNone(new_destination_refusal(self.server))
+        params = self.params()
+        self.assertNotIn("field-praho_seed", params)
+        self.assertEqual(params["desc"], "PRAHO=abc|CID=7")
