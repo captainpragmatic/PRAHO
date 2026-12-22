@@ -55,6 +55,13 @@ controls from `check-node`, so one customer's site never stops a node's hardenin
 admission until that account is fixed. Hardening converges the baseline only on a node whose selected profile carries
 it: the reviewed transport policy always names that profile, so a re-harden of a base-profile node moves no account.
 
+The node's own repairs (`converge-pending` from the path unit, and hardening's `converge-all`) defer any account a
+component move holds still: an ingress fence that is not released, or a component target whose restored vhost is
+sealed until activation. Component state that cannot be read holds every account. A deferred repair waits in
+`tenant/deferred`, outside the queue the path unit watches. It is logged and counted as awaiting repair, never as
+failed. The retry timer queues it again once nothing holds the account. Nothing about a held account is rewritten or
+reloaded.
+
 Lock order everywhere: the usage lock, then the tenant lock, then Virtualmin's own locks. A repair waits, bounded, for
 an account no other process holds a Virtualmin lock on: a restore fires `post_command` while it still holds the vhost.
 
