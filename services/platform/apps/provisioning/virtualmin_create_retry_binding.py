@@ -229,7 +229,9 @@ def _settle_retry_created(
         # a domain subsequently disabled by a policy recovery.
         counted = account.provisioned_at is not None and account.server_id == binding.target_server_id
         account.server_id = binding.target_server_id
-        account.status = "active"  # fsm-bypass: CharField status
+        # A domain an earlier attempt disabled while its node was busy is still disabled: recorded so, in this same
+        # commit, so nothing ever sees it active while it does not serve (the gated enable turns it on).
+        account.status = "suspended" if data.get("tenant_deferred") is True else "active"  # fsm-bypass: CharField
         account.status_message = ""
         account.provisioned_at = account.provisioned_at or timezone.now()
         account.save(update_fields=["server", "status", "status_message", "provisioned_at", "updated_at"])

@@ -447,13 +447,22 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertIs(job.result.get("tenant_deferred"), True)
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         VirtualminProvisioningJob.objects.filter(pk=job.pk).update(status="pending", claimed_at=timezone.now())
+        real_complete = VirtualminProvisioningJob.mark_completed
+        seen_at_completion = []
+
+        def complete(job_row, *args, **kwargs):
+            # Completion lets fulfilment act: the account must already be recorded as not serving.
+            seen_at_completion.append(VirtualminAccount.objects.get(pk=self.account.pk).status)
+            return real_complete(job_row, *args, **kwargs)
+
         with (
             patch(GATEWAY, return_value=gateway),
             tenant_node(),
+            patch.object(VirtualminProvisioningJob, "mark_completed", autospec=True, side_effect=complete),
             patch("apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state_async") as reconcile,
-            self.captureOnCommitCallbacks(execute=True),
         ):
             retry_virtualmin_job(str(job.id))
+        self.assertEqual(seen_at_completion, ["suspended"])
         # Verified now, but the domain is still the one the busy attempt disabled: recorded so, and enabled
         # only through the reconcile's gated unsuspend.
         self.account.refresh_from_db()

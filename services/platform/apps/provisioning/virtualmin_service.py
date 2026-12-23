@@ -1995,19 +1995,16 @@ class VirtualminProvisioningService:
         job.refresh_from_db()
         unverified = bool((job.result or {}).get("tenant_unverified"))
         contained = VirtualminProvisioningService._hold_unverified(account, job.result) if unverified else True
-        if not unverified and (job.result or {}).get("tenant_deferred") is True:
-            # Verified now, but still disabled since the busy attempt: recorded as the suspended state it is, and
-            # the reconcile enables it through the gated unsuspend, under the current service policy.
-            from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
-
-            VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed
-                status="suspended", updated_at=timezone.now()
-            )
-            if account.service_id:
-                transaction.on_commit(lambda: reconcile_virtualmin_service_state_async(str(account.service_id)))
+        # Settled suspended in the settlement's own commit when an earlier busy attempt left it disabled.
+        deferred = not unverified and (job.result or {}).get("tenant_deferred") is True
         policy = create_retry_policy(account, job)
         if policy.allowed:
             on_account_ready(account)
+            if deferred and account.service_id:
+                # Only now that the current create policy allows it: the gated unsuspend enables it (ADR-0078).
+                from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
+
+                reconcile_virtualmin_service_state_async(str(account.service_id))
             if unverified:
                 # Settled unverified because its intent was revoked, and restored since: held, it serves only once
                 # the gated unsuspend has verified it.
