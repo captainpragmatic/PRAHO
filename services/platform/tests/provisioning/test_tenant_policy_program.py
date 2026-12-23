@@ -122,6 +122,7 @@ sub test_lock {
     return $pid && kill(0, $pid) ? $pid : undef;
 }
 sub get_domain_php_mode { return $_[0]->{'fake_php'} // 'fpm'; }
+sub get_system_hostname { return $_[1] ? ($ENV{'FAKE_FQDN'} // 'node.example.test') : ($ENV{'FAKE_HOSTNAME'} // $ENV{'FAKE_FQDN'} // 'node.example.test'); }
 sub get_php_fpm_config { return {dir => "$root/pools", shortversion => '8.2'}; }
 sub get_php_fpm_config_value {
     my ($d, $name) = @_;
@@ -1381,6 +1382,53 @@ class TenantPolicyProgramTests(SimpleTestCase):
         result = self.run_program("converge", "215")
         self.assertIn("PRAHO_TENANT_CONVERGED 215", result.stdout, result.stderr[-600:])
         self.assertNotIn("scope=owner", result.stdout)
+
+    def host_default(self, identity: str = "179798389737056", **overrides: str) -> None:
+        """Virtualmin's installer-created host-default domain, as on the 26.04 VM (create_default_hostname_domain)."""
+        fqdn = "node.example.test"
+        fields = {
+            "dom": fqdn, "group": "_hostname", "ugroup": "_hostname", "web": "1", "ssl": "1", "dir": "1",
+            "defaultdomain": "1", "defaulthostdomain": "1", "defaultshell": "/dev/null", "default_php_mode": "4",
+            "template": "0", "plan": "0", "home": "/home/._hostname", "fake_php": "none", **overrides,
+        }
+        self.account(identity, "_hostname", login_shell="/dev/null", gecos="Default host domain",
+                     owner="Default host domain", pool=False, **fields)
+        self.vhost(identity, dirs=[], scriptalias=[])
+        self.vhost(identity, port=443, dirs=[], scriptalias=[])
+        self.write_config({**self.config(), "defaultdomain_name": fqdn})
+
+    def test_the_installers_host_default_domain_never_fails_a_fresh_node(self) -> None:
+        # A fresh node from the public pipeline: the only domain is the installer's host-default (PHP mode none, no
+        # pool). It is not a tenant account: the site controls skip it, its owner rules still apply.
+        self.host_default()
+        converged = self.run_program("converge-all")
+        failed = self.root / "tenant/failed/179798389737056"
+        self.assertEqual(converged.returncode, 0, failed.read_text() if failed.exists() else converged.stdout)
+        report = self.check()
+        self.assertEqual(report["controls"]["php_pool"], "pass", report)
+        self.assertEqual(report["accounts"]["drift"], [], report)
+        self.assertEqual(report["accounts"]["failed"], 0, report)
+        self.assertFalse(any((self.root / "pools").glob("*179798389737056*")))
+        self.assertEqual(self.passwd("_hostname")[6], "/bin/false")
+        # It can never be admitted as a customer account.
+        result = self.run_program("verify", "node.example.test", "op-1", self.NODE)
+        receipt = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        self.assertIs(receipt["verified"], False)
+        self.assertEqual(receipt["error"], "Unknown account")
+
+    def test_a_record_that_only_partly_matches_the_host_default_is_judged_as_an_account(self) -> None:
+        cases = (
+            ("one marker", {"defaulthostdomain": "0"}, {}),
+            ("another name", {}, {"FAKE_FQDN": "other.example.test", "FAKE_HOSTNAME": "other.example.test"}),
+            ("a PRAHO account", {"field_praho_seed": "PRAHO=x"}, {}),
+        )
+        for index, (case, overrides, env) in enumerate(cases):
+            with self.subTest(case=case):
+                identity = str(301 + index)
+                self.host_default(identity, **overrides)
+                report = json.loads(self.run_program("check", env=env).stdout)
+                self.assertEqual(report["controls"]["php_pool"], "fail", case)
+                (self.native / "domains" / identity).unlink()
 
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")

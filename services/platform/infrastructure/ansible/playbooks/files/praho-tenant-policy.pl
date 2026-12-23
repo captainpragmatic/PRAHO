@@ -461,8 +461,28 @@ sub tenant_account_drift {
 }
 
 # A top-level account and its own sub-servers share the owner, and each has its own vhosts.
+# Virtualmin's own host-default domain (create_default_hostname_domain): the installer's panel and hostname server,
+# not a tenant account. It is recognised as Virtualmin records it, never by its name alone: both default markers, the
+# name Virtualmin keeps as defaultdomain_name, the node's FQDN, top-level, and never a PRAHO account. A record that
+# only partly matches stays an ordinary account and is judged as one (fails closed).
+sub tenant_host_default {
+    my ($domain) = @_;
+    return 0 unless $domain && !$domain->{'parent'} && !$domain->{'alias'};
+    return 0 unless ($domain->{'defaultdomain'} // '') eq '1' && ($domain->{'defaulthostdomain'} // '') eq '1';
+    return 0 if tenant_praho_managed($domain);
+    my $name = lc($domain->{'dom'} // '');
+    return 0 unless $name ne '' && $name eq lc($config{'defaultdomain_name'} // '');
+    # As Virtualmin names it: the system hostname, or its fully qualified form when that has no dot.
+    my $fqdn = eval { &get_system_hostname() } // '';
+    $fqdn = eval { &get_system_hostname(0, 1) } // '' unless $fqdn =~ /\./;
+    return $name eq lc($fqdn) ? 1 : 0;
+}
+
+# Every website a top-level account owns. The host-default domain owns none here: its vhost is the panel's own, so the
+# site controls (vhost, pool, logs) are not applied to it; its owner rules and the node-wide controls still are.
 sub tenant_web_domains {
     my ($top) = @_;
+    return () if tenant_host_default($top);
     return grep {
         ($_->{'id'} eq $top->{'id'} || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'} && ($_->{'web'} || $_->{'ssl'})
     } &list_domains();
@@ -1844,6 +1864,8 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my $converge = $mode eq 'verify';
     # Exactly one top-level account may hold the name; an ambiguous match is refused like an unknown one.
     my @tops = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
+    # The node's host-default domain is never a customer account, whatever it looks like.
+    @tops = grep { !tenant_host_default($_) } @tops;
     my $top = @tops == 1 ? $tops[0] : undef;
     my $id = $top ? $top->{'id'} : '';
     unless ($top) {
