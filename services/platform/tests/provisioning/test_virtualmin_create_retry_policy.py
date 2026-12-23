@@ -697,8 +697,9 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
             patch.object(VirtualminProvisioningService, "_hold_unverified", side_effect=verified_meanwhile),
             tenant_node(verified=False, drift=["1001:php"]),
         ):
-            self._retry_through_public_sweep()
+            retried = self._retry_through_public_sweep()
         self.assertEqual(reached, [False])  # the finisher ran, after an unconfirmed disable
+        self.assertTrue(retried["success"], retried)  # settled quietly, nothing left for an operator
         self.account.refresh_from_db()
         self.assertEqual((self.account.status, self.account.tenant_hold_reason), ("active", ""))
 
