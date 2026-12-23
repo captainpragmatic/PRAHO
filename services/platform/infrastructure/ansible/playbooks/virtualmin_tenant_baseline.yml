@@ -538,7 +538,11 @@
   ansible.builtin.assert:
     that:
       - tenant_verdicts[item] == 'pass'
-    fail_msg: "Tenant baseline control {{ item }} did not converge"
+    # Both reports carry only verdicts, counts and "<account id>:<control>" drift: no names, paths or secrets.
+    fail_msg: >-
+      Tenant baseline control {{ item }} did not converge.
+      check-node: {{ tenant_node_report.stdout | trim }}
+      check: {{ tenant_report.stdout | trim }}
     quiet: true
   loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, update_safety, dispatcher]
   when: not ansible_check_mode

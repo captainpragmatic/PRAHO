@@ -161,6 +161,11 @@ class RebootPersistenceTests(SimpleTestCase):
         rendered = [line for line in self.render_home_override("").splitlines() if line and not line.startswith("#")]
         self.assertEqual(rendered, ["Q /home 0711 root root -"])
 
+    def test_a_control_that_does_not_converge_explains_itself_from_the_deployment_log(self) -> None:
+        assertion = self.tasks()["Require the tenant controls this play converges"]["ansible.builtin.assert"]
+        self.assertIn("tenant_node_report.stdout", assertion["fail_msg"])
+        self.assertIn("tenant_report.stdout", assertion["fail_msg"])
+
     def test_hardening_never_changes_var_log(self) -> None:
         # rsyslog creates its files in /var/log as syslog (Ubuntu: root:syslog 0775); PRAHO leaves it as it is.
         for task, _ in _play_tasks("virtualmin_tenant_baseline.yml"):

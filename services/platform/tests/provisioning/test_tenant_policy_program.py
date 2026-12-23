@@ -332,7 +332,12 @@ class TenantPolicyProgramTests(SimpleTestCase):
             ),
             "$marker[4] == 0": "$marker[4] == $<",
             # The fixture's protected root is this test's own directory, under a world-writable temp on some hosts.
-            "Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 022)": "Fcntl::S_ISDIR($dir[2])",
+            # Root ownership stands for the test user; the mode rules are judged as written. Ancestors outside this
+            # test's own directory (a world-writable temp on some hosts) are taken as protected.
+            "return 0 unless @dir && Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 02);": (
+                "return 1 if index($path, $ENV{'PRAHO_NATIVE_FIXTURE'}) != 0;\n"
+                "    return 0 unless @dir && Fcntl::S_ISDIR($dir[2]) && $dir[4] == $< && !($dir[2] & 02);"
+            ),
             "my $home_guard_enabled = '/etc/apache2/conf-enabled/praho-home-symlinks.conf';": (
                 f"my $home_guard_enabled = '{self.root}/guard-enabled';"
             ),
@@ -1427,6 +1432,55 @@ class TenantPolicyProgramTests(SimpleTestCase):
         receipt = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         self.assertIs(receipt["verified"], False)
         self.assertEqual(receipt["error"], "Unknown account")
+
+    def panel_logs(self, *, link: bool = False) -> Path:
+        # Virtualmin's web template on the panel's site: /var/log/virtualmin/${DOM}_{access,error}_log, with /var/log
+        # as Ubuntu leaves it, root:syslog 0775 (here the test's own group stands for syslog).
+        system_logs = self.root / "var-log"
+        (system_logs / "virtualmin").mkdir(parents=True, exist_ok=True)
+        os.chown(system_logs, -1, os.getegid())
+        system_logs.chmod(0o775)
+        (system_logs / "virtualmin").chmod(0o751)
+        access = system_logs / "virtualmin/node.example.test_access_log"
+        if link:
+            access.symlink_to(self.root / "elsewhere")
+        else:
+            access.write_text("")
+        self.host_default(vhost={
+            "customlog": [f"{access} combined"],
+            "errorlog": [f"{system_logs}/virtualmin/node.example.test_error_log"],
+        })
+        return access
+
+    def logs_verdict(self) -> object:
+        result = self.run_program("check", env={"FAKE_SYSLOG_GID": str(os.getegid())})
+        return json.loads(result.stdout)["controls"]["logs"]
+
+    def test_logs_under_ubuntus_var_log_are_identified_on_a_fresh_node(self) -> None:
+        # The fresh-node failure: /var/log root:syslog 0775 made every destination below it unidentifiable.
+        self.panel_logs()
+        self.assertEqual(self.logs_verdict(), "pass")
+        # An account's destination below /var/log is held to the same rule: writable by others, or group-writable by
+        # any group but syslog, /var/log cannot be trusted and the destination cannot be identified.
+        self.account("182", "vlog", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/vlog")
+        self.vhost("182", dirs=[], scriptalias=[], **self.logs("vlog.test", [f"{self.root}/var-log/vlog.test_extra_log combined"]))
+        self.assertEqual(self.logs_verdict(), "pass")
+        (self.root / "var-log").chmod(0o777)
+        self.assertEqual(self.logs_verdict(), "fail")
+        (self.root / "var-log").chmod(0o775)
+        result = self.run_program("check", env={"FAKE_SYSLOG_GID": str(os.getegid() + 4242)})
+        self.assertEqual(json.loads(result.stdout)["controls"]["logs"], "fail")
+
+    def test_the_panels_log_destinations_are_exclusion_only(self) -> None:
+        # A panel destination that cannot be identified (here a link) never fails the node...
+        access = self.panel_logs(link=True)
+        self.assertEqual(self.logs_verdict(), "pass")
+        # ...but no account is ever handed it.
+        self.account("181", "pshare", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/pshare")
+        self.vhost("181", dirs=[], scriptalias=[], customlog=[f"{access} combined"], errorlog=[f"{self.root}/logs/pshare.test_error_log"])
+        report = json.loads(self.run_program("check", env={"FAKE_SYSLOG_GID": str(os.getegid())}).stdout)
+        self.assertNotEqual(self.run_program("converge", "181", env={"FAKE_SYSLOG_GID": str(os.getegid())}).returncode, 0, report)
+        self.assertTrue(access.is_symlink())
 
     def test_a_record_that_only_partly_matches_the_host_default_is_judged_as_an_account(self) -> None:
         cases = (

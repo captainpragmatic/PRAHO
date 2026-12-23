@@ -1234,7 +1234,7 @@ sub tenant_log_keys {
         $walk .= "/$part";
         my @dir = lstat($walk);
         unless (@dir) { return $!{ENOENT} ? @keys : (); }
-        return unless Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 022);
+        return unless tenant_protected_dir($walk, @dir);
     }
     my @info = lstat($lexical);
     if (@info) {
@@ -1243,6 +1243,16 @@ sub tenant_log_keys {
     }
     elsif (!$!{ENOENT}) { return; }
     return @keys;
+}
+
+# A directory root may look through for a log: root's, not a link, and writable by root alone. /var/log itself may
+# also be Ubuntu's root:syslog 0775 (rsyslog creates its files there; the files control holds that exact state).
+sub tenant_protected_dir {
+    my ($path, @dir) = @_;
+    return 0 unless @dir && Fcntl::S_ISDIR($dir[2]) && $dir[4] == 0 && !($dir[2] & 02);
+    return 1 unless $dir[2] & 020;
+    my $syslog_gid = getgrnam('syslog');
+    return $path eq $system_logs && defined($syslog_gid) && $dir[5] == $syslog_gid ? 1 : 0;
 }
 
 # Why a log may not be handed to this account, if it may not.
@@ -1335,8 +1345,12 @@ sub tenant_log_claims {
             # A vhost that cannot be read could write to any log: no grant can be proven exclusive meanwhile.
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
             my $owner = tenant_user($top);
+            # The panel's own site is exclusion-only: its destinations are never handed to an account, but they need
+            # not be identifiable themselves. One that is not is still claimed by its path, and judges nothing.
+            my $panel = tenant_host_default($top) && $site->{'id'} eq $top->{'id'};
             for my $path (@$all) {
                 my @keys = tenant_log_keys($path, tenant_owner_matches($top, $owner) ? $owner : undef);
+                @keys = ('path:'.tenant_lexical_path($path)) if !@keys && $panel;
                 $claims{'incomplete'} = $claims{'unidentified'} = 1 unless @keys;
                 $claims{'by'}{$_}{$top->{'id'}}++ for @keys;
             }
