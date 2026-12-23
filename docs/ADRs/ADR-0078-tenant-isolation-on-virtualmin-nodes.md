@@ -226,11 +226,19 @@ A tenant node is never moved back to a base profile.
 Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
 drops `legacy_security_admission`. Deploy order:
 
-1. Stop the Platform workers, so no old worker reads the server table while its column is dropped.
-2. Re-harden every node that is on a tenant profile, so it runs the node program this Platform expects (receipts with
-   node verdicts, `check-account`, `check-node`). A Platform ahead of its nodes refuses their receipts, and the
-   affected accounts wait in attention.
-3. Migrate and start Platform and its workers.
+1. Hold ordinary lifecycle work (no new orders, suspensions or migrations dispatched) and let running jobs drain.
+2. Stop every old Platform process, web and workers, so nothing reads the server table while its column is dropped.
+3. Migrate, then start Platform and its workers. Existing nodes keep their base-profile selection and keep finishing
+   the work bound to them; they take no new work.
+4. Move nodes to the tenant profile one at a time through the reviewed hardening workflow of the new release:
+   select the profile, harden, inspect. Only nodes meant to host accounts are moved. A node acknowledged as a source
+   only keeps that state; converting it is a separate, approved evacuation. A node that ran an earlier build of this
+   baseline is re-hardened the same way. Until it is, its receipts lack node verdicts and are refused: its lifecycle
+   steps wait in attention instead of serving unverified.
+5. Hardening rotates the node's API credential, which changes its connection identity. Before releasing accounts on
+   a re-hardened node, inspect and adopt its quota evidence again, confirm Platform notification ownership, and
+   renew its CrowdSec bindings, as for any identity change.
+6. Release ordinary lifecycle work.
 
 Rollback is a forward fix, not a revert. The previous code still reads `legacy_security_admission` and does not
 know the tenant profiles, so reverting the code alone breaks every server query, and its hardening cannot serve a
