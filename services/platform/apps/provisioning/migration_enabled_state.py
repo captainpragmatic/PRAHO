@@ -154,7 +154,7 @@ def _enabled_target_refusal(
     A component (website) target is judged read-only, as at activation: a converge could rewrite its sealed vhost.
     Returns (refusal result, whether the node verified it); only an accepted receipt counts as verified.
     """
-    from .tenant_verification import tenant_hold_message, verify_account_tenancy  # noqa: PLC0415 -- app cycle
+    from .tenant_verification import set_tenant_hold, tenant_hold_message, verify_account_tenancy  # noqa: PLC0415
 
     _target(migration)
     component = migration.contract == VirtualminMigration.Contract.IMPORTED_WEB
@@ -167,7 +167,7 @@ def _enabled_target_refusal(
     policy = current_policy(account)
     if tenancy.is_ok():
         return None, True
-    if tenancy.retriability is Retriability.RETRIABLE:
+    if getattr(tenancy, "retriability", None) is Retriability.RETRIABLE:
         # The node could not judge it yet: nothing is switched off or held; the next reconcile checks again.
         if not policy.enabled:
             return None, False
@@ -185,6 +185,7 @@ def _enabled_target_refusal(
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
         account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
+    set_tenant_hold(account.pk, tenancy.unwrap_err())
     if not policy.enabled:
         # Held meanwhile: contained all the same, and the caller decides again from the current policy.
         return None, False

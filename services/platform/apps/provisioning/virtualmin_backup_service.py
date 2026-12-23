@@ -1267,10 +1267,8 @@ class VirtualminBackupService:
         if repaired.is_err():
             if source_rollback:
                 return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
-            from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
-
             # The restored content is kept for review, but does not serve without its limits while it waits.
-            contained = contain_unverified_domain(target_server, account.domain)
+            contained = self._hold_restored(target_server, account, repaired.unwrap_err())
             suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
             return Err(repaired.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         if source_rollback:
@@ -1283,13 +1281,29 @@ class VirtualminBackupService:
         # A restored account (active or suspended) is held to the tenant baseline before the restore completes.
         tenancy = verify_account_tenancy(target_server, account.domain, restore_operation(account, target_server))
         if tenancy.is_err():
-            from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
-
             # The restored content is kept for review, but does not serve while it waits.
-            contained = contain_unverified_domain(target_server, account.domain)
+            contained = self._hold_restored(target_server, account, tenancy.unwrap_err())
             suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
             return Err(tenancy.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         return Ok(None)
+
+    @staticmethod
+    def _hold_restored(target_server: VirtualminServer, account: VirtualminAccount, refusal: str) -> bool:
+        """Disable a restored domain that is not cleared to serve, hold it, and record what the node now shows.
+
+        The hold (ADR-0078) makes its next enable verify first while disabled; a confirmed disable is recorded as the
+        suspended state it is, so reconcile and unsuspend do not take it for a live, converged account.
+        """
+        from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
+        from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
+
+        contained = contain_unverified_domain(target_server, account.domain)
+        set_tenant_hold(account.pk, refusal)
+        if contained:
+            VirtualminAccount.objects.filter(pk=account.pk).update(  # fsm-bypass: the observed native state
+                status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
+            )
+        return contained
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:
         """Checked removal of a pushed archive from the target; True only when it is confirmed gone.

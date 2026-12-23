@@ -1464,7 +1464,6 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
     service: Service, account: VirtualminAccount, *, task_budget_seconds: int | None = None
 ) -> dict[str, Any]:
     """Active Service: hosting is on unless a bound domain holds it off (#566, ADR-0051)."""
-    from apps.provisioning.tenant_verification import TENANT_HOLD_PREFIX  # noqa: PLC0415  # Deferred: app cycle
     from apps.provisioning.virtualmin_service import (  # noqa: PLC0415  # Deferred: avoids circular import
         VirtualminProvisioningService,  # Circular: cross-app
     )
@@ -1472,7 +1471,7 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
     # A create settled unverified whose disable was not confirmed: contained first, so the next reconcile enables it
     # only through the gated unsuspend. Only an explicit disable counts, and nothing here ever enables it (an
     # ordinary suspend's rollback would); the hold message is kept.
-    if account.status == "active" and account.status_message.startswith(TENANT_HOLD_PREFIX):
+    if account.status == "active" and account.tenant_hold_reason:
         from apps.provisioning.virtualmin_service import contain_unverified_domain  # noqa: PLC0415  # Deferred
 
         if not contain_unverified_domain(account.server, account.domain):

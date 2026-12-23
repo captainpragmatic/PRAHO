@@ -33,7 +33,7 @@ from .account_hostname_lifecycle import on_account_ready
 from .domain_veto import domain_disables_hosting
 from .placement import order_placement_candidates
 from .security_utils import IdempotencyManager
-from .tenant_verification import TENANT_VERIFY_TIMEOUT, verify_account_tenancy
+from .tenant_verification import TENANT_VERIFY_TIMEOUT, set_tenant_hold, verify_account_tenancy
 from .virtualmin_backup_service import (
     CHAIN_ROLE_BASE,
     CHAIN_ROLE_DIFFERENTIAL,
@@ -773,8 +773,9 @@ class VirtualminProvisioningService:
                         account, job, dispatched, retry=settle_created is not None
                     )
                     if tenancy_refusal is not None:
-                        # Kept for the operator, but not serving while it waits.
+                        # Kept for the operator, but not serving while it waits, and held for its next enable.
                         contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                        set_tenant_hold(account.pk, tenancy_refusal)
                         park_changed_binding(
                             created_binding,
                             job.pk,
@@ -1810,6 +1811,7 @@ class VirtualminProvisioningService:
         refusal, unverified = VirtualminProvisioningService._created_tenancy(account, job, job.server, retry=True)
         if refusal is not None:
             contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+            set_tenant_hold(account.pk, refusal)
             park_changed_binding(
                 binding,
                 job.pk,
@@ -1845,9 +1847,7 @@ class VirtualminProvisioningService:
         Enabling first would let a refused account serve for the whole check, and keep serving if the disable after a
         refusal failed. None lets the enable go ahead, still followed by the ordinary check after it.
         """
-        from .tenant_verification import TENANT_HOLD_PREFIX  # noqa: PLC0415 -- app cycle
-
-        if not account.status_message.startswith(TENANT_HOLD_PREFIX):
+        if not VirtualminAccount.objects.filter(pk=account.pk).exclude(tenant_hold_reason="").exists():
             return None
         tenancy = verify_account_tenancy(account.server, account.domain, f"{job.pk}-held")
         if tenancy.is_ok():
@@ -1858,6 +1858,7 @@ class VirtualminProvisioningService:
                 job.mark_failed(f"Superseded by current service state '{status}'")
                 return Err(f"Job superseded by current service state '{status}'")
             return None
+        set_tenant_hold(account.pk, tenancy.unwrap_err())
         job.mark_attention(tenancy.unwrap_err(), {"tenant_refused": tenancy.unwrap_err(), "enabled": False})
         logger.error("🔥 [VirtualminService] Held %s still refused; not enabled", account.domain)
         return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
@@ -1881,6 +1882,8 @@ class VirtualminProvisioningService:
             "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
         )
         contained = disabled.is_ok() and disabled.unwrap().success and has_explicit_success(disabled.unwrap())
+        # Held whether or not the disable took: the next enable verifies first, while disabled (ADR-0078).
+        set_tenant_hold(account.pk, tenancy.unwrap_err())
         job.mark_attention(
             tenancy.unwrap_err(), {**response_data, "tenant_refused": tenancy.unwrap_err(), "re_disabled": contained}
         )
@@ -1920,6 +1923,7 @@ class VirtualminProvisioningService:
         from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
 
         contained = result.get("re_disabled") is True
+        set_tenant_hold(account.pk, str(result["tenant_unverified"]))
         # Unconfirmed, the account keeps its settled status, so the revoked create's own OFF or suspend recovery
         # still finds it serving; the hold message alone makes any reconcile that finds it active contain it first.
         VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField

@@ -125,18 +125,46 @@ Platform accepts the receipt only when all of these hold:
   accounts: the next lifecycle step on it is refused.
 
 Anything else leaves the account inactive: a refusal, a mismatch, a timeout, a transport fault, or a credential
-or endpoint that changed during the call. It never counts as verified. The call is bounded at 600 seconds: the
-node waits up to 300 seconds for the tenant lock behind the repair the step itself fired (an ordinary repair waits
-30), then up to 180 seconds for an idle account, then one converge. Every worker that runs the gate adds that to its
-budget. The node row is read afresh for each call, so a profile selected after the caller loaded the node is the
-one judged.
+or endpoint that changed during the call. It never counts as verified. The call is bounded at 600 seconds. On the
+node, every wait shares one 300-second deadline: the usage lock, then the tenant lock behind the repair the step
+itself fired (an ordinary repair waits 30), then an idle account. One converge and the SSH around it follow. Every
+worker that runs the gate adds that bound to its budget. The node row is read afresh for each call, so a profile
+selected after the caller loaded the node is the one judged.
+
+A receipt that only says the node could not judge yet is not a refusal: its deadline passed on a lock, a native
+operation still held the account, or a component fence was being changed. Such a result is retriable:
+
+- a committed target is left as it is and checked again on the next reconcile;
+- a component step is deferred;
+- a step that has just enabled something still undoes it.
+
+Nothing is held against the account for it.
+
+**The tenant hold.** An account its node refused carries the refusal in `VirtualminAccount.tenant_hold_reason`
+(migration 0049). The field is set only by the tenant gate, by `set_tenant_hold`:
+
+- on an enable the node refused, whether or not the re-disable took;
+- on a refused create or adoption;
+- on a restore refused or left without its limits;
+- on a committed or component target refused before its enable.
+
+Only a passing receipt from the account's node clears it (`verify_account_tenancy`). Every change is audited as
+`tenant_hold_set` or `tenant_hold_cleared`. No lifecycle writer touches it: suspend, settle, policy records and the
+OFF path write `status_message` and `status`, which are for display. While the field is set:
+
+- every enable verifies the account while it is still disabled before it enables anything: the unsuspend and its
+  same-job retry, the committed-target reconcile, and a component activation;
+- a held account that is still active is disabled by the reconcile's contain branch.
+
+A restore whose domain was disabled is recorded `suspended`, as the node now shows it, so recovery goes through the
+verified enable.
 
 | Path | Gate | When verification fails |
 |---|---|---|
 | Create, including a retry's settlement and a disaster-recovery rebuild (which re-runs create) | after native limits, before the account is active | the domain is kept but disabled, and the job parks in attention |
 | Lost-response adoption | before settlement | the domain is disabled and the job parks in attention |
 | Enable (unsuspend), first attempt and same-job retry | after `enable-domain`, before the account is active | the domain is disabled again, the job goes to attention, and the account stays suspended |
-| Restore, active or suspended, archive or pair | inside restore verification | the restored domain is disabled, and the restore is uncertain and needs review |
+| Restore, active or suspended, archive or pair | inside restore verification | the restored domain is disabled and the account held (recorded `suspended` when the disable is confirmed), and the restore is uncertain and needs review |
 | Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
 | A component (website) migration's target | a read-only `check-account` (its own playbook, `virtualmin_tenant_check.yml`, with no etckeeper bracket) once `target_activate` has released the ingress fence, before activation is recorded | the activation decision and the node's confirmed activation are kept, the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again without repeating the node step |
@@ -226,7 +254,9 @@ A tenant node is never moved back to a base profile.
 ### Deploying and rolling back
 
 Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
-drops `legacy_security_admission`. Deploy order:
+drops `legacy_security_admission`. The same release adds `provisioning.0049_virtualminaccount_tenant_hold_reason`
+(an empty-default column) and `audit.0027_tenant_hold_actions` (two audit action choices). Both are additive and run
+in step 3 with 0048. Deploy order:
 
 1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps, the
    scheduled hosting-limit applications, the scheduled chain backups when enabled, and the dispatch of new migrations; migrations already in flight run to
@@ -237,7 +267,7 @@ drops `legacy_security_admission`. Deploy order:
    (no verified review): deferred, parked or in-flight migrations, restores and recoveries. Finish or resolve them
    on the old release; after the migration such a node has no destination authority at all.
 2. Stop every old Platform process, web and workers, so nothing reads the server table while its column is dropped.
-3. Migrate, then start Platform and its workers. Existing nodes with a valid verified review keep their base-profile
+3. Migrate (0048, 0049 and the audit migration together), then start Platform and its workers. Existing nodes with a valid verified review keep their base-profile
    selection and keep finishing the work bound to them; they take no new work.
 4. Move nodes to the tenant profile one at a time through the reviewed hardening workflow of the new release:
    select the profile, inspect, approve and apply the reviewed hardening, then confirm the node is `verified_web`.

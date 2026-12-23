@@ -25,7 +25,7 @@ from apps.provisioning.tenant_verification import receipt_refusal, verify_accoun
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
 from apps.provisioning.virtualmin_gateway import VirtualminResponse
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
-from apps.provisioning.virtualmin_models import VirtualminProvisioningJob, VirtualminServer
+from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
 from apps.provisioning.virtualmin_security import connection_identity
 from apps.provisioning.virtualmin_service import (
@@ -393,6 +393,10 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
             refused = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
         self.assertTrue(refused.is_err())
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        # Recorded as what the node now shows, and held, so recovery goes through the verified enable.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
 
     def test_a_direct_gated_job_persists_a_budget_that_covers_its_verification(self) -> None:
         # A synchronous reconcile or a direct create has no enqueue snapshot; the job it records must still allow for
@@ -419,11 +423,9 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         )
 
     def test_a_held_account_is_verified_while_disabled_and_never_enabled_while_refused(self) -> None:
-        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
-
         self.account.status = "suspended"
-        self.account.status_message = tenant_hold_message("drift")
-        self.account.save(update_fields=["status", "status_message"])
+        self.account.tenant_hold_reason = "drift"
+        self.account.save(update_fields=["status", "tenant_hold_reason"])
         gateway = MockVirtualminGateway()
         gateway.seed_domain(self.account.domain, enabled=False)
         with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
@@ -442,11 +444,9 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
 
     def test_a_hold_that_arrives_during_the_held_check_stops_the_enable(self) -> None:
-        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
-
         self.account.status = "suspended"
-        self.account.status_message = tenant_hold_message("drift")
-        self.account.save(update_fields=["status", "status_message"])
+        self.account.tenant_hold_reason = "drift"
+        self.account.save(update_fields=["status", "tenant_hold_reason"])
         gateway = MockVirtualminGateway()
         gateway.seed_domain(self.account.domain, enabled=False)
 
@@ -491,6 +491,54 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
         self.assertIs(job.result["re_disabled"], True)
+
+    def _refused_unsuspend(self, gateway: MockVirtualminGateway) -> None:
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_err())
+        VirtualminProvisioningJob.objects.filter(account=self.account).delete()
+        self.account.refresh_from_db()
+
+    def test_an_ordinary_unsuspend_its_node_refuses_holds_the_account_for_the_next_enable(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        self._refused_unsuspend(gateway)
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.assertEqual(self.account.status, "suspended")
+        # The next enable is verified while still disabled, so a refusing node never sees it enabled again.
+        enables = len(gateway.get_calls("enable-domain"))
+        self._refused_unsuspend(gateway)
+        self.assertEqual(len(gateway.get_calls("enable-domain")), enables)
+        # Only a passing check releases it.
+        with patch(GATEWAY, return_value=gateway), tenant_node():
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
+
+    def test_a_suspend_never_erases_a_tenant_hold(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        self._refused_unsuspend(gateway)
+        reason = self.account.tenant_hold_reason
+        self.assertTrue(reason)
+        # Held but still serving (its containment did not take), then suspended by billing: the suspend writes its
+        # own reason, and the hold is not its to clear.
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active")
+        gateway.domain_state_of(self.account.domain).enabled = True
+        self.account.refresh_from_db()
+        with patch(GATEWAY, return_value=gateway):
+            suspended = VirtualminProvisioningService(self.server).suspend_account(self.account, "billing")
+        self.assertTrue(suspended.is_ok(), suspended)
+        VirtualminProvisioningJob.objects.filter(account=self.account).delete()
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, reason)
+        enables = len(gateway.get_calls("enable-domain"))
+        self._refused_unsuspend(gateway)
+        self.assertEqual(len(gateway.get_calls("enable-domain")), enables)
 
     def test_an_ambiguous_disable_after_a_refused_enable_is_not_recorded_as_contained(self) -> None:
         self.account.status = "suspended"

@@ -625,7 +625,7 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         with tenant_node(verified=False, drift=["1001:php"]):
             self._deliver_receipt_off()
         self.account.refresh_from_db()
-        self.assertTrue(self.account.status_message.startswith("Tenant baseline not verified"))
+        self.assertTrue(self.account.tenant_hold_reason)
         self._restore_intent()
         self._serves_only_once_verified()
         self.assertEqual(self.gateway.get_calls("enable-domain"), [])
@@ -651,7 +651,7 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
                 self._retry_through_public_sweep()
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "active")
-        self.assertTrue(self.account.status_message.startswith("Tenant baseline not verified"))
+        self.assertTrue(self.account.tenant_hold_reason)
         self._restore_intent()
         # The queued OFF finds intent back and settles as superseded; the reconcile it queues contains the account
         # first (it is active with the hold), and never enables it while refused.
@@ -666,13 +666,9 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
     def test_an_ambiguous_reply_never_counts_as_containing_a_held_account(self) -> None:
         # Explicit success only, and never an enable: a held active account whose disable answer is a bare {} stays
         # recorded active with its hold, for the next attempt or an operator.
-        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
-
         self._failed_direct_create("active")
         self._retry_through_public_sweep()
-        VirtualminAccount.objects.filter(pk=self.account.pk).update(
-            status="active", status_message=tenant_hold_message("drift")
-        )
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active", tenant_hold_reason="drift")
         real = self.gateway._handle_disable_domain
 
         def ambiguous(params: dict[str, Any]) -> dict[str, Any]:

@@ -7,7 +7,7 @@ when some code writes it; the list is read from the code, so it cannot drift fro
 classification (category, severity, sensitivity, review) comes from `apps/audit/classification.py`.
 See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 
-602 actions, in 9 categories.
+604 actions, in 9 categories.
 
 ## Account management
 
@@ -441,6 +441,8 @@ See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 | `tax_rule_updated` | low | no | yes | billing |
 | `template_access` | low | no | no | notifications |
 | `template_email_send` | low | no | no | notifications |
+| `tenant_hold_cleared` | low | no | no | provisioning |
+| `tenant_hold_set` | low | no | no | provisioning |
 | `terms_of_service_accepted` | low | no | no | users |
 | `ticket_attachment_downloaded` | low | no | no | tickets |
 | `ticket_status_agent_started_work` | low | no | no | tickets |

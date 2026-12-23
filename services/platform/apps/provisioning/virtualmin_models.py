@@ -400,6 +400,16 @@ class VirtualminAccount(models.Model):
             "Explicit account adoption or verified PRAHO creation; node adoption alone never changes existing caps"
         ),
     )
+    tenant_hold_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        editable=False,
+        help_text=_(
+            "Why the node refused this account's tenant baseline (ADR-0078). Set only by the tenant gate and cleared only "
+            "by a passing check; while set, the account is enabled only after its node verifies it while disabled"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )

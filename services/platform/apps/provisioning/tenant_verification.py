@@ -14,6 +14,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ValidationError
+from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from apps.common.types import Err, Ok, Result, Retriability
@@ -23,22 +24,66 @@ from .tenant_baseline_policy import TENANT_CONTROLS, VERDICTS
 from .virtualmin_security import connection_identity, selected_profile
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from .virtualmin_models import VirtualminAccount, VirtualminServer
 
 logger = logging.getLogger(__name__)
 
-# The node's wait for the tenant lock behind the repair the step itself fired (300 s), its wait for an idle account
-# (180 s, tenant_wait_idle), one account's converge and the SSH around it. Every worker that runs a gated step budgets
+# The node's waits (the usage lock, the tenant lock behind the repair the step itself fired, an idle account) share one
+# 300 s deadline; then one account's converge and the SSH around it. Every worker that runs a gated step budgets
 # this on top of its own work (virtualmin_tasks, migration_enabled_state, virtualmin_pair_restore).
 TENANT_VERIFY_TIMEOUT = 600
 
-# The status_message of an account held suspended because its node refused it (ADR-0078). Its domain is disabled, and
-# an enable is allowed only once the node verifies it while still disabled (and again after the enable).
+# The display text of a held account's status message. The hold itself is VirtualminAccount.tenant_hold_reason,
+# which no lifecycle writer touches (ADR-0078): only set_tenant_hold sets it, and only a passing receipt clears it.
 TENANT_HOLD_PREFIX = "Tenant baseline not verified: "
 
 
 def tenant_hold_message(refusal: str) -> str:
     return (TENANT_HOLD_PREFIX + refusal)[:255]
+
+
+def set_tenant_hold(account_id: UUID | str, refusal: str) -> None:
+    """Hold an account its node refused: while held it is enabled only after its node verifies it while disabled."""
+    from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
+
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    reason = refusal[:255] or "refused"
+    account = VirtualminAccount.objects.filter(pk=account_id).first()
+    if account is None or account.tenant_hold_reason == reason:
+        return
+    previous = account.tenant_hold_reason
+    VirtualminAccount.objects.filter(pk=account_id).update(tenant_hold_reason=reason, updated_at=timezone.now())
+    AuditService.log_simple_event(
+        "tenant_hold_set",
+        content_object=account,
+        description=f"Tenant baseline hold on {account.domain}",
+        old_values={"tenant_hold_reason": previous},
+        new_values={"tenant_hold_reason": reason},
+        actor_type="system",
+    )
+
+
+def _clear_tenant_hold(server: VirtualminServer, domain: str) -> None:
+    from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
+
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    for account in VirtualminAccount.objects.filter(domain=domain).exclude(tenant_hold_reason=""):
+        cleared = VirtualminAccount.objects.filter(pk=account.pk, tenant_hold_reason=account.tenant_hold_reason).update(
+            tenant_hold_reason="", updated_at=timezone.now()
+        )
+        if cleared:
+            AuditService.log_simple_event(
+                "tenant_hold_cleared",
+                content_object=account,
+                description=f"Tenant baseline verified on {account.domain} by {server.hostname}",
+                old_values={"tenant_hold_reason": account.tenant_hold_reason},
+                new_values={"tenant_hold_reason": ""},
+                actor_type="system",
+            )
 
 
 RECEIPT_KEYS = frozenset(
@@ -110,6 +155,8 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, tr
                 retriability=Retriability.RETRIABLE,
             )
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
+    # A passing receipt from this node is the only thing that releases a tenant hold.
+    _clear_tenant_hold(current, domain)
     return Ok(receipt)
 
 

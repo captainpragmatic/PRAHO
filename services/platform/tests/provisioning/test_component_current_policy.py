@@ -153,6 +153,28 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         # The target, enabled before the brief hold, is switched off rather than left serving refused.
         self.assertFalse(self.remote["enabled"])
 
+    def test_a_hold_that_arrives_during_a_refused_check_keeps_the_tenant_hold(self):
+        # The lifecycle hold rewrites the account's status message; the tenant hold is not its to clear, so the
+        # release that follows still verifies before it enables anything.
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+
+        def hold_while_refusing(_server, request, **_options):
+            type(self.service).objects.filter(pk=self.service.pk).update(status="suspended")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
+                "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=hold_while_refusing):
+            reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.assertFalse(self.remote["enabled"])
+
     def test_a_target_the_node_could_not_judge_yet_is_left_as_it_is_and_checked_again(self):
         type(self.service).objects.filter(pk=self.service.pk).update(status="active")
         with tenant_node(verified=False, error="Busy: a native operation still holds x"):

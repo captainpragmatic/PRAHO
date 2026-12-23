@@ -216,8 +216,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         Recorded as the suspended native state it then is, so the ordinary reconcile enables it only through the
         gated unsuspend once the node verifies it. A failed disable leaves the record for the operator's review.
         """
-        from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
+        from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
 
+        set_tenant_hold(migration.account_id, refusal)
         try:
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=False)
@@ -243,7 +244,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         )
         if checked.is_ok():
             return None
-        if checked.retriability is Retriability.RETRIABLE:
+        if getattr(checked, "retriability", None) is Retriability.RETRIABLE:
             return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
         return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
 
