@@ -35949,3 +35949,18 @@ msgstr ""
 #, python-format
 msgid "The node's tenant isolation baseline no longer holds: %(detail)s"
 msgstr "Baza de izolare a conturilor pe nod nu mai este respectată: %(detail)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:115
+#, python-format
+msgid "drifted accounts: %(names)s"
+msgstr "conturi abătute de la bază: %(names)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:117
+#, python-format
+msgid "accounts awaiting repair: %(count)s"
+msgstr "conturi care așteaptă reparare: %(count)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:119
+#, python-format
+msgid "accounts whose repair failed: %(count)s"
+msgstr "conturi a căror reparare a eșuat: %(count)s"

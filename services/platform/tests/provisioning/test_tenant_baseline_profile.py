@@ -132,6 +132,15 @@ class TenantEvidenceTests(UnitTestCase):
             with self.subTest(key=key), self.assertRaisesMessage(ValidationError, named):
                 self.verify(tenant_evidence(report))
 
+    def test_the_account_findings_are_shown_in_the_operators_language(self) -> None:
+        from django.utils import translation  # noqa: PLC0415
+
+        report = tenant_report({"dirty": 1, "failed": 2})
+        with translation.override("ro"):
+            findings = tenant_findings([tenant_row(report)], profiles.TENANT_PROFILE)
+        self.assertEqual(findings, ["conturi care așteaptă reparare: 1", "conturi a căror reparare a eșuat: 2"])
+        self.assertTrue(all(type(finding) is str for finding in findings))
+
     def test_unreviewed_report_shapes_are_refused(self) -> None:
         missing = without_control("dispatcher")
         extra = tenant_report(ssh="pass")

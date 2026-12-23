@@ -13,6 +13,7 @@ import json
 from typing import NoReturn, cast
 
 from django.core.exceptions import ValidationError
+from django.utils.translation import gettext
 from django.utils.translation import gettext_lazy as _
 
 from .node_security_profiles import is_lab_profile
@@ -106,13 +107,16 @@ def tenant_findings(services: list[str], policy_version: str) -> list[str]:
         if verdict == "pass" or (name == "kernel" and verdict == "skipped" and is_lab_profile(policy_version)):
             continue
         findings.append(f"{name}: {verdict}")
+    # Labels are translated where they are raised (str-forced, never lazy); control names and verdicts are the
+    # report's own identifiers. Nothing here is stored or digested.
     drift = cast("list[str]", accounts["drift"])
     if drift:
-        findings.append("drifted accounts: " + ", ".join(repr(entry) for entry in drift[:MAX_NAMED]))
+        named = ", ".join(repr(entry) for entry in drift[:MAX_NAMED])
+        findings.append(str(gettext("drifted accounts: %(names)s") % {"names": named}))
     if accounts["dirty"]:
-        findings.append(f"accounts awaiting repair: {accounts['dirty']}")
+        findings.append(str(gettext("accounts awaiting repair: %(count)s") % {"count": accounts["dirty"]}))
     if accounts["failed"]:
-        findings.append(f"accounts whose repair failed: {accounts['failed']}")
+        findings.append(str(gettext("accounts whose repair failed: %(count)s") % {"count": accounts["failed"]}))
     return findings
 
 
