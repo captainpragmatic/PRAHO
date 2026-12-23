@@ -663,6 +663,29 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")
 
+    def test_an_ambiguous_reply_never_counts_as_containing_a_held_account(self) -> None:
+        # Explicit success only, and never an enable: a held active account whose disable answer is a bare {} stays
+        # recorded active with its hold, for the next attempt or an operator.
+        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
+
+        self._failed_direct_create("active")
+        self._retry_through_public_sweep()
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(
+            status="active", status_message=tenant_hold_message("drift")
+        )
+        real = self.gateway._handle_disable_domain
+
+        def ambiguous(params: dict[str, Any]) -> dict[str, Any]:
+            real(params)
+            return {}
+
+        with patch.object(self.gateway, "_handle_disable_domain", side_effect=ambiguous):
+            result = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertFalse(result["success"], result)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertEqual(self.gateway.get_calls("enable-domain"), [])
+
     def _restore_intent(self) -> None:
         resumed = self.client.post(reverse("customers:status_change", args=[self.customer.pk, "unsuspend"]))
         self.assertEqual(resumed.status_code, 302)

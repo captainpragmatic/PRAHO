@@ -1469,14 +1469,17 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
         VirtualminProvisioningService,  # Circular: cross-app
     )
 
-    # A create settled unverified whose disable was not confirmed: contained first (the suspend keeps the hold
-    # message), so the next reconcile enables it only through the gated unsuspend.
+    # A create settled unverified whose disable was not confirmed: contained first, so the next reconcile enables it
+    # only through the gated unsuspend. Only an explicit disable counts, and nothing here ever enables it (an
+    # ordinary suspend's rollback would); the hold message is kept.
     if account.status == "active" and account.status_message.startswith(TENANT_HOLD_PREFIX):
-        result = VirtualminProvisioningService(account.server, task_budget_seconds=task_budget_seconds).suspend_account(
-            account, account.status_message
+        from apps.provisioning.virtualmin_service import contain_unverified_domain  # noqa: PLC0415  # Deferred
+
+        if not contain_unverified_domain(account.server, account.domain):
+            return {"success": False, "action": "tenant_held", "error": "The held account could not be disabled"}
+        VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed native state
+            status="suspended", updated_at=timezone.now()
         )
-        if result.is_err():
-            return {"success": False, "action": "suspend", "error": str(result.unwrap_err())}
         _reconcile_again_if_state_moved(service, expected_status="active", account=account, held_by_domain=False)
         return {"success": True, "action": "tenant_held"}
     # Snapshot before any gateway call, so a domain that changes mid-flight is caught below.

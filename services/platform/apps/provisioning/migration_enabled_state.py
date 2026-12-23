@@ -163,9 +163,10 @@ def _enabled_target_refusal(
         converge=not component,
     )
     policy = current_policy(account)
-    if tenancy.is_ok() or not policy.enabled:
-        return None, tenancy.is_ok()
-    # The native target may already be enabled (a lost disable response): apply OFF, keep the record.
+    if tenancy.is_ok():
+        return None, True
+    # The native target may already be enabled (a lost disable response, or one enabled before a brief hold): apply
+    # OFF and keep the record, whatever the policy says now; a refusal is never left serving.
     try:
         apply_target_policy(migration, replace(policy, enabled=False))
         contained = True
@@ -177,6 +178,9 @@ def _enabled_target_refusal(
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
         account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
+    if not policy.enabled:
+        # Held meanwhile: contained all the same, and the caller decides again from the current policy.
+        return None, False
     return {
         "success": False,
         "action": "migration_policy",

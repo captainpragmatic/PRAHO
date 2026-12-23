@@ -150,6 +150,8 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
             result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
         self.assertEqual(result["action"], "migration_policy_deferred")
         self.assertNotIn(True, [call.kwargs.get("enabled") for call in self.native.call_args_list])
+        # The target, enabled before the brief hold, is switched off rather than left serving refused.
+        self.assertFalse(self.remote["enabled"])
 
     def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
         # The service was held (target disabled); the hold is released after the target drifted. Every enable is
