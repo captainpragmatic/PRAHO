@@ -1851,6 +1851,12 @@ class VirtualminProvisioningService:
             return None
         tenancy = verify_account_tenancy(account.server, account.domain, f"{job.pk}-held")
         if tenancy.is_ok():
+            # The check can take minutes: intent is read again before the enable, and a hold that arrived wins.
+            current = account.service.__class__.objects.filter(pk=account.service_id).values_list("status", flat=True)
+            status = current.first()
+            if status is not None and not _job_matches_service_state(job.operation, status, account):
+                job.mark_failed(f"Superseded by current service state '{status}'")
+                return Err(f"Job superseded by current service state '{status}'")
             return None
         job.mark_attention(tenancy.unwrap_err(), {"tenant_refused": tenancy.unwrap_err(), "enabled": False})
         logger.error("🔥 [VirtualminService] Held %s still refused; not enabled", account.domain)
@@ -1914,12 +1920,13 @@ class VirtualminProvisioningService:
         from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
 
         contained = result.get("re_disabled") is True
-        if contained:
-            VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
-                status="suspended",
-                status_message=tenant_hold_message(str(result["tenant_unverified"])),
-                updated_at=timezone.now(),
-            )
+        # Unconfirmed, the account keeps its settled status, so the revoked create's own OFF or suspend recovery
+        # still finds it serving; the hold message alone makes any reconcile that finds it active contain it first.
+        VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
+            status="suspended" if contained else "active",
+            status_message=tenant_hold_message(str(result["tenant_unverified"])),
+            updated_at=timezone.now(),
+        )
         return contained
 
     @staticmethod

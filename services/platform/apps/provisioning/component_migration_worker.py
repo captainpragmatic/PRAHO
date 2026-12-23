@@ -201,6 +201,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 self._state(migration, token, component_target_activation_complete=True)
                 record_activation(self, migration, token, policy, "bridging")
         if refusal is not None:
+            # The checkpoint is committed; the target the node just activated may serve, so it is switched off.
+            self._contain_refused_target(migration, token, refusal)
             raise ValueError(refusal)
 
     def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> None:

@@ -620,6 +620,49 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
             self._deliver_owned(RECONCILE, str(self.service.pk))
         self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
 
+    def test_a_completed_off_keeps_the_tenant_hold_so_restored_intent_is_verified_before_any_enable(self) -> None:
+        self._refused_retry_while_customer_held()
+        with tenant_node(verified=False, drift=["1001:php"]):
+            self._deliver_receipt_off()
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.status_message.startswith("Tenant baseline not verified"))
+        self._restore_intent()
+        self._serves_only_once_verified()
+        self.assertEqual(self.gateway.get_calls("enable-domain"), [])
+
+    def test_restored_intent_after_a_failed_containment_contains_before_it_can_serve(self) -> None:
+        real = self.gateway._handle_disable_domain
+        failures = iter([True])
+
+        def first_disable_fails(params: dict[str, Any]) -> dict[str, Any]:
+            if next(failures, False):
+                raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+            return real(params)
+
+        with patch.object(self.gateway, "_handle_disable_domain", side_effect=first_disable_fails):
+            self._failed_direct_create("active")
+            self.client.force_login(self.operator)
+
+            def hold() -> None:
+                self.client.post(reverse("customers:status_change", args=[self.customer.pk, "suspend"]))
+
+            self.gateway.after_accepted_create = hold
+            with tenant_node(verified=False, drift=["1001:php"]):
+                self._retry_through_public_sweep()
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertTrue(self.account.status_message.startswith("Tenant baseline not verified"))
+        self._restore_intent()
+        # The queued OFF finds intent back and settles as superseded; the reconcile it queues contains the account
+        # first (it is active with the hold), and never enables it while refused.
+        with tenant_node(verified=False, drift=["1001:php"]):
+            self._deliver_receipt_off()
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+
     def _restore_intent(self) -> None:
         resumed = self.client.post(reverse("customers:status_change", args=[self.customer.pk, "unsuspend"]))
         self.assertEqual(resumed.status_code, 302)

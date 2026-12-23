@@ -142,12 +142,15 @@ def converge_before_release(
     raise MigrationDeferredError(timezone.now() + timedelta(seconds=1), "Hosting policy changed during activation")
 
 
-def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminAccount) -> dict[str, Any] | None:
+def _enabled_target_refusal(
+    migration: VirtualminMigration, account: VirtualminAccount
+) -> tuple[dict[str, Any] | None, bool]:
     """Hold an enabled policy to the tenant gate before it may enable the committed target (ADR-0078).
 
     Any enabled policy may enable the native target, whatever the database last recorded. The committed identity is
     checked before the node is asked, and the policy is read again afterwards: a hold that landed meanwhile is applied.
     A component (website) target is judged read-only, as at activation: a converge could rewrite its sealed vhost.
+    Returns (refusal result, whether the node verified it); only an accepted receipt counts as verified.
     """
     from .tenant_verification import tenant_hold_message, verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
@@ -161,7 +164,7 @@ def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminA
     )
     policy = current_policy(account)
     if tenancy.is_ok() or not policy.enabled:
-        return None
+        return None, tenancy.is_ok()
     # The native target may already be enabled (a lost disable response): apply OFF, keep the record.
     try:
         apply_target_policy(migration, replace(policy, enabled=False))
@@ -174,7 +177,12 @@ def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminA
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
         account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
-    return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err(), "re_disabled": contained}
+    return {
+        "success": False,
+        "action": "migration_policy",
+        "error": tenancy.unwrap_err(),
+        "re_disabled": contained,
+    }, False
 
 
 def _record_account_policy(account: VirtualminAccount, policy: EnabledPolicy) -> bool:
@@ -282,9 +290,9 @@ def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct owne
             policy = current_policy(account)
             verified = False
             if policy.enabled:
-                if (refused := _enabled_target_refusal(migration, account)) is not None:
+                refused, verified = _enabled_target_refusal(migration, account)
+                if refused is not None:
                     return refused
-                verified = True
             current = current_policy(account)
             if current.enabled and not verified:
                 # A hold released after the first read: never enabled unchecked. The next reconcile decides again,

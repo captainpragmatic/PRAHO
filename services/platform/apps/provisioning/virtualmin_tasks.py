@@ -1460,14 +1460,25 @@ def reconcile_virtualmin_service_state(  # noqa: PLR0911  # Convergence matrix: 
     return {"success": True, "action": "noop"}
 
 
-def _converge_active_service(
+def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain veto and native result
     service: Service, account: VirtualminAccount, *, task_budget_seconds: int | None = None
 ) -> dict[str, Any]:
     """Active Service: hosting is on unless a bound domain holds it off (#566, ADR-0051)."""
+    from apps.provisioning.tenant_verification import TENANT_HOLD_PREFIX  # noqa: PLC0415  # Deferred: app cycle
     from apps.provisioning.virtualmin_service import (  # noqa: PLC0415  # Deferred: avoids circular import
         VirtualminProvisioningService,  # Circular: cross-app
     )
 
+    # A create settled unverified whose disable was not confirmed: contained first (the suspend keeps the hold
+    # message), so the next reconcile enables it only through the gated unsuspend.
+    if account.status == "active" and account.status_message.startswith(TENANT_HOLD_PREFIX):
+        result = VirtualminProvisioningService(account.server, task_budget_seconds=task_budget_seconds).suspend_account(
+            account, account.status_message
+        )
+        if result.is_err():
+            return {"success": False, "action": "suspend", "error": str(result.unwrap_err())}
+        _reconcile_again_if_state_moved(service, expected_status="active", account=account, held_by_domain=False)
+        return {"success": True, "action": "tenant_held"}
     # Snapshot before any gateway call, so a domain that changes mid-flight is caught below.
     hold = blocking_domain_status(account)
     if account.status == "active" and hold is not None:

@@ -118,6 +118,39 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertIsNone(self.migration.lease_token)
 
+    def test_a_refusal_during_a_brief_hold_is_never_taken_for_a_verification(self):
+        # Enabled, held during a refused check, then enabled again: the refusal is not a pass.
+        from apps.provisioning import migration_enabled_state  # noqa: PLC0415
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        real = migration_enabled_state.current_policy
+        reads = []
+
+        def release_again_after_the_helper_reads(account):
+            policy = real(account)
+            reads.append(policy.enabled)
+            if len(reads) == 3:
+                type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+            return policy
+
+        def hold_while_refusing(_server, request, **_options):
+            type(self.service).objects.filter(pk=self.service.pk).update(status="suspended")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
+                "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with (
+            patch.object(migration_enabled_state, "current_policy", side_effect=release_again_after_the_helper_reads),
+            patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=hold_while_refusing),
+        ):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(result["action"], "migration_policy_deferred")
+        self.assertNotIn(True, [call.kwargs.get("enabled") for call in self.native.call_args_list])
+
     def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
         # The service was held (target disabled); the hold is released after the target drifted. Every enable is
         # judged read-only first, as at activation, and a refusal keeps it off and releases the lease.

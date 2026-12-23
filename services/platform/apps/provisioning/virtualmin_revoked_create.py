@@ -295,7 +295,14 @@ def settle_off(
             return False
         if phase == "disabled":
             account.status = "suspended"  # fsm-bypass: Exact native OFF accepted or freshly observed.
-            account.status_message = "Receipt-bound creation recovery verified OFF"
+            # A create settled unverified keeps its tenant hold, so a later enable is verified while disabled first.
+            unverified = (source.result or {}).get("tenant_unverified")
+            if unverified:
+                from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
+
+                account.status_message = tenant_hold_message(str(unverified))
+            else:
+                account.status_message = "Receipt-bound creation recovery verified OFF"
             account.save(update_fields=["status", "status_message", "updated_at"])
             current.mark_completed(dict(data or {}))
         elif phase in ("uncertain", "refused") or (phase == "pending" and current.retry_count >= current.max_retries):

@@ -242,8 +242,11 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
         ):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(order, ["target_activate"])
+        # The node activated it, so it may serve: switched off under the lease, and the account held.
+        self.assertEqual(order, ["target_activate", "target_policy"])
         self.assertEqual(node.call_args.kwargs, {"converge": False})
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
         self.migration.refresh_from_db()
         # The decision and the node's confirmed activation survive the refusal; the activation record does not exist.
         state = self.migration.barrier_state
@@ -257,7 +260,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.account.save(update_fields=["status"])
         with patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(order[1:], ["target_policy"])
+        self.assertEqual(order[2:], ["target_policy"])
         self.migration.refresh_from_db()
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 
@@ -295,7 +298,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             actions.append((action, enabled))
             return {"target_domain_id": "987654321", "phase": "active"}
 
-        def suspend_while_checking(_server, request):
+        def suspend_while_checking(_server, request, **_options):
             type(self.account.service).objects.filter(pk=self.account.service_id).update(status="suspended")
             return {
                 "schema": 1, "identity": request["identity"], "operation": request["operation"],

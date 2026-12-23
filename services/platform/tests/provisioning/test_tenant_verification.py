@@ -429,6 +429,34 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
             self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
         self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
 
+    def test_a_hold_that_arrives_during_the_held_check_stops_the_enable(self) -> None:
+        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
+
+        self.account.status = "suspended"
+        self.account.status_message = tenant_hold_message("drift")
+        self.account.save(update_fields=["status", "status_message"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+
+        def suspend_while_checking(_server: object, request: dict[str, str]) -> dict[str, object]:
+            Service.objects.filter(pk=self.service.pk).update(status="suspended")
+            return self.receipt_for(request)
+
+        with (
+            patch(GATEWAY, return_value=gateway),
+            patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=suspend_while_checking),
+        ):
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_err())
+        self.assertEqual(gateway.get_calls("enable-domain"), [])
+
+    def receipt_for(self, request: dict[str, str]) -> dict[str, object]:
+        return {
+            "schema": 1, "identity": request["identity"], "operation": request["operation"],
+            "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+            "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
+            "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+        }
+
     def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
