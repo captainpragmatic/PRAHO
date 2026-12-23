@@ -229,7 +229,7 @@ Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` mak
 drops `legacy_security_admission`. Deploy order:
 
 1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps, the
-   scheduled hosting-limit applications, and the dispatch of new migrations; migrations already in flight run to
+   scheduled hosting-limit applications, the scheduled chain backups when enabled, and the dispatch of new migrations; migrations already in flight run to
    completion), let running and queued jobs drain, and resolve pending and attention jobs on each node that will be
    moved, including failed creates awaiting a retry or an ownership review. The security workers stay available for
    step 4.
