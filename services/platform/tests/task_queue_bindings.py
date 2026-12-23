@@ -5,6 +5,11 @@ first imported. Many app modules are imported lazily, at function level, so the 
 a test that has patched `django_q.tasks.async_task`: the module then keeps that test's mock for the rest of the
 process, and every later test that relies on the real queue sees nothing queued. Importing them all once, before
 the first test, binds the real functions whatever order the tests run in.
+
+Found when four QuotaOutboxSweepReviewTests failed in every parallel run of the provisioning and audit suites,
+yet passed alone: apps.provisioning.hosting_limit_tasks held a leaked MagicMock as async_task. Regression tests:
+tests.test_runner_task_queue_bindings (a lazily imported module keeps the real queue after the runner's setup,
+and the scan finds every module that holds a task function).
 """
 
 from __future__ import annotations

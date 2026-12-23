@@ -40,15 +40,40 @@ print(hosting_limit_tasks.async_task is real)
 """
 
 
+# Independently of the scan: import every app module and see which ones hold django-q's own task functions.
+CENSUS = """
+import importlib
+import inspect
+import pkgutil
+
+import django
+
+django.setup()
+import apps
+import django_q.tasks
+
+real = {id(value) for value in vars(django_q.tasks).values() if inspect.isfunction(value)}
+for info in pkgutil.walk_packages(apps.__path__, "apps."):
+    if ".migrations" in info.name:
+        continue
+    module = importlib.import_module(info.name)
+    if any(id(value) in real for value in vars(module).values()):
+        print(info.name)
+"""
+
+
 class TaskQueueBindingTests(SimpleTestCase):
-    def probe(self, where: str) -> str:
+    def fresh(self, script: str, *args: str) -> list[str]:
         environment = {**os.environ, "DJANGO_SETTINGS_MODULE": "config.settings.test", "PYTHONPATH": str(PLATFORM)}
-        done = subprocess.run(  # noqa: S603 -- this interpreter, a fixed probe
-            [sys.executable, "-c", PROBE, where], cwd=PLATFORM, env=environment, capture_output=True, text=True,
-            timeout=120, check=False,
+        done = subprocess.run(  # noqa: S603 -- this interpreter, a fixed script
+            [sys.executable, "-c", script, *args], cwd=PLATFORM, env=environment, capture_output=True, text=True,
+            timeout=300, check=False,
         )
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-        return done.stdout.strip().splitlines()[-1]
+        return done.stdout.strip().splitlines()
+
+    def probe(self, where: str) -> str:
+        return self.fresh(PROBE, where)[-1]
 
     def test_a_lazily_imported_task_module_keeps_the_real_queue_after_the_runner_set_up(self) -> None:
         # Without the runner, the first import inside the patch keeps the mock: the hazard this guards against.
@@ -56,6 +81,12 @@ class TaskQueueBindingTests(SimpleTestCase):
         for where in ("parent", "worker", "postgres-worker"):
             with self.subTest(where=where):
                 self.assertEqual(self.probe(where), "True")
+
+    def test_the_scan_finds_every_module_that_holds_a_task_function(self) -> None:
+        # A new module that binds django_q.tasks names in a way the scan misses fails here.
+        held = sorted(line for line in self.fresh(CENSUS) if line.startswith("apps."))
+        self.assertTrue(held)
+        self.assertEqual(sorted(set(held) - set(task_binding_modules())), [])
 
     def test_every_module_that_binds_task_names_is_covered(self) -> None:
         names = task_binding_modules()
