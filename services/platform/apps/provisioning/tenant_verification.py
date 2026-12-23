@@ -71,7 +71,8 @@ def _clear_tenant_hold(server: VirtualminServer, domain: str) -> None:
 
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
-    for account in VirtualminAccount.objects.filter(domain=domain).exclude(tenant_hold_reason=""):
+    # Only the node that hosts the account can release its hold; a pass on another node says nothing about this one.
+    for account in VirtualminAccount.objects.filter(domain=domain, server=server).exclude(tenant_hold_reason=""):
         cleared = VirtualminAccount.objects.filter(pk=account.pk, tenant_hold_reason=account.tenant_hold_reason).update(
             tenant_hold_reason="", updated_at=timezone.now()
         )

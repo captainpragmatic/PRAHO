@@ -86,6 +86,11 @@ class TenantReceiptTests(VirtualminTaskTestBase):
                     result = verify_account_tenancy(self.server, self.account.domain, "op-1")
                 self.assertIs(result.retriability, Retriability.RETRIABLE)
         self.assertFalse(is_transient_receipt(self.receipt(verified=False, error="Account still drifts: shell")))
+        # The receipt the program prints when its locks stay busy past its deadline: no account fields at all.
+        lock_busy = {"domain_id": "", "owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}
+        with tenant_node(verified=False, error="Lock busy: /var/lib/praho/tenant/lock", **lock_busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
 
     def test_the_node_wide_baseline_must_still_hold_between_inspections(self) -> None:
         # A verified account on a node whose own baseline broke since its last inspection still waits.
@@ -517,28 +522,38 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(self.account.tenant_hold_reason, "")
         self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
 
+    def test_only_the_accounts_own_node_releases_its_hold(self) -> None:
+        from apps.provisioning.tenant_verification import _clear_tenant_hold  # noqa: PLC0415
+
+        other = VirtualminServer.objects.create(
+            name="vm-other", hostname="other.example.com", api_username="praho-acl", status="active"
+        )
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="drift")
+        _clear_tenant_hold(other, self.account.domain)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "drift")
+        with tenant_node():
+            self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-2").is_ok())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+
     def test_a_suspend_never_erases_a_tenant_hold(self) -> None:
-        self.account.status = "suspended"
-        self.account.save(update_fields=["status"])
-        gateway = MockVirtualminGateway()
-        gateway.seed_domain(self.account.domain, enabled=False)
-        self._refused_unsuspend(gateway)
-        reason = self.account.tenant_hold_reason
-        self.assertTrue(reason)
         # Held but still serving (its containment did not take), then suspended by billing: the suspend writes its
         # own reason, and the hold is not its to clear.
-        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active")
-        gateway.domain_state_of(self.account.domain).enabled = True
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active", tenant_hold_reason="drift")
         self.account.refresh_from_db()
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=True)
         with patch(GATEWAY, return_value=gateway):
             suspended = VirtualminProvisioningService(self.server).suspend_account(self.account, "billing")
         self.assertTrue(suspended.is_ok(), suspended)
         VirtualminProvisioningJob.objects.filter(account=self.account).delete()
         self.account.refresh_from_db()
-        self.assertEqual(self.account.tenant_hold_reason, reason)
-        enables = len(gateway.get_calls("enable-domain"))
+        self.assertEqual(self.account.status_message, "billing")
+        self.assertEqual(self.account.tenant_hold_reason, "drift")
+        # So the next unsuspend still verifies while disabled, and a refusing node never sees it enabled.
         self._refused_unsuspend(gateway)
-        self.assertEqual(len(gateway.get_calls("enable-domain")), enables)
+        self.assertEqual(gateway.get_calls("enable-domain"), [])
 
     def test_an_ambiguous_disable_after_a_refused_enable_is_not_recorded_as_contained(self) -> None:
         self.account.status = "suspended"
