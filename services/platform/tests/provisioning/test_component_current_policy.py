@@ -192,6 +192,28 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.native.assert_not_called()
         self.assertFalse(self.remote["enabled"])
 
+    def test_a_pass_never_enables_over_a_refusal_committed_before_it_is_applied(self):
+        from apps.provisioning import migration_enabled_state  # noqa: PLC0415
+
+        self.remote["enabled"] = False
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        real = migration_enabled_state._check_target_tenancy
+
+        def refusal_lands_after_the_pass(migration, account):
+            checked = real(migration, account)
+            type(self.account).objects.filter(pk=self.account.pk).update(tenant_hold_reason="newer refusal")
+            return checked
+
+        with (
+            tenant_node(domain_id="987654321", sites=["987654321"]),
+            patch.object(migration_enabled_state, "_check_target_tenancy", side_effect=refusal_lands_after_the_pass),
+            patch("apps.provisioning.virtualmin_tasks.schedule") as recheck,
+        ):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(result["action"], "migration_policy_deferred")
+        self.assertFalse(self.remote["enabled"])
+        recheck.assert_called_once()
+
     def test_an_enabled_targets_identity_failure_is_a_structured_result(self):
         type(self.service).objects.filter(pk=self.service.pk).update(status="active")
         with patch("apps.provisioning.migration_enabled_state._target", side_effect=ValueError("identity changed")):

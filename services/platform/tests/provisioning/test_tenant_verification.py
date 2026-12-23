@@ -696,12 +696,54 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertIn("another operation", replayed.unwrap_err())
         self.assertTrue(verified.is_ok())
 
+    def test_a_legacy_import_refused_on_its_target_never_holds_the_source_account(self) -> None:
+        migration = SimpleNamespace(
+            pk=uuid.uuid4(),
+            account=self.account,
+            account_id=self.account.pk,
+            target_server=self.server,
+            target_server_id=uuid.uuid4(),  # the account still lives on its source
+            cutover_committed_at=None,
+            contract="legacy",
+        )
+        service = VirtualminMigrationService()
+        with (
+            patch("apps.provisioning.virtualmin_migration_service.destination_refusal", return_value=None, create=True),
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+            patch.object(type(service), "_move", autospec=True),
+            tenant_node(**REFUSED),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            service._activate(migration, uuid.uuid4())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+
+    def test_an_unverified_enable_left_serving_is_held_even_when_the_node_was_only_busy(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+
+        def refused_disable(_params: dict[str, object]) -> dict[str, object]:
+            raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+
+        with (
+            patch.object(gateway, "_handle_disable_domain", side_effect=refused_disable),
+            patch(GATEWAY, return_value=gateway),
+            tenant_node(verified=False, error="Busy: a native operation x"),
+        ):
+            VirtualminProvisioningService(self.server).unsuspend_account(self.account)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertTrue(self.account.tenant_hold_reason)
+
     def test_a_migration_import_recovery_or_component_target_never_activates_unverified(self) -> None:
         migration = SimpleNamespace(
             pk=uuid.uuid4(),
             account=self.account,
             account_id=self.account.pk,
             target_server=self.server,
+            target_server_id=self.server.pk,
             cutover_committed_at=timezone.now(),
             contract="cutover",
         )

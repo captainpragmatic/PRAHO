@@ -1212,8 +1212,12 @@ class VirtualminMigrationService:
         # unknown verification is never deferred into a retry loop: the migration waits for an operator.
         tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
         if tenancy.is_err():
-            if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
-                # A refusal of the committed account is durable evidence: its next enable verifies first.
+            committed = VirtualminAccount.objects.filter(
+                pk=migration.account_id, server_id=migration.target_server_id
+            ).exists()
+            if committed and getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+                # A refusal of the account where it now lives is durable evidence: its next enable verifies first. A
+                # legacy import still owned by its source says nothing about the source.
                 set_tenant_hold(migration.account_id, tenancy.unwrap_err())
             raise ValueError(f"Tenant baseline not verified on the target: {tenancy.unwrap_err()}")
         if migration.contract == VirtualminMigration.Contract.CUTOVER:

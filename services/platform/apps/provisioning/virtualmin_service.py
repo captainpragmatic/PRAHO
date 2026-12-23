@@ -1883,9 +1883,10 @@ class VirtualminProvisioningService:
             "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
         )
         contained = disabled.is_ok() and disabled.unwrap().success and has_explicit_success(disabled.unwrap())
-        if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+        if not contained or getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
             # Held whether or not the disable took: the next enable verifies first, while disabled (ADR-0078). A node
-            # that could not judge yet is no refusal: undone, but not held.
+            # that could not judge yet is no refusal: undone, but not held, unless the undo did not take; an
+            # unverified account left serving is held so the contain branch and the divergence sweep find it.
             set_tenant_hold(account.pk, tenancy.unwrap_err())
         if not contained:
             # Still serving: recorded as the active account it is, so the reconcile's contain branch disables it.

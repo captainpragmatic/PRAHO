@@ -389,6 +389,10 @@ def _apply_checked_target(  # noqa: C901, PLR0911, PLR0913 -- the check's answer
                         queue("recheck")
                     return refused
             policy = current_policy(account)
+            if policy.enabled and verified and account.tenant_hold_reason:
+                # A refusal committed after this pass was taken: newer evidence, so nothing enables on the older pass.
+                queue("recheck")
+                return {"success": True, "action": "migration_policy_deferred"}
             if policy.enabled and not verified:
                 # Enabled after the check was decided: never enabled unchecked. The next reconcile decides again,
                 # gated and with the budget for it.
