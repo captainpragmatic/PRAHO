@@ -91,9 +91,10 @@ def sanitise_text(text: str, *, dates: bool = True) -> str:
     cleaned = _STALE_READ_WARNING.sub("", cleaned)
     cleaned = _SECRET_LINE.sub(rf"\1 {REDACTED}", cleaned)
     cleaned = _PASSWORD_HASH.sub("<hash>", cleaned)
+    # Before the timestamps: a UUID's last group can end in ten digits that read as Unix time.
+    cleaned = _UUID.sub("<uuid>", cleaned)
     for pattern in _TIMESTAMPS:
         cleaned = pattern.sub("<timestamp>", cleaned)
-    cleaned = _UUID.sub("<uuid>", cleaned)
     if dates:
         cleaned = _DATE.sub("<date>", cleaned)
     cleaned = _IPV6.sub("<ip>", cleaned)

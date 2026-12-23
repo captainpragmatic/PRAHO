@@ -299,7 +299,9 @@ def test_a_node_installation_uuid_is_run_to_run_noise() -> None:
     template = 'CustomLog /var/log/praho/usage.log "v1 {uuid} ${{ID}} %{{end:usec}}t %B"\tCustomLog /var/log/x combined'
     first = sanitise_text(template.format(uuid="bac21400-0400-42c7-adeb-b529943bd629"))
     second = sanitise_text(template.format(uuid="0f9e8d7c-6b5a-4f3e-9d2c-1b0a99887766"))
-    assert first == second
+    # A last group ending in ten digits that read as Unix time is still one UUID.
+    timestamp_shaped = sanitise_text(template.format(uuid="bac21400-0400-42c7-adeb-ab1792060568"))
+    assert first == second == timestamp_shaped
     assert "bac21400" not in first
     assert sanitise_text(first) == first
     # A change to the logging policy itself still differs.
