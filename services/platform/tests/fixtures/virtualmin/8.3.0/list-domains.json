@@ -54,7 +54,7 @@
                 "/home/contract/cgi-bin"
               ],
               "cgi_script_execution_mode": [
-                "fcgiwrap"
+                "disabled"
               ],
               "contact_address": [
                 "contract@vm-b.praho.test"
@@ -98,9 +98,6 @@
               "external_ip_address": [
                 "<ip>"
               ],
-              "fcgiwrap_port_for_cgis": [
-                "/var/fcgiwrap/<id>.sock/socket"
-              ],
               "features": [
                 "unix dir web ssl logrotate mysql"
               ],
@@ -135,7 +132,7 @@
                 "Never"
               ],
               "login_permissions": [
-                "Email, FTP and SSH"
+                "Email and FTP"
               ],
               "mailbox_username_prefix": [
                 "contract"
@@ -204,10 +201,10 @@
                 "3306"
               ],
               "possible_cgi_script_execution_modes": [
-                "suexec fcgiwrap"
+                ""
               ],
               "possible_php_execution_modes": [
-                "none fpm cgi"
+                "none fpm"
               ],
               "provisioning_for_dns": [
                 "Local"
@@ -231,10 +228,10 @@
                 "Global default"
               ],
               "shell_command": [
-                "/bin/bash"
+                "/bin/false"
               ],
               "shell_type": [
-                "ssh"
+                "ftp"
               ],
               "ssl_candidate_hostnames": [
                 "contract.praho.test"
@@ -381,7 +378,7 @@
                 "/home/contract/cgi-bin"
               ],
               "cgi_script_execution_mode": [
-                "fcgiwrap"
+                "disabled"
               ],
               "contact_address": [
                 "contract@vm-b.praho.test"
@@ -425,9 +422,6 @@
               "external_ip_address": [
                 "<ip>"
               ],
-              "fcgiwrap_port_for_cgis": [
-                "/var/fcgiwrap/<id>.sock/socket"
-              ],
               "features": [
                 "unix dir web ssl logrotate mysql"
               ],
@@ -462,7 +456,7 @@
                 "Never"
               ],
               "login_permissions": [
-                "Email, FTP and SSH"
+                "Email and FTP"
               ],
               "mailbox_username_prefix": [
                 "contract"
@@ -531,10 +525,10 @@
                 "3306"
               ],
               "possible_cgi_script_execution_modes": [
-                "suexec fcgiwrap"
+                ""
               ],
               "possible_php_execution_modes": [
-                "none fpm cgi"
+                "none fpm"
               ],
               "provisioning_for_dns": [
                 "Local"
@@ -558,10 +552,10 @@
                 "Global default"
               ],
               "shell_command": [
-                "/bin/bash"
+                "/bin/false"
               ],
               "shell_type": [
-                "ssh"
+                "ftp"
               ],
               "ssl_candidate_hostnames": [
                 "contract.praho.test"

@@ -22,6 +22,7 @@
         "desc": "<redacted>",
         "dir": "",
         "domain": "contract-create.praho.test",
+        "field-praho_seed": "contract-recovery-seed",
         "logrotate": "",
         "mysql": "",
         "no-email": "",
@@ -38,7 +39,7 @@
     "success": {
       "body": {
         "command": "create-domain",
-        "output": "Beginning server creation ..\n\nSaving server details ..\n.. done\n\nCreating administration group contractcreate ..\n.. done\n\nCreating administration user contractcreate ..\n.. done\n\nAdding administration user to groups ..\n.. done\n\nCreating home directory ..\n.. done\n\nCreating mailbox for administration user ..\n.. done\n\nAdding new virtual website ..\n.. done\n\nSetting up CGI scripts support with FCGIwrap server execution mode ..\n.. done\n\nAdding webserver user www-data to server's group ..\n.. done\n\nPerforming other Apache configuration ..\n.. done\n\nCreating SSL certificate and private key ..\n.. done\n\nAdding new SSL virtual website ..\n.. done\n\nSetting up log file rotation ..\n.. done\n\nCreating MariaDB login ..\n.. done\n\nCreating MariaDB database contractcreate ..\n.. done\n\nSaving server details ..\n.. done\n\nCreating initial website index page ..\n.. done\n\nApplying webserver configuration ..\n.. done\n\nRestarting PHP-FPM 8.2 server ..\n.. done\n\nRe-loading Webmin ..\n.. done\n\nAll done!\n",
+        "output": "Beginning server creation ..\n\nSaving server details ..\n.. done\n\nCreating administration group contractcreate ..\n.. done\n\nCreating administration user contractcreate ..\n.. done\n\nAdding administration user to groups ..\n.. done\n\nCreating home directory ..\n.. done\n\nCreating mailbox for administration user ..\n.. done\n\nAdding new virtual website ..\n.. done\n\nDisabling CGI scripts support ..\n.. done\n\nAdding webserver user www-data to server's group ..\n.. done\n\nPerforming other Apache configuration ..\n.. done\n\nCreating SSL certificate and private key ..\n.. done\n\nAdding new SSL virtual website ..\n.. done\n\nSetting up log file rotation ..\n.. done\n\nCreating MariaDB login ..\n.. done\n\nCreating MariaDB database contractcreate ..\n.. done\n\nSaving server details ..\n.. done\n\nCreating initial website index page ..\n.. done\n\nApplying webserver configuration ..\n.. done\n\nReloading PHP-FPM 8.2 server ..\n.. done\n\nRe-loading Webmin ..\n.. done\n\nAll done!\n",
         "status": "success"
       },
       "body_format": "json",
@@ -50,12 +51,13 @@
         "success": true
       },
       "http_status": 200,
-      "note": "PRAHO's own parameters: default template, explicit web-only features, the recovery seed as description",
+      "note": "PRAHO's own parameters: default template, explicit web-only features, a neutral description and the recovery seed in its root-only custom field",
       "params": {
         "bandwidth": "10737418240",
         "desc": "<redacted>",
         "dir": "",
         "domain": "contract-create.praho.test",
+        "field-praho_seed": "contract-recovery-seed",
         "logrotate": "",
         "mysql": "",
         "no-email": "",
@@ -92,6 +94,7 @@
         "desc": "<redacted>",
         "dir": "",
         "domain": "contract-other.praho.test",
+        "field-praho_seed": "contract-recovery-seed",
         "logrotate": "",
         "mysql": "",
         "no-email": "",
@@ -127,6 +130,7 @@
         "desc": "<redacted>",
         "dir": "",
         "domain": "contract-other.praho.test",
+        "field-praho_seed": "contract-recovery-seed",
         "logrotate": "",
         "mysql": "",
         "no-email": "",
