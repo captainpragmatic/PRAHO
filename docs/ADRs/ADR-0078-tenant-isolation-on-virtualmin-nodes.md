@@ -173,7 +173,7 @@ match the node as it is now.
 New nodes select the tenant profile by default. Existing nodes keep the profile they selected, and with it their
 connection identity, so committed work bound to it carries on: in-flight cutovers, bridges, recovery and
 notifications. A node without the tenant baseline takes no NEW work, though: `new_destination_refusal` refuses it as
-the target of a new account, a migration or a restore until it is moved, hardened and inspected. That check reads
+the target of a new account, a migration or a restore until it is moved and hardened. That check reads
 the profile only. Moving a node changes
 its connection identity, and four things are bound to that identity: a committed cutover waiting to activate, a
 component bridge's cleanup authority, a parked hosting-policy execution, and a notification handover. A blanket
@@ -187,7 +187,9 @@ relabel would strand each of them. An operator moves each node, in this order:
    The profile selector refuses only while a hardening attempt is unresolved, so this step is the operator's job.
 2. Select the tenant profile of the same family (`virtualmin-web-only-v3`, or `virtualmin-web-only-v3+crowdsec-v1`
    with the reviewed CrowdSec digest).
-3. Harden the node and request a fresh inspection and review.
+3. Inspect the node's current policy, review and approve the proposed hardening, and apply it. The reviewed apply
+   records the verified review itself: confirm the node is `verified_web` and admitted as a destination. A separate
+   inspection after the apply would replace that review with an unapproved one.
 4. For an enrolled CrowdSec node, reconfigure its Security source in place against the new identity. Approve coverage
    and scenario sharing again, and confirm synchronisation is fresh. A source bound to the old identity is refused,
    not resynchronised.
@@ -226,19 +228,25 @@ A tenant node is never moved back to a base profile.
 Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
 drops `legacy_security_admission`. Deploy order:
 
-1. Hold ordinary lifecycle work (no new orders, suspensions or migrations dispatched) and let running jobs drain.
+1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps and
+   migration dispatch), let running and queued jobs drain, and resolve pending and attention jobs on each node
+   that will be moved. The security workers stay available for step 4.
+   Before migrating, list the unfinished operations on every node admitted only by the withdrawn legacy grant
+   (no verified review): deferred, parked or in-flight migrations, restores and recoveries. Finish or resolve them
+   on the old release; after the migration such a node has no destination authority at all.
 2. Stop every old Platform process, web and workers, so nothing reads the server table while its column is dropped.
-3. Migrate, then start Platform and its workers. Existing nodes keep their base-profile selection and keep finishing
-   the work bound to them; they take no new work.
+3. Migrate, then start Platform and its workers. Existing nodes with a valid verified review keep their base-profile
+   selection and keep finishing the work bound to them; they take no new work.
 4. Move nodes to the tenant profile one at a time through the reviewed hardening workflow of the new release:
-   select the profile, harden, inspect. Only nodes meant to host accounts are moved. A node acknowledged as a source
+   select the profile, inspect, approve and apply the reviewed hardening, then confirm the node is `verified_web`.
+   Only nodes meant to host accounts are moved. A node acknowledged as a source
    only keeps that state; converting it is a separate, approved evacuation. A node that ran an earlier build of this
    baseline is re-hardened the same way. Until it is, its receipts lack node verdicts and are refused: its lifecycle
    steps wait in attention instead of serving unverified.
 5. Hardening rotates the node's API credential, which changes its connection identity. Before releasing accounts on
    a re-hardened node, inspect and adopt its quota evidence again, confirm Platform notification ownership, and
    renew its CrowdSec bindings, as for any identity change.
-6. Release ordinary lifecycle work.
+6. Release ordinary lifecycle work and resume the scheduled producers.
 
 Rollback is a forward fix, not a revert. The previous code still reads `legacy_security_admission` and does not
 know the tenant profiles, so reverting the code alone breaks every server query, and its hardening cannot serve a
