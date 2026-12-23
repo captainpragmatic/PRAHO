@@ -200,7 +200,9 @@ class ComponentArchiveTests(SimpleTestCase):
                 self.assertTrue(planted.issym())
                 self.assertEqual(planted.linkname, "index.php")
         private = self.target.read_component_archive(self.output, result["sha256"], self.operation_id, self.manifest)
-        self.assertIn("public_html/planted", {row["relative"] for row in private["files"]})
+        (record,) = [row for row in private["files"] if row["relative"] == "public_html/planted"]
+        self.assertEqual(record["kind"], "symlink")
+        self.assertEqual(record["target"], "public_html/index.php")
         self.output.unlink()
         for target in ("/etc/shadow", "/home/customer/Maildir/message", "../../other/home/secret", "../Maildir/message"):
             self.native_archive(link=("public_html/planted", target))
