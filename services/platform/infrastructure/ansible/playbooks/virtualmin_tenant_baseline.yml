@@ -31,10 +31,33 @@
     owner: root
     group: root
     mode: "{{ item.mode }}"
+  # /var/log is left as the distribution sets it (Ubuntu: root:syslog 0775, which rsyslog needs).
   loop:
     - {path: /home, mode: '0711'}
-    - {path: /var/log, mode: '0755'}
     - {path: /var/log/virtualmin, mode: '0751'}
+
+- name: Read the distribution's tmpfiles rule for /home
+  ansible.builtin.slurp:
+    src: /usr/lib/tmpfiles.d/home.conf
+  register: tenant_home_tmpfiles_distro
+  failed_when: false
+
+# systemd-tmpfiles sets /home back to 0755 at every boot (home.conf: Q /home 0755). A file of the same name in
+# /etc/tmpfiles.d replaces the distribution's, so it carries the distribution's other lines too.
+- name: Keep /home at 0711 at every boot
+  vars:
+    tenant_home_distro_lines: "{{ (tenant_home_tmpfiles_distro.content | default('') | b64decode).splitlines() }}"
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/home.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by PRAHO (ADR-0078). Replaces /usr/lib/tmpfiles.d/home.conf, keeping its other lines.
+      Q /home 0711 root root -
+      {% for line in tenant_home_distro_lines | reject('search', '^\\s*\\S+\\s+/home(\\s|$)') | select('search', '^\\s*[^#\\s]') %}
+      {{ line }}
+      {% endfor %}
 
 # Apache recreates a removed or rotated log as root; with this umask that file is never readable by other accounts,
 # and the retry timer hands it back to its owner.
@@ -185,6 +208,28 @@
   ansible.builtin.debug:
     msg: "Kernel tier skipped: this node runs in a container ({{ tenant_container.stdout | trim }}), so kernel-global sysctls and the /proc mount are the host's."
   when: not tenant_real_host
+
+# apport.service runs after systemd-sysctl and sets fs.suid_dumpable back to 2 at every boot. A crash reporter has
+# no place on a multi-tenant web node: purged, and its unit masked so a reinstalled package cannot run it.
+- name: Purge the crash reporter
+  ansible.builtin.apt:
+    name: apport
+    state: absent
+    purge: true
+    lock_timeout: 600
+
+- name: Mask the crash reporter's unit
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/apport.service
+    state: link
+    force: true
+  register: tenant_apport_masked
+
+- name: Reload systemd after masking the crash reporter
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: tenant_apport_masked is changed
 
 - name: Apply the kernel tier on a real host
   when: tenant_real_host

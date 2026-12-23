@@ -362,9 +362,14 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my @group = getgrgid($gid);": "my @group = main::fake_find('group', 2, $gid);",
             "$dropin[4] == 0": "$dropin[4] == $<",
             # Node paths and ownership: the test user and its own group stand in for root and the account group.
-            "my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);": (
-                f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/var-log' => 0755, '{self.root}/logs' => 0751);"
+            "my %node_modes = ('/home' => 0711, '/var/log/virtualmin' => 0751);": (
+                f"my %node_modes = ('{self.root}/home' => 0711, '{self.root}/logs' => 0751);"
             ),
+            "my $system_logs = '/var/log';": f"my $system_logs = '{self.root}/var-log';",
+            "my $home_tmpfiles = '/etc/tmpfiles.d/home.conf';": f"my $home_tmpfiles = '{self.root}/home-tmpfiles.conf';",
+            "my $syslog_gid = getgrnam('syslog');": "my $syslog_gid = $ENV{'FAKE_SYSLOG_GID'};",
+            "$log[4] == 0": "$log[4] == $<",
+            "$log[5] == 0 && ": "$log[5] == ($ENV{'FAKE_ROOT_GID'} // ($) + 0)) && ",
             "my $account_logs = '/var/log/virtualmin';": f"my $account_logs = '{self.root}/logs';",
             "/etc/systemd/system/apache2.service.d/praho-umask.conf": str(self.root / "umask.conf"),
             "$info[5] == 0 && ": "$info[5] == ($) + 0) && ",
@@ -1661,16 +1666,25 @@ class TenantPolicyProgramTests(SimpleTestCase):
             path.chmod(mode)
         (self.root / "apache-umask").write_text("0027\n")
         (self.root / "umask.conf").write_text("[Service]\nUMask=0027\n")
+        (self.root / "home-tmpfiles.conf").write_text("# managed\nQ /home 0711 root root -\nq /srv 0755 - - -\n")
+        (self.root / "home-tmpfiles.conf").chmod(0o644)
         (self.root / "proc/4242").mkdir(parents=True, exist_ok=True)
         (self.root / "proc/4242/status").write_text("Name:\tapache2\nUmask:\t0027\nState:\tS\n")
 
     def test_node_files_pass_only_with_every_mode_and_the_apache_umask(self) -> None:
         self.node_files()
         self.assertEqual(self.check()["controls"]["files"], "pass")
-        for breaks in ("home", "logs", "umask", "dropin", "running"):
+        for breaks in ("home", "logs", "umask", "dropin", "running", "tmpfiles", "tmpfiles-0755", "tmpfiles-writable"):
             with self.subTest(breaks=breaks):
                 self.node_files()
-                if breaks == "umask":
+                if breaks == "tmpfiles":
+                    # Without the override, systemd-tmpfiles sets /home back to 0755 at the next boot.
+                    (self.root / "home-tmpfiles.conf").unlink()
+                elif breaks == "tmpfiles-0755":
+                    (self.root / "home-tmpfiles.conf").write_text("Q /home 0711 root root -\nd /home 0755 - - -\n")
+                elif breaks == "tmpfiles-writable":
+                    (self.root / "home-tmpfiles.conf").chmod(0o666)
+                elif breaks == "umask":
                     (self.root / "apache-umask").write_text("0022\n")
                 elif breaks == "dropin":
                     (self.root / "umask.conf").unlink()
@@ -1680,6 +1694,24 @@ class TenantPolicyProgramTests(SimpleTestCase):
                 else:
                     (self.root / breaks).chmod(0o755)
                 self.assertEqual(self.check()["controls"]["files"], "fail")
+
+    def files_control(self, *, root_gid: int, syslog_gid: int) -> object:
+        env = {"FAKE_ROOT_GID": str(root_gid), "FAKE_SYSLOG_GID": str(syslog_gid)}
+        return json.loads(self.run_program("check", env=env).stdout)["controls"]["files"]
+
+    def test_var_log_keeps_the_distributions_owner_and_mode_but_never_world_writable(self) -> None:
+        # The directory's group stands for root or for syslog, depending on which gid the program is told is which.
+        self.node_files()
+        group, other = os.getegid(), os.getegid() + 4242
+        (self.root / "var-log").chmod(0o775)
+        self.assertEqual(self.files_control(root_gid=other, syslog_gid=group), "pass")  # Ubuntu: root:syslog 0775
+        self.assertEqual(self.files_control(root_gid=group, syslog_gid=other), "fail")  # root:root 0775
+        (self.root / "var-log").chmod(0o755)
+        self.assertEqual(self.files_control(root_gid=group, syslog_gid=other), "pass")  # root:root 0755
+        self.assertEqual(self.files_control(root_gid=other, syslog_gid=group), "fail")  # root:syslog 0755
+        (self.root / "var-log").chmod(0o777)
+        self.assertEqual(self.files_control(root_gid=other, syslog_gid=group), "fail")
+        self.assertEqual(self.files_control(root_gid=group, syslog_gid=other), "fail")
 
     def test_a_log_apache_recreated_is_drift_queued_by_the_timer_and_handed_back(self) -> None:
         self.account("160", "chib", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/chib")
@@ -1977,6 +2009,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "group").write_text("root:x:0:\nproc:x:990:\nusers:x:100:\n")
         # The kernel tests define no hosting accounts; each fixture starts from the same account list.
         (self.root / "passwd").write_text("")
+        # The crash reporter is purged and its unit masked.
+        (self.root / "status-apport").unlink(missing_ok=True)
+        (self.root / "enabled-apport.service").write_text("masked\n")
         for marker in ("detect-odd",):
             (self.root / marker).unlink(missing_ok=True)
 
@@ -2001,6 +2036,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "proc-twin-empty": lambda: self.append("group", "twin:x:990:\n"),
             "dropin-writable": lambda: (self.root / "99-praho-kernel.conf").chmod(0o666),
             "detector": lambda: (self.root / "detect-odd").write_text(""),
+            # apport.service sets fs.suid_dumpable back to 2 at boot, after systemd-sysctl.
+            "apport-installed": lambda: (self.root / "status-apport").write_text("install ok installed"),
+            "apport-unmasked": (self.root / "enabled-apport.service").unlink,
+            "apport-enabled": lambda: (self.root / "enabled-apport.service").write_text("enabled\n"),
         }
         for name, apply in breaks.items():
             with self.subTest(breaks=name):

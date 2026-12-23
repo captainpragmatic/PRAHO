@@ -115,7 +115,12 @@ my $web_fence_dir = '/var/lib/praho/component-web-fences';
 my %web_hold_over = map { $_ => 1 } qw(released retired);
 my %target_unsealed = map { $_ => 1 } qw(active policy_changing removed);
 # Node paths: account names stay unlisted, account logs stay private to their owner.
-my %node_modes = ('/home' => 0711, '/var/log' => 0755, '/var/log/virtualmin' => 0751);
+my %node_modes = ('/home' => 0711, '/var/log/virtualmin' => 0751);
+# /var/log keeps its distribution owner and mode, which PRAHO never changes: root:root 0755, or Ubuntu's
+# root:syslog 0775 (rsyslog creates its files there, 00rsyslog.conf). Never world-writable; accounts traverse it.
+my $system_logs = '/var/log';
+# Same name as the distribution's rule, so it replaces it: systemd-tmpfiles sets /home back to 0755 at boot.
+my $home_tmpfiles = '/etc/tmpfiles.d/home.conf';
 my $account_logs = '/var/log/virtualmin';
 my $apache_umask_dropin = '/etc/systemd/system/apache2.service.d/praho-umask.conf';
 my $proc_root = '/proc';
@@ -818,6 +823,14 @@ sub tenant_apply_reload {
     return 1;
 }
 
+sub tenant_unit_masked {
+    my ($unit) = @_;
+    open(my $state, '-|', $systemctl, 'is-enabled', $unit) or return 0;
+    my $answer = do { local $/; <$state> } // '';
+    close($state);
+    return $answer =~ /\Amasked\s*\z/ ? 1 : 0;
+}
+
 # Absent only when dpkg says so: an unknown package, or not-installed / config-files. Anything else counts.
 sub tenant_package_absent {
     my ($name) = @_;
@@ -1385,6 +1398,9 @@ sub tenant_kernel_verdict {
     return 'fail' if $status & 127;
     return 'skipped' if $status >> 8 == 0 && $kind ne '' && $kind ne 'none';
     return 'fail' unless $status >> 8 == 1 && $kind eq 'none';
+    # apport.service runs after systemd-sysctl and sets fs.suid_dumpable back to 2: the crash reporter is purged,
+    # and its unit masked so a reinstalled package cannot run it.
+    return 'fail' unless tenant_package_absent('apport') && tenant_unit_masked('apport.service');
     my %wanted = %kernel_sysctls;
     # The kernel offers one of the two unprivileged user namespace switches.
     if (defined(tenant_sysctl('kernel.apparmor_restrict_unprivileged_userns'))) {
@@ -1501,6 +1517,13 @@ sub tenant_files_node_ok {
         my @info = lstat($path);
         return 0 unless @info && Fcntl::S_ISDIR($info[2]) && $info[4] == 0 && $info[5] == 0 && ($info[2] & 07777) == $node_modes{$path};
     }
+    my @log = lstat($system_logs);
+    my $syslog_gid = getgrnam('syslog');
+    return 0 unless @log && Fcntl::S_ISDIR($log[2]) && $log[4] == 0 && !($log[2] & 02);
+    my $log_mode = $log[2] & 07777;
+    return 0 unless ($log[5] == 0 && $log_mode == 0755)
+        || (defined($syslog_gid) && $log[5] == $syslog_gid && $log_mode == 0775);
+    return 0 unless tenant_home_tmpfiles_ok();
     # Apache recreates a removed log on reload; its umask keeps that file unreadable to other accounts.
     open(my $umask, '-|', $systemctl, 'show', 'apache2.service', '-p', 'UMask', '--value') or return 0;
     my $value = do { local $/; <$umask> } // '';
@@ -1508,6 +1531,22 @@ sub tenant_files_node_ok {
     return 0 unless $? == 0 && $value =~ /\A0?027\s*\z/ && -f $apache_umask_dropin;
     # The unit's setting reaches Apache only at its next start: the running parent must have it too.
     return tenant_apache_umask() eq '0027' ? 1 : 0;
+}
+
+# /home stays 0711 past a reboot: the override exists, is root's, and every /home line in it keeps 0711.
+sub tenant_home_tmpfiles_ok {
+    my @info = lstat($home_tmpfiles);
+    return 0 unless @info && Fcntl::S_ISREG($info[2]) && $info[4] == 0 && !($info[2] & 022);
+    open(my $conf, '<', $home_tmpfiles) or return 0;
+    my $kept = 0;
+    while (my $line = <$conf>) {
+        my ($type, $path, $mode, $user, $group) = split(' ', $line);
+        next unless defined($path) && $path eq '/home' && $type !~ /\A#/;
+        return 0 unless ($mode // '') eq '0711' && ($user // '') =~ /\A(?:root|-)\z/ && ($group // '') =~ /\A(?:root|-)\z/;
+        $kept = 1;
+    }
+    close($conf);
+    return $kept;
 }
 
 sub tenant_apache_umask {

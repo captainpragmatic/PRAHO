@@ -115,6 +115,56 @@ class PhpDefaultsTests(SimpleTestCase):
         self.assertIn("php_production_ini", edits[0]["ansible.builtin.lineinfile"]["line"])
 
 
+class RebootPersistenceTests(SimpleTestCase):
+    """What a real reboot undid on a hardened Ubuntu 26.04 node."""
+
+    def tasks(self) -> dict[str, dict[str, Any]]:
+        return {task.get("name"): task for task, _ in _play_tasks("virtualmin_tenant_baseline.yml")}
+
+    def test_the_crash_reporter_is_purged_and_masked_before_the_kernel_sysctls(self) -> None:
+        tasks = self.tasks()
+        purge = tasks["Purge the crash reporter"]["ansible.builtin.apt"]
+        self.assertEqual((purge["name"], purge["state"], purge["purge"]), ("apport", "absent", True))
+        mask = tasks["Mask the crash reporter's unit"]["ansible.builtin.file"]
+        self.assertEqual((mask["src"], mask["dest"], mask["state"]), ("/dev/null", "/etc/systemd/system/apport.service", "link"))
+        names = list(tasks)
+        self.assertLess(names.index("Mask the crash reporter's unit"), names.index("Apply the kernel sysctls"))
+
+    def render_home_override(self, distro: str) -> str:
+        import re  # noqa: PLC0415
+
+        import jinja2  # noqa: PLC0415
+
+        task = self.tasks()["Keep /home at 0711 at every boot"]
+        environment = jinja2.Environment(autoescape=False)  # noqa: S701 -- renders a config file, not HTML
+        # Ansible's own `search` test.
+        environment.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
+        return environment.from_string(task["ansible.builtin.copy"]["content"]).render(
+            tenant_home_distro_lines=distro.splitlines()
+        )
+
+    def test_the_home_tmpfiles_override_keeps_0711_and_the_distributions_other_lines(self) -> None:
+        task = self.tasks()["Keep /home at 0711 at every boot"]["ansible.builtin.copy"]
+        self.assertEqual((task["dest"], task["owner"], task["mode"]), ("/etc/tmpfiles.d/home.conf", "root", "0644"))
+        distro = (
+            "#  SPDX-License-Identifier: LGPL-2.1-or-later\n#\n#  This file is part of systemd.\n"
+            "\n# See tmpfiles.d(5) for details.\n\nQ /home 0755 - - -\nq /srv 0755 - - -\n"
+        )
+        rendered = [line for line in self.render_home_override(distro).splitlines() if line and not line.startswith("#")]
+        self.assertEqual(rendered, ["Q /home 0711 root root -", "q /srv 0755 - - -"])
+        # A node without the distribution file still gets the /home line.
+        rendered = [line for line in self.render_home_override("").splitlines() if line and not line.startswith("#")]
+        self.assertEqual(rendered, ["Q /home 0711 root root -"])
+
+    def test_hardening_never_changes_var_log(self) -> None:
+        # rsyslog creates its files in /var/log as syslog (Ubuntu: root:syslog 0775); PRAHO leaves it as it is.
+        for task, _ in _play_tasks("virtualmin_tenant_baseline.yml"):
+            text = yaml.safe_dump(task)
+            with self.subTest(task=task.get("name")):
+                self.assertNotIn("path: /var/log\n", text)
+                self.assertNotIn("/var/log, mode", text)
+
+
 PACKAGE_ENTRYPOINTS = (
     "common_base.yml",
     "virtualmin.yml",

@@ -74,10 +74,10 @@ an account no other process holds a Virtualmin lock on: a restore fires `post_co
 | cgi | CGI mode none; the `cgi-bin` Directory blocks are removed from templates and existing vhosts; fcgiwrap and suexec are purged; `cgi`, `cgid`, `fcgid`, `suexec` and `userdir` are disabled. |
 | htaccess | `AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,SymLinksIfOwnerMatch` on every site (Indexes: see "Deviations"). An inspection walk, run as the account owner, reports any `.htaccess` (a symlinked one read through its link, as Apache does) that asks for more. |
 | php_pool | Each pool sets `open_basedir`, a `disable_functions` list, `allow_url_include`/`expose_php` off, `sys_temp_dir` in the home, `.php`-only, no core dumps, a 120s request limit and `pm = ondemand`. PHP-FPM reloads wait while a component fence is active, and a shared `fpm.lock` stops a fence from starting between the check and the reload. |
-| files | `/home` 0711, `/var/log` 0755, `/var/log/virtualmin` 0751, and Apache running with `UMask=0027`. |
+| files | `/home` 0711, kept past a reboot by `/etc/tmpfiles.d/home.conf` (it replaces the distribution's `Q /home 0755`); `/var/log` as the distribution sets it, root:root 0755 or Ubuntu's root:syslog 0775 (rsyslog creates its files there), never world-writable and never changed by PRAHO; `/var/log/virtualmin` 0751; and Apache running with `UMask=0027`. |
 | logs | Every site's logs are `root:<owner group>` 0640, handed to an account only when no other account's site writes to the same file. |
 | suid | dpkg statoverrides strip SUID/SGID from chfn, chsh, newgrp, gpasswd, wall, at and suexec-custom. |
-| kernel | Kernel sysctls, `/proc` `hidepid=invisible,gid=proc`, and logind/polkit drop-ins, on real hosts only. Containers report "skipped". |
+| kernel | Kernel sysctls, `/proc` `hidepid=invisible,gid=proc`, and logind/polkit drop-ins, on real hosts only. Containers report "skipped". apport is purged and `apport.service` masked: it starts after systemd-sysctl and sets `fs.suid_dumpable` back to 2. |
 | update_safety | Only webmin, virtualmin and usermin are held back. `apt-daily-upgrade.timer` runs, or is paused by a PRAHO run with a resume armed. |
 | templates, dispatcher | The template keys and the dispatcher digest match. |
 

@@ -592,6 +592,10 @@ def kernel_tier(path: Path) -> None:
     finally:
         connection.close()
     initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-kernel-tier.py initial", timeout=3600))
+    # Kept before the reboot, so a failed reboot phase still leaves the initial proof (SUID list, apt wait).
+    manifest = read_manifest(path)
+    manifest["kernel_tier_acceptance"] = {"initial": initial, "reboot": None}
+    write_manifest(path, manifest)
     # The exact provider resource is rechecked before issuing the reboot that proves persistence.
     reboot_and_wait(path, initial["boot_id"])
     expected = json.dumps(initial["apt_collision"]["before"], sort_keys=True)

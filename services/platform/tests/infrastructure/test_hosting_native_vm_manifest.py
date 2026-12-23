@@ -6,7 +6,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 from django.conf import settings
@@ -39,6 +39,24 @@ class NativeVMManifestTests(SimpleTestCase):
         ):
             self.vm.reboot_and_wait(Path("vm.json"), "old-boot")
         self.assertEqual(next(answers, "drained"), "drained")
+
+    def test_the_kernel_tiers_initial_proof_is_kept_when_the_reboot_phase_fails(self):
+        initial = {"boot_id": "old-boot", "suid": {"remaining": ["/usr/bin/su"]}, "apt_collision": {"before": {}}}
+        manifest = {"phase": "verified", "run": "r1"}
+        written = []
+        connection = MagicMock()
+        with (
+            patch.object(self.vm, "owned_server", return_value=(dict(manifest), Mock())),
+            patch.object(self.vm, "ssh", return_value=connection),
+            patch.object(self.vm, "apt_pause_wait_script", return_value=""),
+            patch.object(self.vm, "remote", return_value=json.dumps(initial)),
+            patch.object(self.vm, "read_manifest", side_effect=lambda _path: dict(manifest)),
+            patch.object(self.vm, "write_manifest", side_effect=lambda _path, data: written.append(data)),
+            patch.object(self.vm, "reboot_and_wait", side_effect=RuntimeError("reboot phase failed")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.vm.kernel_tier(Path("vm.json"))
+        self.assertEqual(written[-1]["kernel_tier_acceptance"], {"initial": initial, "reboot": None})
 
     def test_private_manifest_pins_provider_ownership_and_expiry(self):
         with TemporaryDirectory() as directory:
