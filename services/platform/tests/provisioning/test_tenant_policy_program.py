@@ -81,7 +81,12 @@ sub list_domains {
     opendir(my $dir, $domains_dir) or return ();
     return map { get_domain($_) } sort grep { /^\d+$/ } readdir($dir);
 }
-sub lock_domain { lock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
+sub lock_domain {
+    my $id = ref($_[0]) ? $_[0]->{'id'} : $_[0];
+    # A repair unit's timeout, killing the run in the middle of this account.
+    POSIX::_exit(137) if -e "$root/killed-at-$id";
+    lock_file("$domains_dir/$id");
+}
 sub unlock_domain { unlock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
 sub save_domain { write_file("$domains_dir/$_[0]->{'id'}", $_[0]); }
 sub write_file_contents { open(my $f, '>', $_[0]) or die; print $f $_[1]; close $f or die; }
@@ -1460,6 +1465,26 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.vhost("312", dirs=[], scriptalias=[])
         report = self.check()
         self.assertEqual(report["controls"]["php_pool"], "fail", report)
+
+    def test_a_repair_of_every_account_resumes_where_a_timeout_stopped_it(self) -> None:
+        for identity, user in (("320", "first"), ("321", "second"), ("322", "third")):
+            self.account(identity, user, login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home=f"/home/{user}")
+            self.vhost(identity, dirs=[], scriptalias=[])
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty/all").write_text("1\n")
+        (self.root / "killed-at-321").write_text("")
+        killed = self.run_program("converge-pending")
+        self.assertEqual(killed.returncode, 137)
+        # The first account retired its own marker; the rest wait as their own markers, not as "all" again.
+        processing = {path.name for path in (self.root / "tenant/processing").iterdir()}
+        self.assertNotIn("all", processing)
+        self.assertNotIn("320", processing)
+        self.assertEqual(self.passwd("first")[6], "/bin/false")
+        (self.root / "killed-at-321").unlink()
+        self.assertEqual(self.run_program("converge-pending").returncode, 0)
+        self.assertEqual([self.passwd(user)[6] for user in ("first", "second", "third")], ["/bin/false"] * 3)
+        self.assertEqual(list((self.root / "tenant/processing").iterdir()), [])
 
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")

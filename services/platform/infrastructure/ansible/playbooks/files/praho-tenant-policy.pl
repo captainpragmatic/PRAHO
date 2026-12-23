@@ -1955,6 +1955,13 @@ elsif ($mode eq 'converge-pending') {
     my $errors = 0;
     # A claim left in processing by an interrupted run is redone before new markers.
     tenant_claim($_) for tenant_list_dir("$state_root/dirty");
+    # An "all" marker (a native change with no account id) becomes one marker per account before any converge, so
+    # each account retires its own and a run the repair unit's timeout stops resumes where it stopped, not from the
+    # first account. Written before "all" is removed: an interruption leaves it to be expanded again.
+    if (-e "$state_root/processing/all") {
+        tenant_private_write("$state_root/processing/$_->{'id'}", time()."\n") for tenant_repair_domains();
+        unlink("$state_root/processing/all") or die "Repair state cannot be updated\n";
+    }
     my ($held, $held_unknown) = tenant_held_ids();
     for my $marker (tenant_list_dir("$state_root/processing")) {
         my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_repair_domains() : ($marker);
