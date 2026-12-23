@@ -382,6 +382,30 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertTrue(refused.is_err())
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
 
+    def test_a_direct_gated_job_persists_a_budget_that_covers_its_verification(self) -> None:
+        # A synchronous reconcile or a direct create has no enqueue snapshot; the job it records must still allow for
+        # the tenant check, since a retry and the stale-claim sweep read that persisted budget.
+        from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
+        from apps.provisioning.virtualmin_tasks import get_task_soft_time_limit  # noqa: PLC0415
+
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node():
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
+        unsuspend = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertEqual(unsuspend.parameters["task_budget_seconds"], get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT)
+        # An explicit enqueue snapshot is kept as it is, and an ungated operation gets no allowance.
+        self.assertEqual(
+            VirtualminProvisioningService(self.server, task_budget_seconds=777)._job_parameters({}, verified=True),
+            {"task_budget_seconds": 777},
+        )
+        self.assertEqual(
+            VirtualminProvisioningService(self.server)._job_parameters({}, soft_limit=True),
+            {"task_budget_seconds": get_task_soft_time_limit()},
+        )
+
     def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])

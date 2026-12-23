@@ -264,13 +264,22 @@ class VirtualminProvisioningService:
         self._gateway: VirtualminGateway | None = None
         self._task_budget_seconds = task_budget_seconds
 
-    def _job_parameters(self, parameters: dict[str, object], *, soft_limit: bool = False) -> dict[str, object]:
-        """Persist the worker's enqueue snapshot; direct callers resolve before job creation."""
+    def _job_parameters(
+        self, parameters: dict[str, object], *, soft_limit: bool = False, verified: bool = False
+    ) -> dict[str, object]:
+        """Persist the worker's enqueue snapshot; direct callers resolve before job creation.
+
+        verified: the operation runs the tenant gate (create, unsuspend). A direct caller's budget then includes that
+        check, as the async enqueuers' snapshot already does, because a retry and the stale-claim sweep read it.
+        """
+        from .tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415 -- app cycle
         from .virtualmin_tasks import get_task_soft_time_limit, get_task_time_limit  # noqa: PLC0415
 
         budget = self._task_budget_seconds
         if budget is None:
-            budget = get_task_soft_time_limit() if soft_limit else get_task_time_limit()
+            budget = (get_task_soft_time_limit() if soft_limit else get_task_time_limit()) + (
+                TENANT_VERIFY_TIMEOUT if verified else 0
+            )
         return {**parameters, "task_budget_seconds": budget}
 
     def _get_gateway(
@@ -424,7 +433,8 @@ class VirtualminProvisioningService:
                             "node_connection_identity": connection_identity(server),
                             "creation_intent": creation_intent(creation_data.service.pk, purpose="create"),
                             "creation_credential_generation": password_fingerprint(account),
-                        }
+                        },
+                        verified=True,
                     ),
                     correlation_id=f"create_domain_{account.id}",
                 )
@@ -540,7 +550,8 @@ class VirtualminProvisioningService:
                             "reprovision_source_server_id": str(
                                 VirtualminAccount.objects.values_list("server_id", flat=True).get(pk=account.pk)
                             ),
-                        }
+                        },
+                        verified=True,
                     ),
                     correlation_id=f"reprovision_domain_{account.id}",
                 )
@@ -1375,7 +1386,7 @@ class VirtualminProvisioningService:
                 operation="unsuspend_domain",
                 server=account.server,
                 account=account,
-                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True),
+                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True, verified=True),
                 correlation_id=f"unsuspend_domain_{account.id}",
             )
             from apps.infrastructure.node_maintenance_gate import begin_account_job  # noqa: PLC0415  # Native admission

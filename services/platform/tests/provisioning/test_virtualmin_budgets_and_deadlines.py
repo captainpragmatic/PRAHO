@@ -245,7 +245,10 @@ class ProvisioningDeepReviewTests(TestCase):
             result = VirtualminProvisioningService(self.server).reprovision_virtualmin_account(self.account)
         # Assert the outcome first: a refused reprovision never reaches create-domain, leaving no budget to observe.
         self.assertTrue(result.is_ok(), result)
-        self.assertEqual(self.observed_budget, 7200)
+        # The reprovision re-runs create, so its direct job also allows for the tenant check (ADR-0078).
+        from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
+
+        self.assertEqual(self.observed_budget, 7200 + TENANT_VERIFY_TIMEOUT)
         self.assertEqual(self.observed_recovery_status, "running")
         self.assertEqual(VirtualminProvisioningJob.objects.get(account=self.account).status, "completed")
 
