@@ -1472,8 +1472,17 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
     # only through the gated unsuspend. Only an explicit disable counts, and nothing here ever enables it (an
     # ordinary suspend's rollback would); the hold message is kept.
     if account.status == "active" and account.tenant_hold_reason:
+        from apps.infrastructure.node_maintenance_gate import maintenance_refusal  # noqa: PLC0415  # Shared admission
         from apps.provisioning.virtualmin_service import contain_unverified_domain  # noqa: PLC0415  # Deferred
 
+        # Admitted like every other native lifecycle call: never during node maintenance or another job on the account.
+        busy = maintenance_refusal(account.server_id) or (
+            "Another operation is running on the account"
+            if VirtualminProvisioningJob.objects.filter(account=account, status="running").exists()
+            else None
+        )
+        if busy:
+            return {"success": False, "action": "tenant_held", "error": busy, "retriable": True}
         if not contain_unverified_domain(account.server, account.domain):
             return {"success": False, "action": "tenant_held", "error": "The held account could not be disabled"}
         VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed native state

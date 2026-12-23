@@ -663,6 +663,21 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")
 
+    def test_a_held_accounts_containment_waits_for_node_maintenance(self) -> None:
+        self._failed_direct_create("active")
+        self._retry_through_public_sweep()
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active", tenant_hold_reason="drift")
+        self.gateway.domain_state_of(self.account.domain).enabled = True
+        disables = len(self.gateway.get_calls("disable-domain"))
+        with patch("apps.infrastructure.node_maintenance_gate.maintenance_refusal", return_value="Node maintenance"):
+            result = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertEqual(result["error"], "Node maintenance")
+        self.assertIs(result["retriable"], True)
+        self.assertEqual(len(self.gateway.get_calls("disable-domain")), disables)
+        # Once the node is free, the next reconcile contains it.
+        self.assertTrue(reconcile_virtualmin_service_state(str(self.service.pk))["success"])
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
+
     def test_an_ambiguous_reply_never_counts_as_containing_a_held_account(self) -> None:
         # Explicit success only, and never an enable: a held active account whose disable answer is a bare {} stays
         # recorded active with its hold, for the next attempt or an operator.
