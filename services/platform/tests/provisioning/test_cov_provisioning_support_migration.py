@@ -21,6 +21,7 @@ from apps.provisioning.virtualmin_migration_service import (
 )
 from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_cov_virtualmin_views_servers import VirtualminViewsFixture
 
 
@@ -31,10 +32,10 @@ class ProvisioningSupportMigrationFixture(VirtualminViewsFixture):
             name="Support migration target",
             hostname="support-target.example.com",
             api_username="praho-acl",
-            legacy_security_admission=True,
         )
         self.target.set_api_password("support-target-password")
         self.target.save(update_fields=["encrypted_api_password"])
+        attest_verified_destination(self.target)
         self.gateway = VirtualminGateway(VirtualminConfig(server=self.server, use_credential_vault=False))
 
     def migration(self, status: str) -> VirtualminMigration:
@@ -215,6 +216,9 @@ class ProvisioningManagedMigrationTests(ProvisioningSupportMigrationFixture):
             )
             server.last_health_check = timezone.now()
             server.save(update_fields=["last_health_check"])
+        # Attested again as it stands now: the deployment is part of its connection identity.
+        self.target.refresh_from_db()
+        attest_verified_destination(self.target)
         self.remote_source: list[dict[str, object]] = [
             {
                 "name": self.account.domain,

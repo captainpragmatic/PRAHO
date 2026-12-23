@@ -15,9 +15,15 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
-BASE_PROFILE = "virtualmin-web-only-v2"
-CROWDSEC_PROFILE = "virtualmin-web-only-v2+crowdsec-v1"
-PROFILES = frozenset({BASE_PROFILE, CROWDSEC_PROFILE})
+from . import node_security_profiles
+
+# Qualification profile names, kept importable from here for existing callers.
+BASE_PROFILE = node_security_profiles.BASE_PROFILE
+CROWDSEC_PROFILE = node_security_profiles.CROWDSEC_PROFILE
+TENANT_PROFILE = node_security_profiles.TENANT_PROFILE
+TENANT_CROWDSEC_PROFILE = node_security_profiles.TENANT_CROWDSEC_PROFILE
+PROFILES = node_security_profiles.PROFILES
+
 MAX_PUBLIC_KEY_BYTES = 16384
 PUBLIC_KEY_FIELDS = 2
 IPV6_VERSION = 6

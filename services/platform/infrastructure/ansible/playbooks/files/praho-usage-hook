@@ -4,6 +4,10 @@ set -eu
 if ! /usr/bin/perl /usr/local/libexec/praho-usage-metadata.pl reconcile-hook; then
     printf '%s\n' 'PRAHO usage reconciliation could not be queued' >&2
 fi
+# Tenant baseline (ADR-0078): only record which account changed; a root path unit repairs it.
+if [ -x /usr/local/libexec/praho-tenant-policy ] && ! /usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty; then
+    printf '%s\n' 'PRAHO tenant repair could not be queued' >&2
+fi
 if [ -s /var/lib/praho/usage/previous-hook ]; then
     previous_hook=$(cat /var/lib/praho/usage/previous-hook)
     /bin/sh -c "$previous_hook"

@@ -31989,14 +31989,6 @@ msgstr "Utilizare măsurată a găzduirii"
 msgid "Poll measured hosting usage from each node's collector. New nodes install it; nodes deployed before it need the usage playbook."
 msgstr "Preluați utilizarea măsurată a găzduirii de la colectorul fiecărui nod. Nodurile noi îl instalează; nodurile instalate anterior necesită playbook-ul de utilizare."
 
-#: apps/settings/catalog.py:2793
-msgid "Require verified web destinations for existing nodes"
-msgstr "Solicitați destinații web verificate pentru nodurile existente"
-
-#: apps/settings/catalog.py:2795
-msgid "Enable after qualifying existing nodes. New nodes and imports always need verification; acknowledged sources never accept destination work."
-msgstr "Activați după verificarea compatibilității nodurilor existente. Nodurile noi și importurile necesită întotdeauna verificare; sursele confirmate nu acceptă niciodată operațiuni de destinație."
-
 #: templates/billing/proforma_detail.html:402
 #| msgid "Only admin or billing staff can record registrar answers."
 msgid "Only billing staff can send proformas."
@@ -32413,10 +32405,6 @@ msgstr "Verificarea securității nodului"
 #| msgid "Verification code"
 msgid "Verification needs renewal"
 msgstr "Verificarea necesită reînnoire"
-
-#: templates/provisioning/virtualmin/security.html:9
-msgid "Existing destination placement remains enabled during qualification."
-msgstr "Alocarea la destinația existentă rămâne activată în timpul verificării compatibilității."
 
 #: templates/provisioning/virtualmin/security.html:12
 msgid "A hardening attempt holds this node. Some changes may already have happened. New mutations and teardown remain blocked until its outcome is reconciled."
@@ -34596,12 +34584,18 @@ msgid "CrowdSec adoption requires the complete intended configuration digest."
 msgstr ""
 "Adoptarea CrowdSec necesită amprenta completă a configurației prevăzute."
 
-#: apps/provisioning/virtualmin_security.py:155
-msgid ""
-"The base security policy cannot contain a CrowdSec configuration digest."
-msgstr ""
-"Politica de securitate de bază nu poate conține o amprentă de configurație "
-"CrowdSec."
+#: apps/provisioning/virtualmin_security.py:221
+msgid "A policy without CrowdSec cannot contain a CrowdSec configuration digest."
+msgstr "O politică fără CrowdSec nu poate conține o amprentă de configurație CrowdSec."
+
+#: apps/provisioning/virtualmin_security.py:216
+msgid "The tenant isolation baseline cannot automatically restore an earlier security policy."
+msgstr "Baza de izolare a conturilor nu poate reveni automat la o politică de securitate anterioară."
+
+#: apps/provisioning/tenant_baseline_policy.py:46
+#, python-format
+msgid "The node's tenant isolation baseline is incomplete (%(detail)s)."
+msgstr "Baza de izolare a conturilor pe acest nod este incompletă (%(detail)s)."
 
 #: apps/provisioning/virtualmin_security.py:157
 #| msgid ""
@@ -35910,3 +35904,88 @@ msgstr "E2E Stripe are nevoie de %(name)s exportat"
 #, python-format
 msgid "E2E Stripe setting %(key)s could not be seeded: %(error)s"
 msgstr "Setarea E2E Stripe %(key)s nu a putut fi configurată: %(error)s"
+
+#: apps/provisioning/tenant_verification.py:66
+#, python-format
+msgid "Tenant baseline verification did not complete: %(error)s"
+msgstr "Verificarea bazei de izolare a contului nu s-a încheiat: %(error)s"
+
+#: apps/provisioning/tenant_verification.py:71
+msgid "Tenant baseline verification did not complete."
+msgstr "Verificarea bazei de izolare a contului nu s-a încheiat."
+
+#: apps/provisioning/tenant_verification.py:90
+#: apps/provisioning/tenant_verification.py:101
+msgid "The node returned an unsupported tenant verification receipt."
+msgstr "Nodul a returnat o confirmare de verificare a izolării neacceptată."
+
+#: apps/provisioning/tenant_verification.py:92
+msgid "The tenant verification receipt belongs to another node or credential."
+msgstr "Confirmarea de verificare a izolării aparține altui nod sau altor credențiale."
+
+#: apps/provisioning/tenant_verification.py:94
+msgid "The tenant verification receipt belongs to another account."
+msgstr "Confirmarea de verificare a izolării aparține altui cont."
+
+#: apps/provisioning/tenant_verification.py:96
+msgid "The tenant verification receipt belongs to another operation."
+msgstr "Confirmarea de verificare a izolării aparține altei operațiuni."
+
+#: apps/provisioning/tenant_verification.py:99
+#, python-format
+msgid "The account did not converge to the tenant baseline: %(detail)s"
+msgstr "Contul nu a ajuns la baza de izolare: %(detail)s"
+
+#: apps/provisioning/virtualmin_node_capability.py:59
+msgid ""
+"This node has no tenant isolation baseline: move it to the tenant profile, "
+"harden and inspect it before new accounts, migrations or restores."
+msgstr ""
+"Acest nod nu are baza de izolare a conturilor: treceți-l pe profilul de "
+"izolare, securizați-l și inspectați-l înainte de conturi noi, migrări sau "
+"restaurări."
+
+#: apps/provisioning/tenant_verification.py:150
+#, python-format
+msgid "The node's tenant isolation baseline no longer holds: %(detail)s"
+msgstr "Baza de izolare a conturilor pe nod nu mai este respectată: %(detail)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:115
+#, python-format
+msgid "drifted accounts: %(names)s"
+msgstr "conturi abătute de la bază: %(names)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:117
+#, python-format
+msgid "accounts awaiting repair: %(count)s"
+msgstr "conturi care așteaptă reparare: %(count)s"
+
+#: apps/provisioning/tenant_baseline_policy.py:119
+#, python-format
+msgid "accounts whose repair failed: %(count)s"
+msgstr "conturi a căror reparare a eșuat: %(count)s"
+
+#: apps/audit/models.py:525
+msgid "Tenant Baseline Hold Set"
+msgstr "Blocare pentru izolarea contului aplicată"
+
+#: apps/audit/models.py:526
+msgid "Tenant Baseline Hold Cleared"
+msgstr "Blocare pentru izolarea contului ridicată"
+
+#: apps/provisioning/tenant_verification.py:152
+#, python-format
+msgid "The node could not check the account yet: %(detail)s"
+msgstr "Nodul nu a putut verifica încă contul: %(detail)s"
+
+#: apps/provisioning/virtualmin_models.py:402
+msgid "Why the node refused this account's tenant baseline (ADR-0078). Set only by the tenant gate and cleared only by a passing check; while set, the account is enabled only after its node verifies it while disabled"
+msgstr "De ce a refuzat nodul izolarea acestui cont (ADR-0078). Setat doar de verificarea izolării și șters doar de o verificare reușită; cât timp este setat, contul este activat doar după ce nodul îl verifică dezactivat"
+
+#: apps/provisioning/tenant_verification.py:230
+msgid "The account's tenant hold changed while it was being checked; it is checked again."
+msgstr "Blocarea pentru izolarea contului s-a schimbat în timpul verificării; contul este verificat din nou."
+
+#: apps/provisioning/virtualmin_models.py:417
+msgid "Advanced by every tenant refusal, even one with the same reason: a passing check releases only the hold revision that was current when it began"
+msgstr "Crește la fiecare refuz al izolării contului, chiar și cu același motiv: o verificare reușită ridică doar revizia blocării care era curentă când a început"

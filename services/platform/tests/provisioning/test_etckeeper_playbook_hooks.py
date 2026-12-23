@@ -13,7 +13,15 @@ from django.test import SimpleTestCase
 from apps.infrastructure.ansible_service import AnsibleService
 from tests.provisioning.test_virtualmin_transfer_playbooks import PLAYBOOKS, load
 
-READ_ONLY = frozenset({"virtualmin_usage_read.yml", "virtualmin_security_read.yml", "virtualmin_hosting_read.yml"})
+READ_ONLY = frozenset(
+    {
+        "virtualmin_usage_read.yml",
+        "virtualmin_security_read.yml",
+        "virtualmin_hosting_read.yml",
+        # A component target's read-only tenant check: no converge, no lock, nothing under /etc (ADR-0078 section 5).
+        "virtualmin_tenant_check.yml",
+    }
+)
 BEFORE = "Record configuration changes made before this run"
 CHOOSE = "Choose this run's etckeeper id"
 RUN_ID = (
@@ -46,6 +54,7 @@ ANCHORS: dict[str, str] = {
     "virtualmin_quota.yml": "Validate fixed quota action",
     "virtualmin_recovery.yml": "Require a single recovery target",
     "virtualmin_security_enroll.yml": "Require explicit reviewed enrollment inputs",
+    "virtualmin_tenant_verify.yml": "Validate the fixed verify request",
     "virtualmin_write_barrier.yml": "Validate write barrier inputs",
     "common_base.yml": FIRST,
     "blesta_backup.yml": FIRST,
@@ -103,8 +112,12 @@ class PlaybookBracketTests(SimpleTestCase):
                 play = load(playbook)[0]
                 tasks = play.get("tasks", [])
                 if anchor == ROLES:
-                    self.assertEqual(names(play["pre_tasks"]), [CHOOSE, BEFORE])
-                    self.assertEqual(names(play["post_tasks"]), [AFTER])
+                    # A package-mutating play also pauses the apt timers after the before-commit and resumes them
+                    # before the after-commit (ADR-0078).
+                    self.assertEqual(names(play["pre_tasks"])[:2], [CHOOSE, BEFORE])
+                    self.assertIn(names(play["pre_tasks"])[2:], ([], ["Pause the apt timers for this run"]))
+                    self.assertEqual(names(play["post_tasks"])[-1], AFTER)
+                    self.assertIn(names(play["post_tasks"])[:-1], ([], ["Resume the apt timers"]))
                     self.assertNotIn("tasks", play)
                 elif anchor == BLOCK:
                     blocks = [task for task in tasks if "block" in task]

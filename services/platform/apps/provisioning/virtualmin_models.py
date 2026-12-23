@@ -116,7 +116,8 @@ class VirtualminServer(NaturalKeySecretsMixin, models.Model):
 
     # Server status and health
     is_draining = models.BooleanField(default=False)
-    security_policy_version = models.CharField(max_length=40, default="virtualmin-web-only-v2", editable=False)
+    # New nodes are qualified for the tenant isolation baseline (ADR-0078); earlier profiles stay selectable.
+    security_policy_version = models.CharField(max_length=40, default="virtualmin-web-only-v3", editable=False)
     security_configuration_digest = models.CharField(max_length=64, default="", blank=True, editable=False)
     security_state = models.CharField(
         max_length=32,
@@ -137,7 +138,6 @@ class VirtualminServer(NaturalKeySecretsMixin, models.Model):
         editable=False,
     )
     security_operation = models.UUIDField(null=True, blank=True, editable=False)
-    legacy_security_admission = models.BooleanField(default=False, editable=False)
     verified_security_review = models.ForeignKey(
         "provisioning.NodeSecurityReview",
         null=True,
@@ -400,6 +400,24 @@ class VirtualminAccount(models.Model):
             "Explicit account adoption or verified PRAHO creation; node adoption alone never changes existing caps"
         ),
     )
+    tenant_hold_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        editable=False,
+        help_text=_(
+            "Why the node refused this account's tenant baseline (ADR-0078). Set only by the tenant gate and cleared only "
+            "by a passing check; while set, the account is enabled only after its node verifies it while disabled"
+        ),
+    )
+    tenant_hold_generation = models.PositiveBigIntegerField(
+        default=0,
+        editable=False,
+        help_text=_(
+            "Advanced by every tenant refusal, even one with the same reason: a passing check releases only the hold "
+            "revision that was current when it began"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )
@@ -545,11 +563,11 @@ class VirtualminAccount(models.Model):
 
     def get_recovery_seed(self) -> str:
         """
-        Generate the recovery seed stored as the Virtualmin server description.
+        Generate the recovery seed stored in the account's root-only praho_seed custom field.
 
         Format: "PRAHO=service_id|CID=customer_id|STATUS=status", at most 200
-        characters. create-domain takes it as --desc, which refuses ":"
-        (Virtualmin 8.x has no --comment option at all).
+        characters, with no ":" (the custom-field and older --desc forms both refuse it).
+        It never goes in the description: Virtualmin copies that into world-readable GECOS.
         """
         parts = []
 
@@ -566,7 +584,7 @@ class VirtualminAccount(models.Model):
     @classmethod
     def parse_recovery_seed(cls, seed: str) -> dict[str, Any]:
         """
-        Parse a recovery seed from the Virtualmin server description.
+        Parse a recovery seed (the praho_seed custom field, or an older node's description).
 
         Accepts the current "KEY=value" form and the older "KEY:value" one.
 

@@ -20,6 +20,7 @@ from apps.provisioning.models import ProvisioningTask, Server, Service, ServiceD
 from apps.provisioning.virtualmin_gateway import VirtualminGateway
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from tests.factories.core_factories import create_full_customer
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 from tests.fixtures.virtualmin.responses import info, list_domains
 from tests.helpers.service_domains import ServiceDomainsFixture
 from tests.helpers.task_queue import quiet_task_queue
@@ -38,6 +39,7 @@ class VirtualminCoverageCase(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         self.broker = quiet_task_queue(self)
@@ -57,7 +59,6 @@ class VirtualminCoverageCase(TestCase):
             status="active",
         )
         self.server = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name="Coverage VM",
             hostname="vm-coverage.example.com",
             api_username="coverage-api",
@@ -68,6 +69,7 @@ class VirtualminCoverageCase(TestCase):
         )
         self.server.set_api_password("transport-password")
         self.server.save(update_fields=["encrypted_api_password"])
+        attest_verified_destination(self.server)
         self.requests: list[dict[str, object]] = []
         self.rejections: dict[str, str] = {}
         transport = patch.object(VirtualminGateway, "_execute_http_request", autospec=True, side_effect=self._http)

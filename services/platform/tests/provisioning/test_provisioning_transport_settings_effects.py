@@ -28,6 +28,7 @@ from apps.common.types import Ok
 from apps.customers.models import Customer
 from apps.provisioning import virtualmin_tasks
 from apps.provisioning.models import Service, ServicePlan
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_auth_manager import (
     CACHE_AUTH_METHOD_PREFIX,
     AuthMethod,
@@ -132,7 +133,8 @@ class ProvisioningSettingsFixture(SimpleTestCase):
         ]
         self.assertEqual(len(setting_reads), expected)
         tasks = self.queued_tasks()
-        for job, budget in [(job, 17) for job in jobs] + [(explicit, 41)]:
+        # A retried create ends in the tenant verify call, so its default budget carries that allowance (ADR-0078).
+        for job, budget in [(job, 17 + TENANT_VERIFY_TIMEOUT) for job in jobs] + [(explicit, 41)]:
             job.refresh_from_db()
             self.assertEqual(tasks[job.task_id]["timeout"], budget)
             self.assertEqual(job.parameters["task_budget_seconds"], budget)
@@ -248,10 +250,13 @@ class ProvisioningSettingsEffectTests(ProvisioningSettingsFixture, TestCase):
             self.set_value(SOFT_KEY, 19)
             later = virtualmin_tasks.unsuspend_virtualmin_account_async(str(self.account.pk))
         tasks = self.queued_tasks()
-        for task_id in task_ids:
+        # Reconcile and unsuspend may enable an account, so they carry two tenant verify allowances: a held account is
+        # checked while disabled and again after the enable (ADR-0078).
+        enable = 2 * TENANT_VERIFY_TIMEOUT
+        for task_id, extra in zip(task_ids, (enable, 0, enable), strict=True):
             with self.subTest(task_id=task_id):
-                self.assertEqual(tasks[task_id]["timeout"], 17)
-        self.assertEqual(tasks[later]["timeout"], 19)
+                self.assertEqual(tasks[task_id]["timeout"], 17 + extra)
+        self.assertEqual(tasks[later]["timeout"], 19 + enable)
 
     def test_task_time_limit_is_persisted_for_provision_and_delete(self) -> None:
         with patch("django_q.tasks.get_broker", return_value=self.broker), patch.object(Conf, "SYNC", False):
@@ -265,9 +270,10 @@ class ProvisioningSettingsEffectTests(ProvisioningSettingsFixture, TestCase):
             self.set_value(HARD_KEY, 19)
             later = virtualmin_tasks.delete_virtualmin_account_async(str(self.account.pk))
         tasks = self.queued_tasks()
-        for task_id in task_ids:
+        # Provisioning verifies the created account on its node; delete does not (ADR-0078).
+        for task_id, extra in zip(task_ids, (TENANT_VERIFY_TIMEOUT, 0), strict=True):
             with self.subTest(task_id=task_id):
-                self.assertEqual(tasks[task_id]["timeout"], 17)
+                self.assertEqual(tasks[task_id]["timeout"], 17 + extra)
         self.assertEqual(tasks[later]["timeout"], 19)
 
     def test_legacy_backup_and_restore_use_live_budget_but_stored_budgets_win(self) -> None:
@@ -302,9 +308,9 @@ class ProvisioningSettingsEffectTests(ProvisioningSettingsFixture, TestCase):
             self.assert_sweep_queries(1)
         self.set_value(HARD_KEY, 19)
         for task in self.queued_tasks().values():
-            if task["timeout"] == 17:
+            if task["timeout"] == 17 + TENANT_VERIFY_TIMEOUT:
                 job = VirtualminProvisioningJob.objects.get(pk=cast("tuple[str, ...]", task["args"])[0])
-                self.assertEqual(job.parameters["task_budget_seconds"], 17)
+                self.assertEqual(job.parameters["task_budget_seconds"], 17 + TENANT_VERIFY_TIMEOUT)
 
     def test_activation_reconciles_all_five_keys_and_reports_overrides_once(self) -> None:
         keys = set(DEFAULTS)

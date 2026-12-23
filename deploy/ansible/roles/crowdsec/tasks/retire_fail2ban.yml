@@ -19,6 +19,7 @@
     name: fail2ban
     state: absent
     purge: true
+    lock_timeout: 600
 
 - name: Remove the retired PRAHO legacy jail
   ansible.builtin.file:

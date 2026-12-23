@@ -6,7 +6,6 @@
   <h1 class="text-2xl text-slate-100">{% trans "Node security review" %}: {{ server.name }}</h1>
   <p>{% if verification_stale %}{% trans "Verification needs renewal" %}{% else %}{{ server.get_security_state_display }}{% endif %}</p>
   {% if admission_warning %}<p>{{ admission_warning }}</p>{% endif %}
-  {% if legacy_admitted %}<p>{% trans "Existing destination placement remains enabled during qualification." %}</p>{% endif %}
   {% if server.security_operation %}
     <div role="alert" class="rounded border border-amber-600 p-4">
       <p>{% trans "A hardening attempt holds this node. Some changes may already have happened. New mutations and teardown remain blocked until its outcome is reconciled." %}</p>

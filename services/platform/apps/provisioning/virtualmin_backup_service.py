@@ -1102,7 +1102,9 @@ class VirtualminBackupService:
 
             # Post-restore verification (uncertainty here is NOT a definite failure).
             self._update_restore_progress(restore_id, "verifying", 90)
-            verify = self._verify_restored_domain(target_server, account)
+            from .virtualmin_restore_policy import is_source_rollback  # noqa: PLC0415 -- app cycle
+
+            verify = self._verify_restored_domain(target_server, account, source_rollback=is_source_rollback(params))
             if verify.is_err():
                 return Err(
                     f"Restore issued but could not be verified: {verify.unwrap_err()}",
@@ -1110,6 +1112,8 @@ class VirtualminBackupService:
                 )
 
             determinate = True
+            # Verification may have recorded the account suspended (a domain it disabled): read that, not the copy.
+            account.refresh_from_db(fields=["status"])
             if not domain_exists:
                 # Recreated from nothing: the archive carries the customer domain only, so its
                 # account name goes back with the account's own state (ADR-0061 P1.7).
@@ -1243,7 +1247,9 @@ class VirtualminBackupService:
         parent = getattr(self, "_quota_parent_job", None)
         return True if parent is None else mark_parent_limits_issued(parent)
 
-    def _verify_restored_domain(self, target_server: VirtualminServer, account: VirtualminAccount) -> Result[None, str]:
+    def _verify_restored_domain(  # noqa: PLR0911 -- listing, ownership, limits, rollback and tenant outcomes
+        self, target_server: VirtualminServer, account: VirtualminAccount, *, source_rollback: bool = False
+    ) -> Result[None, str]:
         from .virtualmin_migration_service import list_migration_domains  # noqa: PLC0415
 
         gateway = VirtualminGateway(VirtualminConfig(server=target_server))
@@ -1261,8 +1267,62 @@ class VirtualminBackupService:
             native_server=target_server,
         )
         if repaired.is_err():
-            return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+            if source_rollback:
+                return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+            # The restored content is kept for review, but does not serve without its limits while it waits.
+            contained = self._hold_restored(target_server, account, repaired.unwrap_err())
+            suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
+            return Err(repaired.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
+        if source_rollback:
+            # An acknowledged source's in-place rollback (ADR-0060) restores the account the node already served, on
+            # a node that is no destination and carries no tenant program; its own contract was checked at admission.
+            logger.info("⏭️ [Restore] %s: in-place source rollback, no tenant verification", account.domain)
+            return Ok(None)
+        from .tenant_verification import restore_operation, verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        # A restored account (active or suspended) is held to the tenant baseline before the restore completes.
+        tenancy = verify_account_tenancy(target_server, account.domain, restore_operation(account, target_server))
+        if tenancy.is_err():
+            transient = getattr(tenancy, "retriability", None) is Retriability.RETRIABLE
+            # The restored content is kept for review, but does not serve while it waits.
+            contained = self._hold_restored(target_server, account, tenancy.unwrap_err(), hold=not transient)
+            own_node = VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).exists()
+            if transient and contained and own_node:
+                # The node could not judge it yet: the restore stands, the account waits disabled, and the reconcile
+                # brings it back only through the gated enable, which verifies it (and holds it on a refusal).
+                from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle
+
+                if account.service_id:
+                    schedule_reconcile_recheck(str(account.service_id))
+                return Ok(None)
+            suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
+            return Err(tenancy.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         return Ok(None)
+
+    @staticmethod
+    def _hold_restored(
+        target_server: VirtualminServer, account: VirtualminAccount, refusal: str, *, hold: bool = True
+    ) -> bool:
+        """Disable a restored domain that is not cleared to serve, hold it, and record what the node now shows.
+
+        The hold (ADR-0078) makes its next enable verify first while disabled; a confirmed disable is recorded as the
+        suspended state it is, so reconcile and unsuspend do not take it for a live, converged account.
+        """
+        from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
+        from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
+
+        contained = contain_unverified_domain(target_server, account.domain)
+        # A restore onto another node says nothing about the account where it lives: that node's domain is disabled,
+        # and the account's own hold and status stay as they are.
+        if not VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).exists():
+            return contained
+        if hold:
+            set_tenant_hold(account.pk, refusal)
+        if contained:
+            VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).update(  # fsm-bypass: observed
+                status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
+            )
+        return contained
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:
         """Checked removal of a pushed archive from the target; True only when it is confirmed gone.

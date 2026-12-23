@@ -17,6 +17,7 @@ from django.test import override_settings
 from apps.common.types import Err, Ok
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_cov_virtualmin_gateway_listing import http_response
 from tests.provisioning.test_virtualmin_tasks import VirtualminTaskTestBase
 
@@ -31,7 +32,6 @@ class ReprovisionServerCommitTests(VirtualminTaskTestBase):
         self.account.save(update_fields=["status", "updated_at"])
         self.target = VirtualminServer.objects.create(
             name="vm-test-2",
-            legacy_security_admission=True,
             hostname="vm2.example.com",
             api_username="praho-acl",
             api_port=10000,
@@ -41,6 +41,7 @@ class ReprovisionServerCommitTests(VirtualminTaskTestBase):
         )
         self.target.set_api_password("target_password")
         self.target.save()
+        attest_verified_destination(self.target)
 
     def _stored_server_id(self) -> object:
         return VirtualminAccount.objects.values_list("server_id", flat=True).get(pk=self.account.pk)

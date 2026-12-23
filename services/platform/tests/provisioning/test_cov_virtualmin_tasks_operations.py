@@ -14,6 +14,7 @@ from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from apps.common.types import Retriability
 from apps.provisioning import virtualmin_tasks
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_gateway import VirtualminGateway
 from apps.provisioning.virtualmin_migration_models import NodeDrain, VirtualminMigration
 from apps.provisioning.virtualmin_models import VirtualminProvisioningJob, VirtualminServer
@@ -229,12 +230,14 @@ class LifecycleTaskEffectsTests(VirtualminCoverageCase):
             ],
         )
         packages = self._packages()
-        # The queued budget travels with each job so recovery can wait for it.
+        # The queued budget travels with each job so recovery can wait for it. The enable also budgets its tenant
+        # verify calls: a held account is checked while disabled and again after the enable (ADR-0078).
+        enable = 600 + 2 * TENANT_VERIFY_TIMEOUT
         self.assertEqual(
             [cast("dict[str, object]", package["kwargs"]) for package in packages],
-            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600}, {"task_budget_seconds": 900}],
+            [{"task_budget_seconds": 600}, {"task_budget_seconds": enable}, {"task_budget_seconds": 900}],
         )
-        self.assertEqual([package["timeout"] for package in packages], [600, 600, 900])
+        self.assertEqual([package["timeout"] for package in packages], [600, enable, 900])
 
 
 class PeriodicTaskEffectsTests(VirtualminCoverageCase):

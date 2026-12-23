@@ -20,11 +20,20 @@ from apps.provisioning.virtualmin_backup_service import RestoreConfig
 from apps.provisioning.virtualmin_migration_models import account_has_active_operation
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
+from tests.factories.node_security_factories import verified_destination_server
 from tests.provisioning.test_cov_provisioning_services_creation import VirtualminServiceCoverageCase
 from tests.provisioning.test_cov_virtualmin_tasks_operations import force_status
 
 
 class ExclusionCase(VirtualminServiceCoverageCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # The fixture node is a verified destination, so a restore inspects its web archive first. These cases
+        # exercise the workflow around it with placeholder archives; the inspection has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
+
     def _job(self, account: VirtualminAccount, operation: str, status: str, **extra: Any) -> VirtualminProvisioningJob:
         return VirtualminProvisioningJob.objects.create(
             operation=operation,
@@ -36,9 +45,8 @@ class ExclusionCase(VirtualminServiceCoverageCase):
         )
 
     def _other_server(self) -> VirtualminServer:
-        return VirtualminServer.objects.create(
+        return verified_destination_server(
             name="Other VM",
-            legacy_security_admission=True,
             hostname="vm-other.example.com",
             api_username="other-api",
             status="active",

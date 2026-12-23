@@ -1736,6 +1736,12 @@ test-virtualmin-native-fresh-deployment: native-vm-manifest
 test-virtualmin-quotas: native-vm-manifest
 	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py verify --manifest "$$NATIVE_VM_MANIFEST"
 
+# #771 kernel tier (ADR-0078) on the owned, already hardened Ubuntu VM: sysctls, hidepid with logind and polkit,
+# reboot persistence, the SUID inventory and the apt-timer collision. Never creates a VM.
+.PHONY: test-virtualmin-kernel-tier
+test-virtualmin-kernel-tier: native-vm-manifest
+	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py kernel-tier --manifest "$$NATIVE_VM_MANIFEST"
+
 native-vm-destroy: native-vm-manifest
 	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py destroy --manifest "$$NATIVE_VM_MANIFEST"
 

@@ -31,6 +31,11 @@ from apps.provisioning.virtualmin_tasks import (
     provision_virtualmin_account,
     provision_virtualmin_account_async,
 )
+from tests.factories.node_security_factories import (
+    answer_tenant_verification,
+    attest_verified_destination,
+    verified_destination_server,
+)
 
 PROVISION_TASK = "apps.provisioning.virtualmin_tasks.provision_virtualmin_account"
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -40,6 +45,7 @@ LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"
 class QueuedVirtualminProvisioningTestBase(TestCase):
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         self.customer = Customer.objects.create(
@@ -61,7 +67,6 @@ class QueuedVirtualminProvisioningTestBase(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="queued-node",
-            legacy_security_admission=True,
             hostname="queued-node.example.com",
             api_username="queued-api",
             status="active",
@@ -69,6 +74,7 @@ class QueuedVirtualminProvisioningTestBase(TestCase):
         )
         self.server.set_api_password("QueuedServerPassword123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.sent: list[dict[str, object]] = []
 
     def http(self, method: str, url: str, **kwargs: object) -> Response:
@@ -124,7 +130,9 @@ class QueuedVirtualminProvisioningTestBase(TestCase):
         self.assertEqual(job.status, "completed")
         creation = [params for params in self.sent if params["program"] == "create-domain"]
         self.assertEqual(len(creation), 1, self.sent)
-        seed = str(creation[0]["desc"])
+        seed = str(creation[0]["field-praho_seed"])
+        # The description is the owner's world-readable GECOS: neutral, never the seed.
+        self.assertEqual(creation[0]["desc"], "Hosting account")
         self.assertEqual(VirtualminAccount.parse_recovery_seed(seed)["service_id"], UUID(int=self.service.pk))
         self.assertEqual(job.parameters["recovery_seed"], seed)
         self.assertEqual(seed.split("|", maxsplit=1)[0], account.get_recovery_seed().split("|", maxsplit=1)[0])
@@ -156,9 +164,8 @@ class QueuedVirtualminServiceIdTests(QueuedVirtualminProvisioningTestBase):
 
     def test_integer_pk_packet_provisions_and_malformed_ids_never_reach_virtualmin(self) -> None:
         # A stronger placement candidate must not replace the explicitly requested UUID server.
-        VirtualminServer.objects.create(
+        verified_destination_server(
             name="fallback-node",
-            legacy_security_admission=True,
             hostname="fallback-node.example.com",
             api_username="fallback-api",
             status="active",
@@ -209,7 +216,8 @@ class QueuedVirtualminServiceIdTests(QueuedVirtualminProvisioningTestBase):
         self.assertEqual(account.praho_service_id, UUID(int=self.service.pk))
         creation = [params for params in self.sent if params["program"] == "create-domain"]
         self.assertEqual(len(creation), 1, self.sent)
-        parsed = VirtualminAccount.parse_recovery_seed(str(creation[0]["desc"]))
+        parsed = VirtualminAccount.parse_recovery_seed(str(creation[0]["field-praho_seed"]))
+        self.assertEqual(creation[0]["desc"], "Hosting account")
         self.assertEqual(parsed.get("service_id"), account.praho_service_id)
         self.assertEqual(seed_before_reload, account.get_recovery_seed())
         account_id = str(account.pk)

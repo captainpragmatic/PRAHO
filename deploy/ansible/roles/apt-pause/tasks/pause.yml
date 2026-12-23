@@ -1,0 +1,68 @@
+---
+# Pause the apt timers for a package-mutating run on a hosting node (ADR-0078), so unattended-upgrades never holds the dpkg lock
+# under a PRAHO step. A run that stops anywhere still gets them back, from the next run's resume or, at the latest,
+# from the resume timer this pause arms.
+
+- name: Create the apt pause state directory
+  ansible.builtin.file:
+    path: /var/lib/praho/apt-pause
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Create the program directory
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Install the apt pause program
+  ansible.builtin.copy:
+    src: praho-apt-pause
+    dest: /usr/local/libexec/praho-apt-pause
+    owner: root
+    group: root
+    mode: '0700'
+
+# One locked step records what to restore, arms a resume bound to this pause and stops the timers (see the program).
+# It prints this run's generation: the run later releases only its own hold (tasks/resume.yml).
+- name: Pause the apt timers
+  ansible.builtin.command:
+    argv: [/usr/local/libexec/praho-apt-pause, pause, "{{ praho_apt_resume_after | default('3h') }}"]
+  register: praho_apt_pause
+  changed_when: false
+
+# A stack: a playbook that imports another (harden imports ssh-hardening) pauses twice in one run, and each
+# resume releases the innermost hold.
+# A dry run (--check) pauses nothing and has no generation to remember; a real run must print exactly one.
+- name: Remember this run's apt pause generation
+  ansible.builtin.set_fact:
+    praho_apt_pause_stack: "{{ (praho_apt_pause_stack | default([])) + [praho_apt_pause.stdout | trim] }}"
+  when: praho_apt_pause is not skipped
+  failed_when: praho_apt_pause.stdout | trim is not match('^[0-9]{1,30}$')
+
+# A run the timers already started is waited for, never interrupted. Any other holder of the dpkg lock is waited
+# for by each apt task's lock_timeout.
+- name: Wait for a running apt or unattended-upgrades job
+  ansible.builtin.shell: |
+    set -u
+    deadline=$(( $(date +%s) + 1800 ))
+    # The apt services are oneshot: while one runs, systemd reports it "activating", not "active".
+    while :; do
+      busy=0
+      for unit in apt-daily.service apt-daily-upgrade.service; do
+        state=$(systemctl show "$unit" -p ActiveState --value) || { echo "cannot read $unit" >&2; exit 1; }
+        case "$state" in
+          inactive|failed|'') ;;
+          activating|active|deactivating|reloading|refreshing) busy=1 ;;
+          *) echo "unexpected state $state for $unit" >&2; exit 1 ;;
+        esac
+      done
+      [ "$busy" -eq 1 ] || break
+      [ "$(date +%s)" -lt "$deadline" ] || { echo "apt is still busy after 30 minutes" >&2; exit 1; }
+      sleep 5
+    done
+  changed_when: false

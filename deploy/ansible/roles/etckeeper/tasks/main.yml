@@ -8,6 +8,7 @@
   ansible.builtin.apt:
     name: git
     state: present
+    lock_timeout: 600
 
 - name: Create the private etckeeper recording state
   ansible.builtin.file:
@@ -113,6 +114,7 @@
   ansible.builtin.apt:
     name: etckeeper
     state: present
+    lock_timeout: 600
 
 - name: Configure etckeeper for git with apt pairs and a daily commit
   ansible.builtin.lineinfile:

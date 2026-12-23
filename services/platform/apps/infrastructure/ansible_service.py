@@ -393,6 +393,8 @@ class AnsibleService:
             "virtualmin_hosting_policy.yml",
             "virtualmin_hosting_prepare.yml",
             "virtualmin_quota.yml",
+            "virtualmin_tenant_verify.yml",
+            "virtualmin_tenant_check.yml",
             "virtualmin_database_hold.yml",
             "virtualmin_component.yml",
             "virtualmin_component_bridge.yml",
@@ -498,7 +500,7 @@ class AnsibleService:
             parse_ssh_host_keys(" ".join(parts[:PUBLIC_KEY_FIELDS]))
         return tuple(" ".join(line.split()) for line in keys)
 
-    def run_playbook(
+    def run_playbook(  # noqa: PLR0913 -- keyword-only run options (keys, verified port, check mode)
         self,
         deployment: NodeDeployment,
         playbook: str,
@@ -507,8 +509,13 @@ class AnsibleService:
         *,
         operator_public_keys: tuple[str, ...] | None = None,
         _verified_connection_port: int | None = None,
+        check_mode: bool = False,
     ) -> Result[AnsibleResult, str]:
-        """Run a single Ansible playbook under this run's id (a new one unless a parent run is in progress)."""
+        """Run a single Ansible playbook under this run's id (a new one unless a parent run is in progress).
+
+        check_mode runs it with --check: a drift report that changes nothing (ADR-0029, ADR-0078). No --diff, so file
+        contents never reach the logs.
+        """
         token = _PLAYBOOK_RUN_ID.set(_PLAYBOOK_RUN_ID.get() or uuid.uuid4().hex)
         try:
             return self._run_playbook(
@@ -518,11 +525,12 @@ class AnsibleService:
                 timeout_seconds,
                 operator_public_keys=operator_public_keys,
                 _verified_connection_port=_verified_connection_port,
+                check_mode=check_mode,
             )
         finally:
             _PLAYBOOK_RUN_ID.reset(token)
 
-    def _run_playbook(  # noqa: PLR0911, PLR0912, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
+    def _run_playbook(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915, C901  # Fail-closed boundary checks, SSH-readiness + host-key pinning, guarded temp-file cleanup
         self,
         deployment: NodeDeployment,
         playbook: str,
@@ -531,6 +539,7 @@ class AnsibleService:
         *,
         operator_public_keys: tuple[str, ...] | None = None,
         _verified_connection_port: int | None = None,
+        check_mode: bool = False,
     ) -> Result[AnsibleResult, str]:
         """
         Run a single Ansible playbook.
@@ -607,6 +616,9 @@ class AnsibleService:
         firewall_bootstrap = playbook == "virtualmin_firewall.yml"
         if enrolled_transport and not deployment.ssh_host_keys:
             return Err("Archive and inspection transport requires enrolled SSH host trust; refusing SSH bootstrap")
+        # A drift report changes nothing: no SSH policy transaction, no firewall bootstrap, only established trust.
+        if check_mode and not deployment.ssh_host_keys:
+            return Err("A drift report requires enrolled SSH host trust")
 
         # Get SSH key
         key_result = self._ssh_manager.get_private_key_file(
@@ -632,7 +644,8 @@ class AnsibleService:
                 else recover_connection_port(deployment, key_file, known_hosts_file)
             )
             if (
-                playbook == "common_base.yml"
+                not check_mode
+                and playbook == "common_base.yml"
                 and not getattr(deployment, "virtualmin_server_id", None)
                 and getattr(getattr(deployment, "panel_type", None), "panel_type", None) == "virtualmin"
             ):
@@ -644,8 +657,10 @@ class AnsibleService:
                 )
                 if firewall.is_err() or not firewall.unwrap().success:
                     return Err("Early node firewall did not converge and prove administrative access")
-            if playbook != "ssh-hardening.yml" and (
-                playbook in self.SSH_POLICY_ENTRYPOINTS or connection_port != deployment.ssh_port
+            if (
+                not check_mode
+                and playbook != "ssh-hardening.yml"
+                and (playbook in self.SSH_POLICY_ENTRYPOINTS or connection_port != deployment.ssh_port)
             ):
                 transition = self._ensure_ssh_policy(deployment, operator_public_keys=operator_public_keys)
                 if transition.is_err():
@@ -722,17 +737,22 @@ class AnsibleService:
                 f"@{vars_file}",
                 str(playbook_path),
             ]
+            if check_mode:
+                cmd.append("--check")
 
             logger.info(f"📜 [Ansible] Running: {playbook} on {deployment.ipv4_address} (run {run_id})")
 
             ansible_env = self._build_ansible_env(known_hosts_file=known_hosts_file)
+            if check_mode:
+                # An inherited ANSIBLE_DIFF_ALWAYS would print file contents into the logs.
+                ansible_env["ANSIBLE_DIFF_ALWAYS"] = "False"
             ansible_env["ANSIBLE_SSH_COMMON_ARGS"] += f" -o HostKeyAlias={deployment.ipv4_address}"
 
             # Execute
             result = self._execute_process(cmd, ansible_env, effective_timeout)
 
             success = result.returncode == 0
-            if success and playbook == "ssh-hardening.yml":
+            if success and playbook == "ssh-hardening.yml" and not check_mode:
                 verify_idle_ssh(deployment, key_file, known_hosts_file, TARGET_SSH_PORT)
                 persist_verified_ssh_port(deployment)
             log_level = logging.INFO if success else logging.ERROR
@@ -1339,16 +1359,14 @@ ansible_python_interpreter=/usr/bin/python3
 
         registered = getattr(deployment, "virtualmin_server", None)
         if registered is not None:
-            from apps.provisioning.crowdsec_policy import (  # noqa: PLC0415 -- profile boundary
-                CROWDSEC_PROFILE,
-                gateway_public_key,
-            )
+            from apps.provisioning.crowdsec_policy import gateway_public_key  # noqa: PLC0415 -- profile boundary
+            from apps.provisioning.node_security_profiles import has_crowdsec  # noqa: PLC0415 -- profile boundary
             from apps.provisioning.virtualmin_security import selected_profile  # noqa: PLC0415 -- profile boundary
 
             profile = selected_profile(registered)
-            vars_dict["ssh_crowdsec_gateway_enabled"] = profile == CROWDSEC_PROFILE
+            vars_dict["ssh_crowdsec_gateway_enabled"] = has_crowdsec(profile)
             vars_dict["security_policy_version"] = profile
-            if profile == CROWDSEC_PROFILE:
+            if has_crowdsec(profile):
                 vars_dict["crowdsec_gateway_public_key"] = gateway_public_key()
                 vars_dict["security_configuration_digest"] = registered.security_configuration_digest
 

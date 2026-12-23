@@ -18,6 +18,7 @@ from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.settings.catalog import CATALOG_BY_KEY
 from apps.settings.models import SystemSetting
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_virtualmin_migration_service import MigrationTestBase
 
 
@@ -37,7 +38,6 @@ class PlacementTests(MigrationTestBase):
         identifier: UUID | None = None,
     ) -> VirtualminServer:
         server = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             id=identifier or uuid4(),
             name=name,
             hostname=f"{name}.example.com",
@@ -60,6 +60,9 @@ class PlacementTests(MigrationTestBase):
             ipv4_address=f"203.0.113.{number}",
             virtualmin_server=server,
         )
+        # Attested as it stands now: the deployment is part of its connection identity.
+        server.refresh_from_db()
+        attest_verified_destination(server)
         return server
 
     def test_default_selection_freezes_least_loaded_behavior(self) -> None:

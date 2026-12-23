@@ -295,6 +295,7 @@ def settle_off(
             return False
         if phase == "disabled":
             account.status = "suspended"  # fsm-bypass: Exact native OFF accepted or freshly observed.
+            # A tenant hold, if any, lives in its own field and survives this message.
             account.status_message = "Receipt-bound creation recovery verified OFF"
             account.save(update_fields=["status", "status_message", "updated_at"])
             current.mark_completed(dict(data or {}))

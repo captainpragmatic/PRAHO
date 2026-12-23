@@ -10,8 +10,8 @@ from django.utils import timezone
 
 from apps.provisioning.component_migration_service import approve_component_review, record_component_review
 from apps.provisioning.virtualmin_models import VirtualminServer
-from apps.provisioning.virtualmin_security import POLICY_VERSION, _evidence_digest, connection_identity
-from apps.provisioning.virtualmin_security_models import NodeSecurityReview
+from apps.provisioning.virtualmin_security import connection_identity
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_component_migration_manifest import component_manifest
 from tests.provisioning.test_node_security_policy import node_policy_evidence
 from tests.provisioning.test_virtualmin_migration_service import MigrationTestBase
@@ -29,17 +29,7 @@ class ComponentReviewTestBase(MigrationTestBase):
         self.target.api_username = "praho-api"
         self.target.save(update_fields=["api_username"])
         evidence = node_policy_evidence()
-        evidence["identity"] = connection_identity(self.target)
-        proof = NodeSecurityReview.objects.create(
-            server=self.target,
-            server_uuid=self.target.pk,
-            policy_version=POLICY_VERSION,
-            identity=evidence["identity"],
-            digest=_evidence_digest(evidence),
-            evidence=evidence,
-        )
-        self.target.verified_security_review = proof
-        self.target.save(update_fields=["security_state", "verified_security_review"])
+        attest_verified_destination(self.target, evidence)
         self.facts = component_manifest()
         self.facts["source"].update(
             {

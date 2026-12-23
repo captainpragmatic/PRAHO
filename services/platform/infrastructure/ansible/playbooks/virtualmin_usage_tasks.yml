@@ -3,6 +3,7 @@
   ansible.builtin.apt:
     name: [python3, tzdata, libjson-pp-perl, logrotate]
     state: present
+    lock_timeout: 600
 
 - name: Create private usage directories
   ansible.builtin.file:

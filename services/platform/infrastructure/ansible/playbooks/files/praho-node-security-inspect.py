@@ -24,6 +24,15 @@ TUNNEL_HOME = Path("/home/praho-webmin-tunnel")
 GATEWAY_HOME = Path("/home/praho-crowdsec")
 BASE_PROFILE = "virtualmin-web-only-v2"
 CROWDSEC_PROFILE = "virtualmin-web-only-v2+crowdsec-v1"
+TENANT_PROFILE = "virtualmin-web-only-v3"
+TENANT_CROWDSEC_PROFILE = "virtualmin-web-only-v3+crowdsec-v1"
+LAB_PROFILE = "virtualmin-web-only-v3+lab-v1"
+PROFILES = frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
+CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE})
+TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
+TENANT_POLICY = "/usr/local/libexec/praho-tenant-policy"
+# Well inside the 120-second budget Platform gives the whole inspection play.
+TENANT_CHECK_TIMEOUT = 45
 GATEWAY_COMMAND = "sudo -n /usr/local/libexec/praho-crowdsec-gateway"
 CROWDSEC_TABLES = {"ip": "praho_crowdsec4", "ip6": "praho_crowdsec6"}
 CROWDSEC_UNIT_SHA256 = {
@@ -118,7 +127,7 @@ print encode_json([sort { $a->{'name'} cmp $b->{'name'} } @result]);
 """
 
 
-def command(argv: list[str]) -> str:
+def command(argv: list[str], timeout: int = 20) -> str:
     """Fixed read-only commands only. Missing tooling is an incomplete inspection."""
     if not argv or argv[0] not in {
         "perl",
@@ -134,10 +143,11 @@ def command(argv: list[str]) -> str:
         "ip",
         "/usr/sbin/sshd",
         "/usr/bin/crowdsec",
+        TENANT_POLICY,
     }:
         raise ValueError("Unknown inspection command")
     result = subprocess.run(  # noqa: S603 -- Fixed read-only allowlist and argv at call sites.
-        argv, capture_output=True, text=True, timeout=20, check=False, env={**os.environ, "LC_ALL": "C"}
+        argv, capture_output=True, text=True, timeout=timeout, check=False, env={**os.environ, "LC_ALL": "C"}
     )
     if result.returncode and not (argv[0] == "dpkg-query" and result.returncode == 1):
         raise ValueError(f"Inspection command failed: {argv[0]}")
@@ -160,7 +170,7 @@ def inspect(
 ) -> dict[str, object]:
     if not re.fullmatch(r"[0-9a-f]{64}", identity):
         raise ValueError("Invalid connection identity")
-    if profile not in {BASE_PROFILE, CROWDSEC_PROFILE}:
+    if profile not in PROFILES:
         raise ValueError("Unsupported selected security profile")
     principals = json.loads(command(["perl", "-e", PRINCIPALS]))
     services = command(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"]).splitlines()
@@ -181,6 +191,8 @@ def inspect(
         "Preserve loopback, DHCP and required ICMP/IPv6 control traffic; deny other inbound traffic.",
         "Stop public mail, DNS and FTP services after their dependencies have been evacuated.",
         "Remove fail2ban, ProFTPd and Usermin; disable Webmin UDP discovery.",
+        "Run no CGI: turn off every account's CGI and its fcgiwrap service, remove leftover cgi-bin aliases from vhosts, purge fcgiwrap and suexec, and disable the cgi, cgid, fcgid, suexec and userdir modules. CGI scripts stop working.",
+        "Give every account owner the /bin/false shell and a neutral description; a recovery seed in the description moves to a hidden root-only custom field.",
         "Disable Webmin access for all domain owners and remove it from defaults and templates.",
         "Remove ancillary features from new-domain defaults without deleting existing mail or DNS data.",
         "Persist and verify the dedicated API identity before restricting interactive administrators.",
@@ -209,11 +221,49 @@ def inspect(
             services
             + packages
             + inspect_ssh(profile)
-            + (inspect_crowdsec(helper_sha256, lock_sha256) if profile == CROWDSEC_PROFILE else [])
+            + (inspect_crowdsec(helper_sha256, lock_sha256) if profile in CROWDSEC_PROFILES else [])
+            + (inspect_tenant() if profile in TENANT_PROFILES else [])
         ),
         "firewall": inspect_firewall(profile),
         "proposed_changes": proposed,
     }
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate key in tenant report")
+    return dict(pairs)
+
+
+def _qualified_checker() -> bool:
+    """The checker runs only when it is the reviewed program, in root-only ancestors, reached without any link.
+
+    Platform passes the reviewed program's sha256 (PRAHO_TENANT_POLICY_SHA256). A missing, stale, linked or
+    writable checker is never executed by this read-only inspection, and yields no row.
+    """
+    expected = os.environ.get("PRAHO_TENANT_POLICY_SHA256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return False
+    try:
+        content = _root_file(Path(TENANT_POLICY))
+    except (OSError, ValueError):
+        return False
+    return hashlib.sha256(content).hexdigest() == expected
+
+
+def inspect_tenant() -> list[str]:
+    """The node's own tenant baseline report; a missing, unqualified or failing checker yields no row."""
+    if not _qualified_checker():
+        return []
+    try:
+        report = json.loads(
+            command([TENANT_POLICY, "check"], timeout=TENANT_CHECK_TIMEOUT), object_pairs_hook=_unique_keys
+        )
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        # Not executable, gone since it was qualified, failing or hung: no row, so the profile cannot qualify.
+        return []
+    return ["PRAHO_TENANT_V1 " + json.dumps(report, sort_keys=True, separators=(",", ":"))]
 
 
 def _ssh_projection(output: str, *, profile: str = BASE_PROFILE) -> dict[str, list[str]]:
@@ -223,7 +273,7 @@ def _ssh_projection(output: str, *, profile: str = BASE_PROFILE) -> dict[str, li
         name, separator, value = line.partition(" ")
         if not separator:
             continue
-        if name == "disableforwarding" and profile == CROWDSEC_PROFILE:
+        if name == "disableforwarding" and profile in CROWDSEC_PROFILES:
             result.setdefault(name, []).append(value if value in {"yes", "no"} else "unreviewed")
             continue
         if name not in SSH_OPTION_VALUES:
@@ -231,7 +281,7 @@ def _ssh_projection(output: str, *, profile: str = BASE_PROFILE) -> dict[str, li
         allowed = (
             value in SSH_OPTION_VALUES[name]
             or (name == "port" and value.isdigit() and 0 < int(value) <= MAX_SSH_PORT)
-            or (profile == CROWDSEC_PROFILE and name == "forcecommand" and value == GATEWAY_COMMAND)
+            or (profile in CROWDSEC_PROFILES and name == "forcecommand" and value == GATEWAY_COMMAND)
         )
         result.setdefault(name, []).append(value if allowed else "unreviewed")
     return result
@@ -447,7 +497,7 @@ def inspect_ssh(profile: str = BASE_PROFILE) -> list[str]:
     )
     filenames = tunnel.get("authorizedkeysfile", [])
     rows += _tunnel_keys(account, filenames[0].split() if len(filenames) == 1 else [])
-    if profile == CROWDSEC_PROFILE:
+    if profile in CROWDSEC_PROFILES:
         context = f"user=praho-crowdsec,host={peer},addr={peer},laddr={local},lport={port}"
         projection = _ssh_projection(command(["/usr/sbin/sshd", "-T", "-C", context]), profile=profile)
         rows.append(_ssh_row("GATEWAY", projection))
@@ -827,7 +877,7 @@ def inspect_network(native: dict | None, profile: str = BASE_PROFILE) -> list[st
             rows += [f"PRAHO_{family}_NAT_BEGIN", *saved, f"PRAHO_{family}_NAT_END"]
         rows.append(_network_row("PRAHO_XTABLES_BACKEND", backends))
         for entry in native["nftables"]:
-            if profile == CROWDSEC_PROFILE and len(entry) == 1:
+            if profile in CROWDSEC_PROFILES and len(entry) == 1:
                 kind, value = next(iter(entry.items()))
                 if (
                     isinstance(value, dict)
@@ -882,11 +932,11 @@ def inspect_firewall(profile: str = BASE_PROFILE) -> list[str]:  # noqa: C901, P
     if shutil.which("nft"):
         try:
             native = json.loads(
-                command(["nft", "-j", *(["-t"] if profile == CROWDSEC_PROFILE else []), "list", "ruleset"])
+                command(["nft", "-j", *(["-t"] if profile in CROWDSEC_PROFILES else []), "list", "ruleset"])
             )
             if not isinstance(native, dict) or not isinstance(native.get("nftables"), list):
                 raise ValueError("Native ruleset is incomplete")
-            if profile == CROWDSEC_PROFILE:
+            if profile in CROWDSEC_PROFILES:
                 for family, table in CROWDSEC_TABLES.items():
                     protected = json.loads(command(["nft", "-j", "list", "set", family, table, "protected"]))
                     matches = [entry["set"] for entry in protected["nftables"] if "set" in entry]

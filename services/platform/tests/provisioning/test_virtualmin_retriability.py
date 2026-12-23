@@ -33,6 +33,7 @@ from apps.provisioning.virtualmin_service import (
     VirtualminProvisioningService,
     VirtualminServerManagementService,
 )
+from tests.factories.node_security_factories import attest_verified_destination, verified_destination_server
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 
 
@@ -134,7 +135,6 @@ class ServiceTestServerConnectionRetriabilityTests(TestCase):
             status="active",
         )
         server = VirtualminServer.objects.create(
-            legacy_security_admission=True,
             name="Retry node",
             hostname="retry-node.example.com",
             api_username="api",
@@ -145,6 +145,7 @@ class ServiceTestServerConnectionRetriabilityTests(TestCase):
         )
         server.set_api_password("retry-fixture-password")
         server.save()
+        attest_verified_destination(server)
         self.assertIsNone(destination_refusal(server))
         creation_data = VirtualminAccountCreationData(
             service=hosting,
@@ -187,10 +188,9 @@ class ServiceTestServerConnectionRetriabilityTests(TestCase):
             price=Decimal("10.00"),
             status="active",
         )
-        # An existing unmanaged legacy node is explicitly admitted by the real
-        # policy; the connectivity failure must not bypass destination checks.
-        server = VirtualminServer.objects.create(
-            name="Retry node", hostname="retry-node.example.com", status="active", legacy_security_admission=True
+        # A verified destination; the connectivity failure must not bypass destination checks.
+        server = verified_destination_server(
+            name="Retry node", hostname="retry-node.example.com", status="active"
         )
         self.assertIsNone(destination_refusal(server))
         service = VirtualminProvisioningService(server)

@@ -12,6 +12,7 @@ from django.urls import reverse
 from apps.common.types import Ok
 from apps.infrastructure.ansible_service import AnsibleResult
 from apps.provisioning.virtualmin_models import VirtualminServer
+from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_security import connection_identity, record_inspection
 from apps.provisioning.virtualmin_security_execution import claim_hardening
 from apps.provisioning.virtualmin_security_models import NodeSecurityExecution
@@ -149,7 +150,6 @@ class SecurityWorkflowTests(TestCase):
             security_state="verified_web",
             verified_security_review=review,
             current_security_review=review,
-            legacy_security_admission=True,
         )
         self.server.refresh_from_db()
         self.assertIsNotNone(destination_refusal(self.server))
@@ -160,11 +160,13 @@ class SecurityWorkflowTests(TestCase):
         record_inspection(self.server, self.evidence)
         self.assertIsNotNone(destination_refusal(self.server))
 
-    def test_existing_node_admission_is_explained_separately_from_verification(self):
-        VirtualminServer.objects.filter(pk=self.server.pk).update(legacy_security_admission=True)
+    def test_an_unreviewed_existing_node_is_never_admitted_and_the_page_says_so(self):
+        # No earlier rollout grant remains (ADR-0078): an unreviewed node is refused, and the page offers inspection.
+        self.assertIsNotNone(destination_refusal(self.server))
         response = self.client.get(self.url)
-        self.assertTrue(response.context["legacy_admitted"])
-        self.assertContains(response, "Existing destination placement remains enabled during qualification.")
+        self.assertNotIn("legacy_admitted", response.context)
+        self.assertNotContains(response, "Existing destination placement remains enabled during qualification.")
+        self.assertEqual(response.context["admission_warning"], destination_refusal(self.server))
 
     def test_inspect_only_queues_the_read_only_action(self):
         with patch("apps.provisioning.virtualmin_security_views.async_task", return_value="task-id") as queue:

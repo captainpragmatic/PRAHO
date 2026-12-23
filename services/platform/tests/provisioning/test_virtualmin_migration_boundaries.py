@@ -23,6 +23,7 @@ from apps.provisioning.virtualmin_migration_models import (
 )
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService, resolve_migration
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_virtualmin_migration_service import MigrationTestBase
 
 
@@ -268,7 +269,6 @@ class MigrationBoundaryTests(MigrationTestBase):
         """The dropdown must present targets in placement order, not database order."""
         heavy = VirtualminServer.objects.create(
             name="heavyweight",
-            legacy_security_admission=True,
             hostname="heavyweight.example.com",
             api_username="praho-acl",
             last_health_check=timezone.now(),
@@ -288,6 +288,9 @@ class MigrationBoundaryTests(MigrationTestBase):
             ipv4_address="203.0.113.3",
             virtualmin_server=heavy,
         )
+        # Attested as it stands now: the deployment is part of its connection identity.
+        heavy.refresh_from_db()
+        attest_verified_destination(heavy)
         form = VirtualminMigrationForm(account=self.account)
         ordered = list(form.fields["target_server"].queryset)
         # Strict weight priority: the heavier server leads despite higher load.

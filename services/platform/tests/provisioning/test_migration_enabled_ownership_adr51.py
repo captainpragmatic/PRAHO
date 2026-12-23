@@ -16,12 +16,14 @@ from apps.provisioning.account_hostname_models import AccountHostname
 from apps.provisioning.domain_veto import domain_disables_hosting
 from apps.provisioning.relationship_models import ServiceDomain
 from apps.provisioning.services import HostingAccountStaffActions, ServiceManagementService
+from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.virtualmin_domain_state import domain_state_params
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import MigrationDeferredError, VirtualminMigrationService
 from apps.provisioning.virtualmin_pair_restore import PairStepResult
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
 from apps.provisioning.virtualmin_tasks import reconcile_virtualmin_service_state, run_virtualmin_migration
+from tests.factories.node_security_factories import tenant_node
 from tests.provisioning.test_migration_bridge_service import BridgeServiceCase
 from tests.provisioning.test_virtualmin_migration_service import MigrationTestBase
 
@@ -189,6 +191,77 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
         migration.refresh_from_db()
         self.assertEqual(migration.pre_migration_snapshot, snapshot)
         self.assertEqual(sum(action == "activate" for action, _enabled in self.native_calls), 1)
+
+    def test_a_committed_target_is_enabled_again_only_once_its_node_verifies_the_account(self):
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.assertTrue(
+            ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue").is_ok()
+        )
+        reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(ServiceManagementService.manage_service(str(self.service.pk), "resume").is_ok())
+        # A lost disable response can leave the native target enabled whatever the database says.
+        self.target_gateway.call("enable-domain", domain_state_params(self.account.domain))
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        with tenant_node(verified=False, drift=["1001:php"], error=""):
+            refused = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertEqual(refused["action"], "migration_policy")
+        self.assertIn("did not converge", refused["error"])
+        self.assertIs(refused["re_disabled"], True)
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        # Disabling never waits on the node; enabling does once it verifies.
+        self.assertNotEqual(reconcile_virtualmin_service_state(str(self.service.pk))["action"], "migration_locked")
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+
+    def test_a_contained_active_target_comes_back_online_once_verified_after_completion(self):
+        # Active, refused, disabled: recorded as the suspended native state it now is, so after the migration
+        # completes the ordinary reconcile enables it only through the gated unsuspend, once the node verifies.
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        with tenant_node(verified=False, drift=["1001:php"], error=""):
+            refused = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertIs(refused["re_disabled"], True)
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertIn("Tenant baseline not verified", self.account.status_message)
+        VirtualminMigration.objects.filter(pk=migration.pk).update(status="completed")
+        with patch("apps.provisioning.virtualmin_service.VirtualminGateway", return_value=self.target_gateway):
+            with tenant_node(verified=False, drift=["1001:php"], error=""):
+                reconcile_virtualmin_service_state(str(self.service.pk))
+            self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+            reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+
+    def test_a_hold_that_lands_during_verification_is_applied_instead_of_the_enable(self):
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.assertTrue(
+            ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue").is_ok()
+        )
+        reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(ServiceManagementService.manage_service(str(self.service.pk), "resume").is_ok())
+
+        def suspend_while_verifying(_server: object, request: dict[str, str]) -> dict[str, object]:
+            suspended = ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue")
+            self.assertTrue(suspended.is_ok())
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=suspend_while_verifying):
+            reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
 
     def test_a_postactivation_review_hold_does_not_freeze_enabled_policy(self):
         migration, name = self._admit()

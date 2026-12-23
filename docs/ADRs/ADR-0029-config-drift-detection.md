@@ -139,6 +139,17 @@ Host-configuration drift found by check mode can therefore be explained as well 
 or a change outside any run. Reading that history from Platform (#775) and annotating drift findings with it (#771)
 remain to be built. Status unchanged.
 
+## Amendment (2026-12-19, ADR-0078): tenant baseline drift is detected and repaired on the node
+
+The application layer's per-account security drift no longer waits for a Platform poll. On a tenant-profile node:
+- `praho-tenant-policy` converges an account after every native change Virtualmin reports through `post_command`;
+- a 15-minute timer re-queues failed repairs and logs recreated by Apache or logrotate;
+- `check` reports any remaining drift, dirty or failed account in the node's security evidence, which withdraws
+  destination admission.
+
+Remediation is the node program's own repair, not a Platform playbook re-run. Full check mode of `virtualmin.yml`
+stays out of scope. A second `virtualmin_harden.yml` run on a converged node reports `changed=0`. Status unchanged.
+
 ## References
 
 - ADR-0027: hcloud SDK Infrastructure Provisioning

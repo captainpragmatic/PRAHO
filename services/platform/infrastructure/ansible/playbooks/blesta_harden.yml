@@ -27,11 +27,18 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     # Firewall configuration
     - name: Install UFW
       ansible.builtin.apt:
         name: ufw
         state: present
+        lock_timeout: 600
 
     # The shared SSH role installs source-scoped rules for the verified port.
 
@@ -81,6 +88,7 @@
       ansible.builtin.apt:
         name: fail2ban
         state: present
+        lock_timeout: 600
 
     - name: Configure fail2ban for Apache
       ansible.builtin.copy:
@@ -109,6 +117,7 @@
       ansible.builtin.apt:
         name: unattended-upgrades
         state: present
+        lock_timeout: 600
 
     - name: Enable unattended security upgrades
       ansible.builtin.copy:
@@ -148,6 +157,11 @@
           SSH_HARDENED=true
         dest: /etc/praho-harden-config
         mode: '0644'
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

@@ -1,0 +1,582 @@
+---
+# Tenant isolation baseline (ADR-0078), imported by virtualmin_harden.yml, so generated deploys, Security apply
+# and the container lab all converge it. Every step is idempotent: a second run reports changed=0.
+
+# An imported node may never have run virtualmin.yml; the dispatcher that queues tenant repairs comes from here too.
+- name: Install and verify the usage dispatcher
+  ansible.builtin.import_tasks: virtualmin_usage_tasks.yml
+
+- name: Create the private tenant baseline state
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  loop: [/var/lib/praho/tenant, /var/lib/praho/tenant/dirty, /var/lib/praho/tenant/processing, /var/lib/praho/tenant/failed]
+
+- name: Install the tenant baseline program
+  ansible.builtin.copy:
+    src: files/praho-tenant-policy.pl
+    dest: /usr/local/libexec/praho-tenant-policy
+    owner: root
+    group: root
+    mode: '0700'
+
+# Account names stay unlisted and account logs readable only by their owner.
+- name: Set the node directories accounts may traverse but not list
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  # /var/log is left as the distribution sets it (Ubuntu: root:syslog 0775, which rsyslog needs).
+  loop:
+    - {path: /home, mode: '0711'}
+    - {path: /var/log/virtualmin, mode: '0751'}
+
+- name: Find the distribution's tmpfiles rule for /home
+  ansible.builtin.stat:
+    path: /usr/lib/tmpfiles.d/home.conf
+  register: tenant_home_tmpfiles_distro_file
+
+# Read whenever it exists, and a failed read stops the run: the override replaces the whole file, so its other
+# lines must never be dropped by a read that did not happen.
+- name: Read the distribution's tmpfiles rule for /home
+  ansible.builtin.slurp:
+    src: /usr/lib/tmpfiles.d/home.conf
+  register: tenant_home_tmpfiles_distro
+  when: tenant_home_tmpfiles_distro_file.stat.exists
+
+# systemd-tmpfiles sets /home back to 0755 at every boot (home.conf: Q /home 0755). A file of the same name in
+# /etc/tmpfiles.d replaces the distribution's, so it carries the distribution's other lines too.
+- name: Keep /home at 0711 at every boot
+  vars:
+    tenant_home_distro_lines: "{{ (tenant_home_tmpfiles_distro.content | default('') | b64decode).splitlines() }}"
+    # Every spelling tmpfiles reads as /home: bare, double- or single-quoted, with trailing slashes. A quoted name
+    # must close before the field ends, so "/home backups" is another directory.
+    tenant_home_rule: '^\s*\S+\s+("/home/*"|''/home/*''|/home/*)(\s|$)'
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/home.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by PRAHO (ADR-0078). Replaces /usr/lib/tmpfiles.d/home.conf, keeping its other lines.
+      Q /home 0711 root root -
+      {% for line in tenant_home_distro_lines | reject('search', tenant_home_rule) | select('search', '^\\s*[^#\\s]') %}
+      {{ line }}
+      {% endfor %}
+
+# Apache recreates a removed or rotated log as root; with this umask that file is never readable by other accounts,
+# and the retry timer hands it back to its owner.
+- name: Create the Apache unit drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/apache2.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Give Apache a umask that keeps the logs it creates private
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/apache2.service.d/praho-umask.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by PRAHO (ADR-0078).
+      [Service]
+      UMask=0027
+  register: apache_umask
+
+# The running parent is what counts: a run interrupted after the drop-in landed restarts Apache on the next run.
+- name: Read the running Apache umask
+  ansible.builtin.shell: |
+    pid=$(systemctl show apache2.service -p MainPID --value) || exit 1
+    awk '/^Umask:/ { print $2 }' "/proc/${pid}/status"
+  register: apache_running_umask
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Restart Apache so its new umask applies
+  ansible.builtin.systemd:
+    name: apache2
+    state: restarted
+    daemon_reload: true
+  when: apache_umask is changed or (apache_running_umask.stdout | trim) != '0027'
+
+# The issue's named SUID/SGID list only. A dpkg statoverride, not chmod, so upgrades and reinstalls keep the bits off.
+- name: Find the binaries whose SUID or SGID bit PRAHO removes
+  vars:
+    tenant_suid_stripped:
+      - /usr/bin/chfn
+      - /usr/bin/chsh
+      - /usr/bin/newgrp
+      - /usr/bin/gpasswd
+      - /usr/bin/wall
+      - /usr/bin/at
+      - /usr/lib/apache2/suexec-custom
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ tenant_suid_stripped }}"
+  register: tenant_suid_files
+
+- name: Read the existing statoverrides for those binaries
+  ansible.builtin.command:
+    argv: [dpkg-statoverride, --list, "{{ item.item }}"]
+  loop: "{{ tenant_suid_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+  register: tenant_suid_overrides
+  changed_when: false
+  check_mode: false
+  failed_when: tenant_suid_overrides.rc not in [0, 1]
+
+- name: Drop a statoverride that still grants SUID or SGID
+  ansible.builtin.command:
+    argv: [dpkg-statoverride, --remove, "{{ item.item.item }}"]
+  loop: "{{ tenant_suid_overrides.results | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+  when: item.rc == 0 and (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# Check mode skips a command; this reports the drift it would repair, and changes nothing.
+- name: 'Report drift a real run would repair: drop a statoverride that still grants SUID or SGID'
+  ansible.builtin.debug:
+    msg: 'Would run: Drop a statoverride that still grants SUID or SGID'
+  loop: '{{ tenant_suid_overrides.results | selectattr(''stdout'', ''defined'') | list }}'
+  loop_control:
+    label: '{{ item.item.item }}'
+  changed_when: true
+  when:
+  - ansible_check_mode
+  - item.rc == 0 and (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# The file keeps its own owner and group; only the mode changes, and dpkg applies it to the file at once.
+- name: Record each binary without its SUID and SGID bits
+  ansible.builtin.command:
+    argv:
+      - dpkg-statoverride
+      - --update
+      - --add
+      - "{{ item.item.stat.pw_name }}"
+      - "{{ item.item.stat.gr_name }}"
+      - '0755'
+      - "{{ item.item.item }}"
+  loop: "{{ tenant_suid_overrides.results | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+  when: (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# Check mode skips a command; this reports the drift it would repair, and changes nothing.
+- name: 'Report drift a real run would repair: record each binary without its SUID and SGID bits'
+  ansible.builtin.debug:
+    msg: 'Would run: Record each binary without its SUID and SGID bits'
+  loop: '{{ tenant_suid_overrides.results | selectattr(''stdout'', ''defined'') | list }}'
+  loop_control:
+    label: '{{ item.item.item }}'
+  changed_when: true
+  when:
+  - ansible_check_mode
+  - (item.stdout | trim) != (item.item.stat.pw_name ~ ' ' ~ item.item.stat.gr_name ~ ' 755 ' ~ item.item.item)
+
+# A matching statoverride does not reset a file whose bits came back some other way; the live mode is held too.
+- name: Hold each recorded binary at the statoverride mode
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    mode: '0755'
+    follow: false
+  loop: "{{ tenant_suid_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists and item.stat.isreg and item.stat.mode != '0755'
+
+# Kernel tier. Kernel-global sysctls and the /proc mount belong to the host kernel: inside a container (the lab) they
+# would change the machine running it, so the tier is skipped there and the report says "skipped", which only the
+# lab profile accepts.
+- name: Detect a container
+  ansible.builtin.command:
+    argv: [systemd-detect-virt, --container]
+  register: tenant_container
+  changed_when: false
+  check_mode: false
+  # Only two answers are trusted: a named container (0), or exactly "none" (1). Anything else stops the play.
+  failed_when: >-
+    not ((tenant_container.rc == 0 and (tenant_container.stdout | trim) not in ['', 'none'])
+    or (tenant_container.rc == 1 and (tenant_container.stdout | trim) == 'none'))
+
+- name: Record whether this node is a real host
+  ansible.builtin.set_fact:
+    tenant_real_host: "{{ tenant_container.rc == 1 and (tenant_container.stdout | trim) == 'none' }}"
+
+- name: Explain why the kernel tier is skipped
+  ansible.builtin.debug:
+    msg: "Kernel tier skipped: this node runs in a container ({{ tenant_container.stdout | trim }}), so kernel-global sysctls and the /proc mount are the host's."
+  when: not tenant_real_host
+
+# apport.service runs after systemd-sysctl and sets fs.suid_dumpable back to 2 at every boot. A crash reporter has
+# no place on a multi-tenant web node: purged, and its unit masked so a reinstalled package cannot run it.
+- name: Purge the crash reporter
+  ansible.builtin.apt:
+    name: apport
+    state: absent
+    purge: true
+    lock_timeout: 600
+
+- name: Mask the crash reporter's unit
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/apport.service
+    state: link
+    force: true
+  register: tenant_apport_masked
+
+- name: Reload systemd after masking the crash reporter
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: tenant_apport_masked is changed
+
+- name: Apply the kernel tier on a real host
+  when: tenant_real_host
+  block:
+    - name: Find which user namespace restriction this kernel offers
+      ansible.builtin.stat:
+        path: /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      register: tenant_userns_apparmor
+
+    - name: Choose the kernel sysctls
+      ansible.builtin.set_fact:
+        # name=value pairs (sysctl names are not YAML keys here: a dotted key reads as a module name to tooling).
+        tenant_kernel_sysctls:
+          - kernel.yama.ptrace_scope=2
+          - kernel.dmesg_restrict=1
+          - kernel.kptr_restrict=2
+          - fs.suid_dumpable=0
+          - vm.unprivileged_userfaultfd=0
+          - kernel.perf_event_paranoid=3
+          - kernel.unprivileged_bpf_disabled=1
+          - fs.protected_fifos=2
+          - fs.protected_regular=2
+          - "{{ 'kernel.apparmor_restrict_unprivileged_userns=1' if tenant_userns_apparmor.stat.exists else 'kernel.unprivileged_userns_clone=0' }}"
+
+    - name: Install the kernel sysctl drop-in
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-praho-kernel.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078). Kernel-global: never applied inside a container.
+          {% for pair in tenant_kernel_sysctls %}
+          {{ pair.split('=')[0] }} = {{ pair.split('=')[1] }}
+          {% endfor %}
+
+    # Live values are compared on every run, so an interrupted run or a later change is repaired too.
+    - name: Read the live kernel sysctls
+      ansible.builtin.command:
+        argv: "{{ ['sysctl', '-n'] + (tenant_kernel_sysctls | map('split', '=') | map('first') | list) }}"
+      register: tenant_kernel_live
+      changed_when: false
+      check_mode: false
+
+    - name: Apply the kernel sysctls
+      ansible.builtin.command:
+        argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-kernel.conf]
+      when: (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | map('split', '=') | map('last') | list)
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: apply the kernel sysctls'
+      ansible.builtin.debug:
+        msg: 'Would run: Apply the kernel sysctls'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (tenant_kernel_live.stdout_lines | map('trim') | list) != (tenant_kernel_sysctls | map('split', '=') | map('last') | list)
+
+    - name: Create the group that may see every process
+      ansible.builtin.group:
+        name: proc
+        system: true
+
+    - name: Read the proc group and the accounts
+      ansible.builtin.getent:
+        database: "{{ item }}"
+      loop: [group, passwd]
+
+    # An existing group of that name could belong to a hosting account; the exemption must be PRAHO's alone.
+    - name: Require the proc group to be a member-less system group no account uses
+      vars:
+        tenant_proc_gid: "{{ ansible_facts.getent_group.proc[1] }}"
+      ansible.builtin.assert:
+        that:
+          - (tenant_proc_gid | int) < 1000
+          - (ansible_facts.getent_group.proc[2] | default('')) == ''
+          - ansible_facts.getent_passwd | dict2items | selectattr('value.2', 'equalto', tenant_proc_gid) | list | length == 0
+          - ansible_facts.getent_group | dict2items | selectattr('value.1', 'equalto', tenant_proc_gid) | list | length == 1
+        fail_msg: "The proc group is not reserved for PRAHO; refusing to exempt it from hidepid"
+
+    - name: Find the services that need every process
+      ansible.builtin.service_facts:
+
+    - name: Choose the services that keep seeing every process
+      ansible.builtin.set_fact:
+        tenant_hidepid_units: "{{ ['systemd-logind.service', 'polkit.service'] | select('in', ansible_facts.services) | list }}"
+
+    - name: Create their unit drop-in directories
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.d"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: "{{ tenant_hidepid_units }}"
+
+    - name: Let logind and polkit keep seeing every process
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.d/praho-hidepid.conf"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078): /proc is mounted hidepid=invisible,gid=proc.
+          [Service]
+          SupplementaryGroups=proc
+      loop: "{{ tenant_hidepid_units }}"
+      register: tenant_hidepid_dropins
+
+    - name: Read the groups each running service holds
+      ansible.builtin.shell: |
+        pid=$(systemctl show "$UNIT" -p MainPID --value) || exit 1
+        [ "$pid" != 0 ] || exit 0
+        # "running" first, so a running process with no supplementary groups is not mistaken for a stopped one.
+        awk '/^Groups:/ { $1 = "running"; print }' "/proc/${pid}/status"
+      environment:
+        UNIT: "{{ item }}"
+      loop: "{{ tenant_hidepid_units }}"
+      register: tenant_hidepid_groups
+      changed_when: false
+      check_mode: false
+
+    # A run interrupted after the drop-in landed still restarts the service on the next run.
+    - name: Restart each service that does not yet hold the proc group
+      ansible.builtin.systemd:
+        name: "{{ item.item }}"
+        state: restarted
+        daemon_reload: true
+      loop: "{{ tenant_hidepid_groups.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: >-
+        (tenant_hidepid_dropins.results | selectattr('item', 'equalto', item.item) | first).changed
+        or ((item.stdout | split | first | default('')) == 'running' and ansible_facts.getent_group.proc[1] not in (item.stdout | split))
+
+    - name: Keep /proc hidepid across reboots
+      ansible.posix.mount:
+        path: /proc
+        src: proc
+        fstype: proc
+        opts: defaults,hidepid=invisible,gid=proc
+        state: present
+
+    - name: Read the live /proc mount options
+      ansible.builtin.command:
+        argv: [findmnt, -n, -o, OPTIONS, /proc]
+      register: tenant_proc_options
+      changed_when: false
+      check_mode: false
+
+    # The live mount must exempt exactly the proc group, not whatever an earlier mount named.
+    - name: Hide other accounts' processes now
+      ansible.builtin.command:
+        argv: [mount, -o, 'remount,hidepid=invisible,gid=proc', /proc]
+      when: >-
+        'hidepid=invisible' not in (tenant_proc_options.stdout | trim).split(',')
+        or ('gid=' ~ ansible_facts.getent_group.proc[1]) not in (tenant_proc_options.stdout | trim).split(',')
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: hide other accounts'' processes now'
+      ansible.builtin.debug:
+        msg: 'Would run: Hide other accounts'' processes now'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - '''hidepid=invisible'' not in (tenant_proc_options.stdout | trim).split('','') or (''gid='' ~ ansible_facts.getent_group.proc[1]) not in (tenant_proc_options.stdout | trim).split('','')'
+
+# The repair and retry units come first: a convergence below that fails still leaves them able to finish it.
+- name: Install the tenant repair service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-repair.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Repair accounts that left the tenant isolation baseline
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/perl /usr/local/libexec/praho-tenant-policy converge-pending
+      TimeoutStartSec=300
+      UMask=0077
+  register: tenant_repair_service
+
+- name: Install the tenant repair trigger
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-repair.path
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Repair accounts the dispatcher marked as changed
+      [Path]
+      DirectoryNotEmpty=/var/lib/praho/tenant/dirty
+      # A claim an interrupted repair left behind is redone after a restart.
+      DirectoryNotEmpty=/var/lib/praho/tenant/processing
+      [Install]
+      WantedBy=paths.target
+  register: tenant_repair_path
+
+- name: Install the tenant repair retry service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-retry.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Queue accounts whose tenant repair failed for another attempt
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/perl /usr/local/libexec/praho-tenant-policy retry-failed
+      UMask=0077
+  register: tenant_retry_service
+
+- name: Install the tenant repair retry timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-tenant-retry.timer
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Retry failed tenant repairs every fifteen minutes
+      [Timer]
+      OnBootSec=5min
+      OnUnitActiveSec=15min
+      [Install]
+      WantedBy=timers.target
+  register: tenant_retry_timer
+
+- name: Enable the tenant repair retry timer
+  ansible.builtin.systemd_service:
+    name: praho-tenant-retry.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ tenant_retry_service.changed or tenant_retry_timer.changed }}"
+
+- name: Enable the tenant repair trigger
+  ansible.builtin.systemd_service:
+    name: praho-tenant-repair.path
+    enabled: true
+    state: started
+    daemon_reload: "{{ tenant_repair_service.changed or tenant_repair_path.changed }}"
+
+- name: Apply the tenant baseline template keys
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-templates]
+  register: tenant_templates
+  changed_when: "'changed=0' not in tenant_templates.stdout"
+
+# One customer's site (say an .htaccess asking for ExecCGI) is recorded as that account's failed repair (rc 1) and
+# never stops the node-wide steps below; the tenant report then withholds admission until it is fixed. Only the
+# node's own failure (rc 2, or anything else) stops the play.
+- name: Bring every existing account to the tenant baseline
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, converge-all]
+  register: tenant_accounts
+  changed_when: "'changed=0' not in tenant_accounts.stdout"
+  failed_when: tenant_accounts.rc not in [0, 1]
+
+# Accounts are off fcgiwrap now, so nothing serves from these any more.
+- name: Remove the CGI runners
+  ansible.builtin.apt:
+    name: [fcgiwrap, apache2-suexec-custom, apache2-suexec-pristine]
+    state: absent
+    purge: true
+    lock_timeout: 600
+
+# One locked step: a repair running meanwhile can neither reload before the modules are gone nor clear the record.
+- name: Disable Apache modules that execute scripts or publish user directories, and reload Apache
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, apply-modules]
+  register: tenant_modules
+  changed_when: "'disabled=0 reloaded=0' not in tenant_modules.stdout"
+
+- name: Read the tenant baseline report
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, check]
+  register: tenant_report
+  changed_when: false
+  check_mode: false
+
+# The play is judged on the node's own verdicts; an account's drift or failed repair stays in the full report above,
+# which withholds admission until that account is fixed.
+- name: Read the node-wide tenant verdicts
+  ansible.builtin.command:
+    argv: [/usr/bin/perl, /usr/local/libexec/praho-tenant-policy, check-node]
+  register: tenant_node_report
+  changed_when: false
+  check_mode: false
+  # A dry run may face the previous program, which has no check-node; its assertion below is skipped there anyway.
+  when: not ansible_check_mode
+
+- name: Require the tenant controls this play converges
+  vars:
+    tenant_verdicts: "{{ (tenant_node_report.stdout | from_json).controls }}"
+  ansible.builtin.assert:
+    that:
+      - tenant_verdicts[item] == 'pass'
+    # Both reports carry only verdicts, counts and "<account id>:<control>" drift: no names, paths or secrets.
+    # The deployment keeps only a bounded first part of this message: the failing controls and the drift come first.
+    fail_msg: >-
+      Tenant baseline control {{ item }} did not converge;
+      failing: {{ tenant_verdicts | dict2items | rejectattr('value', 'equalto', 'pass') | map(attribute='key') | join(' ') }};
+      drift: {{ (tenant_report.stdout | from_json).accounts.drift | join(' ') }}.
+      check-node: {{ tenant_node_report.stdout | trim }}
+      check: {{ tenant_report.stdout | trim }}
+    quiet: true
+  loop: [templates, shell, gecos, cgi, htaccess, php_pool, files, logs, suid, update_safety, dispatcher]
+  when: not ansible_check_mode
+
+- name: Require the kernel tier the environment calls for
+  ansible.builtin.assert:
+    that:
+      - (tenant_report.stdout | from_json).controls.kernel == ('pass' if tenant_real_host else 'skipped')
+    fail_msg: "Kernel tier did not converge for this {{ 'host' if tenant_real_host else 'container' }}"
+    quiet: true
+  when: not ansible_check_mode
+
+# A dry run converges nothing, so the report shows the node as it is: each failing control is drift a real run
+# would repair. Reported as a change, never as a failure, so the rest of the play still reports its own drift.
+- name: Report the tenant controls a real run would converge
+  vars:
+    tenant_verdicts: "{{ (tenant_report.stdout | from_json).controls }}"
+    tenant_expected_kernel: "{{ 'pass' if tenant_real_host else 'skipped' }}"
+    # Not tenant_accounts: that name is the converge step's registered result, which outranks task vars.
+    tenant_report_accounts: "{{ (tenant_report.stdout | from_json).accounts }}"
+    tenant_drifted: >-
+      {{ tenant_verdicts | dict2items | rejectattr('key', 'equalto', 'kernel') | rejectattr('value', 'equalto', 'pass')
+         | map(attribute='key') | list
+         + ([] if tenant_verdicts.kernel == tenant_expected_kernel else ['kernel'])
+         + (['accounts ' ~ (tenant_report_accounts.drift | join(' '))] if tenant_report_accounts.drift else [])
+         + (['awaiting repair ' ~ tenant_report_accounts.dirty] if tenant_report_accounts.dirty else [])
+         + (['failed repairs ' ~ tenant_report_accounts.failed] if tenant_report_accounts.failed else []) }}
+  ansible.builtin.debug:
+    msg: "Tenant baseline drift: {{ tenant_drifted | join(', ') if tenant_drifted else 'none' }}"
+  changed_when: tenant_drifted | length > 0
+  when: ansible_check_mode

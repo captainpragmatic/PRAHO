@@ -399,6 +399,7 @@
     update_cache: true
     cache_valid_time: 3600
     policy_rc_d: 101
+    lock_timeout: 600
 
 - name: Download only signed-index-locked package bytes
   ansible.builtin.get_url:
@@ -460,6 +461,7 @@
         deb: "/var/cache/praho-crowdsec/{{ item.key }}_{{ item.value.version }}_{{ crowdsec_arch }}.deb"
         dpkg_options: force-confdef,force-confold
         policy_rc_d: 101
+        lock_timeout: 600
       loop: "{{ crowdsec_lock.packages[crowdsec_arch] | dict2items }}"
       loop_control:
         label: "{{ item.key }}={{ item.value.version }}"

@@ -44,7 +44,7 @@ For a new node deployment, playbooks are executed in this order:
    - Downloads and runs install script
    - Sets the default addresses (`defip`), the PHP-FPM limits and the PRAHO feature set
    - Creates the PRAHO API user (`files/praho-webmin-api-user.pl`)
-   - Sets PHP defaults
+   - Sets PHP defaults in `/etc/php/<ver>/fpm/conf.d/99-praho.ini`; `php.ini` keeps the packaged values
    - Generates Let's Encrypt certificate
 
 3. **virtualmin_harden.yml** - Security hardening
@@ -54,7 +54,17 @@ For a new node deployment, playbooks are executed in this order:
    - UFW firewall: SSH (22) and Webmin (10000) only from `node_admin_allowed_cidrs`;
      web, mail, FTP, DNS and Usermin open; refuses an empty allowlist (ADR-0060)
    - Automatic security updates
-   - System hardening (sysctl)
+   - Network sysctls in `/etc/sysctl.d/99-praho-net.conf` (never `/etc/sysctl.conf`)
+   - The tenant isolation baseline (`virtualmin_tenant_baseline.yml`, ADR-0078):
+     - installs `praho-tenant-policy` and converges every account: owner shell `/bin/false`, neutral GECOS,
+       no CGI, narrowed `.htaccess` overrides, a confined PHP-FPM pool and private logs;
+     - sets `/home` 0711, Apache `UMask=0027`, and dpkg statoverrides on the named SUID binaries;
+     - adds the kernel tier on real hosts only (it is skipped in containers);
+     - installs the repair path unit and the 15-minute retry timer, then requires the `check` report to pass.
+       A second run reports `changed=0`.
+
+Every package-mutating node playbook pauses the apt timers through the `apt-pause` role and gives each apt task
+`lock_timeout: 600`. A run that stops is resumed by the timer it armed (ADR-0078).
 
 4. **virtualmin_backup.yml** - Backup setup
    - Local backup directory creation
@@ -159,6 +169,9 @@ Update these when upgrading to new versions. Test thoroughly before deploying.
   Webmin and Apache attacks; this sequence alone installs no brute-force protection. Blesta panel nodes keep
   an inline fail2ban jail
 - UFW provides host-level firewall (backup to cloud firewall)
+- Accounts are isolated from each other (ADR-0078). They cannot run CGI or shells, cannot read other homes or logs,
+  and cannot list `/home`. On real hosts they also cannot see other accounts' processes. PHP stays inside the
+  account's home
 - Automatic security updates enabled
 - Let's Encrypt certificate for Webmin HTTPS
 - `/etc` history is root-only and never leaves the node through PRAHO. It holds password history (Virtualmin domain

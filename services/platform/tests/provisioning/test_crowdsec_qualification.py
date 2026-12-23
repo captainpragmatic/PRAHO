@@ -30,8 +30,12 @@ EXTENSION = "virtualmin-web-only-v2+crowdsec-v1"
 @override_settings(DISABLE_AUDIT_SIGNALS=True)
 class CrowdSecProfileAdmissionTests(TestCase):
     def setUp(self) -> None:
+        # The base profile path stays supported for nodes an operator keeps on it (new nodes default to the tenant one).
         self.server = VirtualminServer.objects.create(
-            hostname="crowdsec.example.test", api_username="praho-api", last_health_check=timezone.now()
+            hostname="crowdsec.example.test",
+            api_username="praho-api",
+            last_health_check=timezone.now(),
+            security_policy_version=security.POLICY_VERSION,
         )
         self.admin = User.objects.create_superuser(email="security-admin@example.test", password=None)
 
@@ -102,15 +106,11 @@ class CrowdSecProfileAdmissionTests(TestCase):
         self.assertEqual(event.user_id, self.admin.pk)
         self.assertEqual(event.new_values["security_policy_version"], EXTENSION)
 
-    def test_extension_never_uses_legacy_admission_or_automatic_downgrade(self) -> None:
-        self.server.legacy_security_admission = True
-        self.server.save(update_fields=["legacy_security_admission"])
+    def test_extension_never_confers_admission_or_allows_automatic_downgrade(self) -> None:
         security.select_security_profile(self.server, EXTENSION, self.admin, configuration_digest="c" * 64)
         self.server.refresh_from_db()
-        self.assertFalse(self.server.legacy_security_admission)
         event = AuditEvent.objects.get(object_id=str(self.server.pk), action="configuration_changed")
-        self.assertIs(event.old_values["legacy_security_admission"], True)
-        self.assertIs(event.new_values["legacy_security_admission"], False)
+        self.assertNotIn("legacy_security_admission", event.new_values)
         self.assertIsNotNone(destination_refusal(self.server))
         with self.assertRaises(ValidationError):
             security.select_security_profile(self.server, security.POLICY_VERSION, self.admin)

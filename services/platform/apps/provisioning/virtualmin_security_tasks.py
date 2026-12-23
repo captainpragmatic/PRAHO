@@ -1,10 +1,13 @@
 """Read again at decision time; a displayed preview is never execution authority."""
 
 import base64
+import hashlib
 import json
 import re
+from pathlib import Path
 from typing import cast
 
+from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils.translation import gettext as _
 
@@ -30,6 +33,14 @@ from .virtualmin_security_execution import (
 from .virtualmin_security_models import NodeSecurityExecution, NodeSecurityReview
 from .virtualmin_security_policy import selected_network_preparation
 
+INSPECTION_TIMEOUT_SECONDS = 120
+TENANT_POLICY_PROGRAM = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files/praho-tenant-policy.pl"
+
+
+def tenant_policy_sha256() -> str:
+    """The reviewed tenant checker this Platform ships; the inspector runs only that program."""
+    return hashlib.sha256(TENANT_POLICY_PROGRAM.read_bytes()).hexdigest()
+
 
 def collect_inspection(server: VirtualminServer) -> dict[str, object]:
     identity = connection_identity(server)
@@ -41,8 +52,9 @@ def collect_inspection(server: VirtualminServer) -> dict[str, object]:
             "security_policy_version": selected_profile(server),
             "security_crowdsec_helper_sha256": EXPECTED_HELPER_SHA256,
             "security_crowdsec_lock_sha256": EXPECTED_ARTIFACT_LOCK_SHA256,
+            "security_tenant_policy_sha256": tenant_policy_sha256(),
         },
-        timeout_seconds=120,
+        timeout_seconds=INSPECTION_TIMEOUT_SECONDS,
     )
     if result.is_err() or not result.unwrap().success:
         raise ValidationError(

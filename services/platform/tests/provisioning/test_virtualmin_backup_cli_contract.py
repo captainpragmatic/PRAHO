@@ -156,13 +156,17 @@ class BackupCommandLineContractTests(VirtualminTaskTestBase):
             patch.object(self.backups, "_push_archive_to_target", return_value=Ok(None)),
             patch.object(self.backups, "_cleanup_remote_archive"),
             patch.object(self.backups, "_call_settled", side_effect=capture),
+            # The destination is verified, so its archive is inspected first; the archive here is a placeholder.
+            patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None),
         ):
             self.backups.restore_domain(self.account, RestoreConfig(backup_id="cli-restore"))
 
         self.assertEqual(len(sent), 1)
         argv = remote_cgi_argv(sent[0])
         self.assertEqual(parse_like_virtualmin(argv, _RESTORE_VALUED, _RESTORE_BARE), [])
-        self.assertIn("--all-features", argv)
+        # A verified destination restores the archive's reviewed features by name, never every feature.
+        self.assertNotIn("--all-features", argv)
+        self.assertIn("--feature", argv)
 
 
 class RemoteCgiEmulationSelfTests(VirtualminTaskTestBase):

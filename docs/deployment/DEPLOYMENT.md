@@ -1494,6 +1494,46 @@ failed starts or bounded readiness checks stop them again. Inspect the failure a
 before explicitly restarting. A running worker service still requires a separate queue execution
 check. The script does not roll back a partially restored database automatically.
 
+## Tenant isolation on hosting nodes (ADR-0078)
+
+`virtualmin_harden.yml` converges the tenant baseline on a Virtualmin node whose selected profile carries it
+(`virtualmin-web-only-v3`, `virtualmin-web-only-v3+crowdsec-v1`). A node on a base profile is hardened without it and
+moves no account. Moving a node to the tenant profile, and the deploy order around migrations 0048 to 0050, are in ADR-0078
+"Deploying and rolling back"; follow that procedure, and complete the reconciliation checklist of ADR-0078
+section 6 before selecting each node's tenant profile. Plan for the first tenant run on an existing node:
+- It restarts Apache, for its new `UMask=0027`, and PHP-FPM, for `99-praho.ini` and the reverted `php.ini` lines.
+- It sets every owner to `/bin/false` and rewrites every PHP-FPM pool. Virtualmin's own host-default domain (the
+  installer's panel and hostname server) is not a tenant account and keeps its vhost and PHP mode.
+- It narrows every `.htaccess` override to `AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,
+  SymLinksIfOwnerMatch`. A site whose `.htaccess` asks for more (`ExecCGI`, `Includes`) keeps serving under its old
+  override until the file changes, so no override-related 500 is introduced, and the node is not admitted until it is
+  fixed. CGI execution is removed regardless: a site that depends on CGI needs remediation before hardening.
+  `Indexes` is allowed (`DirectoryIndex` needs it).
+- It refuses a node whose unattended-upgrades blacklist holds anything beyond webmin, virtualmin and usermin, or whose
+  `apt-daily-upgrade.timer` is disabled. Fix the node; the play makes no other patching change.
+
+Every package-mutating node playbook pauses `apt-daily.timer` and `apt-daily-upgrade.timer` for its run. It waits for
+an apt job already running, and brings the timers back once the last overlapping run releases its hold. If a run
+stops, the resume timer it armed restores them within three hours (`praho_apt_resume_after`), or the next run does; a
+reboot clears the holds (they live in `/run`); the three-hour timer is a recovery attempt, and a later run never
+releases another run's live hold. After the last run, check that `/run/praho-apt-pause/holders` is empty, that neither
+`/var/lib/praho/apt-pause/timers` nor `/var/lib/praho/apt-pause/resume-failed` exists, that
+`systemctl list-timers 'praho-apt-resume-*'` lists none, that `apt-daily-upgrade.timer` is enabled and active, and
+that `apt-daily.timer` is back in the state it had before the run.
+
+After that, the node repairs itself. `praho-tenant-repair.path` converges an account within seconds of any
+Virtualmin change, and `praho-tenant-retry.timer` re-queues failed repairs every 15 minutes. An account a component
+move holds still waits in `tenant/deferred` and is repaired after the move releases it. Drift, dirty and failed
+accounts appear in the node's security evidence and withdraw destination admission. To see why on the node, run
+`perl /usr/local/libexec/praho-tenant-policy check`: it is a node summary, with a bounded list of drifted accounts
+and counts of pending and failed repairs. For the reasons, list the root-only `/var/lib/praho/tenant/failed/`
+directory (one file per account ID, possibly including accounts since deleted) and read each file: the reason a repair
+failed, including the site or `.htaccess` it refused, truncated to 200 characters.
+
+Rollback is a forward fix, not a revert. A tenant node is never moved back to a base profile: the profile selector
+refuses it (ADR-0078 section 6), and removing baseline controls by hand would leave a node Platform still admits
+without them. A fault in the baseline is fixed by a new release, re-hardened through the reviewed workflow.
+
 ## Hosting usage observations
 
 Rollout for #782 / ADR-0068 is additive and disabled by default:

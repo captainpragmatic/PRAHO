@@ -33,6 +33,7 @@ from .account_hostname_lifecycle import on_account_ready
 from .domain_veto import domain_disables_hosting
 from .placement import order_placement_candidates
 from .security_utils import IdempotencyManager
+from .tenant_verification import TENANT_VERIFY_TIMEOUT, set_tenant_hold, verify_account_tenancy
 from .virtualmin_backup_service import (
     CHAIN_ROLE_BASE,
     CHAIN_ROLE_DIFFERENTIAL,
@@ -46,6 +47,7 @@ from .virtualmin_create_retry_binding import (
     CreateRetryBinding,
     binding_current,
     create_binding_snapshot,
+    defer_unverified_binding,
     park_changed_binding,
     password_fingerprint,
     retry_binding,
@@ -60,6 +62,7 @@ from .virtualmin_gateway import (
     classify_virtualmin_application_error,
     get_virtualmin_config,
     get_virtualmin_timeouts,
+    has_explicit_success,
     is_customer_domain_row,
 )
 from .virtualmin_models import (
@@ -67,7 +70,7 @@ from .virtualmin_models import (
     VirtualminProvisioningJob,
     VirtualminServer,
 )
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 from .virtualmin_revoked_create import (
     OFF_SOURCE_KEY,
     OffClaim,
@@ -80,7 +83,13 @@ from .virtualmin_revoked_create import (
 )
 from .virtualmin_security import connection_identity
 from .virtualmin_units import quota_parameters
-from .virtualmin_validators import DEFAULT_VIRTUALMIN_TEMPLATE, WEB_ONLY_VIRTUALMIN_FEATURES, VirtualminValidator
+from .virtualmin_validators import (
+    DEFAULT_VIRTUALMIN_TEMPLATE,
+    NEUTRAL_ACCOUNT_DESCRIPTION,
+    RECOVERY_SEED_FIELD,
+    WEB_ONLY_VIRTUALMIN_FEATURES,
+    VirtualminValidator,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -128,15 +137,26 @@ def create_domain_params(  # noqa: PLR0913  # One keyword per remote.cgi paramet
     recovery_seed: str,
     disk_quota_mb: int | None,
     bandwidth_quota_mb: int | None,
+    seed_field: bool = True,
 ) -> dict[str, str]:
-    """The create-domain parameters for one account (the contract suite sends exactly these)."""
+    """The create-domain parameters for one account (the contract suite sends exactly these).
+
+    seed_field: the node runs the tenant program, whose apply-templates declares the root-only custom field. A node
+    without it (a base profile finishing an admitted migration) never declared the field, so the seed stays in the
+    description there, as before the tenant baseline.
+    """
+    seed: dict[str, str] = (
+        # GECOS carries the description; the seed goes to the root-only custom field (ADR-0078).
+        {"desc": NEUTRAL_ACCOUNT_DESCRIPTION, "field-" + RECOVERY_SEED_FIELD: recovery_seed}
+        if seed_field
+        else {"desc": recovery_seed}
+    )
     params = {
         "domain": domain,
         "user": username,
         "pass": password,
         "template": template,
-        # The recovery seed, as the server description (8.x has no --comment).
-        "desc": recovery_seed,
+        **seed,
         "no-email": "",
         # Explicit flags prevent mutable templates/defaults from introducing
         # customer Webmin, mail/DNS or additional plugins on a web destination.
@@ -145,6 +165,33 @@ def create_domain_params(  # noqa: PLR0913  # One keyword per remote.cgi paramet
     # Disk in KiB and bandwidth in bytes; zero and the -1 sentinel mean unlimited (shared with recovery).
     params.update(quota_parameters(disk_quota_mb, bandwidth_quota_mb))
     return params
+
+
+def contain_unverified_domain(server: VirtualminServer, domain: str, correlation_id: str = "") -> bool:
+    """Disable one exact domain that failed its tenant verification; True only when the node confirmed it.
+
+    The domain and its content are kept for the operator; it only stops serving while it waits (ADR-0078).
+    """
+    try:
+        result = VirtualminGateway(VirtualminConfig(server=server)).call(
+            "disable-domain", domain_state_params(domain), correlation_id=correlation_id
+        )
+    except Exception:
+        logger.exception("🔥 [VirtualminService] Unverified %s could not be disabled", domain)
+        return False
+    # Only an explicit success counts as contained: an ambiguous answer leaves the domain for an operator.
+    contained = result.is_ok() and result.unwrap().success and has_explicit_success(result.unwrap())
+    if not contained:
+        logger.error("🔥 [VirtualminService] Unverified %s stays enabled; an operator must contain it", domain)
+    return contained
+
+
+def declares_seed_field(server: VirtualminServer) -> bool:
+    """Whether the node's selected profile runs the tenant program that declares the recovery-seed field."""
+    from .node_security_profiles import has_tenant_baseline  # noqa: PLC0415 -- light module
+    from .virtualmin_security import selected_profile  # noqa: PLC0415 -- app cycle
+
+    return has_tenant_baseline(selected_profile(VirtualminServer.objects.get(pk=server.pk)))
 
 
 def _clear_idempotency_key(idempotency_key: str | None, *, operation: str, domain: str) -> None:
@@ -218,13 +265,22 @@ class VirtualminProvisioningService:
         self._gateway: VirtualminGateway | None = None
         self._task_budget_seconds = task_budget_seconds
 
-    def _job_parameters(self, parameters: dict[str, object], *, soft_limit: bool = False) -> dict[str, object]:
-        """Persist the worker's enqueue snapshot; direct callers resolve before job creation."""
+    def _job_parameters(
+        self, parameters: dict[str, object], *, soft_limit: bool = False, verified: bool = False, enable: bool = False
+    ) -> dict[str, object]:
+        """Persist the worker's enqueue snapshot; direct callers resolve before job creation.
+
+        verified: the operation runs the tenant gate (create, unsuspend). A direct caller's budget then includes that
+        check, as the async enqueuers' snapshot already does, because a retry and the stale-claim sweep read it.
+        """
+        from .tenant_verification import TENANT_ENABLE_VERIFY_TIMEOUT, TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
         from .virtualmin_tasks import get_task_soft_time_limit, get_task_time_limit  # noqa: PLC0415
 
         budget = self._task_budget_seconds
         if budget is None:
-            budget = get_task_soft_time_limit() if soft_limit else get_task_time_limit()
+            # enable: a held account is checked while disabled and again after the enable, so twice the bound.
+            check = TENANT_ENABLE_VERIFY_TIMEOUT if enable else TENANT_VERIFY_TIMEOUT if verified else 0
+            budget = (get_task_soft_time_limit() if soft_limit else get_task_time_limit()) + check
         return {**parameters, "task_budget_seconds": budget}
 
     def _get_gateway(
@@ -289,7 +345,7 @@ class VirtualminProvisioningService:
             return Err("Target server is draining", retriability=Retriability.RETRIABLE)
         if locked.status != "active":
             return Err(f"Server {locked.name} is not accepting new accounts")
-        if refusal := destination_refusal(locked):
+        if refusal := new_destination_refusal(locked):
             return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
         return Ok(locked)
 
@@ -378,7 +434,8 @@ class VirtualminProvisioningService:
                             "node_connection_identity": connection_identity(server),
                             "creation_intent": creation_intent(creation_data.service.pk, purpose="create"),
                             "creation_credential_generation": password_fingerprint(account),
-                        }
+                        },
+                        verified=True,
                     ),
                     correlation_id=f"create_domain_{account.id}",
                 )
@@ -494,7 +551,8 @@ class VirtualminProvisioningService:
                             "reprovision_source_server_id": str(
                                 VirtualminAccount.objects.values_list("server_id", flat=True).get(pk=account.pk)
                             ),
-                        }
+                        },
+                        verified=True,
                     ),
                     correlation_id=f"reprovision_domain_{account.id}",
                 )
@@ -538,7 +596,7 @@ class VirtualminProvisioningService:
             return Err("Target server is draining", retriability=Retriability.RETRIABLE)
         from apps.infrastructure.node_maintenance_gate import begin_account_job  # noqa: PLC0415  # Native admission
 
-        capability_refusal = destination_refusal(account.server)
+        capability_refusal = new_destination_refusal(account.server)
         if refusal := capability_refusal or begin_account_job(account, job, preserve_claim=retry):
             retriability = Retriability.NOT_RETRIABLE if capability_refusal else Retriability.RETRIABLE
             return self._creation_refusal(account, job, refusal, retry=retry, retriability=retriability)
@@ -583,7 +641,7 @@ class VirtualminProvisioningService:
         target = lock_create_retry_node(account, job)
         if target.is_err():
             return Err(target.unwrap_err())
-        if refusal := destination_refusal(target.unwrap()):
+        if refusal := new_destination_refusal(target.unwrap()):
             return self._creation_refusal(
                 account,
                 job,
@@ -609,6 +667,7 @@ class VirtualminProvisioningService:
     @staticmethod
     def _creation_parameters(account: VirtualminAccount, job: VirtualminProvisioningJob) -> dict[str, Any]:
         params = create_domain_params(
+            seed_field=declares_seed_field(account.server),
             domain=account.domain,
             username=account.virtualmin_username,
             password=account.get_password(),
@@ -632,7 +691,7 @@ class VirtualminProvisioningService:
             )
         return params
 
-    def _execute_domain_creation(  # noqa: PLR0911, PLR0915 -- Verified create, native quota and canonical ownership commit.
+    def _execute_domain_creation(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- Verified create, native quota, tenant gate and canonical ownership commit.
         self,
         account: VirtualminAccount,
         job: VirtualminProvisioningJob,
@@ -695,21 +754,62 @@ class VirtualminProvisioningService:
                 if response.success:
                     from .hosting_limit_execution import ensure_managed_limits, publish_managed_limits  # noqa: PLC0415
 
-                    quotas = ensure_managed_limits(account, parent_job=job, native_server=account.server)
+                    # The exact node this create was dispatched to (a reprovision stages its target on the instance).
+                    dispatched = account.server
+                    quotas = ensure_managed_limits(account, parent_job=job, native_server=dispatched)
                     if quotas.is_err():
+                        # Owned and kept for the operator, but not serving unlimited and unverified while it waits.
+                        contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
                         park_changed_binding(
                             created_binding,
                             job.pk,
                             native_outcome="created",
                             reason=quotas.unwrap_err(),
-                            response_data=response.data,
+                            response_data={**response.data, "re_disabled": contained},
                         )
                         return Err(quotas.unwrap_err(), retriability=Retriability.UNKNOWN)
+                    # The account serves only once its node shows it converged to the tenant baseline (ADR-0078).
+                    # The domain is kept: a failed or unknown verification parks the job for an operator.
+                    tenancy_refusal, transient, unverified = self._created_tenancy(
+                        account, job, dispatched, retry=settle_created is not None
+                    )
+                    contained = (
+                        contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                        if tenancy_refusal is not None
+                        else False
+                    )
+                    if tenancy_refusal is not None and transient and contained:
+                        # The node could not judge it yet: disabled meanwhile, retried later, nothing held. The
+                        # retry that verifies it settles it suspended, for the gated enable.
+                        defer_unverified_binding(
+                            created_binding,
+                            job.pk,
+                            native_outcome="created",
+                            reason=tenancy_refusal,
+                            response_data={**response.data, "re_disabled": True, "tenant_deferred": True},
+                        )
+                        return Err(tenancy_refusal, retriability=Retriability.RETRIABLE)
+                    if tenancy_refusal is not None:
+                        # Kept for the operator, but not serving while it waits, and held for its next enable. A
+                        # domain that could not be disabled may serve unverified, so it is held too.
+                        set_tenant_hold(account.pk, tenancy_refusal)
+                        park_changed_binding(
+                            created_binding,
+                            job.pk,
+                            native_outcome="created",
+                            reason=tenancy_refusal,
+                            response_data={
+                                **response.data,
+                                "tenant_refused": tenancy_refusal,
+                                "re_disabled": contained,
+                            },
+                        )
+                        return Err(tenancy_refusal, retriability=Retriability.UNKNOWN)
                     if settle_created is not None:
                         # Retry settlement owns its fresh binding/claim checks.
                         # A post-acceptance bookkeeping failure must never delete
                         # the actual resource or replay the creation command.
-                        return settle_created(response.data, quotas.unwrap())
+                        return settle_created({**response.data, **unverified}, quotas.unwrap())
                     # Track successful domain creation for potential rollback
                     rollback_operations.append(
                         {
@@ -1246,7 +1346,7 @@ class VirtualminProvisioningService:
             logger.exception(f"Error suspending account {account.domain}: {e}")
             return Err(str(e))
 
-    def unsuspend_account(  # Complexity: multi-step workflow with rollback + cache self-heal + migration lock  # noqa: PLR0911, PLR0912, PLR0915  # Complexity: cohesive workflow
+    def unsuspend_account(  # Complexity: multi-step workflow with rollback + cache self-heal + migration lock  # noqa: C901, PLR0911, PLR0912, PLR0915  # Complexity: cohesive workflow, tenant gate
         self, account: VirtualminAccount
     ) -> Result[bool, str]:  # Complexity: Virtualmin workflow  # Complexity: multi-step business logic
         """
@@ -1306,7 +1406,7 @@ class VirtualminProvisioningService:
                 operation="unsuspend_domain",
                 server=account.server,
                 account=account,
-                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True),
+                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True, enable=True),
                 correlation_id=f"unsuspend_domain_{account.id}",
             )
             from apps.infrastructure.node_maintenance_gate import begin_account_job  # noqa: PLC0415  # Native admission
@@ -1318,6 +1418,9 @@ class VirtualminProvisioningService:
             # Snapshot the lifecycle state before the remote mutation.
             previous_status = account.status
             previous_status_message = account.status_message
+            if refused := self._held_enable_refusal(account, job):
+                _clear_idempotency_key(idempotency_key, operation="unsuspend", domain=account.domain)
+                return refused
             result = gateway.call(
                 "enable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
             )
@@ -1326,6 +1429,11 @@ class VirtualminProvisioningService:
                 response = result.unwrap()
 
                 if response.success:
+                    # Enabling restores the owner's shell and serving; the account is active only once its node
+                    # shows it converged to the tenant baseline (ADR-0078). Otherwise the job waits for an operator.
+                    if refused := self._enable_tenancy_refusal(account, job, gateway, response.data):
+                        _clear_idempotency_key(idempotency_key, operation="unsuspend", domain=account.domain)
+                        return refused
                     # Prepare rollback operation in case DB update fails
                     rollback_operations = [
                         {
@@ -1707,8 +1815,43 @@ class VirtualminProvisioningService:
         if create_retry_policy(account, job).allowed:
             verified = ensure_managed_limits(account, parent_job=job, native_server=job.server)
             if verified.is_err() and create_retry_policy(account, job).allowed:
-                park_changed_binding(binding, job.pk, native_outcome="adopted", reason=verified.unwrap_err())
+                contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+                park_changed_binding(
+                    binding,
+                    job.pk,
+                    native_outcome="adopted",
+                    reason=verified.unwrap_err(),
+                    response_data={"re_disabled": contained},
+                )
                 return Err(verified.unwrap_err(), retriability=Retriability.UNKNOWN)
+        # An adopted domain is held to the same tenant baseline as a fresh one before it serves (ADR-0078).
+        refusal, transient, unverified = VirtualminProvisioningService._created_tenancy(
+            account, job, job.server, retry=True
+        )
+        contained = (
+            contain_unverified_domain(job.server, account.domain, job.correlation_id) if refusal is not None else False
+        )
+        if refusal is not None and transient and contained:
+            # Not judged yet: disabled, retried later, nothing held.
+            defer_unverified_binding(
+                binding,
+                job.pk,
+                native_outcome="adopted",
+                reason=refusal,
+                response_data={"re_disabled": True, "tenant_deferred": True},
+            )
+            return Err(refusal, retriability=Retriability.RETRIABLE)
+        if refusal is not None:
+            # Refused, or not judged and not disabled: an operator decides, and the next enable verifies first.
+            set_tenant_hold(account.pk, refusal)
+            park_changed_binding(
+                binding,
+                job.pk,
+                native_outcome="adopted",
+                reason=refusal,
+                response_data={"tenant_refused": refusal, "re_disabled": contained},
+            )
+            return Err(refusal, retriability=Retriability.UNKNOWN)
         with transaction.atomic():
             target = lock_create_retry_node(account, job)
             if target.is_err():
@@ -1716,7 +1859,12 @@ class VirtualminProvisioningService:
             return settle_retry_created(
                 binding,
                 job.pk,
-                {"recovered": "remote domain already present"},
+                # A domain an earlier attempt disabled while its node was busy stays disabled until the gated enable.
+                {
+                    "recovered": "remote domain already present",
+                    **unverified,
+                    **({"tenant_deferred": True} if (job.result or {}).get("tenant_deferred") is True else {}),
+                },
                 native_outcome="adopted",
                 publish_limits=verified.is_ok() and verified.unwrap(),
             )
@@ -1730,6 +1878,104 @@ class VirtualminProvisioningService:
         return self._create_retry_refusal(account, job)
 
     @staticmethod
+    def _held_enable_refusal(account: VirtualminAccount, job: VirtualminProvisioningJob) -> Err[str] | None:
+        """An account held for a tenant refusal is verified while its domain is still disabled, before any enable.
+
+        Enabling first would let a refused account serve for the whole check, and keep serving if the disable after a
+        refusal failed. None lets the enable go ahead, still followed by the ordinary check after it.
+        """
+        if not VirtualminAccount.objects.filter(pk=account.pk).exclude(tenant_hold_reason="").exists():
+            return None
+        tenancy = verify_account_tenancy(account.server, account.domain, f"{job.pk}-held")
+        if tenancy.is_ok():
+            # The check can take minutes: intent is read again before the enable, and a hold that arrived wins.
+            current = account.service.__class__.objects.filter(pk=account.service_id).values_list("status", flat=True)
+            status = current.first()
+            if status is not None and not _job_matches_service_state(job.operation, status, account):
+                job.mark_failed(f"Superseded by current service state '{status}'")
+                return Err(f"Job superseded by current service state '{status}'")
+            return None
+        if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+            set_tenant_hold(account.pk, tenancy.unwrap_err())
+        job.mark_attention(tenancy.unwrap_err(), {"tenant_refused": tenancy.unwrap_err(), "enabled": False})
+        logger.error("🔥 [VirtualminService] Held %s still refused; not enabled", account.domain)
+        return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
+
+    @staticmethod
+    def _enable_tenancy_refusal(
+        account: VirtualminAccount,
+        job: VirtualminProvisioningJob,
+        gateway: VirtualminGateway,
+        response_data: dict[str, Any],
+    ) -> Err[str] | None:
+        """After a native enable: None once the node verified the account, else contain it and park the job.
+
+        Both the first unsuspend and its same-job retry use this. A refusal disables the domain again, as the enable's
+        own rollback would, and records whether that took, so a refused account never serves while it waits.
+        """
+        tenancy = verify_account_tenancy(account.server, account.domain, str(job.pk))
+        if tenancy.is_ok():
+            return None
+        disabled = gateway.call(
+            "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
+        )
+        contained = disabled.is_ok() and disabled.unwrap().success and has_explicit_success(disabled.unwrap())
+        if not contained or getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+            # Held whether or not the disable took: the next enable verifies first, while disabled (ADR-0078). A node
+            # that could not judge yet is no refusal: undone, but not held, unless the undo did not take; an
+            # unverified account left serving is held so the contain branch and the divergence sweep find it.
+            set_tenant_hold(account.pk, tenancy.unwrap_err())
+        if not contained:
+            # Still serving: recorded as the active account it is, so the reconcile's contain branch disables it.
+            VirtualminAccount.objects.filter(pk=account.pk).update(  # fsm-bypass: observed native state
+                status="active", updated_at=timezone.now()
+            )
+        job.mark_attention(
+            tenancy.unwrap_err(), {**response_data, "tenant_refused": tenancy.unwrap_err(), "re_disabled": contained}
+        )
+        if not contained:
+            logger.error("🔥 [VirtualminService] Refused enable of %s could not be disabled again", account.domain)
+        return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
+
+    @staticmethod
+    def _created_tenancy(
+        account: VirtualminAccount, job: VirtualminProvisioningJob, server: VirtualminServer, *, retry: bool
+    ) -> tuple[str | None, bool, dict[str, str | bool]]:
+        """Verify a created or adopted account; (refusal, whether it is only "not judged yet", settlement marker).
+
+        The policy is read after the node answered: a retry whose intent was revoked meanwhile settles whatever the
+        verdict, so the claim-bound OFF turns it off, and the marker makes a later restoration verify before it serves.
+        """
+        tenancy = verify_account_tenancy(server, account.domain, str(job.pk))
+        if tenancy.is_ok():
+            return None, False, {}
+        transient = getattr(tenancy, "retriability", None) is Retriability.RETRIABLE
+        if retry and not create_retry_policy(account, job).allowed:
+            # Settled whatever the verdict, but never serving meanwhile: the exact domain is disabled now, and the
+            # settled account is held suspended, so restored intent can reach it only through the gated enable.
+            contained = contain_unverified_domain(server, account.domain, job.correlation_id)
+            marker: dict[str, str | bool] = {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
+            if transient and contained:
+                marker["tenant_transient"] = True
+            return None, False, marker
+        return tenancy.unwrap_err(), transient, {}
+
+    @staticmethod
+    def _hold_unverified(account: VirtualminAccount, result: dict[str, Any]) -> bool:
+        """Record a settled-unverified create as not serving; True when its domain was confirmed disabled.
+
+        Desired state stays on the Service. A confirmed disable is recorded as the suspended native state it is, so
+        whichever way intent returns (before the OFF is published, before it runs, or while it runs), the ordinary
+        reconcile enables it only through the gated unsuspend, which verifies first while it is still disabled. An
+        unconfirmed disable changes nothing here: the account stays as settled, so the revoked create's own OFF or
+        suspend recovery still finds it serving and turns it off; the job result keeps the evidence.
+        """
+        # The settlement already committed the hold, its message and, when the disable was confirmed, the suspended
+        # state. Nothing is written here: a gated enable may have verified and enabled it since.
+        del account
+        return result.get("re_disabled") is True
+
+    @staticmethod
     def _finish_create_retry(
         account: VirtualminAccount, job: VirtualminProvisioningJob, *, native_outcome: str
     ) -> Result[bool, str]:
@@ -1737,9 +1983,40 @@ class VirtualminProvisioningService:
         # its database-error compensation that deletes a freshly created domain.
         account = VirtualminAccount.objects.select_related("server").get(pk=account.pk)
         job.refresh_from_db()
+        unverified = bool((job.result or {}).get("tenant_unverified"))
+        contained = VirtualminProvisioningService._hold_unverified(account, job.result) if unverified else True
+        # Settled suspended in the settlement's own commit when an earlier busy attempt left it disabled.
+        deferred = not unverified and (job.result or {}).get("tenant_deferred") is True
         policy = create_retry_policy(account, job)
         if policy.allowed:
             on_account_ready(account)
+            if deferred and account.service_id:
+                # Only now that the current create policy allows it: the gated unsuspend enables it (ADR-0078).
+                from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
+
+                reconcile_virtualmin_service_state_async(str(account.service_id))
+            if unverified:
+                # Settled unverified because its intent was revoked, and restored since: held, it serves only once
+                # the gated unsuspend has verified it.
+                from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
+
+                if not contained:
+                    # Intent is back and the domain may serve unverified: an operator decides. Only while it is still
+                    # held: a gated enable that verified it since has settled it, and is not undone here.
+                    flagged = (
+                        VirtualminAccount.objects.filter(pk=account.pk, status="active")
+                        .exclude(tenant_hold_reason="")
+                        .update(  # fsm-bypass: CharField
+                            status="error",
+                            status_message=str(job.result["tenant_unverified"])[:255],
+                            updated_at=timezone.now(),
+                        )
+                    )
+                    if not flagged:
+                        return Ok(True)
+                    logger.error("🔥 [VirtualminService] Unverified create %s could not be contained", account.domain)
+                    return Err(str(job.result["tenant_unverified"]), retriability=Retriability.UNKNOWN)
+                reconcile_virtualmin_service_state_async(str(account.service_id))
             return Ok(True)
         try:
             if (
@@ -1837,7 +2114,7 @@ class VirtualminProvisioningService:
         job.mark_failed(message, retriability=Retriability.RETRIABLE)
         return Err(message, retriability=Retriability.RETRIABLE)
 
-    def _execute_lifecycle_operation(  # noqa: C901, PLR0911, PLR0915  # Keep same-job retry, admission and native settlement together.
+    def _execute_lifecycle_operation(  # noqa: C901, PLR0911, PLR0912, PLR0915  # Keep same-job retry, admission and native settlement together.
         self, account: VirtualminAccount, job: VirtualminProvisioningJob
     ) -> Result[bool, str]:
         """Run suspend/unsuspend/delete against the gateway reusing the SAME job."""
@@ -1891,6 +2168,9 @@ class VirtualminProvisioningService:
         if refusal := begin_account_job(account, job):
             job.mark_failed(refusal, retriability=Retriability.RETRIABLE)
             return Err(refusal, retriability=Retriability.RETRIABLE)
+        # A retried enable of a held account is checked while disabled, as the first attempt is (ADR-0078).
+        if job.operation == "unsuspend_domain" and (refused := self._held_enable_refusal(account, job)):
+            return refused
         gateway = self._get_gateway(account.server)
         params = domain_state_params(account.domain) if program in DOMAIN_STATE_PROGRAMS else {"domain": account.domain}
         result = gateway.call(program, params, correlation_id=job.correlation_id)
@@ -1908,6 +2188,12 @@ class VirtualminProvisioningService:
             retriability = classify_virtualmin_application_error(response)
             job.settle_failure(error_msg, response.data, retriability=retriability)
             return Err(error_msg, retriability=retriability)
+
+        # A retried enable is held to the same tenant gate as the first attempt (ADR-0078).
+        if job.operation == "unsuspend_domain" and (
+            refused := self._enable_tenancy_refusal(account, job, gateway, response.data)
+        ):
+            return refused
 
         previous_status = account.status
         with transaction.atomic():
@@ -2083,7 +2369,7 @@ class VirtualminProvisioningService:
             .exclude(pk__in=exclude_server_ids)
         )
         for server in order_placement_candidates(available_servers, preferred_region, required_tags):
-            if server.can_host_domain() and destination_refusal(server) is None:
+            if server.can_host_domain() and new_destination_refusal(server) is None:
                 return Ok(server)
 
         return Err(str(_("No available servers can host new domains")))
@@ -2510,7 +2796,7 @@ class VirtualminBackupManagementService:
         estimated = estimated_transfer_bytes(account.current_disk_usage_mb or 0)
         budget = task_budget or backup_task_timeout(
             estimated, chain=parameters.get("chain_role", CHAIN_ROLE_STANDALONE) != CHAIN_ROLE_STANDALONE
-        )
+        ) + (TENANT_VERIFY_TIMEOUT if operation == "restore_domain" else 0)
         retry_window = int(str(settings.Q_CLUSTER.get("retry", 0)))
         if budget + 60 >= retry_window:
             return Err(

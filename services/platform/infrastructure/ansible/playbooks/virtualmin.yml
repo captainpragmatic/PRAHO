@@ -178,6 +178,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     - name: Preserve the already verified host firewall during installation
       ansible.builtin.replace:
         path: /root/virtualmin-install.sh
@@ -248,6 +254,7 @@
           - "php{{ php_default_version }}-mysql"
           - quota
         state: present
+        lock_timeout: 600
 
     - name: Install protected hosting policy adapters
       ansible.builtin.import_tasks: virtualmin_hosting_tasks.yml
@@ -383,18 +390,39 @@
         that: php_fpm_ini.stat.exists
         fail_msg: The managed PHP-FPM baseline was not installed.
 
+    # PRAHO's PHP defaults live in a drop-in (#771): the package's php.ini keeps receiving upstream changes.
     - name: Set PHP defaults
+      ansible.builtin.copy:
+        dest: "/etc/php/{{ php_default_version }}/fpm/conf.d/99-praho.ini"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          ; Managed by PRAHO. Per-account isolation lives in each PHP-FPM pool.
+          memory_limit = {{ php_memory_limit }}
+          upload_max_filesize = {{ php_upload_max_filesize }}
+          post_max_size = {{ php_post_max_size }}
+          max_execution_time = {{ php_max_execution_time }}
+          max_input_time = {{ php_max_input_time }}
+      when: php_fpm_ini.stat.exists
+      notify: Restart php-fpm
+
+    - name: Read the packaged production PHP configuration
+      ansible.builtin.slurp:
+        src: "/usr/lib/php/{{ php_default_version }}/php.ini-production"
+      register: php_production_ini
+      when: php_fpm_ini.stat.exists
+
+    # Earlier PRAHO runs edited these lines in place; put back the packaged values the drop-in now overrides.
+    - name: Return php.ini to its packaged values
       ansible.builtin.lineinfile:
         path: "/etc/php/{{ php_default_version }}/fpm/php.ini"
-        regexp: "{{ item.regexp }}"
-        line: "{{ item.line }}"
-      loop:
-        - { regexp: '^memory_limit', line: 'memory_limit = {{ php_memory_limit }}' }
-        - { regexp: '^upload_max_filesize', line: 'upload_max_filesize = {{ php_upload_max_filesize }}' }
-        - { regexp: '^post_max_size', line: 'post_max_size = {{ php_post_max_size }}' }
-        - { regexp: '^max_execution_time', line: 'max_execution_time = {{ php_max_execution_time }}' }
-        - { regexp: '^max_input_time', line: 'max_input_time = {{ php_max_input_time }}' }
-      when: php_fpm_ini.stat.exists
+        regexp: "^{{ item }}\\s*="
+        line: "{{ php_production_ini.content | b64decode | regex_search('(?m)^' ~ item ~ '\\s*=.*$') }}"
+      loop: [memory_limit, upload_max_filesize, post_max_size, max_execution_time, max_input_time]
+      when:
+        - php_fpm_ini.stat.exists
+        - (php_production_ini.content | b64decode | regex_search('(?m)^' ~ item ~ '\\s*=.*$')) is not none
       notify: Restart php-fpm
 
     - name: Enable required Apache modules
@@ -411,6 +439,7 @@
       ansible.builtin.apt:
         name: ssl-cert
         state: present
+        lock_timeout: 600
 
     - name: Create the default site's empty document root
       ansible.builtin.file:
@@ -637,6 +666,11 @@
       retries: 15
       delay: 1
       changed_when: false
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

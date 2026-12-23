@@ -13,6 +13,7 @@ from django.utils.translation import gettext as _
 from apps.infrastructure.ansible_service import AnsibleService
 
 from .hosting_node_policy import MAX_EVIDENCE_BYTES
+from .tenant_verification import TENANT_VERIFY_TIMEOUT
 
 if TYPE_CHECKING:
     from .virtualmin_models import VirtualminServer
@@ -37,6 +38,19 @@ def _run(
     if not isinstance(evidence, dict):
         raise ValidationError(_("Native hosting operation returned invalid evidence."))
     return evidence
+
+
+def run_tenant_verification(
+    server: VirtualminServer, request: dict[str, Any], *, converge: bool = True
+) -> dict[str, Any]:
+    # A read-only check has its own playbook: it changes nothing under /etc, so it carries no etckeeper bracket.
+    return _run(
+        server,
+        "virtualmin_tenant_verify.yml" if converge else "virtualmin_tenant_check.yml",
+        {"tenant_action": "verify" if converge else "check", "tenant_request": request},
+        "PRAHO_TENANT_VERIFY_RESULT",
+        timeout=TENANT_VERIFY_TIMEOUT,
+    )
 
 
 def run_quota_operation(server: VirtualminServer, action: str, request: dict[str, Any]) -> dict[str, Any]:

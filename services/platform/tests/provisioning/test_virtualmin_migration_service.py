@@ -32,6 +32,7 @@ from apps.provisioning.virtualmin_migration_service import VirtualminMigrationSe
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminProvisioningService
 from apps.users.models import User
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning import test_virtualmin_tasks as task_tests
 from tests.provisioning.test_node_security_policy import OPERATOR_KEY
@@ -52,7 +53,6 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
         self.server.refresh_from_db()
         self.target = VirtualminServer.objects.create(
             name="migration-target",
-            legacy_security_admission=True,
             hostname="migration-target.example.com",
             api_username="praho-acl",
             last_health_check=timezone.now(),
@@ -99,6 +99,7 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
                 ipv4_address=f"203.0.113.{number}",
                 virtualmin_server=server,
             )
+        self._attest_nodes()
         self.staff = User.objects.create_user(
             email="migration-staff@example.com", password="staff-test-password", staff_role="admin"
         )
@@ -221,6 +222,17 @@ class MigrationTestBase(task_tests.VirtualminTaskTestBase):
                 return_code=0 if playbook != self.failed_playbook else 2,
             )
         )
+
+    def _attest_nodes(self) -> None:
+        # Attested as they stand now: the deployment is part of the connection identity.
+        for node in (self.server, self.target):
+            node.refresh_from_db()
+            attest_verified_destination(node)
+        # A verified target inspects the migration archive before restoring it. These cases drive the migration
+        # around placeholder archives; the inspection has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
 
     def _start(self) -> VirtualminMigration:
         with self.captureOnCommitCallbacks(execute=True):
@@ -797,3 +809,69 @@ class MigrationAnsibleTimeoutTests(SimpleTestCase):
             self.assertIn("3600", result.unwrap().stderr)
             recover.assert_not_called()
         self.assertEqual(service.timeout, 30)
+
+
+class BaseProfileDestinationTests(MigrationTestBase):
+    """A node still on the base profile finishes committed work but takes no new work (ADR-0078 section 6)."""
+
+    def _to_base_profile(self) -> None:
+        from apps.provisioning.node_security_profiles import BASE_PROFILE  # noqa: PLC0415
+
+        # Its selection and identity are kept as they were before the tenant profile existed.
+        VirtualminServer.objects.filter(pk=self.target.pk).update(security_policy_version=BASE_PROFILE)
+        self.target.refresh_from_db()
+        attest_verified_destination(self.target)
+
+    def test_a_move_already_admitted_to_a_base_profile_node_still_completes(self) -> None:
+        migration = self._start()
+        self._to_base_profile()
+        migration = self._run(migration)
+        self.assertEqual(migration.status, "completed")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.server_id, self.target.pk)
+
+    def test_the_same_base_profile_node_is_refused_as_a_new_destination(self) -> None:
+        from apps.provisioning.virtualmin_node_capability import (  # noqa: PLC0415
+            destination_refusal,
+            new_destination_refusal,
+        )
+        from apps.provisioning.virtualmin_restore_policy import restore_destination_refusal  # noqa: PLC0415
+
+        self._to_base_profile()
+        self.assertIsNone(destination_refusal(self.target))  # committed work keeps its authority
+        self.assertIn("tenant isolation baseline", new_destination_refusal(self.target) or "")
+        result = VirtualminMigrationService().start_migration(self.account, self.target, initiated_by=self.staff)
+        self.assertTrue(result.is_err())
+        self.assertIn("tenant isolation baseline", result.unwrap_err())
+        self.assertIn("tenant isolation baseline", restore_destination_refusal(self.account, self.target, force=False) or "")
+        self.assertNotIn(self.target, VirtualminMigrationService.eligible_targets(self.account))
+
+    def test_a_base_profile_proof_never_combines_with_a_tenant_selection_read_a_moment_later(self) -> None:
+        # The proof is judged and the profile read from one row: with two reads, a selection landing between them
+        # would pair the v2 proof with the v3 profile.
+        from django.db import connection  # noqa: PLC0415
+        from django.test.utils import CaptureQueriesContext  # noqa: PLC0415
+
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+
+        self._to_base_profile()
+        table = VirtualminServer._meta.db_table
+        with CaptureQueriesContext(connection) as queries:
+            refusal = new_destination_refusal(self.target)
+        self.assertIn("tenant isolation baseline", refusal or "")
+        reads = [query["sql"] for query in queries.captured_queries if f'FROM "{table}"' in query["sql"]]
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_moved_to_the_tenant_profile_hardened_and_inspected_it_is_admitted_again(self) -> None:
+        from apps.provisioning.node_security_profiles import TENANT_PROFILE  # noqa: PLC0415
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+        from apps.provisioning.virtualmin_security import select_security_profile  # noqa: PLC0415
+
+        self._to_base_profile()
+        select_security_profile(self.target, TENANT_PROFILE, self.staff)
+        self.target.refresh_from_db()
+        # Selecting withdraws the old proof: not admitted until hardened and inspected under the tenant profile.
+        self.assertIsNotNone(new_destination_refusal(self.target))
+        attest_verified_destination(self.target)
+        self.assertIsNone(new_destination_refusal(self.target))
+        self.assertTrue(self._start().pk)

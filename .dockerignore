@@ -48,6 +48,7 @@ services/portal/tests
 deploy/terraform
 deploy/ansible
 # Except the roles Platform's node playbooks use from its image (tests/deploy/test_runtime_controller.py).
+!deploy/ansible/roles/apt-pause
 !deploy/ansible/roles/etckeeper
 !deploy/ansible/roles/ssh-hardening
 !deploy/ansible/roles/virtualmin-web-only

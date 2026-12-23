@@ -90,8 +90,11 @@ verify convergence. Adding, changing or removing policy requires a fresh digest
 and new extension qualification. Setting `crowdsec_enabled: false` leaves the role
 untouched; to withdraw enforcement, apply `crowdsec_simulation: true` instead.
 
-The Virtualmin profile selection is persistent. Explicitly select
-`virtualmin-web-only-v2+crowdsec-v1` with the reviewed configuration digest before
+The Virtualmin profile selection is persistent. Explicitly select the CrowdSec
+extension of the node's current family: `virtualmin-web-only-v3+crowdsec-v1` on a
+tenant node, `virtualmin-web-only-v2+crowdsec-v1` on a node still on the base
+profile. Moving an existing node between families is a separate, ordered procedure
+(ADR-0078 section 6), because it changes the node's connection identity. Select it with the reviewed configuration digest before
 requesting fresh inspection/review. This withdraws prior admission; disabling
 synchronization cannot return the host to an older base-profile attestation.
 
@@ -343,6 +346,17 @@ loses its sudoers block. For each host:
    path. Updating Platform first makes every read fail until the host matches.
 4. Approve coverage and scenario sharing again: a configuration change withdraws
    earlier authority.
+
+### Moving an enrolled node to the tenant profile
+
+Selecting `virtualmin-web-only-v3+crowdsec-v1` on a node enrolled under
+`virtualmin-web-only-v2+crowdsec-v1` keeps the configuration digest but changes the
+node's connection identity. Platform then refuses the source's stale binding and
+records `identity_changed` instead of synchronising. After the node is hardened and
+its fresh review is approved (ADR-0078 section 6), open the source on the Security
+page and reconfigure it in place against the node. That keeps its UUID and
+installation identity. Approve coverage and scenario sharing again, and confirm
+synchronisation is fresh before relying on it.
 
 A staging source enrolled with the removed local transport must be moved before
 upgrading, because Platform migration `security.0005` refuses to run while a live

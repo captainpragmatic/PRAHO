@@ -21,7 +21,10 @@ from tests.provisioning.test_node_security_policy import ADMIN_NETWORKS, node_po
 @override_settings(DISABLE_AUDIT_SIGNALS=True)
 class SecurityApplyTests(TestCase):
     def setUp(self):
-        self.server = VirtualminServer.objects.create(hostname="apply.example.test", api_username="root")
+        # The hardening flow on the base profile; the tenant profile adds its report row (test_tenant_baseline_profile).
+        self.server = VirtualminServer.objects.create(
+            hostname="apply.example.test", api_username="root", security_policy_version="virtualmin-web-only-v2"
+        )
         self.server.set_api_password("original-root-rescue-password")
         self.server.save()
         actor = User.objects.create_superuser(email="apply@example.test", password="test-password")

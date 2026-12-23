@@ -6,7 +6,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 from django.conf import settings
@@ -39,6 +39,45 @@ class NativeVMManifestTests(SimpleTestCase):
         ):
             self.vm.reboot_and_wait(Path("vm.json"), "old-boot")
         self.assertEqual(next(answers, "drained"), "drained")
+
+    def test_the_kernel_tiers_initial_proof_is_kept_when_the_reboot_phase_fails(self):
+        initial = {"boot_id": "old-boot", "suid": {"remaining": ["/usr/bin/su"]}, "apt_collision": {"before": {}}}
+        manifest = {"phase": "verified", "run": "r1"}
+        written = []
+        connection = MagicMock()
+        with (
+            patch.object(self.vm, "owned_server", return_value=(dict(manifest), Mock())),
+            patch.object(self.vm, "ssh", return_value=connection),
+            patch.object(self.vm, "apt_pause_wait_script", return_value=""),
+            patch.object(self.vm, "remote", return_value=json.dumps(initial)),
+            patch.object(self.vm, "read_manifest", side_effect=lambda _path: dict(manifest)),
+            patch.object(self.vm, "write_manifest", side_effect=lambda _path, data: written.append(data)),
+            patch.object(self.vm, "reboot_and_wait", side_effect=RuntimeError("reboot phase failed")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.vm.kernel_tier(Path("vm.json"))
+        self.assertEqual(written[-1]["kernel_tier_acceptance"], {"initial": initial, "reboot": None})
+
+    def test_polkit_is_activated_before_it_is_required_to_run(self):
+        # polkit is D-Bus activated: after a reboot it is inactive until first use, so it is asked first.
+        path = Path(settings.BASE_DIR).parents[1] / "tests/virtualmin_lab/native/kernel_tier_acceptance.py"
+        spec = importlib.util.spec_from_file_location("kernel_tier_acceptance", path)
+        acceptance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(acceptance)
+        calls = []
+
+        def run(argv, **_kwargs):
+            calls.append(argv)
+            return Mock(stdout="active\n", returncode=0)
+
+        with patch.object(acceptance, "run", side_effect=run):
+            acceptance.ensure_running("polkit.service")
+            acceptance.ensure_running("systemd-logind.service")
+        self.assertEqual(calls[0][:3], ["/usr/bin/busctl", "--system", "call"])
+        self.assertIn("org.freedesktop.PolicyKit1", calls[0])
+        self.assertEqual(calls[1], ["/usr/bin/systemctl", "is-active", "polkit.service"])
+        # A unit started at boot is only checked.
+        self.assertEqual(calls[2:], [["/usr/bin/systemctl", "is-active", "systemd-logind.service"]])
 
     def test_private_manifest_pins_provider_ownership_and_expiry(self):
         with TemporaryDirectory() as directory:

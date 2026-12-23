@@ -126,6 +126,16 @@ Given a Hetzner key, `deploy_node` produces an **active, credentialed** `Virtual
    - Re-running `common_base.yml` makes no new commit.
    - For a manual `ansible-playbook` run, pass `-e praho_run_id=$(uuidgen)`.
 
+8. **Check the tenant baseline (ADR-0078).** On the node:
+   - `perl /usr/local/libexec/praho-tenant-policy check` prints `"pass"` for every control, with `"kernel":"pass"`
+     on a real host. `accounts.drift` is empty, and `dirty` and `failed` are 0.
+   - `findmnt -no OPTIONS /proc` contains `hidepid=invisible,gid=<proc gid>`, and `sysctl kernel.yama.ptrace_scope`
+     prints 2. On a VM, reboot once and check both again.
+   - `stat -c %a /home` prints 711. `systemctl show apache2 -p UMask` prints 0027.
+   - `systemctl is-active apt-daily-upgrade.timer praho-tenant-retry.timer praho-tenant-repair.path` prints three
+     `active`, and `ls /var/lib/praho/apt-pause` is empty after the run.
+   - A second `virtualmin_harden.yml` run reports `changed=0`.
+
 ## Debugging aids
 - Hidden API-user error → do NOT flip `no_log: false` (it logs the plaintext password). Re-run the helper
   on the node with a dummy login and password on stdin to read its error.

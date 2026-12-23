@@ -9,7 +9,12 @@ from uuid import UUID, uuid4
 
 from apps.provisioning.crowdsec_policy import CROWDSEC_PROFILE
 from apps.provisioning.virtualmin_models import VirtualminServer
-from apps.provisioning.virtualmin_security import _evidence_digest, connection_identity, select_security_profile
+from apps.provisioning.virtualmin_security import (
+    POLICY_VERSION,
+    _evidence_digest,
+    connection_identity,
+    select_security_profile,
+)
 from apps.provisioning.virtualmin_security_models import NodeSecurityReview
 from apps.security import action_services, replication, services
 from apps.security.action_transport import digest
@@ -194,7 +199,10 @@ def prepare_node(
             "/etc/crowdsec/acquis.yaml": sha256(replication.NODE_JOURNAL_ACQUISITION.encode()).hexdigest()
         },
     }
-    server = VirtualminServer.objects.create(hostname="admin-node.example.test", api_username="praho-api")
+    # The base CrowdSec profile is the subject here; a new node would default to the tenant profile.
+    server = VirtualminServer.objects.create(
+        hostname="admin-node.example.test", api_username="praho-api", security_policy_version=POLICY_VERSION
+    )
     select_security_profile(server, CROWDSEC_PROFILE, fixture.admin, configuration_digest=digest(policy))
     config = replace(
         fixture.config,
@@ -210,7 +218,7 @@ def prepare_node(
         health=state.health, last_decision_sync_at=fixture.now, last_published_generation=1, outcome="ok"
     )
     server.refresh_from_db()
-    evidence = node_policy_evidence()
+    evidence = node_policy_evidence(tenant=False)  # a base-profile node reports no tenant row
     evidence["identity"] = connection_identity(server)
     evidence["services"] += [
         "PRAHO_CROWDSEC_CONFIG "

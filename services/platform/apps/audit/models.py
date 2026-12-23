@@ -522,6 +522,8 @@ class AuditEvent(models.Model):
         ("database_overage_waived", _("Database Over-Allowance Waived")),
         ("database_overage_closed", _("Database Over-Allowance Episode Closed")),
         ("database_hold_drift", _("Database Write Hold Drift Detected")),
+        ("tenant_hold_set", _("Tenant Baseline Hold Set")),
+        ("tenant_hold_cleared", _("Tenant Baseline Hold Cleared")),
         ("plan_change_payment_binding_rejected", _("Plan Change Payment Binding Rejected")),
         ("plan_change_submission_conflict", _("Plan Change Submission Conflict")),
         ("dns_zone_import_staged", "DNS Zone Import Staged"),

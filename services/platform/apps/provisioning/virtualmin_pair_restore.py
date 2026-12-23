@@ -69,7 +69,8 @@ PAIR_PLAYBOOK = "virtualmin_pair_restore.yml"
 RESTORE_MODE_PAIR = "pair"
 PAIR_LOCK_WAIT_SECONDS = 60
 PAIR_NODE_MARGIN_SECONDS = 600
-PAIR_VERIFY_MARGIN_SECONDS = 300
+# Listing, native limits and the tenant baseline's verify call (hosting_node_transport.TENANT_VERIFY_TIMEOUT).
+PAIR_VERIFY_MARGIN_SECONDS = 900
 
 # Said to the operator wherever a pair restore can be chosen.
 PAIR_RESTORE_LABEL = _(
@@ -646,7 +647,12 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
 
         # ---- verification ------------------------------------------------------------------------------
         service._update_restore_progress(restore_id, "verifying", 90)
-        verify = service._verify_restored_domain(target_server, account)
+        # An acknowledged source's in-place rollback (every inspected scope admitted as one) keeps its own contract.
+        from .virtualmin_restore_policy import is_source_rollback  # noqa: PLC0415 -- app cycle
+
+        verify = service._verify_restored_domain(
+            target_server, account, source_rollback=bool(scopes) and all(is_source_rollback(scope) for scope in scopes)
+        )
         if verify.is_err():
             return Err(
                 f"Pair restore finished but could not be verified: {verify.unwrap_err()}",

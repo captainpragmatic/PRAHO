@@ -36,6 +36,7 @@ from .security_utils import (
     log_security_event_safe,
     sanitize_log_parameters,
 )
+from .tenant_verification import TENANT_ENABLE_VERIFY_TIMEOUT, TENANT_VERIFY_TIMEOUT
 from .virtualmin_drain_service import NodeDrainService
 from .virtualmin_migration_models import NodeDrain, account_blocks_reconcile
 from .virtualmin_models import (
@@ -66,6 +67,8 @@ class RetryableProvisioningError(RuntimeError):
 _DEFAULT_TASK_SOFT_TIME_LIMIT = 600  # 10 minutes
 TASK_SOFT_TIME_LIMIT = _DEFAULT_TASK_SOFT_TIME_LIMIT
 _DEFAULT_TASK_TIME_LIMIT = 900  # 15 minutes
+# Retried operations that end in the tenant baseline's verify call before the account serves (ADR-0078).
+VERIFIED_OPERATIONS = frozenset({"create_domain", "unsuspend_domain", "restore_domain"})
 TASK_TIME_LIMIT = _DEFAULT_TASK_TIME_LIMIT
 
 
@@ -464,9 +467,9 @@ def _get_provisioning_server_secure(server_id: str | None) -> VirtualminServer |
         validated_server_id = ProvisioningParametersValidator.validate_server_id(server_id)
 
         server = VirtualminServer.objects.get(id=validated_server_id)
-        from .virtualmin_node_capability import destination_refusal  # noqa: PLC0415 -- destination dispatch boundary
+        from .virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415 -- destination dispatch
 
-        if destination_refusal(server) is not None:
+        if new_destination_refusal(server) is not None:
             return None
 
         # Enhanced server validation
@@ -1412,7 +1415,11 @@ def reconcile_virtualmin_service_state(  # noqa: PLR0911  # Convergence matrix: 
 
         committed_policy = reconcile_committed_target(
             str(service_id),
-            task_budget_seconds=task_budget_seconds if task_budget_seconds is not None else get_task_soft_time_limit(),
+            task_budget_seconds=(
+                task_budget_seconds
+                if task_budget_seconds is not None
+                else get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
+            ),
         )
         if committed_policy is not None:
             return committed_policy
@@ -1453,7 +1460,7 @@ def reconcile_virtualmin_service_state(  # noqa: PLR0911  # Convergence matrix: 
     return {"success": True, "action": "noop"}
 
 
-def _converge_active_service(
+def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain veto and native result
     service: Service, account: VirtualminAccount, *, task_budget_seconds: int | None = None
 ) -> dict[str, Any]:
     """Active Service: hosting is on unless a bound domain holds it off (#566, ADR-0051)."""
@@ -1461,6 +1468,30 @@ def _converge_active_service(
         VirtualminProvisioningService,  # Circular: cross-app
     )
 
+    # A create settled unverified whose disable was not confirmed: contained first, so the next reconcile enables it
+    # only through the gated unsuspend. Only an explicit disable counts, and nothing here ever enables it (an
+    # ordinary suspend's rollback would); the hold message is kept.
+    if account.status == "active" and account.tenant_hold_reason:
+        from apps.infrastructure.node_maintenance_gate import maintenance_refusal  # noqa: PLC0415  # Shared admission
+        from apps.provisioning.virtualmin_service import contain_unverified_domain  # noqa: PLC0415  # Deferred
+
+        # Admitted like every other native lifecycle call: never during node maintenance or another job on the account.
+        busy = maintenance_refusal(account.server_id) or (
+            "Another operation is running on the account"
+            if VirtualminProvisioningJob.objects.filter(account=account, status="running").exists()
+            else None
+        )
+        if busy:
+            # Asked again shortly; the divergence sweep (e) is the backstop if this recheck is lost.
+            schedule_reconcile_recheck(str(service.pk))
+            return {"success": False, "action": "tenant_held", "error": busy, "retriable": True}
+        if not contain_unverified_domain(account.server, account.domain):
+            return {"success": False, "action": "tenant_held", "error": "The held account could not be disabled"}
+        VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed native state
+            status="suspended", updated_at=timezone.now()
+        )
+        _reconcile_again_if_state_moved(service, expected_status="active", account=account, held_by_domain=False)
+        return {"success": True, "action": "tenant_held"}
     # Snapshot before any gateway call, so a domain that changes mid-flight is caught below.
     hold = blocking_domain_status(account)
     if account.status == "active" and hold is not None:
@@ -1558,6 +1589,15 @@ def reconcile_divergent_services_task() -> dict[str, Any]:
         .values_list("service_id", flat=True)[:50]
     ):
         divergent_ids.add(str(sid))
+    # (e) a tenant-held account still recorded serving (its containment was deferred or did not take, ADR-0078):
+    # the reconcile's contain branch disables it. Restores own their account and are left to finish.
+    for sid in (
+        VirtualminAccount.objects.filter(status="active", restore_hold="")
+        .exclude(tenant_hold_reason="")
+        .order_by("pk")
+        .values_list("service_id", flat=True)[:50]
+    ):
+        divergent_ids.add(str(sid))
     # (c) active hosting Service whose original on_commit enqueue was lost
     # before any VirtualminAccount row existed. Apply the hosting predicates
     # before the safety cap so unrelated services cannot starve this scan.
@@ -1594,13 +1634,38 @@ def reconcile_divergent_services_task() -> dict[str, Any]:
 
 def reconcile_virtualmin_service_state_async(service_id: str) -> str:
     """Queue Virtualmin state reconciliation for a service."""
-    budget = get_task_soft_time_limit()
+    # An enable it issues is verified on the node before the account is active, twice when held (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state",
         service_id,
         task_budget_seconds=budget,
         timeout=budget,
     )
+
+
+# A node that could not judge an account yet (a busy lock or account) is asked again after this long.
+TENANT_RECHECK_SECONDS = 60
+
+
+def schedule_reconcile_recheck(service_id: str) -> bool:
+    """Reconcile the service again shortly, for a tenant check the node could not answer yet. Never raises."""
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
+    due = timezone.now() + timedelta(seconds=TENANT_RECHECK_SECONDS)
+    try:
+        schedule(
+            "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state",
+            service_id,
+            task_budget_seconds=budget,
+            name=f"tenant-recheck-{service_id}-{int(due.timestamp())}",
+            schedule_type=ScheduleModel.ONCE,
+            next_run=due,
+            q_options={"timeout": budget},
+        )
+    except Exception:
+        logger.exception("🔥 [VirtualminTask] Tenant recheck not scheduled: service=%s", service_id)
+        return False
+    return True
 
 
 def suspend_virtualmin_account(
@@ -2037,7 +2102,14 @@ def process_failed_virtualmin_jobs(*, observed_job_id: str = "") -> dict[str, An
                         # Resolve once per sweep and persist before a worker can receive the task.
                         if default_task_budget is None:
                             default_task_budget = get_task_time_limit()
-                        dispatch_timeout = default_task_budget
+                        # A retried create, enable or restore verifies its account on the node too (ADR-0078).
+                        dispatch_timeout = default_task_budget + (
+                            TENANT_ENABLE_VERIFY_TIMEOUT
+                            if job.operation == "unsuspend_domain"
+                            else TENANT_VERIFY_TIMEOUT
+                            if job.operation in VERIFIED_OPERATIONS
+                            else 0
+                        )
                         job.parameters = {**job.parameters, "task_budget_seconds": dispatch_timeout}
                         if not VirtualminProvisioningJob.objects.filter(
                             pk=job.pk, status="pending", claimed_at=now
@@ -2114,7 +2186,8 @@ def provision_virtualmin_account_async(params: VirtualminProvisioningParams | Se
         # NOTE: no `retry=` — django-q2 1.9.0 has no such option; it would leak
         # into the task kwargs and TypeError on every dequeue. Retries are
         # DB-driven via VirtualminProvisioningJob + process_failed_virtualmin_jobs.
-        budget = get_task_time_limit()
+        # The created account is verified on the node before it is active (ADR-0078).
+        budget = get_task_time_limit() + TENANT_VERIFY_TIMEOUT
         return async_task(
             "apps.provisioning.virtualmin_tasks.provision_virtualmin_account",
             params,
@@ -2157,7 +2230,8 @@ def suspend_virtualmin_account_async(account_id: str, reason: str = "") -> str:
 
 def unsuspend_virtualmin_account_async(account_id: str) -> str:
     """Queue Virtualmin account unsuspension task."""
-    budget = get_task_soft_time_limit()
+    # The enable is verified on the node before the account is active, twice when held (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.unsuspend_virtualmin_account",
         account_id,

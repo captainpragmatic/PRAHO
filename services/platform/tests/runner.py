@@ -30,6 +30,7 @@ from django.test.runner import DiscoverRunner, ParallelTestSuite, RemoteTestResu
 
 from tests.field_lengths import install_sqlite_length_check
 from tests.media import isolated_media, setup_worker_media
+from tests.task_queue_bindings import bind_task_queue_names
 from tests.thread_connections import ThreadConnectionCheck, active_check
 
 logger = logging.getLogger(__name__)
@@ -89,11 +90,23 @@ def setup_worker(directory: str) -> None:
     install_sqlite_length_check()
 
 
+class MediaIsolatedRemoteTestRunner(RemoteTestRunner):
+    """The worker-side runner: binds the app modules' task names before the worker's first test."""
+
+    @override
+    def run(self, test: TestSuite) -> RemoteTestResult:
+        # A spawned worker runs none of the runner's setup_test_environment(), and setup_worker() runs before
+        # django.setup(), too early to import app modules.
+        bind_task_queue_names()
+        return super().run(test)
+
+
 class MediaIsolatedParallelSuite(ParallelTestSuite):
     """Give spawned workers the same disposable directory and checks the parent process has."""
 
     # Django passes this bound method's __func__ to the worker initializer.
     process_setup = setup_worker
+    runner_class = MediaIsolatedRemoteTestRunner
 
     @property
     def process_setup_args(self) -> tuple[str]:
@@ -109,7 +122,7 @@ class PostgreSQLSafeRemoteTestResult(RemoteTestResult):
         super().startTest(test)
 
 
-class PostgreSQLSafeRemoteTestRunner(RemoteTestRunner):
+class PostgreSQLSafeRemoteTestRunner(MediaIsolatedRemoteTestRunner):
     """Give each parallel worker the isolation the serial result class provides."""
 
     resultclass = PostgreSQLSafeRemoteTestResult
@@ -141,6 +154,7 @@ class MediaIsolatedRunner(DiscoverRunner):
     def setup_test_environment(self, **kwargs: Any) -> None:
         super().setup_test_environment(**kwargs)
         install_sqlite_length_check()
+        bind_task_queue_names()
 
 
 class PostgreSQLSafeRunner(MediaIsolatedRunner):

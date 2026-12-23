@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import signal
@@ -94,6 +95,18 @@ class ComponentUsageCoordinationTests(SimpleTestCase):
             self.assertEqual(usage.reconcile(), 2)
         self.assertEqual(self.state.parent.stat().st_mode & 0o777, 0o755)
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+
+    def test_a_node_still_running_the_dispatcher_from_before_the_tenant_baseline_qualifies(self) -> None:
+        self._profile()
+        previous = PRE_TENANT_DISPATCHER.encode()
+        self.assertEqual(hashlib.sha256(previous).hexdigest(), self.module.PREVIOUS_WRAPPER_SHA256)
+        self._write("usr/local/libexec/praho-usage-hook", previous, 0o700)
+        with self._guard() as usage:
+            self.assertEqual(usage.reconcile(), 2)
+
+    def test_the_current_dispatcher_is_the_qualified_one(self) -> None:
+        current = (FILES / "praho-usage-hook").read_bytes()
+        self.assertEqual(hashlib.sha256(current).hexdigest(), self.module.WRAPPER_SHA256)
 
     def test_collector_default_open_a_lock_is_supported_without_changing_its_mode_or_identity(self) -> None:
         self._profile()
@@ -323,3 +336,16 @@ class ComponentUsageCoordinationTests(SimpleTestCase):
                 pid = int(child_pid.read_text())
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
+
+
+PRE_TENANT_DISPATCHER = r"""#!/bin/sh
+# Virtualmin invokes this fixed root-owned dispatcher with no arguments.
+set -eu
+if ! /usr/bin/perl /usr/local/libexec/praho-usage-metadata.pl reconcile-hook; then
+    printf '%s\n' 'PRAHO usage reconciliation could not be queued' >&2
+fi
+if [ -s /var/lib/praho/usage/previous-hook ]; then
+    previous_hook=$(cat /var/lib/praho/usage/previous-hook)
+    /bin/sh -c "$previous_hook"
+fi
+"""

@@ -24,12 +24,14 @@ from apps.provisioning.component_migration_worker import ComponentMigrationWorke
 from apps.provisioning.migration_bridge_cleanup import cleanup_bridge, schedule_bridge_cleanup
 from apps.provisioning.virtualmin_migration_models import MigrationBridge, VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
+from tests.factories.node_security_factories import answer_tenant_verification
 from tests.infrastructure.maintenance_component_fixtures import MaintenanceComponentFixture
 
 
 class RetainedMaintenanceFixture(MaintenanceComponentFixture):
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         self.customer.primary_email = "retained-maintenance@example.test"
         self.customer.save(update_fields=["primary_email"])
         import_module("apps.infrastructure.migrations.0008_node_maintenance_templates").seed_templates(

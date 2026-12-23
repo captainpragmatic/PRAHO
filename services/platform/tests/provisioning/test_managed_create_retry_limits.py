@@ -12,6 +12,7 @@ from apps.provisioning.hosting_node_policy_models import NodeHostingPolicy
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.provisioning.virtualmin_security import connection_identity
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import answer_tenant_verification
 from tests.provisioning import test_hosting_limit_execution as limit_fixtures
 from tests.provisioning.test_hosting_node_policy import quota_evidence
 from tests.provisioning.test_virtualmin_create_retry_node_capability import CombinedRetryFixture
@@ -19,6 +20,7 @@ from tests.provisioning.test_virtualmin_create_retry_node_capability import Comb
 
 class ManagedCreateRetryLimitsTests(limit_fixtures.HostingLimitWorkerFixture, CombinedRetryFixture):
     def setUp(self) -> None:
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         self.assertTrue(SettingsService.update_setting("virtualmin.domain_quota_default_mb", 1024).is_ok())
         self.assertTrue(SettingsService.update_setting("virtualmin.bandwidth_quota_default_mb", 20 * 1024).is_ok())
         super().setUp()

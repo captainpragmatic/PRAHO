@@ -171,6 +171,10 @@ def _parse_multiline_domain_response(self, data: dict[str, Any]) -> dict[str, An
 
 ## 🎯 Production Readiness Metrics
 
+These metrics cover the Platform-side gateway only. A node is production ready only once it also passes its security
+qualification gates: the web-only policy, and on tenant profiles the tenant isolation baseline report (ADR-0078).
+The kernel tier is proven on a real host, never in the container lab.
+
 ### Performance Benchmarks
 - ✅ **Gateway Parsing**: 80%+ reduction in parsing time for repeated operations
 - ✅ **Response Times**: Sub-second responses for bulk operations (≤100 items)

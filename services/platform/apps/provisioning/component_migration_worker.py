@@ -12,7 +12,7 @@ from cryptography import x509
 from django.db import transaction
 from django.utils import timezone
 
-from apps.common.types import Err, Ok, Result
+from apps.common.types import Err, Ok, Result, Retriability
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from . import account_hostname_service
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from apps.users.models import User
 
 logger = logging.getLogger(__name__)
+# A read-only check the node could not run yet (a lock, a native operation): retried, never a refusal.
+_TRANSIENT_CHECK = "Tenant check deferred on the target: "
 _FORWARD_PHASES = frozenset({"activating", "bridging", "repointing"})
 
 
@@ -149,9 +151,22 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             self._prepare_bridge(migration, token)
         commit_component_cutover(self, migration, token)
 
-    def _converge_policy(self, migration: VirtualminMigration, token: UUID) -> EnabledPolicy:
+    def _converge_policy(
+        self, migration: VirtualminMigration, token: UUID, *, check_enabled: bool = True
+    ) -> EnabledPolicy:
         for _attempt in range(2):
             policy = current_policy(migration.account)
+            # Every enable is held to a fresh read-only check (ADR-0078 section 5): a payment or domain hold released
+            # after the target drifted would otherwise switch it on unverified. Activation checks before this itself.
+            if check_enabled and policy.enabled:
+                if refusal := self._target_tenancy_refusal(migration):
+                    if refusal.startswith(_TRANSIENT_CHECK):
+                        # Not judged yet: the target keeps its state and the step runs again shortly.
+                        raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
+                    self._contain_refused_target(migration, token, refusal)
+                    raise ValueError(refusal)
+                if current_policy(migration.account) != policy:
+                    continue  # a hold that arrived during the check is applied, never the stale enable
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=policy.enabled)
             if current_policy(migration.account) == policy:
@@ -174,7 +189,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                     migration,
                     token,
                     component_target_activation_issued=True,
-                    component_target_activation_enabled=current_policy(migration.account).enabled,
+                    # A held account activates disabled: it is enabled only once the check below passes (ADR-0078).
+                    component_target_activation_enabled=current_policy(migration.account).enabled
+                    and not migration.account.tenant_hold_reason,
                 )
             enabled = migration.barrier_state.get("component_target_activation_enabled")
             if type(enabled) is not bool:
@@ -182,9 +199,68 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             if migration.barrier_state.get("component_target_activation_native_complete") is not True:
                 run_target_operation(migration, token, "target_activate", enabled=enabled)
                 self._state(migration, token, component_target_activation_native_complete=True)
-            policy = self._converge_policy(migration, token)
+        # The activation decision and its confirmed native checkpoint are committed, so a resumed activation replays
+        # exactly what the node already did. The check runs with no row locked (it can take minutes); this worker's
+        # lease keeps the migration, and the guard below re-validates lease, state and account before acting.
+        refusal = self._target_tenancy_refusal(migration)
+        if refusal is not None:
+            # The target the node just activated may serve, so it is switched off, but only while this worker still
+            # owns a committed, unrestored account: the guard re-validates that first.
+            with activation_guard(migration, token):
+                contained = self._contain_refused_target(migration, token, refusal)
+            if refusal.startswith(_TRANSIENT_CHECK) and contained:
+                # Not judged yet: the checkpoint stands, and the resumed activation checks again, then converges the
+                # policy it decided (as the bridge and repoint steps defer).
+                raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
+            raise ValueError(refusal)
+        with activation_guard(migration, token):
+            policy = self._converge_policy(migration, token, check_enabled=False)
             self._state(migration, token, component_target_activation_complete=True)
             record_activation(self, migration, token, policy, "bridging")
+
+    def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> bool:
+        """Under this worker's lease: switch the refused target off (it may be serving already) and record it held.
+
+        Recorded as the suspended native state it then is, so the ordinary reconcile enables it only through the
+        gated unsuspend once the node verifies it. A failed disable leaves the record for the operator's review.
+        """
+        from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
+
+        transient = refusal.startswith(_TRANSIENT_CHECK)
+        if not transient:
+            set_tenant_hold(migration.account_id, refusal)
+        try:
+            self._move(migration, token, migration.status)
+            run_target_operation(migration, token, "target_policy", enabled=False)
+        except (ValueError, RuntimeError, MigrationDeferredError):
+            logger.error("🔥 [ComponentMigration] Refused target %s could not be disabled", migration.account.domain)
+            if transient:
+                # Not judged and possibly serving: held, so every later enable verifies first.
+                set_tenant_hold(migration.account_id, refusal)
+            return False
+        VirtualminAccount.objects.filter(pk=migration.account_id).update(  # fsm-bypass: observed native state
+            status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
+        )
+        return True
+
+    @staticmethod
+    def _target_tenancy_refusal(migration: VirtualminMigration) -> str | None:
+        """A read-only tenant check of the target account once its ingress fence is released (ADR-0078 section 5).
+
+        The restored vhost is sealed for the fence until target_activate releases it, so a converge before that could
+        strand the forward-only move. The check never writes or locks; drift sends the move to review, the operator
+        converges the now-unfenced account, and the resumed activation checks again.
+        """
+        from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        checked = verify_account_tenancy(
+            migration.target_server, migration.account.domain, f"{migration.pk}-check", converge=False
+        )
+        if checked.is_ok():
+            return None
+        if getattr(checked, "retriability", None) is Retriability.RETRIABLE:
+            return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
+        return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
 
     def _bridge(self, migration: VirtualminMigration, token: UUID) -> None:
         self._converge_policy(migration, token)

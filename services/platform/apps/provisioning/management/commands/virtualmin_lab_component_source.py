@@ -195,7 +195,6 @@ class Command(BaseCommand):
             ssl_verify=False,
             ssl_cert_fingerprint=fingerprint,
             status="active",
-            legacy_security_admission=False,
             last_health_check=timezone.now(),
         )
         server.set_api_password(password)

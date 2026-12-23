@@ -1,0 +1,5 @@
+---
+# Use tasks_from: pause at the start of a package-mutating run and tasks_from: resume at its end (ADR-0078).
+- name: Refuse a bare apt-pause role
+  ansible.builtin.fail:
+    msg: "Include apt-pause with tasks_from: pause or tasks_from: resume"

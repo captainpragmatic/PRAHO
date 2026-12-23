@@ -29,6 +29,7 @@ from apps.common.types import Result
 from apps.customers.models import Customer
 from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.security_utils import SecureTaskParameters
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_gateway import (
     VirtualminAPIError,
     VirtualminConfig,
@@ -53,6 +54,7 @@ from apps.provisioning.virtualmin_views import (
 )
 from apps.settings.models import SystemSetting
 from apps.settings.services import SettingsService
+from tests.factories.node_security_factories import answer_tenant_verification, attest_verified_destination
 
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
@@ -69,6 +71,7 @@ def response(program: str, **payload: object) -> Response:
 class ProvisioningDeepReviewTests(TestCase):
     def setUp(self) -> None:
         super().setUp()
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
         cache.clear()
         self.addCleanup(cache.clear)
         customer = Customer.objects.create(
@@ -88,7 +91,6 @@ class ProvisioningDeepReviewTests(TestCase):
         )
         self.server = VirtualminServer.objects.create(
             name="review",
-            legacy_security_admission=True,
             hostname="review-node.example.test",
             api_username="review-api",
             status="active",
@@ -96,6 +98,7 @@ class ProvisioningDeepReviewTests(TestCase):
         )
         self.server.set_api_password("ReviewServerPassword123!")
         self.server.save()
+        attest_verified_destination(self.server)
         self.account = VirtualminAccount.objects.create(
             service=self.service,
             server=self.server,
@@ -179,24 +182,26 @@ class ProvisioningDeepReviewTests(TestCase):
                 self.account.refresh_from_db()
                 self.assertEqual(self.account.status, "active")
 
-    def run_queued(self, enqueue: Callable[[], str]) -> None:
+    def run_queued(self, enqueue: Callable[[], str], *, verified: bool = False, enable: bool = False) -> None:
+        # A step that ends in the tenant verify call budgets that call on top (ADR-0078); an enable may check twice.
+        expected = 7200 + (2 * TENANT_VERIFY_TIMEOUT if enable else TENANT_VERIFY_TIMEOUT if verified else 0)
         self.set_value("provisioning.task_time_limit", 7200)
         self.set_value("provisioning.task_soft_time_limit", 7200)
         task_id = enqueue()
         packets = [cast("dict[str, object]", SignedPackage.loads(row.payload)) for row in OrmQ.objects.all()]
         packet = next(item for item in packets if item["id"] == task_id)
-        self.assertEqual(packet["timeout"], 7200)
+        self.assertEqual(packet["timeout"], expected)
         self.set_value("provisioning.task_time_limit", 3600)
         self.set_value("provisioning.task_soft_time_limit", 3600)
         worker = cast("Callable[..., dict[str, object]]", import_string(str(packet["func"])))
         self.observe_recovery = True
         with patch("apps.provisioning.virtualmin_gateway.safe_request", side_effect=self.http):
             outcome = worker(*cast("tuple[object, ...]", packet["args"]), **cast("dict[str, object]", packet["kwargs"]))
-        self.assertEqual(self.observed_budget, 7200, outcome)
+        self.assertEqual(self.observed_budget, expected, outcome)
         self.assertEqual(self.observed_recovery_status, "running")
         self.assertTrue(outcome["success"], outcome)
         job = VirtualminProvisioningJob.objects.get(account__domain=self.service.domain)
-        self.assertEqual(job.parameters["task_budget_seconds"], 7200)
+        self.assertEqual(job.parameters["task_budget_seconds"], expected)
         self.assertEqual(job.status, "completed")
 
     def test_provision_enqueue_budget_reaches_real_producer_before_recovery(self) -> None:
@@ -206,14 +211,14 @@ class ProvisioningDeepReviewTests(TestCase):
             "domain": self.service.domain,
             "server_id": str(self.server.pk),
         }
-        self.run_queued(lambda: provision_virtualmin_account_async(params))
+        self.run_queued(lambda: provision_virtualmin_account_async(params), verified=True)
 
     def test_secure_provision_enqueue_budget_reaches_real_producer(self) -> None:
         self.account.delete()
         params = SecureTaskParameters.create(
             {"service_id": str(self.service.pk), "domain": self.service.domain, "server_id": str(self.server.pk)}
         )
-        self.run_queued(lambda: provision_virtualmin_account_async(params))
+        self.run_queued(lambda: provision_virtualmin_account_async(params), verified=True)
 
     def test_queued_suspend_persists_enqueue_budget_before_recovery(self) -> None:
         self.run_queued(lambda: suspend_virtualmin_account_async(str(self.account.pk), "Review"))
@@ -221,7 +226,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_unsuspend_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)))
+        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)), enable=True)
 
     def test_queued_delete_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "error"
@@ -231,7 +236,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_reconciliation_persists_enqueue_budget(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)))
+        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)), enable=True)
 
     def test_reprovision_producer_persists_budget_before_recovery(self) -> None:
         self.set_value("provisioning.task_time_limit", 7200)
@@ -240,7 +245,10 @@ class ProvisioningDeepReviewTests(TestCase):
             result = VirtualminProvisioningService(self.server).reprovision_virtualmin_account(self.account)
         # Assert the outcome first: a refused reprovision never reaches create-domain, leaving no budget to observe.
         self.assertTrue(result.is_ok(), result)
-        self.assertEqual(self.observed_budget, 7200)
+        # The reprovision re-runs create, so its direct job also allows for the tenant check (ADR-0078).
+        from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
+
+        self.assertEqual(self.observed_budget, 7200 + TENANT_VERIFY_TIMEOUT)
         self.assertEqual(self.observed_recovery_status, "running")
         self.assertEqual(VirtualminProvisioningJob.objects.get(account=self.account).status, "completed")
 

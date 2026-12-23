@@ -429,9 +429,17 @@ result = dr.rebuild_server_from_praho(server)  # recreates accounts from PRAHO d
   - PRAHO explicitly selects `unix`, `dir`, `web`, `ssl`, `logrotate` and
     `mysql`; account creation and compatible restores do not inherit the
     source or node template's default mail, DNS, FTP or customer Webmin features;
-  - there is no `--comment`: the recovery seed goes in `--desc`, which refuses
-    ":", so the seed is `PRAHO=<uuid>|CID=<id>|STATUS=<status>`
-    (`parse_recovery_seed()` still reads the old ":" form).
+  - the description is a neutral "Hosting account", because Virtualmin copies it
+    into the owner's GECOS on every modify. The recovery seed
+    `PRAHO=<uuid>|CID=<id>|STATUS=<status>` goes in the root-only custom field
+    `praho_seed` (`--field-praho_seed`), which hardening declares
+    (ADR-0078). On tenant nodes, converge moves a seed an older PRAHO left in
+    the description into the field (`parse_recovery_seed()` still reads the
+    old ":" form);
+  - owners get `/bin/false` from the template's `defushell`; the template's
+    `php_fpm` key carries PRAHO's pool directives, and `converge` holds them on
+    existing pools, since `modify-web` and `modify-php-ini` never fire
+    `post_command`.
 - Node playbooks (`infrastructure/ansible/playbooks/`), checked on 8.3.0:
   - `virtualmin.yml` installs with the Virtualmin 8 installer
     (`download.virtualmin.com`; the old `software.virtualmin.com/gpl/scripts`

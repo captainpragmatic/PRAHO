@@ -48,7 +48,7 @@ from .virtualmin_migration_models import (
     account_has_active_operation,
 )
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal
 
 if TYPE_CHECKING:
     from apps.infrastructure.ansible_service import AnsibleService as AnsibleRunner
@@ -294,7 +294,7 @@ class VirtualminMigrationService:
             if hasattr(server, "node_deployment")
             and server.node_deployment is not None
             and server.can_host_domain()
-            and destination_refusal(server) is None
+            and new_destination_refusal(server) is None
             and server.current_domains + VirtualminMigration.active_reservations(server) < server.max_domains
         ]
         return order_placement_candidates(candidates, preferred_region)
@@ -456,7 +456,7 @@ class VirtualminMigrationService:
 
     def _admission_preflight(self, target: VirtualminServer) -> None:
         """Target-capacity and operator-configuration admission checks."""
-        if refusal := destination_refusal(target):
+        if refusal := new_destination_refusal(target):
             raise ValueError(refusal)
         if not target.can_host_domain():
             raise ValueError("Target is unhealthy or full")
@@ -1048,6 +1048,7 @@ class VirtualminMigrationService:
             {},
             source=f"{REMOTE_ARCHIVE_DIR}/{migration.archive_name}",
             force=False,
+            admitted_migration=True,
         )
         self._move(migration, token, "restoring", restore_issued=True)
         try:
@@ -1195,7 +1196,7 @@ class VirtualminMigrationService:
                 current_domains=F("current_domains") + 1, updated_at=timezone.now()
             )
 
-    def _activate(self, migration: VirtualminMigration, token: UUID) -> None:
+    def _activate(self, migration: VirtualminMigration, token: UUID) -> None:  # noqa: C901 -- one outcome per gate
         if refusal := destination_refusal(migration.target_server):
             raise ValueError(refusal)
         from .hosting_limit_execution import (  # noqa: PLC0415 -- Current canonical-target policy completion barrier.
@@ -1205,6 +1206,23 @@ class VirtualminMigrationService:
         limits = ensure_managed_limits(migration.account, migration=migration, native_server=migration.target_server)
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
+        from .tenant_verification import set_tenant_hold, verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+        # The imported account is held to the tenant baseline before the target serves it (ADR-0078). A failed or
+        # unknown verification is never deferred into a retry loop: the migration waits for an operator.
+        tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
+        if tenancy.is_err() and getattr(tenancy, "retriability", None) is Retriability.RETRIABLE:
+            # The node could not judge it yet: the step waits with the target still inactive, and checks again.
+            raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), tenancy.unwrap_err())
+        if tenancy.is_err():
+            committed = VirtualminAccount.objects.filter(
+                pk=migration.account_id, server_id=migration.target_server_id
+            ).exists()
+            if committed and getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+                # A refusal of the account where it now lives is durable evidence: its next enable verifies first. A
+                # legacy import still owned by its source says nothing about the source.
+                set_tenant_hold(migration.account_id, tenancy.unwrap_err())
+            raise ValueError(f"Tenant baseline not verified on the target: {tenancy.unwrap_err()}")
         if migration.contract == VirtualminMigration.Contract.CUTOVER:
             if migration.cutover_committed_at is None:
                 raise ValueError("The ownership commit must precede target activation")

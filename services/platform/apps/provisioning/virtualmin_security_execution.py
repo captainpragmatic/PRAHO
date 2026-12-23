@@ -17,7 +17,8 @@ from django.utils.translation import gettext_lazy as _
 from apps.infrastructure.ansible_service import AnsibleService, node_admin_allowed_cidrs
 from apps.infrastructure.permissions import can_deploy_nodes
 
-from .crowdsec_policy import CROWDSEC_PROFILE, gateway_public_key
+from .crowdsec_policy import gateway_public_key
+from .node_security_profiles import has_crowdsec
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import (
     MAX_REASON_LENGTH,
@@ -71,11 +72,14 @@ def reviewed_transport_policy(server: VirtualminServer, token: str) -> dict[str,
         "ssh_allowed_cidrs": cidrs,
         "ssh_operator_public_keys": list(keys),
     }
-    if selected_profile(server) == CROWDSEC_PROFILE:
+    profile = selected_profile(server)
+    # Always named: hardening converges the tenant baseline only for a tenant profile, and an imported node has no
+    # registered deployment to supply it otherwise (ADR-0078 section 6).
+    policy["security_policy_version"] = profile
+    if has_crowdsec(profile):
         policy.update(
             ssh_crowdsec_gateway_enabled=True,
             crowdsec_gateway_public_key=gateway_public_key(),
-            security_policy_version=CROWDSEC_PROFILE,
             security_configuration_digest=server.security_configuration_digest,
         )
     return policy

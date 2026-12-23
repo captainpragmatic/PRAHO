@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from apps.provisioning.crowdsec_policy import CROWDSEC_PROFILE
 from apps.provisioning.virtualmin_models import VirtualminServer
-from apps.provisioning.virtualmin_security import select_security_profile
+from apps.provisioning.virtualmin_security import POLICY_VERSION, select_security_profile
 from apps.security import repos, services, tasks, transport
 from apps.security.models import SecurityAlert, SecurityDecision, SecuritySource, SecuritySyncState
 from tests.common.postgres_locking import backend_pid, database_worker, wait_for_blocker
@@ -145,7 +145,10 @@ class SecurityPostgresOwnershipTests(SecurityFixture, TransactionTestCase):
         configured = self.settings(PRAHO_CROWDSEC_SSH_PUBLIC_KEY_PATH=str(public))
         configured.enable()
         self.addCleanup(configured.disable)
-        server = VirtualminServer.objects.create(hostname="node.example.test", api_username="praho-api")
+        # The base CrowdSec profile is the subject here; a new node would default to the tenant profile.
+        server = VirtualminServer.objects.create(
+            hostname="node.example.test", api_username="praho-api", security_policy_version=POLICY_VERSION
+        )
         select_security_profile(server, CROWDSEC_PROFILE, self.admin, configuration_digest="c" * 64)
         config = replace(
             self.config, kind="node", hostname=server.hostname, virtualmin_server_id=server.pk, installation_id=uuid4()

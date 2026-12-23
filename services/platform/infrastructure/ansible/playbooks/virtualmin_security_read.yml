@@ -8,10 +8,12 @@
       ansible.builtin.script:
         cmd: >-
           files/praho-node-security-inspect.py {{ security_identity }} {{ security_policy_version | default('virtualmin-web-only-v2') }}
-          {% if security_policy_version | default('virtualmin-web-only-v2') == 'virtualmin-web-only-v2+crowdsec-v1' %}
+          {% if security_policy_version | default('virtualmin-web-only-v2') in ['virtualmin-web-only-v2+crowdsec-v1', 'virtualmin-web-only-v3+crowdsec-v1'] %}
           {{ security_crowdsec_helper_sha256 }} {{ security_crowdsec_lock_sha256 }}
           {% endif %}
         executable: /usr/bin/python3
+      environment:
+        PRAHO_TENANT_POLICY_SHA256: "{{ security_tenant_policy_sha256 | default('') }}"
       register: security_observations
       changed_when: false
       no_log: true

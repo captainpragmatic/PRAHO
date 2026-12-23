@@ -31,6 +31,11 @@ from apps.provisioning.virtualmin_gateway import (
 )
 from apps.provisioning.virtualmin_migration_models import StagedArchiveCleanup
 from apps.provisioning.virtualmin_models import VirtualminServer
+from tests.factories.node_security_factories import (
+    answer_tenant_verification,
+    attest_verified_destination,
+    verified_destination_server,
+)
 
 
 def _listing_row(domain: str, username: str, enabled: bool | None) -> dict[str, Any]:
@@ -55,10 +60,15 @@ class RestoreFailClosedTests(TestCase):
     """The real restore workflow refuses everything it cannot prove safe."""
 
     def setUp(self) -> None:
-        self.server = VirtualminServer.objects.create(
-            hostname="vm.example.com", api_username="praho-api", legacy_security_admission=True
+        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
+        self.server = verified_destination_server(
+            hostname="vm.example.com", api_username="praho-api"
         )
         self.service = VirtualminBackupService(self.server)
+        # A verified destination inspects the web archive first; that inspection has its own tests.
+        inspection = patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=None)
+        inspection.start()
+        self.addCleanup(inspection.stop)
         self.account = MagicMock()
         self.account.quota_managed = False
         self.account.domain = "example.com"
@@ -361,10 +371,9 @@ class RestoreFailClosedTests(TestCase):
     # ---- a gateway refusal before sending is a definite failure -----------------------------
     def _refusal(self, **state: Any) -> Any:
         """The Err a real gateway returns for restore-domain on a node it refuses before sending."""
-        node = VirtualminServer.objects.create(
+        node = verified_destination_server(
             hostname=f"refusing-{uuid4().hex[:8]}.example.com",
             api_username="praho-api",
-            legacy_security_admission=True,
             **state,
         )
         refused = VirtualminGateway(VirtualminConfig(server=node)).call("restore-domain", {"domain": "example.com"})
@@ -424,11 +433,11 @@ class RestoreFailClosedTests(TestCase):
         node = VirtualminServer.objects.create(
             hostname=f"inloop-{uuid4().hex[:8]}.example.com",
             api_username="praho-api",
-            legacy_security_admission=True,
             status="active",
         )
         node.set_api_password("test_password")
         node.save()
+        attest_verified_destination(node)
         return VirtualminGateway(VirtualminConfig(server=node))
 
     def test_a_first_attempt_rate_backend_refusal_is_a_definite_restore_failure(self) -> None:

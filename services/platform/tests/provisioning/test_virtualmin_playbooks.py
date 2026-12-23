@@ -332,7 +332,8 @@ class NodeWebRootSymlinkTests(SimpleTestCase):
         """The reload depends on what Apache last loaded, not on whether this run changed the file."""
         load = task_named("virtualmin_harden.yml", "Load the web root link guard into Apache")
         self.assertEqual(load["ansible.builtin.service"], {"name": "apache2", "state": "reloaded"})
-        self.assertIn("web_root_guard.checksum", str(load["when"]))
+        self.assertIn("web_root_guard_sha1", str(load["when"]))
+        self.assertIn("web_root_guard_link.stat.inode", str(load["when"]))
         self.assertIn("web_root_guard_loaded", str(load["when"]))
         self.assertNotIn("notify", self._conf_task())
         forget = task_named(
@@ -342,7 +343,7 @@ class NodeWebRootSymlinkTests(SimpleTestCase):
         self.assertIn("web_root_guard.changed", str(forget["when"]))
         self.assertIn("web_root_guard_enabled.changed", str(forget["when"]))
         record = task_named("virtualmin_harden.yml", "Record which web root link guard Apache loaded")
-        self.assertIn("web_root_guard.checksum", str(record["ansible.builtin.copy"]["content"]))
+        self.assertIn("web_root_guard_sha1", str(record["ansible.builtin.copy"]["content"]))
         for task in tasks("virtualmin_harden.yml"):
             with self.subTest(task=task.get("name")):
                 self.assertFalse(task.get("ignore_errors", False) and "apache" in str(task).lower())

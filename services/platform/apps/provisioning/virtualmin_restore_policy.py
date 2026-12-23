@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
 from .virtualmin_models import VirtualminAccount, VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal
 from .virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
 
 if TYPE_CHECKING:
@@ -90,20 +90,26 @@ def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identit
     source: str,
     force: bool,
     restore_configuration: bool = False,
+    admitted_migration: bool = False,
 ) -> dict[str, object]:
-    """Re-read capability and inspect before mutation; legacy full-stack rollback is explicit and bounded."""
+    """Re-read capability and inspect before mutation; legacy full-stack rollback is explicit and bounded.
+
+    admitted_migration: the restore belongs to a migration admitted as new work already, so its target keeps the
+    committed-work authority (destination_refusal) even if it is on a base profile (ADR-0078 section 6).
+    """
     current = VirtualminServer.objects.get(pk=server.pk)
-    if refusal := restore_destination_refusal(account, current, force=force):
+    if admitted_migration:
+        refusal = destination_refusal(current)
+    else:
+        refusal = restore_destination_refusal(account, current, force=force)
+    if refusal:
         raise ValidationError(refusal)
     if current.security_state == "acknowledged_source_only":
         validate_source_rollback(
             account, current, metadata, live_domain_id=_live_source_domain_id(current, account), force=force
         )
         return {"domain": account.domain, "source": source, "all-features": "", "only-existing": ""}
-    if current.security_state == "unreviewed":
-        # destination_refusal already checked the explicit existing-row rollout
-        # exception and its enforcement flag. It never admits a new import here.
-        return {"domain": account.domain, "source": source, "all-features": ""}
+    # Every other admitted destination holds a verified review (ADR-0078), so its archive is inspected.
     inspect_web_archive(
         archive, account.domain, metadata.get("domain_features"), restore_configuration=restore_configuration
     )
@@ -113,6 +119,14 @@ def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identit
         "feature": (["virtualmin"] if restore_configuration else []) + list(WEB_ONLY_VIRTUALMIN_FEATURES),
         "only-features": "",
     }
+
+
+def is_source_rollback(params: Mapping[str, object]) -> bool:
+    """Whether prepare_restore_params admitted this restore as an acknowledged source's in-place rollback.
+
+    Only that path selects every feature of the exact live domain (ADR-0060). It confers no destination authority.
+    """
+    return "all-features" in params
 
 
 def inplace_source_rollback_candidate(account: VirtualminAccount, server: VirtualminServer, *, force: bool) -> bool:
@@ -127,7 +141,7 @@ def inplace_source_rollback_candidate(account: VirtualminAccount, server: Virtua
 
 def restore_destination_refusal(account: VirtualminAccount, server: VirtualminServer, *, force: bool) -> str | None:
     current = VirtualminServer.objects.get(pk=server.pk)
-    refusal = destination_refusal(current)
+    refusal = new_destination_refusal(current)
     if refusal and inplace_source_rollback_candidate(account, current, force=force):
         return None
     return refusal

@@ -51,6 +51,12 @@
       register: praho_etckeeper_before
       changed_when: "praho_etckeeper_before.stdout | default('') is search('^praho-etckeeper: committed')"
 
+    # Package-mutating run (ADR-0078): the apt timers stay paused until the matching resume below.
+    - name: Pause the apt timers for this run
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: pause
+
     - name: Converge the reviewed host firewall
       ansible.builtin.include_role:
         name: virtualmin-web-only
@@ -63,17 +69,19 @@
       vars:
         # The unchanged base profile keeps its existing purge. An explicitly selected
         # extension leaves legacy protection until qualified CrowdSec retirement.
-        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default('virtualmin-web-only-v2') == 'virtualmin-web-only-v2+crowdsec-v1' else '^(fail2ban|usermin|proftpd.*)$' }}"
+        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default('virtualmin-web-only-v2') in ['virtualmin-web-only-v2+crowdsec-v1', 'virtualmin-web-only-v3+crowdsec-v1'] else '^(fail2ban|usermin|proftpd.*)$' }}"
       ansible.builtin.apt:
         name: "{{ ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list }}"
         state: absent
         purge: true
+        lock_timeout: 600
       when: ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list | length > 0
 
     - name: Install system update and password policy tools
       ansible.builtin.apt:
         name: [unattended-upgrades, apt-listchanges, logwatch, libpam-pwquality, nftables]
         state: present
+        lock_timeout: 600
 
     - name: Read service units before disabling public ancillary services
       ansible.builtin.service_facts:
@@ -97,6 +105,7 @@
         argv: [postconf, -h, inet_interfaces]
       register: postfix_interfaces
       changed_when: false
+      check_mode: false
       when: postfix_tool.stat.exists
 
     - name: Restrict the local application mailer to loopback
@@ -104,6 +113,15 @@
         argv: [postconf, -e, 'inet_interfaces = loopback-only']
       when: postfix_tool.stat.exists and postfix_interfaces.stdout | trim != 'loopback-only'
       notify: Restart postfix
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: restrict the local application mailer to loopback'
+      ansible.builtin.debug:
+        msg: 'Would run: Restrict the local application mailer to loopback'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - postfix_tool.stat.exists and postfix_interfaces.stdout | trim != 'loopback-only'
 
     - name: Find MariaDB server configuration
       ansible.builtin.stat:
@@ -124,27 +142,56 @@
         argv: [virtualmin, list-domains, --with-feature, webmin, --name-only]
       register: customer_webmin_domains
       changed_when: false
+      check_mode: false
 
     - name: Disable existing customer Webmin features before global removal
       ansible.builtin.command:
         argv: [virtualmin, disable-feature, --domain, "{{ item }}", --webmin]
       loop: "{{ customer_webmin_domains.stdout_lines }}"
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: disable existing customer Webmin features before global removal'
+      ansible.builtin.debug:
+        msg: 'Would run: Disable existing customer Webmin features before global removal'
+      loop: '{{ customer_webmin_domains.stdout_lines }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+
     - name: Read enabled native features
       ansible.builtin.command:
         argv: [virtualmin, list-features, --json]
       register: web_only_features
       changed_when: false
+      check_mode: false
 
     - name: Enable required web-only features that are currently off
       ansible.builtin.command:
         argv: [virtualmin, set-global-feature, --enable-feature, "{{ item }}", --default-on, "{{ item }}"]
       loop: "{{ ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql'] | difference((web_only_features.stdout | from_json).data | selectattr('values.enabled.0', 'equalto', 'Yes') | map(attribute='name') | list) }}"
 
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: enable required web-only features that are currently off'
+      ansible.builtin.debug:
+        msg: 'Would run: Enable required web-only features that are currently off'
+      loop: '{{ [''unix'', ''dir'', ''web'', ''ssl'', ''logrotate'', ''mysql''] | difference((web_only_features.stdout | from_json).data | selectattr(''values.enabled.0'', ''equalto'', ''Yes'') | map(attribute=''name'') | list) }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+
     - name: Disable customer Webmin globally and in default selections
       ansible.builtin.command:
         argv: [virtualmin, set-global-feature, --disable-feature, webmin]
       when: (web_only_features.stdout | from_json).data | selectattr('name', 'equalto', 'webmin') | selectattr('values.enabled.0', 'equalto', 'Yes') | list | length > 0
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: disable customer Webmin globally and in default selections'
+      ansible.builtin.debug:
+        msg: 'Would run: Disable customer Webmin globally and in default selections'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (web_only_features.stdout | from_json).data | selectattr('name', 'equalto', 'webmin') | selectattr('values.enabled.0', 'equalto', 'Yes') | list | length > 0
 
     - name: Remove ancillary features from new-domain defaults without deleting existing service data
       ansible.builtin.command:
@@ -153,6 +200,17 @@
       when:
         - item.name not in ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql', 'webmin']
         - item['values']['default'][0] == 'Yes'
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: remove ancillary features from new-domain defaults without deleting existing service data'
+      ansible.builtin.debug:
+        msg: 'Would run: Remove ancillary features from new-domain defaults without deleting existing service data'
+      loop: '{{ (web_only_features.stdout | from_json).data }}'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - item.name not in ['unix', 'dir', 'web', 'ssl', 'logrotate', 'mysql', 'webmin']
+      - item['values']['default'][0] == 'Yes'
 
     - name: Install native administrator policy helper
       ansible.builtin.copy:
@@ -173,6 +231,7 @@
         argv: [ss, -H, -uln, 'sport = :10000']
       register: webmin_discovery_socket
       changed_when: false
+      check_mode: false
 
     - name: Apply Webmin principal and listener changes to the running daemon
       ansible.builtin.systemd_service:
@@ -202,26 +261,64 @@
         dest: /etc/apt/apt.conf.d/20auto-upgrades
         mode: '0644'
 
-    # System hardening
-    - name: Configure sysctl security parameters
-      ansible.posix.sysctl:
-        name: "{{ item.name }}"
-        value: "{{ item.value }}"
-        sysctl_set: yes
-        state: present
-        reload: yes
-      loop:
-        - { name: 'net.ipv4.tcp_syncookies', value: '1' }
-        - { name: 'net.ipv4.conf.all.rp_filter', value: '1' }
-        - { name: 'net.ipv4.conf.default.rp_filter', value: '1' }
-        - { name: 'net.ipv4.conf.all.accept_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.default.accept_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.all.send_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.default.send_redirects', value: '0' }
-        - { name: 'net.ipv4.conf.all.accept_source_route', value: '0' }
-        - { name: 'net.ipv4.conf.default.accept_source_route', value: '0' }
-        - { name: 'net.ipv4.icmp_echo_ignore_broadcasts', value: '1' }
-        - { name: 'net.ipv4.icmp_ignore_bogus_error_responses', value: '1' }
+    # System hardening. Network sysctls live in a drop-in (ADR-0078), never in the package-owned /etc/sysctl.conf;
+    # they are per network namespace, so the container lab applies them too. The kernel tier is in the tenant baseline.
+    # name=value pairs: sysctl names are not YAML keys here, since a dotted key reads as a module name to tooling.
+    - name: Choose the network sysctls
+      ansible.builtin.set_fact:
+        praho_network_sysctls:
+          - net.ipv4.tcp_syncookies=1
+          - net.ipv4.conf.all.rp_filter=1
+          - net.ipv4.conf.default.rp_filter=1
+          - net.ipv4.conf.all.accept_redirects=0
+          - net.ipv4.conf.default.accept_redirects=0
+          - net.ipv4.conf.all.send_redirects=0
+          - net.ipv4.conf.default.send_redirects=0
+          - net.ipv4.conf.all.accept_source_route=0
+          - net.ipv4.conf.default.accept_source_route=0
+          - net.ipv4.icmp_echo_ignore_broadcasts=1
+          - net.ipv4.icmp_ignore_bogus_error_responses=1
+
+    - name: Remove the network sysctls earlier PRAHO versions wrote into /etc/sysctl.conf
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^\s*{{ item | regex_escape }}\s*='
+        state: absent
+      loop: "{{ praho_network_sysctls | map('split', '=') | map('first') | list }}"
+
+    - name: Install the network sysctl drop-in
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-praho-net.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by PRAHO (ADR-0078). Per network namespace.
+          {% for pair in praho_network_sysctls %}
+          {{ pair.split('=')[0] }} = {{ pair.split('=')[1] }}
+          {% endfor %}
+
+    # Live values are compared on every run, so an interrupted run or a later change is repaired too.
+    - name: Read the live network sysctls
+      ansible.builtin.command:
+        argv: "{{ ['sysctl', '-n'] + (praho_network_sysctls | map('split', '=') | map('first') | list) }}"
+      register: praho_network_live
+      changed_when: false
+      check_mode: false
+
+    - name: Apply the network sysctls
+      ansible.builtin.command:
+        argv: [sysctl, -q, -p, /etc/sysctl.d/99-praho-net.conf]
+      when: (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | map('split', '=') | map('last') | list)
+
+    # Check mode skips a command; this reports the drift it would repair, and changes nothing.
+    - name: 'Report drift a real run would repair: apply the network sysctls'
+      ansible.builtin.debug:
+        msg: 'Would run: Apply the network sysctls'
+      changed_when: true
+      when:
+      - ansible_check_mode
+      - (praho_network_live.stdout_lines | map('trim') | list) != (praho_network_sysctls | map('split', '=') | map('last') | list)
 
     # Disable unnecessary services
     - name: Check for unnecessary services
@@ -267,6 +364,11 @@
 
     # Web roots: a customer could point their own public_html at another customer's home or /etc and be served
     # through it (Apache is in every customer's group). Why and how: files/praho-home-symlinks.conf.
+    # The reviewed guard's checksum, known without the copy: a dry run of an edited guard reports no checksum.
+    - name: Know the reviewed web root link guard's checksum
+      ansible.builtin.set_fact:
+        web_root_guard_sha1: "{{ lookup('ansible.builtin.file', 'files/praho-home-symlinks.conf', rstrip=False) | hash('sha1') }}"
+
     - name: Keep customer web roots from linking outside their owner
       ansible.builtin.copy:
         src: files/praho-home-symlinks.conf
@@ -285,6 +387,7 @@
     - name: Validate the Apache configuration
       ansible.builtin.command: apache2ctl configtest
       changed_when: false
+      check_mode: false
 
     # The marker is written only after a reload succeeds, and dropped whenever the file or its enabling changes,
     # so a run that failed after either (or a guard someone disabled and this run re-enabled) still reloads,
@@ -301,21 +404,41 @@
       register: web_root_guard_loaded
       failed_when: false
 
+    # The marker names the guard's content and the enabling link: a guard someone disabled and enabled again by
+    # hand has a new link, so it is reloaded here and the tenant report fails until then.
+    - name: Read the web root link guard's enabling link
+      ansible.builtin.stat:
+        path: /etc/apache2/conf-enabled/praho-home-symlinks.conf
+        follow: false
+        get_checksum: false
+      register: web_root_guard_link
+      check_mode: false
+
     - name: Load the web root link guard into Apache
       ansible.builtin.service:
         name: apache2
         state: reloaded
       when: >-
         web_root_guard_loaded.content is not defined or
-        (web_root_guard_loaded.content | b64decode | trim) != web_root_guard.checksum
+        (web_root_guard_loaded.content | b64decode | trim) !=
+        (web_root_guard_sha1 ~ ' ' ~ web_root_guard_link.stat.inode | default(''))
 
     - name: Record which web root link guard Apache loaded
       ansible.builtin.copy:
-        content: "{{ web_root_guard.checksum }}\n"
+        content: "{{ web_root_guard_sha1 }} {{ web_root_guard_link.stat.inode | default('') }}\n"
         dest: /etc/apache2/.praho-web-root-guard-loaded
         owner: root
         group: root
         mode: '0644'
+
+    # Tenant isolation baseline (#771, ADR-0078): owner shell, account descriptions, templates and repairs. Only a
+    # node whose selected profile carries it: re-hardening a base-profile node (an SSH rotation, say) never moves its
+    # accounts. A generated deploy of a node not yet registered gets the default profile, which is the tenant one.
+    - name: Converge the tenant isolation baseline
+      ansible.builtin.import_tasks: virtualmin_tenant_baseline.yml
+      when: >-
+        security_policy_version | default('virtualmin-web-only-v3') in
+        ['virtualmin-web-only-v3', 'virtualmin-web-only-v3+crowdsec-v1', 'virtualmin-web-only-v3+lab-v1']
 
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers
@@ -327,6 +450,11 @@
           POLICY=virtualmin-web-only-v1
         dest: /etc/praho-security-hardening
         mode: '0644'
+
+    - name: Resume the apt timers
+      ansible.builtin.import_role:
+        name: apt-pause
+        tasks_from: resume
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes

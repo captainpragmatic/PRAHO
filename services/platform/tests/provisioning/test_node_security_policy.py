@@ -155,7 +155,22 @@ class FirewallProofTests(TestCase):
                 verify_filter(filter_rules() + "\n" + rule, self.networks, ipv6=False)
 
 
-def node_policy_evidence():
+# A passing tenant report (ADR-0078): new nodes select the tenant profile, which requires it; base profiles ignore it.
+PASSING_TENANT_ROW = "PRAHO_TENANT_V1 " + json.dumps(
+    {
+        "schema": 1,
+        "controls": dict.fromkeys(
+            ("templates", "shell", "gecos", "cgi", "htaccess", "php_pool", "files", "logs", "suid", "kernel",
+             "update_safety", "dispatcher"),
+            "pass",
+        ),
+        "accounts": {"checked": 2, "drift": [], "dirty": 0, "failed": 0},
+    },
+    sort_keys=True,
+)
+
+
+def node_policy_evidence(*, tenant: bool = True):
     firewall = ["Status: active", "PRAHO_NFT_INPUT_INSPECTED"]
     for family, ipv6 in (("IPV4", False), ("IPV6", True)):
         firewall += [f"PRAHO_{family}_FILTER_BEGIN", *filter_rules(ipv6).splitlines(), f"PRAHO_{family}_FILTER_END"]
@@ -170,7 +185,8 @@ def node_policy_evidence():
         ],
         "services": ["Native feature webmin: No", "Native default webmin: No", "Customer Webmin domains: 0"]
         + ["Native feature " + feature + ": Yes" for feature in ("unix", "dir", "web", "ssl", "logrotate", "mysql")]
-        + ssh_policy_services(),
+        + ssh_policy_services()
+        + ([PASSING_TENANT_ROW] if tenant else []),
         "listeners": [f"tcp LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:*" for port in (80, 443, 9876, 10000)]
         + ["tcp LISTEN 0 128 127.0.0.1:3306 0.0.0.0:*"],
         "firewall": firewall,

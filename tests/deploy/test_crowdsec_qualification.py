@@ -422,14 +422,40 @@ def test_each_configuration_change_withdraws_qualification(
         policy.verify_configuration(rows, digest, PROTECTED)
 
 
-@pytest.fixture
-def qualified_node(configuration_facts: tuple[list[str], str]):
+TENANT_ROW = "PRAHO_TENANT_V1 " + json.dumps(
+    {
+        "schema": 1,
+        "controls": dict.fromkeys(
+            (
+                "templates",
+                "shell",
+                "gecos",
+                "cgi",
+                "htaccess",
+                "php_pool",
+                "files",
+                "logs",
+                "suid",
+                "kernel",
+                "update_safety",
+                "dispatcher",
+            ),
+            "pass",
+        ),
+        "accounts": {"checked": 1, "drift": [], "dirty": 0, "failed": 0},
+    }
+)
+
+
+@pytest.fixture(params=[policy.CROWDSEC_PROFILE, policy.TENANT_CROWDSEC_PROFILE])
+def qualified_node(request: pytest.FixtureRequest, configuration_facts: tuple[list[str], str]):
+    """Both CrowdSec profiles take every CrowdSec branch; the tenant one also needs its report."""
     path = ROOT / "services/platform/tests/provisioning/test_node_security_policy.py"
     spec = importlib.util.spec_from_file_location("crowdsec_base_policy_fixture", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    evidence = module.node_policy_evidence()
+    evidence = module.node_policy_evidence(tenant=False)  # the tenant profile's report is added below
     services = evidence["services"]
     for index, row in enumerate(services):
         tag, _, raw = row.partition(" ")
@@ -475,7 +501,9 @@ def qualified_node(configuration_facts: tuple[list[str], str]):
     for family, table in policy.TABLES.items():
         evidence["firewall"].append("NFT input chain: " + family + ":" + table + ":input")
     evidence["firewall"] += ["PRAHO_CROWDSEC_NFT " + json.dumps(entry) for entry in owned_firewall()]
-    return evidence, configuration_facts[1], module.OPERATOR_FINGERPRINT
+    if request.param == policy.TENANT_CROWDSEC_PROFILE:
+        services.append(TENANT_ROW)
+    return evidence, configuration_facts[1], module.OPERATOR_FINGERPRINT, request.param
 
 
 ROLE = ROOT / "deploy/ansible/roles/crowdsec"
@@ -520,12 +548,12 @@ def test_role_installs_one_pinned_gateway_key_line_everywhere() -> None:
 
 @pytest.mark.parametrize("comment", ["", " operator@example.test", " two words"])
 def test_role_gateway_key_round_trips_through_node_inspection_and_qualification(qualified_node, comment: str) -> None:
-    evidence, digest, fingerprint = qualified_node
+    evidence, digest, fingerprint, profile = qualified_node
     module = inspector()
     line = role_gateway_key_line(qualified_node_key() + comment)
     assert module._gateway_key(line)["options"] == ["command=" + policy.GATEWAY_COMMAND, "restrict"]
     _replace_gateway_key(evidence, line)
-    qualify(evidence, digest, fingerprint)
+    qualify(evidence, digest, fingerprint, profile)
 
 
 @pytest.mark.parametrize(
@@ -542,33 +570,51 @@ def test_role_gateway_key_round_trips_through_node_inspection_and_qualification(
     ids=["restrict-only", "other-command", "reordered", "extra-pty", "environment", "command-argument", "indented"],
 )
 def test_gateway_key_without_the_exact_pinned_command_is_refused(qualified_node, options: str) -> None:
-    evidence, digest, fingerprint = qualified_node
+    evidence, digest, fingerprint, profile = qualified_node
     _replace_gateway_key(evidence, f"{options} {qualified_node_key()} operator@example.test")
     with pytest.raises(ValidationError):
-        qualify(evidence, digest, fingerprint)
+        qualify(evidence, digest, fingerprint, profile)
 
 
 def qualified_node_key() -> str:
     return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
 
 
-def qualify(evidence, digest: str, fingerprint: str) -> None:
+def qualify(evidence, digest: str, fingerprint: str, profile: str = policy.CROWDSEC_PROFILE) -> None:
     verify_evidence(
         evidence,
         "praho-api",
         PROTECTED,
         expected_operator_fingerprints=[fingerprint],
-        policy_version=policy.CROWDSEC_PROFILE,
+        policy_version=profile,
         expected_configuration_digest=digest,
         expected_gateway_fingerprint=fingerprint,
     )
 
 
 def test_selected_extension_accepts_full_owned_evidence_and_base_profile_refuses_it(qualified_node) -> None:
-    evidence, digest, fingerprint = qualified_node
-    qualify(evidence, digest, fingerprint)
-    with pytest.raises(ValidationError):
-        verify_evidence(evidence, "praho-api", PROTECTED, expected_operator_fingerprints=[fingerprint])
+    evidence, digest, fingerprint, profile = qualified_node
+    qualify(evidence, digest, fingerprint, profile)
+    for profile_without_crowdsec in (policy.BASE_PROFILE, policy.TENANT_PROFILE):
+        with pytest.raises(ValidationError):
+            verify_evidence(
+                evidence,
+                "praho-api",
+                PROTECTED,
+                expected_operator_fingerprints=[fingerprint],
+                policy_version=profile_without_crowdsec,
+            )
+
+
+def test_the_tenant_crowdsec_profile_requires_the_tenant_report(qualified_node) -> None:
+    evidence, digest, fingerprint, profile = qualified_node
+    if profile != policy.TENANT_CROWDSEC_PROFILE:
+        evidence["services"].append(TENANT_ROW)
+        qualify(evidence, digest, fingerprint, profile)
+        return
+    evidence["services"].remove(TENANT_ROW)
+    with pytest.raises(ValidationError, match="missing tenant report"):
+        qualify(evidence, digest, fingerprint, profile)
 
 
 @pytest.mark.parametrize(
@@ -585,7 +631,7 @@ def test_selected_extension_accepts_full_owned_evidence_and_base_profile_refuses
     ],
 )
 def test_extension_does_not_relax_existing_auth_or_inventory_controls(qualified_node, mutation: str) -> None:
-    evidence, digest, fingerprint = qualified_node
+    evidence, digest, fingerprint, profile = qualified_node
     if mutation == "public_lapi":
         evidence["listeners"][-1] = "tcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*"
     elif mutation == "missing_lapi":
@@ -607,4 +653,4 @@ def test_extension_does_not_relax_existing_auth_or_inventory_controls(qualified_
     else:
         evidence["firewall"].pop()
     with pytest.raises(ValidationError):
-        qualify(evidence, digest, fingerprint)
+        qualify(evidence, digest, fingerprint, profile)

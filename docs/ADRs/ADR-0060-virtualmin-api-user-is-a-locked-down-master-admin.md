@@ -101,12 +101,11 @@ destinations are refused.
 
 ### Qualification rollout and restores
 
-Existing database rows receive an explicit `legacy_security_admission` exception,
-without changing remote services or declaring them verified. New imports and new
-generated nodes never inherit it. Inspect and qualify existing destinations before
-turning on `provisioning.enforce_verified_web_nodes`; its default is false during
-this rollout. Health and capacity checks remain independent. A source acknowledgment
-withdraws destination admission even while the legacy exception is enabled.
+Existing database rows received an explicit `legacy_security_admission` exception
+during this rollout, gated by `provisioning.enforce_verified_web_nodes`. ADR-0078
+withdrew both: only a verified review whose identity and evidence digest match the
+node as it is now admits a destination. Health and capacity checks remain independent.
+A source acknowledgment is never a destination.
 
 Admission and worker dispatch recheck the capability. Changing the endpoint,
 credential, enrolled trust, operator key bundle or administrative networks invalidates

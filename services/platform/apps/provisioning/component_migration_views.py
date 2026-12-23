@@ -25,7 +25,7 @@ from .component_migration_manifest import ComponentManifest
 from .component_migration_models import ComponentMigrationReview, SourceServiceObligation
 from .component_migration_service import COMPONENT_POLICY_VERSION, MAX_COMPONENT_REVIEW_AGE_SECONDS
 from .virtualmin_models import VirtualminAccount
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 from .virtualmin_security import connection_identity
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ def _readiness(review: ComponentMigrationReview | None) -> tuple[bool, list[str]
         or review.source_identity != connection_identity(review.source_server)
         or review.target_identity != connection_identity(review.target_server)
         or review.target_server.security_state != "verified_web"
-        or destination_refusal(review.target_server) is not None
+        or new_destination_refusal(review.target_server) is not None
     ):
         return False, [str(_("This preview is stale or superseded. Inspect the current source and target again."))]
     try:

@@ -12,7 +12,7 @@ from uuid import UUID
 from django.db import models, transaction
 from django.utils import timezone
 
-from apps.common.types import Err, Ok, Result
+from apps.common.types import Err, Ok, Result, Retriability
 
 from .virtualmin_create_retry_policy import creation_service_binding_matches
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
@@ -148,6 +148,33 @@ def park_changed_binding(
             )
 
 
+def defer_unverified_binding(
+    binding: CreateRetryBinding,
+    job_id: UUID,
+    *,
+    native_outcome: str,
+    reason: str,
+    response_data: dict[str, Any] | None = None,
+) -> None:
+    """The node could not judge the created account yet: retried later (it is contained meanwhile), never parked.
+
+    Only the original delivery is touched, as when parking. Once its retries are spent it parks for review instead.
+    """
+    with transaction.atomic():
+        VirtualminAccount.objects.select_for_update().get(pk=binding.account_id)
+        job = VirtualminProvisioningJob.objects.select_for_update().get(pk=job_id)
+        current = (
+            job.status == binding.job_status
+            and job.claimed_at == binding.claimed_at
+            and job.started_at == binding.started_at
+        )
+        # Attempts left (can_retry also requires the failed state this sets).
+        if current and job.retry_count < job.max_retries:
+            job.mark_failed(reason, {**job.result, **(response_data or {})}, retriability=Retriability.RETRIABLE)
+            return
+    park_changed_binding(binding, job_id, native_outcome=native_outcome, reason=reason, response_data=response_data)
+
+
 def settle_retry_created(
     binding: CreateRetryBinding,
     job_id: UUID,
@@ -202,10 +229,26 @@ def _settle_retry_created(
         # a domain subsequently disabled by a policy recovery.
         counted = account.provisioned_at is not None and account.server_id == binding.target_server_id
         account.server_id = binding.target_server_id
-        account.status = "active"  # fsm-bypass: CharField status
-        account.status_message = ""
+        # A domain confirmed disabled (by an earlier busy attempt, or after this one's refusal) is recorded so in this
+        # same commit, so nothing ever sees it active while it does not serve (the gated enable turns it on).
+        refusal = str(data.get("tenant_unverified") or "")
+        held = bool(refusal) and data.get("tenant_transient") is not True
+        disabled = data.get("tenant_deferred") is True or (bool(refusal) and data.get("re_disabled") is True)
+        account.status = "suspended" if disabled else "active"  # fsm-bypass: CharField status
+        if held:
+            from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
+
+            account.status_message = tenant_hold_message(refusal)
+        else:
+            account.status_message = ""
         account.provisioned_at = account.provisioned_at or timezone.now()
         account.save(update_fields=["server", "status", "status_message", "provisioned_at", "updated_at"])
+        if held:
+            # A refused account is held in this same commit, and only here: no interruption before the caller's own
+            # bookkeeping can leave it eligible for an ungated enable, and one refusal is one hold revision (ADR-0078).
+            from .tenant_verification import set_tenant_hold  # noqa: PLC0415 -- app cycle
+
+            set_tenant_hold(account.pk, refusal)
         if not counted:
             VirtualminServer.objects.filter(pk=binding.target_server_id).update(
                 current_domains=models.F("current_domains") + 1, updated_at=timezone.now()

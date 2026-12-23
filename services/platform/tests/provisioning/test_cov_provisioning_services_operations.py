@@ -6,6 +6,7 @@ from apps.provisioning.virtualmin_backup_service import BackupConfig, RestoreCon
 from apps.provisioning.virtualmin_migration_models import ACCOUNT_BUSY_REFUSAL
 from apps.provisioning.virtualmin_models import VirtualminProvisioningJob
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService, VirtualminServerManagementService
+from tests.factories.node_security_factories import attest_verified_destination
 from tests.provisioning.test_cov_provisioning_services_creation import VirtualminServiceCoverageCase
 from tests.provisioning.test_virtualmin_credentials import create_test_virtualmin_server
 
@@ -102,9 +103,8 @@ class VirtualminOperationsCoverageTests(VirtualminServiceCoverageCase):
 
     def test_restore_admission_snapshots_target_and_restores_management_server(self) -> None:
         account = self._account()
-        target = create_test_virtualmin_server(
-            name="Restore target", hostname="restore-target.example.com", legacy_security_admission=True
-        )
+        target = create_test_virtualmin_server(name="Restore target", hostname="restore-target.example.com")
+        attest_verified_destination(target)
         management = VirtualminBackupManagementService(self.server)
         config = RestoreConfig(backup_id="backup-coverage", restore_email=False, force_restore=True)
         job = management.create_restore_job(account, config, target_server=target, initiated_by="operator").unwrap()

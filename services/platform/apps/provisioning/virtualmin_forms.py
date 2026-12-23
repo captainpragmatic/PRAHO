@@ -21,7 +21,7 @@ from apps.ui.widgets import (
 )
 
 from .virtualmin_models import VirtualminAccount, VirtualminServer
-from .virtualmin_node_capability import destination_refusal
+from .virtualmin_node_capability import new_destination_refusal
 from .virtualmin_validators import VirtualminValidator
 
 
@@ -548,7 +548,7 @@ class VirtualminAccountForm(forms.ModelForm):  # type: ignore[type-arg]
             pk__in=[
                 server.pk
                 for server in VirtualminServer.objects.filter(status="active")
-                if destination_refusal(server) is None
+                if new_destination_refusal(server) is None
             ]
         )
 
