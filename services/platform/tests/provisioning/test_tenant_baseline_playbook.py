@@ -366,7 +366,7 @@ class UpdateSafetyTests(SimpleTestCase):
             "flock": "exit 0",
             "date": 'n=$(cat "$UNITS/../counter" 2>/dev/null || echo 1700000000000000000); n=$((n+1)); '
             'echo $n > "$UNITS/../counter"; echo $n',
-            "systemd-run": 'for a; do case "$a" in --unit=*) u=${a#--unit=};; esac; done; '
+            "systemd-run": '[ -e "$UNITS/../run-fails" ] && exit 1; for a; do case "$a" in --unit=*) u=${a#--unit=};; esac; done; '
             'echo "loaded active" > "$UNITS/$u.timer"',
             "systemctl": """case "$1" in
   show) for f; do :; done; [ -e "$UNITS/../show-fails" ] && exit 1; f="$UNITS/$f"; [ -f "$f" ] && cut -d' ' -f1 "$f" || echo not-found ;;
@@ -475,6 +475,24 @@ esac""",
         self.assertEqual(self.run_pause_program(root, "resume", first).returncode, 0)
         self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "inactive")
         self.assertEqual(self.run_pause_program(root, "resume", second).returncode, 0)
+        self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
+        self.assertFalse((root / "state/resume-failed").exists())
+
+    def test_a_retry_that_cannot_be_armed_leaves_no_hold_behind(self) -> None:
+        # A hold with no live recovery timer would keep every later run from restoring the timers.
+        root = self.two_running_timers()
+        generation = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        (root / "start-fails").write_text("")
+        (root / "run-fails").write_text("")
+        self.assertNotEqual(self.run_pause_program(root, "resume", generation).returncode, 0)
+        self.assertFalse((root / f"run/holders/{generation}").exists())
+        self.assertTrue((root / "state/timers").exists())
+        self.assertTrue((root / "state/resume-failed").exists())
+        # The next ordinary package run brings the timers back.
+        (root / "start-fails").unlink()
+        (root / "run-fails").unlink()
+        later = self.run_pause_program(root, "pause", "3h").stdout.strip()
+        self.assertEqual(self.run_pause_program(root, "resume", later).returncode, 0)
         self.assertEqual(self.state(root, "apt-daily-upgrade.timer"), "active")
         self.assertFalse((root / "state/resume-failed").exists())
 

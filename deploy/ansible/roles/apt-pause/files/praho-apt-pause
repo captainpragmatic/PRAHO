@@ -148,12 +148,16 @@ case "${1:-}" in
       else
         # The last hold could not bring the timers back. It is held again under its own generation with a fresh
         # resume, so the retry goes through this same holder-aware release (never past a newer run's hold) and arms
-        # the next retry if it fails too.
-        : > "$holders/$2"
+        # the next retry if it fails too. The hold is published only once its recovery timer is confirmed: a hold
+        # nothing will release would keep every later run from restoring the timers. Without one, the record and
+        # the failure marker stay, and the next package run's release restores the timers.
         retry="praho-apt-resume-$2-retry-$(date +%s%N)"
-        systemd-run --quiet --unit="$retry" --on-active=15min --timer-property=AccuracySec=1min \
-          /usr/local/libexec/praho-apt-pause resume "$2"
-        systemctl is-active --quiet "$retry.timer"
+        if systemd-run --quiet --unit="$retry" --on-active=15min --timer-property=AccuracySec=1min \
+            /usr/local/libexec/praho-apt-pause resume "$2" && systemctl is-active --quiet "$retry.timer"; then
+          : > "$holders/$2"
+        else
+          echo "praho-apt-pause: no retry could be armed; the next package run restores the timers" >&2
+        fi
         exit 1
       fi
     else
