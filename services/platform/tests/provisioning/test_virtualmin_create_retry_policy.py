@@ -669,6 +669,39 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self._serves_only_once_verified()
         self.assertEqual(self.gateway.get_calls("enable-domain"), [])
 
+    def test_a_finisher_after_a_failed_containment_never_undoes_a_verified_enable(self) -> None:
+        from apps.provisioning.virtualmin_service import VirtualminProvisioningService  # noqa: PLC0415
+
+        self._failed_direct_create("active")
+        self.client.force_login(self.operator)
+
+        def hold() -> None:
+            self.client.post(reverse("customers:status_change", args=[self.customer.pk, "suspend"]))
+
+        self.gateway.after_accepted_create = hold
+        real_finish = VirtualminProvisioningService._hold_unverified
+        reached = []
+
+        def verified_meanwhile(account: VirtualminAccount, result: dict[str, Any]) -> bool:
+            # Intent came back, and a gated enable verified and enabled it before this worker finished.
+            reached.append(result.get("re_disabled"))
+            self._restore_intent()
+            VirtualminAccount.objects.filter(pk=account.pk).update(tenant_hold_reason="", status_message="")
+            return real_finish(account, result)
+
+        def refused_disable(_params: dict[str, Any]) -> dict[str, Any]:
+            raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+
+        with (
+            patch.object(self.gateway, "_handle_disable_domain", side_effect=refused_disable),
+            patch.object(VirtualminProvisioningService, "_hold_unverified", side_effect=verified_meanwhile),
+            tenant_node(verified=False, drift=["1001:php"]),
+        ):
+            self._retry_through_public_sweep()
+        self.assertEqual(reached, [False])  # the finisher ran, after an unconfirmed disable
+        self.account.refresh_from_db()
+        self.assertEqual((self.account.status, self.account.tenant_hold_reason), ("active", ""))
+
     def test_restored_intent_after_a_failed_containment_contains_before_it_can_serve(self) -> None:
         real = self.gateway._handle_disable_domain
         failures = iter([True])

@@ -2001,12 +2001,19 @@ class VirtualminProvisioningService:
                 from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
 
                 if not contained:
-                    # Intent is back and the domain may serve unverified: an operator decides.
-                    VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
-                        status="error",
-                        status_message=str(job.result["tenant_unverified"])[:255],
-                        updated_at=timezone.now(),
+                    # Intent is back and the domain may serve unverified: an operator decides. Only while it is still
+                    # held: a gated enable that verified it since has settled it, and is not undone here.
+                    flagged = (
+                        VirtualminAccount.objects.filter(pk=account.pk, status="active")
+                        .exclude(tenant_hold_reason="")
+                        .update(  # fsm-bypass: CharField
+                            status="error",
+                            status_message=str(job.result["tenant_unverified"])[:255],
+                            updated_at=timezone.now(),
+                        )
                     )
+                    if not flagged:
+                        return Ok(True)
                     logger.error("🔥 [VirtualminService] Unverified create %s could not be contained", account.domain)
                     return Err(str(job.result["tenant_unverified"]), retriability=Retriability.UNKNOWN)
                 reconcile_virtualmin_service_state_async(str(account.service_id))
