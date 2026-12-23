@@ -12,7 +12,7 @@ from cryptography import x509
 from django.db import transaction
 from django.utils import timezone
 
-from apps.common.types import Err, Ok, Result
+from apps.common.types import Err, Ok, Result, Retriability
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from . import account_hostname_service
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from apps.users.models import User
 
 logger = logging.getLogger(__name__)
+# A read-only check the node could not run yet (a lock, a native operation): retried, never a refusal.
+_TRANSIENT_CHECK = "Tenant check deferred on the target: "
 _FORWARD_PHASES = frozenset({"activating", "bridging", "repointing"})
 
 
@@ -158,6 +160,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             # after the target drifted would otherwise switch it on unverified. Activation checks before this itself.
             if check_enabled and policy.enabled:
                 if refusal := self._target_tenancy_refusal(migration):
+                    if refusal.startswith(_TRANSIENT_CHECK):
+                        # Not judged yet: the target keeps its state and the step runs again shortly.
+                        raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
                     self._contain_refused_target(migration, token, refusal)
                     raise ValueError(refusal)
                 if current_policy(migration.account) != policy:
@@ -236,7 +241,11 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         checked = verify_account_tenancy(
             migration.target_server, migration.account.domain, f"{migration.pk}-check", converge=False
         )
-        return f"Tenant baseline not verified on the target: {checked.unwrap_err()}" if checked.is_err() else None
+        if checked.is_ok():
+            return None
+        if checked.retriability is Retriability.RETRIABLE:
+            return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
+        return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
 
     def _bridge(self, migration: VirtualminMigration, token: UUID) -> None:
         self._converge_policy(migration, token)

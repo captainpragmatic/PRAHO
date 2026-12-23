@@ -2195,6 +2195,28 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(code, 0, evidence)
         self.assertIs(evidence["verified"], True)
 
+    def test_verify_waits_for_both_locks_within_one_shared_deadline(self) -> None:
+        # Each lock alone is held for less than the bound, both together for more: one deadline covers every wait,
+        # so Platform's own bound always covers the node's (scaled down from 300 s).
+        import fcntl  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        source = self.program.read_text()
+        self.program.write_text(source.replace("my $verify_lock_seconds = 300;", "my $verify_lock_seconds = 3;"))
+        self.account("189", "twolocks", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/twolocks", field_praho_seed="PRAHO=x")
+        self.vhost("189", dirs=[], scriptalias=[])
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "usage").mkdir(exist_ok=True)
+        usage = (self.root / "usage/lock").open("a")
+        tenant = (self.root / "tenant/lock").open("a")
+        fcntl.flock(usage, fcntl.LOCK_EX)
+        fcntl.flock(tenant, fcntl.LOCK_EX)
+        threading.Timer(2, lambda: (fcntl.flock(usage, fcntl.LOCK_UN), usage.close())).start()
+        threading.Timer(4.5, lambda: (fcntl.flock(tenant, fcntl.LOCK_UN), tenant.close())).start()
+        result = self.run_program("verify", self.domain("189")["dom"], "op-1", self.NODE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Lock busy", result.stderr)
+
     def test_check_account_judges_without_repairing_or_recording(self) -> None:
         self.account("187", "judged", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/judged", field_praho_seed="PRAHO=x")
         self.vhost("187", dirs=[], scriptalias=[])

@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 from django.db import transaction
 from django.utils import timezone
 
+from apps.common.types import Retriability
+
 from .domain_veto import blocking_domain_status
 from .service_models import Service
 from .virtualmin_gateway import listing_attribute
@@ -165,6 +167,11 @@ def _enabled_target_refusal(
     policy = current_policy(account)
     if tenancy.is_ok():
         return None, True
+    if tenancy.retriability is Retriability.RETRIABLE:
+        # The node could not judge it yet: nothing is switched off or held; the next reconcile checks again.
+        if not policy.enabled:
+            return None, False
+        return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err(), "retriable": True}, False
     # The native target may already be enabled (a lost disable response, or one enabled before a brief hold): apply
     # OFF and keep the record, whatever the policy says now; a refusal is never left serving.
     try:

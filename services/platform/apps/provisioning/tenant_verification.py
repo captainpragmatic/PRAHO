@@ -61,7 +61,7 @@ RECEIPT_KEYS = frozenset(
 )
 
 
-def verify_account_tenancy(
+def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, transient, refusal and verified
     server: VirtualminServer, domain: str, operation: str, *, converge: bool = True
 ) -> Result[dict[str, Any], str]:
     """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation.
@@ -102,8 +102,29 @@ def verify_account_tenancy(
             retriability=Retriability.UNKNOWN,
         )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        if is_transient_receipt(receipt):
+            # The node could not judge the account yet (a lock, a native operation or a component fence changing):
+            # not a refusal. The caller retries; nothing is held against the account for it.
+            return Err(
+                _("The node could not check the account yet: %(detail)s") % {"detail": receipt["error"][:200]},
+                retriability=Retriability.RETRIABLE,
+            )
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
     return Ok(receipt)
+
+
+# The node's own words for a state that passes: it waited out its bound for a lock, an idle account, or a component
+# fence being changed. Matched on the receipt's error, which the node program writes (praho-tenant-policy.pl).
+_TRANSIENT_ERRORS = (
+    "Lock busy: ",
+    "Busy: a native operation",
+    "Held by a component move: a component fence is being changed",
+)
+
+
+def is_transient_receipt(receipt: dict[str, Any]) -> bool:
+    error = receipt.get("error")
+    return receipt.get("verified") is not True and type(error) is str and error.startswith(_TRANSIENT_ERRORS)
 
 
 def restore_operation(account: VirtualminAccount, server: VirtualminServer) -> str:

@@ -153,6 +153,16 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         # The target, enabled before the brief hold, is switched off rather than left serving refused.
         self.assertFalse(self.remote["enabled"])
 
+    def test_a_target_the_node_could_not_judge_yet_is_left_as_it_is_and_checked_again(self):
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        with tenant_node(verified=False, error="Busy: a native operation still holds x"):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertIs(result.get("retriable"), True)
+        self.native.assert_not_called()
+        self.assertTrue(self.remote["enabled"])
+        self.account.refresh_from_db()
+        self.assertNotEqual(self.account.status, "suspended")
+
     def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
         # The service was held (target disabled); the hold is released after the target drifted. Every enable is
         # judged read-only first, as at activation, and a refusal keeps it off and releases the lease.

@@ -65,6 +65,9 @@ my $verify_lock_seconds = 300;
 # A native operation (a restore, say) can hold an account's vhost while it waits for the domain lock. A repair
 # that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
 my $idle_seconds = 180;
+# In verify mode every wait (the usage lock, the tenant lock, an idle account) shares one deadline, so Platform's
+# bound (TENANT_VERIFY_TIMEOUT) covers the waits, one converge and the SSH around it with margin.
+my $wait_deadline;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
 my @cgi_packages = qw(fcgiwrap apache2-suexec-custom apache2-suexec-pristine);
@@ -204,6 +207,7 @@ sub tenant_lock {
     sysopen(my $handle, $path, Fcntl::O_CREAT() | Fcntl::O_RDWR() | Fcntl::O_NOFOLLOW(), 0600)
         or die "Lock unavailable: $path\n";
     my $until = Time::HiRes::time() + $lock_seconds;
+    $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
     until (flock($handle, Fcntl::LOCK_EX() | Fcntl::LOCK_NB())) {
         die "Lock busy: $path\n" if Time::HiRes::time() >= $until;
         Time::HiRes::sleep(0.05);
@@ -1528,6 +1532,7 @@ sub tenant_wait_idle {
     my ($httpd) = &apache::find_httpd_conf();
     my @files = grep { defined && length } ((map { ("$domains_dir/$_->{'id'}", &get_website_file($_)) } @sites), $httpd);
     my $until = Time::HiRes::time() + $idle_seconds;
+    $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
     while (1) {
         my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @files;
         return unless @busy;
@@ -1783,7 +1788,10 @@ if ($mode eq 'check' || $mode eq 'check-node') {
     exit(0);
 }
 # check-account takes no lock: it only reads, and must never wait behind a holder (ADR-0078 section 5).
-$lock_seconds = $verify_lock_seconds if $mode eq 'verify';
+if ($mode eq 'verify') {
+    $lock_seconds = $verify_lock_seconds;
+    $wait_deadline = Time::HiRes::time() + $verify_lock_seconds;
+}
 my @locks = $mode eq 'check-account' ? () : tenant_locks();
 if ($mode eq 'retry-failed') {
     my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");

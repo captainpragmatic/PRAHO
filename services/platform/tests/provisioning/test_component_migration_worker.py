@@ -287,6 +287,25 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertEqual(self.account.status, "suspended")
         self.assertIn("Tenant baseline not verified", self.account.status_message)
 
+    def test_a_bridge_the_node_could_not_check_yet_is_deferred_without_switching_anything(self):
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        self.committed()
+        self.migration.refresh_from_db()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            tenant_node(verified=False, error="Lock busy: /var/lib/praho/tenant/lock"),
+            self.assertRaises(MigrationDeferredError),
+        ):
+            self.worker()._bridge(self.migration, self.token)
+        self.assertEqual(actions, [])
+
     def test_a_hold_that_arrives_during_the_workers_check_is_applied_instead_of_the_enable(self):
         from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
 

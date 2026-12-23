@@ -75,6 +75,18 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             profile=profile,
         )
 
+    def test_a_node_that_could_not_judge_the_account_yet_is_retried_never_refused(self) -> None:
+        from apps.provisioning.tenant_verification import is_transient_receipt  # noqa: PLC0415
+
+        for error in ("Lock busy: /var/lib/praho/tenant/lock", "Busy: a native operation still holds x",
+                      "Held by a component move: a component fence is being changed"):
+            with self.subTest(error=error):
+                self.assertTrue(is_transient_receipt(self.receipt(verified=False, error=error)))
+                with tenant_node(verified=False, error=error):
+                    result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+                self.assertIs(result.retriability, Retriability.RETRIABLE)
+        self.assertFalse(is_transient_receipt(self.receipt(verified=False, error="Account still drifts: shell")))
+
     def test_the_node_wide_baseline_must_still_hold_between_inspections(self) -> None:
         # A verified account on a node whose own baseline broke since its last inspection still waits.
         for control, verdict in (("dispatcher", "fail"), ("cgi", "fail"), ("update_safety", "fail"), ("kernel", "skipped")):
