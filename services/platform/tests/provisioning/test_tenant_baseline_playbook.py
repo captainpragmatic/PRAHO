@@ -140,7 +140,7 @@ class RebootPersistenceTests(SimpleTestCase):
         # Ansible's own `search` test.
         environment.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
         return environment.from_string(task["ansible.builtin.copy"]["content"]).render(
-            tenant_home_distro_lines=distro.splitlines()
+            tenant_home_distro_lines=distro.splitlines(), tenant_home_rule=task["vars"]["tenant_home_rule"]
         )
 
     def test_the_home_tmpfiles_override_keeps_0711_and_the_distributions_other_lines(self) -> None:
@@ -150,9 +150,12 @@ class RebootPersistenceTests(SimpleTestCase):
             "#  SPDX-License-Identifier: LGPL-2.1-or-later\n#\n#  This file is part of systemd.\n"
             "\n# See tmpfiles.d(5) for details.\n\nQ /home 0755 - - -\nq /srv 0755 - - -\n"
             'z "/home" 0755 root root -\nd /home/ 0755 - - -\n'
+            "z '/home' 0755 root root -\n"
+            'd "/home backups" 0750 root root -\n'
         )
         rendered = [line for line in self.render_home_override(distro).splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rendered, ["Q /home 0711 root root -", "q /srv 0755 - - -"])
+        # Every spelling of /home is replaced; a different directory whose quoted name starts with it is kept.
+        self.assertEqual(rendered, ["Q /home 0711 root root -", "q /srv 0755 - - -", 'd "/home backups" 0750 root root -'])
         # The distribution file is read whenever it exists, and a failed read stops the run.
         read = self.tasks()["Read the distribution's tmpfiles rule for /home"]
         self.assertNotIn("failed_when", read)
@@ -164,6 +167,10 @@ class RebootPersistenceTests(SimpleTestCase):
     def test_a_control_that_does_not_converge_explains_itself_from_the_deployment_log(self) -> None:
         assertion = self.tasks()["Require the tenant controls this play converges"]["ansible.builtin.assert"]
         self.assertIn("tenant_node_report.stdout", assertion["fail_msg"])
+        # The failing controls and the drift lead, inside the bounded part the deployment keeps.
+        lead = assertion["fail_msg"].split("check-node:")[0]
+        self.assertIn("failing:", lead)
+        self.assertIn("accounts.drift", lead)
         self.assertIn("tenant_report.stdout", assertion["fail_msg"])
 
     def test_hardening_never_changes_var_log(self) -> None:

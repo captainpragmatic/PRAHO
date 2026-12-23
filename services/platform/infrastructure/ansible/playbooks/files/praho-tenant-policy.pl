@@ -1346,11 +1346,15 @@ sub tenant_log_claims {
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
             my $owner = tenant_user($top);
             # The panel's own site is exclusion-only: its destinations are never handed to an account, but they need
-            # not be identifiable themselves. One that is not is still claimed by its path, and judges nothing.
+            # not be identifiable themselves. One that is not is claimed by its path and never fails the node; since
+            # it could reach any file (a link to an account's log), no grant can be proven exclusive meanwhile.
             my $panel = tenant_host_default($top) && $site->{'id'} eq $top->{'id'};
             for my $path (@$all) {
                 my @keys = tenant_log_keys($path, tenant_owner_matches($top, $owner) ? $owner : undef);
-                @keys = ('path:'.tenant_lexical_path($path)) if !@keys && $panel;
+                if (!@keys && $panel) {
+                    @keys = ('path:'.tenant_lexical_path($path));
+                    $claims{'incomplete'} = 1;
+                }
                 $claims{'incomplete'} = $claims{'unidentified'} = 1 unless @keys;
                 $claims{'by'}{$_}{$top->{'id'}}++ for @keys;
             }
@@ -1557,7 +1561,7 @@ sub tenant_home_tmpfiles_ok {
         my ($type, $path, $mode, $user, $group) = split(' ', $line);
         next unless defined($path) && $type !~ /\A#/;
         # tmpfiles reads a quoted path and trailing slashes as the same directory.
-        (my $plain = $path) =~ s/\A"(.*)"\z/$1/;
+        (my $plain = $path) =~ s/\A(["'])(.*)\1\z/$2/;
         $plain =~ s{/+\z}{};
         next unless $plain eq '/home';
         return 0 unless ($mode // '') eq '0711' && ($user // '') =~ /\A(?:root|-)\z/ && ($group // '') =~ /\A(?:root|-)\z/;

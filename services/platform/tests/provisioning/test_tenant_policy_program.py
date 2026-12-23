@@ -283,7 +283,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "guard-available").chmod(0o644)  # as hardening installs it, whatever this process's umask
         (self.root / "guard-enabled").symlink_to(self.root / "guard-available")
         self.mark_guard_loaded()
-        (self.root / "logs").mkdir()
+        # As deployed: a umask only removes bits, so it is never group- or world-writable, which identification judges.
+        (self.root / "logs").mkdir(mode=0o751)
         detect = self.root / "detect-virt"
         detect.write_text(
             f'#!/bin/sh\n[ -e "{self.root}/detect-odd" ] && exit 1\n'
@@ -1475,12 +1476,27 @@ class TenantPolicyProgramTests(SimpleTestCase):
         # A panel destination that cannot be identified (here a link) never fails the node...
         access = self.panel_logs(link=True)
         self.assertEqual(self.logs_verdict(), "pass")
-        # ...but no account is ever handed it.
+        # ...but no account is ever handed it, nor any log at all while it could reach one (here an account's own log).
         self.account("181", "pshare", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/pshare")
         self.vhost("181", dirs=[], scriptalias=[], customlog=[f"{access} combined"], errorlog=[f"{self.root}/logs/pshare.test_error_log"])
         report = json.loads(self.run_program("check", env={"FAKE_SYSLOG_GID": str(os.getegid())}).stdout)
         self.assertNotEqual(self.run_program("converge", "181", env={"FAKE_SYSLOG_GID": str(os.getegid())}).returncode, 0, report)
         self.assertTrue(access.is_symlink())
+
+    def test_a_panel_log_alias_never_lets_an_account_be_handed_a_log_the_panel_writes(self) -> None:
+        self.account("183", "alias", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/alias")
+        self.vhost("183", dirs=[], scriptalias=[], **self.logs("alias.test"))
+        target = self.root / "logs/alias.test_access_log"
+        target.write_text("")
+        target.chmod(0o644)
+        (self.root / "elsewhere").unlink(missing_ok=True)
+        access = self.panel_logs(link=True)
+        access.unlink()
+        access.symlink_to(target)
+        env = {"FAKE_SYSLOG_GID": str(os.getegid())}
+        self.assertEqual(json.loads(self.run_program("check", env=env).stdout)["controls"]["logs"], "fail")
+        self.assertNotEqual(self.run_program("converge", "183", env=env).returncode, 0)
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o644)
 
     def test_a_record_that_only_partly_matches_the_host_default_is_judged_as_an_account(self) -> None:
         cases = (
@@ -1728,7 +1744,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_node_files_pass_only_with_every_mode_and_the_apache_umask(self) -> None:
         self.node_files()
         self.assertEqual(self.check()["controls"]["files"], "pass")
-        for breaks in ("home", "logs", "umask", "dropin", "running", "tmpfiles", "tmpfiles-0755", "tmpfiles-writable", "tmpfiles-quoted", "tmpfiles-slash"):
+        for breaks in ("home", "logs", "umask", "dropin", "running", "tmpfiles", "tmpfiles-0755", "tmpfiles-writable", "tmpfiles-quoted", "tmpfiles-slash", "tmpfiles-single"):
             with self.subTest(breaks=breaks):
                 self.node_files()
                 if breaks == "tmpfiles":
@@ -1736,9 +1752,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
                     (self.root / "home-tmpfiles.conf").unlink()
                 elif breaks == "tmpfiles-0755":
                     (self.root / "home-tmpfiles.conf").write_text("Q /home 0711 root root -\nd /home 0755 - - -\n")
-                elif breaks in ("tmpfiles-quoted", "tmpfiles-slash"):
+                elif breaks in ("tmpfiles-quoted", "tmpfiles-slash", "tmpfiles-single"):
                     # tmpfiles reads a quoted path, or one with trailing slashes, as /home itself.
-                    other = 'z "/home" 0755 root root -' if breaks == "tmpfiles-quoted" else "d /home// 0755 - - -"
+                    other = {"tmpfiles-quoted": 'z "/home" 0755 root root -', "tmpfiles-slash": "d /home// 0755 - - -",
+                             "tmpfiles-single": "z '/home/' 0755 root root -"}[breaks]
                     (self.root / "home-tmpfiles.conf").write_text(f"Q /home 0711 root root -\n{other}\n")
                 elif breaks == "tmpfiles-writable":
                     (self.root / "home-tmpfiles.conf").chmod(0o666)

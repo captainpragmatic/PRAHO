@@ -54,6 +54,9 @@
 - name: Keep /home at 0711 at every boot
   vars:
     tenant_home_distro_lines: "{{ (tenant_home_tmpfiles_distro.content | default('') | b64decode).splitlines() }}"
+    # Every spelling tmpfiles reads as /home: bare, double- or single-quoted, with trailing slashes. A quoted name
+    # must close before the field ends, so "/home backups" is another directory.
+    tenant_home_rule: '^\s*\S+\s+("/home/*"|''/home/*''|/home/*)(\s|$)'
   ansible.builtin.copy:
     dest: /etc/tmpfiles.d/home.conf
     owner: root
@@ -62,7 +65,7 @@
     content: |
       # Managed by PRAHO (ADR-0078). Replaces /usr/lib/tmpfiles.d/home.conf, keeping its other lines.
       Q /home 0711 root root -
-      {% for line in tenant_home_distro_lines | reject('search', '^\\s*\\S+\\s+"?/home/*"?(\\s|$)') | select('search', '^\\s*[^#\\s]') %}
+      {% for line in tenant_home_distro_lines | reject('search', tenant_home_rule) | select('search', '^\\s*[^#\\s]') %}
       {{ line }}
       {% endfor %}
 
@@ -539,8 +542,11 @@
     that:
       - tenant_verdicts[item] == 'pass'
     # Both reports carry only verdicts, counts and "<account id>:<control>" drift: no names, paths or secrets.
+    # The deployment keeps only a bounded first part of this message: the failing controls and the drift come first.
     fail_msg: >-
-      Tenant baseline control {{ item }} did not converge.
+      Tenant baseline control {{ item }} did not converge;
+      failing: {{ tenant_verdicts | dict2items | rejectattr('value', 'equalto', 'pass') | map(attribute='key') | join(' ') }};
+      drift: {{ (tenant_report.stdout | from_json).accounts.drift | join(' ') }}.
       check-node: {{ tenant_node_report.stdout | trim }}
       check: {{ tenant_report.stdout | trim }}
     quiet: true
