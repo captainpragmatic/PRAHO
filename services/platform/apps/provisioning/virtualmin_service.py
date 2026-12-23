@@ -1970,18 +1970,10 @@ class VirtualminProvisioningService:
         unconfirmed disable changes nothing here: the account stays as settled, so the revoked create's own OFF or
         suspend recovery still finds it serving and turns it off; the job result keeps the evidence.
         """
-        from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
-
-        # The settlement already recorded the hold and, when the disable was confirmed, the suspended state.
-        contained = result.get("re_disabled") is True
-        # Unconfirmed, the account keeps its settled status, so the revoked create's own OFF or suspend recovery
-        # still finds it serving; the hold message alone makes any reconcile that finds it active contain it first.
-        VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
-            status="suspended" if contained else "active",
-            status_message=tenant_hold_message(str(result["tenant_unverified"])),
-            updated_at=timezone.now(),
-        )
-        return contained
+        # The settlement already committed the hold, its message and, when the disable was confirmed, the suspended
+        # state. Nothing is written here: a gated enable may have verified and enabled it since.
+        del account
+        return result.get("re_disabled") is True
 
     @staticmethod
     def _finish_create_retry(

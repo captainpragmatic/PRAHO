@@ -615,6 +615,22 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.assertTrue(self.account.tenant_hold_reason)
         self.assertEqual(self.account.status, "suspended")
         self.assertEqual(self.account.tenant_hold_generation, 1)  # a fresh account, one refusal
+        # What fulfilment sees once the job completes.
+        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
+
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="create_domain")
+        self.assertEqual(job.status, "completed")
+        self.assertEqual(self.account.status_message, tenant_hold_message(job.result["tenant_unverified"]))
+
+    def test_finishing_a_settled_retry_never_overwrites_a_newer_enable(self) -> None:
+        from apps.provisioning.virtualmin_service import VirtualminProvisioningService  # noqa: PLC0415
+
+        self._refused_retry_while_customer_held()
+        # A gated enable verified and enabled it before the original worker finished.
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active", status_message="")
+        VirtualminProvisioningService._hold_unverified(self.account, {"tenant_unverified": "drift", "re_disabled": True})
+        self.account.refresh_from_db()
+        self.assertEqual((self.account.status, self.account.status_message), ("active", ""))
 
     def test_one_refused_retry_advances_the_hold_revision_once(self) -> None:
         self._refused_retry_while_customer_held()

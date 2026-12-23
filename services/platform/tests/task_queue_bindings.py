@@ -9,12 +9,24 @@ the first test, binds the real functions whatever order the tests run in.
 
 from __future__ import annotations
 
+import ast
 import importlib
-import re
 from pathlib import Path
 
-_BINDS_TASK_NAMES = re.compile(r"^from django_q\.tasks import ", re.MULTILINE)
 _bound = False
+
+
+def _binds_at_import(tree: ast.Module) -> bool:
+    """A `from django_q.tasks import ...` that runs at import: module or class level, under any try/if/with."""
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.ImportFrom) and node.module == "django_q.tasks":
+            return True
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            continue  # runs only when called
+        pending.extend(ast.iter_child_nodes(node))
+    return False
 
 
 def task_binding_modules() -> list[str]:
@@ -25,7 +37,7 @@ def task_binding_modules() -> list[str]:
     names = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root.parent)
-        if "migrations" in relative.parts or not _BINDS_TASK_NAMES.search(path.read_text(encoding="utf-8")):
+        if "migrations" in relative.parts or not _binds_at_import(ast.parse(path.read_text(encoding="utf-8"))):
             continue
         names.append(".".join(relative.with_suffix("").parts))
     return names
