@@ -214,6 +214,57 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
         self.assertFalse(self.migration.barrier_state["target_activation"]["enabled"])
 
+    def test_the_activation_check_holds_no_row_lock_and_a_restore_during_it_stops_the_activation(self):
+        from django.db import connection  # noqa: PLC0415
+
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        self.phase(
+            "activating",
+            cutover_committed_at=timezone.now(),
+            barrier_state={
+                "target_domain_id": "987654321",
+                "component_source_sealed": True,
+                "component_target_sealed": True,
+            },
+        )
+        self.account.server = self.target
+        self.account.save(update_fields=["server"])
+        self.migration.refresh_from_db()
+        baseline = len(connection.atomic_blocks)
+        depths = []
+        order = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            order.append(action)
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        def restore_starts_during_the_check(_server, request, **_options):
+            depths.append(len(connection.atomic_blocks))
+            type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            patch(
+                "apps.provisioning.hosting_node_transport.run_tenant_verification",
+                side_effect=restore_starts_during_the_check,
+            ),
+            self.assertRaisesMessage(ValueError, "no longer owns"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(depths, [baseline])
+        # The node step and its checkpoint stand; nothing is applied or recorded for an account a restore now holds.
+        self.assertEqual(order, ["target_activate"])
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_activation_native_complete"], True)
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
     def test_activation_checks_the_released_target_read_only_and_stops_on_drift(self):
         # The vhost is sealed for the ingress fence until target_activate releases it, so the target is judged
         # read-only after that release; drift stops before policy or the activation record (ADR-0078 section 5).

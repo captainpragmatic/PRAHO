@@ -100,8 +100,8 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         def release_after_first_read(account):
             policy = real(account)
             reads.append(policy.enabled)
-            # The budget check reads first, then the decision: the hold is released right after the decision's read.
-            if len(reads) == 2:
+            # The admission's read decides whether to check: the hold is released right after it.
+            if len(reads) == 1:
                 type(self.service).objects.filter(pk=self.service.pk).update(status="active")
             return policy
 
@@ -130,7 +130,8 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         def release_again_after_the_helper_reads(account):
             policy = real(account)
             reads.append(policy.enabled)
-            if len(reads) == 3:
+            # Admission reads first, then the check's answer is applied with a fresh read: released right after it.
+            if len(reads) == 2:
                 type(self.service).objects.filter(pk=self.service.pk).update(status="active")
             return policy
 
@@ -151,6 +152,38 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.assertEqual(result["action"], "migration_policy_deferred")
         self.assertNotIn(True, [call.kwargs.get("enabled") for call in self.native.call_args_list])
         # The target, enabled before the brief hold, is switched off rather than left serving refused.
+        self.assertFalse(self.remote["enabled"])
+
+    def test_the_tenant_check_holds_no_row_lock_and_a_writer_during_it_is_honoured(self):
+        # The check can take minutes; a lifecycle writer is not blocked behind it, and what it did is re-read before
+        # anything is applied.
+        from django.db import connection  # noqa: PLC0415
+
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        self.remote["enabled"] = False
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        baseline = len(connection.atomic_blocks)
+        depths = []
+
+        def restore_starts_during_the_check(_server, request, **_options):
+            depths.append(len(connection.atomic_blocks))
+            type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "",
+                "verified": True, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with patch(
+            "apps.provisioning.hosting_node_transport.run_tenant_verification",
+            side_effect=restore_starts_during_the_check,
+        ):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(depths, [baseline])
+        self.assertEqual(result, {"success": True, "action": "operation_active"})
+        self.native.assert_not_called()
         self.assertFalse(self.remote["enabled"])
 
     def test_a_hold_that_arrives_during_a_refused_check_keeps_the_tenant_hold(self):

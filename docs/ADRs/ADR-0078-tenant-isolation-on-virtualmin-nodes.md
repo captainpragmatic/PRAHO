@@ -169,6 +169,11 @@ verified enable.
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
 | A component (website) migration's target | a read-only `check-account` (its own playbook, `virtualmin_tenant_check.yml`, with no etckeeper bracket) once `target_activate` has released the ingress fence, before activation is recorded | the activation decision and the node's confirmed activation are kept, the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again without repeating the node step |
 
+No check runs while a row is locked: it can take minutes, and billing, lifecycle and admin writers would wait
+behind it. The committed-target reconcile and the component activation commit what they decided, check, then lock
+again and re-read ownership, eligibility, other operations, the lease and the policy. They act only on what is still
+true. A component target's migration lease spans the check.
+
 Every disable here counts as done only on the node's explicit success. An ambiguous answer is recorded as not
 contained (`re_disabled: false`) for the operator.
 

@@ -183,7 +183,6 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         limits = ensure_managed_limits(migration.account, migration=migration, native_server=migration.target_server)
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
-        refusal: str | None = None
         with activation_guard(migration, token):
             if not migration.barrier_state.get("component_target_activation_issued"):
                 self._state(
@@ -198,17 +197,18 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             if migration.barrier_state.get("component_target_activation_native_complete") is not True:
                 run_target_operation(migration, token, "target_activate", enabled=enabled)
                 self._state(migration, token, component_target_activation_native_complete=True)
-            # Judged inside the guard but raised after it: the activation decision and its confirmed native checkpoint
-            # commit first, so the resumed activation replays exactly what the node already did.
-            refusal = self._target_tenancy_refusal(migration)
-            if refusal is None:
-                policy = self._converge_policy(migration, token, check_enabled=False)
-                self._state(migration, token, component_target_activation_complete=True)
-                record_activation(self, migration, token, policy, "bridging")
+        # The activation decision and its confirmed native checkpoint are committed, so a resumed activation replays
+        # exactly what the node already did. The check runs with no row locked (it can take minutes); this worker's
+        # lease keeps the migration, and the guard below re-validates lease, state and account before acting.
+        refusal = self._target_tenancy_refusal(migration)
         if refusal is not None:
-            # The checkpoint is committed; the target the node just activated may serve, so it is switched off.
+            # The target the node just activated may serve, so it is switched off.
             self._contain_refused_target(migration, token, refusal)
             raise ValueError(refusal)
+        with activation_guard(migration, token):
+            policy = self._converge_policy(migration, token, check_enabled=False)
+            self._state(migration, token, component_target_activation_complete=True)
+            record_activation(self, migration, token, policy, "bridging")
 
     def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> None:
         """Under this worker's lease: switch the refused target off (it may be serving already) and record it held.
