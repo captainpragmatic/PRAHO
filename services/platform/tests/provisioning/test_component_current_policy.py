@@ -105,14 +105,20 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
                 type(self.service).objects.filter(pk=self.service.pk).update(status="active")
             return policy
 
+        leases = []
+
+        def follow_up(_service_id):
+            # Queued only once this reconcile released its component lease, so the follow-up can take it.
+            leases.append(type(self.migration).objects.get(pk=self.migration.pk).lease_token)
+
         with (
             patch.object(migration_enabled_state, "current_policy", side_effect=release_after_first_read),
             tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node,
-            self.captureOnCommitCallbacks(execute=False) as callbacks,
+            patch("apps.provisioning.virtualmin_migration_service._reconcile_after_migration", side_effect=follow_up),
         ):
             result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
         self.assertEqual(result["action"], "migration_policy_deferred")
-        self.assertTrue(callbacks)
+        self.assertEqual(leases, [None])
         node.assert_not_called()
         self.native.assert_not_called()
         self.migration.refresh_from_db()
@@ -185,6 +191,41 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.assertEqual(result, {"success": True, "action": "operation_active"})
         self.native.assert_not_called()
         self.assertFalse(self.remote["enabled"])
+
+    def test_an_enabled_targets_identity_failure_is_a_structured_result(self):
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        with patch("apps.provisioning.migration_enabled_state._target", side_effect=ValueError("identity changed")):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(result, {"success": False, "action": "migration_policy", "error": "identity changed"})
+        self.migration.refresh_from_db()
+        self.assertIsNone(self.migration.lease_token)
+
+    def test_a_migration_that_completes_during_a_refusing_check_still_holds_the_account(self):
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        real = {}
+
+        def complete_while_refusing(_server, request, **_options):
+            type(self.migration).objects.filter(pk=self.migration.pk).update(status="completed")
+            real.update(request)
+            from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
+                "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with (
+            patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=complete_while_refusing),
+            patch("apps.provisioning.virtualmin_migration_service._reconcile_after_migration") as follow_up,
+        ):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertIs(result["success"], False)
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.tenant_hold_reason)
+        # Handed to the ordinary reconcile, whose contain branch disables a held active account.
+        follow_up.assert_called_once_with(str(self.service.pk))
 
     def test_a_hold_that_arrives_during_a_refused_check_keeps_the_tenant_hold(self):
         # The lifecycle hold rewrites the account's status message; the tenant hold is not its to clear, so the

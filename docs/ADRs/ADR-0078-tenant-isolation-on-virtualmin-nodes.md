@@ -148,8 +148,13 @@ Nothing is held against the account for it.
 - on a restore refused or left without its limits;
 - on a committed or component target refused before its enable.
 
-Only a passing receipt from the account's node clears it (`verify_account_tenancy`). Every change is audited as
-`tenant_hold_set` or `tenant_hold_cleared`. No lifecycle writer touches it: suspend, settle, policy records and the
+A check the node could not answer yet sets nothing, and a restore onto another node leaves the account's own hold
+and status alone. Only a passing receipt from the account's node clears it (`verify_account_tenancy`), and only
+the hold that was there when the check began: a refusal recorded while the check ran is newer evidence, so it stays
+and the caller does not enable. A refused enable whose re-disable did not take is recorded `active` with the hold,
+so the contain branch disables it. A held account in a component move is activated disabled, and enabled only once
+the check passes. Every change is audited as
+`tenant_hold_set` or `tenant_hold_cleared`, in the same transaction. No lifecycle writer touches it: suspend, settle, policy records and the
 OFF path write `status_message` and `status`, which are for display. While the field is set:
 
 - every enable verifies the account while it is still disabled before it enables anything: the unsuspend and its

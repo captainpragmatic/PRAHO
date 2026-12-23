@@ -276,7 +276,9 @@ def _locked_target(identifier: UUID, service_id: str) -> tuple[VirtualminMigrati
     return migration, account
 
 
-def reconcile_committed_target(service_id: str, *, task_budget_seconds: int) -> dict[str, Any] | None:
+def reconcile_committed_target(  # noqa: PLR0911 -- ownership, operation, budget, lease, identity and checked outcomes
+    service_id: str, *, task_budget_seconds: int
+) -> dict[str, Any] | None:
     """A dedicated reconciler branch; no general lifecycle writer gains migration permission.
 
     The tenant check runs between two locked phases, never inside one (ADR-0078): the first admits the work and, for a
@@ -313,9 +315,14 @@ def reconcile_committed_target(service_id: str, *, task_budget_seconds: int) -> 
             component_token = uuid4()
             if not migration.acquire_lease(component_token, timedelta(seconds=task_budget_seconds + 60)):
                 return {"success": True, "action": "operation_active"}
+    follow_ups: list[str] = []
     try:
-        tenancy = _check_target_tenancy(migration, account) if gated else None
-        return _apply_checked_target(identifier, service_id, component_token, tenancy)
+        try:
+            tenancy = _check_target_tenancy(migration, account) if gated else None
+        except (ValueError, RuntimeError) as error:
+            # The committed identity could not be read or changed: the structured failure, as before the check moved.
+            return {"success": False, "action": "migration_policy", "error": str(error)}
+        return _apply_checked_target(identifier, service_id, component_token, tenancy, account, follow_ups)
     finally:
         if component_token is not None:
             with transaction.atomic():
@@ -323,16 +330,47 @@ def reconcile_committed_target(service_id: str, *, task_budget_seconds: int) -> 
                 current.transition(
                     component_token, current.status, current.status, lease_token=None, worker_lease_expires_at=None
                 )
+        # Queued only once the lease is released, so the follow-up never finds it still taken.
+        _queue_follow_ups(service_id, follow_ups)
 
 
-def _apply_checked_target(  # noqa: PLR0911 -- ownership, lease, operation, refusal, deferral and applied outcomes
-    identifier: UUID, service_id: str, component_token: UUID | None, tenancy: Result[dict[str, Any], str] | None
-) -> dict[str, Any] | None:
+def _queue_follow_ups(service_id: str, follow_ups: list[str]) -> None:
     from .virtualmin_migration_service import _reconcile_after_migration  # noqa: PLC0415  # Race follow-up
+    from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle
+
+    if "now" in follow_ups:
+        _reconcile_after_migration(service_id)
+    if "recheck" in follow_ups:
+        schedule_reconcile_recheck(service_id)
+
+
+def _apply_checked_target(  # noqa: C901, PLR0911, PLR0913 -- the check's answer and what it is applied to
+    identifier: UUID,
+    service_id: str,
+    component_token: UUID | None,
+    tenancy: Result[dict[str, Any], str] | None,
+    admitted: VirtualminAccount,
+    follow_ups: list[str],
+) -> dict[str, Any] | None:
+    from .tenant_verification import set_tenant_hold  # noqa: PLC0415 -- app cycle
+
+    def queue(kind: str) -> None:
+        # Run by the caller once this transaction has committed and any component lease is released.
+        follow_ups.append(kind)
 
     with transaction.atomic():
         locked = _locked_target(identifier, service_id)
         if locked is None:
+            lost_refusal = tenancy is not None and tenancy.is_err()
+            if lost_refusal and getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+                # The migration completed (or left its committed phase) during a refusing check. The refusal is still
+                # true of the account if it lives where it was checked: held, and handed to the ordinary reconcile,
+                # whose contain branch disables a held active account.
+                assert tenancy is not None
+                if VirtualminAccount.objects.filter(pk=admitted.pk, server_id=admitted.server_id).exists():
+                    set_tenant_hold(admitted.pk, tenancy.unwrap_err())
+                queue("now")
+                return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err()}
             return None
         migration, account = locked
         if component_token is not None and migration.lease_token != component_token:
@@ -348,20 +386,18 @@ def _apply_checked_target(  # noqa: PLR0911 -- ownership, lease, operation, refu
                 if refused is not None:
                     if refused.get("retriable"):
                         # Nothing else would look again (the divergence sweep skips an active, unheld account).
-                        from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle
-
-                        transaction.on_commit(lambda: schedule_reconcile_recheck(service_id), robust=True)
+                        queue("recheck")
                     return refused
             policy = current_policy(account)
             if policy.enabled and not verified:
                 # Enabled after the check was decided: never enabled unchecked. The next reconcile decides again,
                 # gated and with the budget for it.
-                transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)
+                queue("now")
                 return {"success": True, "action": "migration_policy_deferred"}
             apply_target_policy(migration, policy)
             _record_account_policy(account, policy)
         except (ValueError, RuntimeError) as error:
             return {"success": False, "action": "migration_policy", "error": str(error)}
         if current_policy(account) != policy:
-            transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)
+            queue("now")
         return {"success": True, "action": "migration_policy", "enabled": policy.enabled}

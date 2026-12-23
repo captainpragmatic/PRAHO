@@ -35981,3 +35981,7 @@ msgstr "Nodul nu a putut verifica încă contul: %(detail)s"
 #: apps/provisioning/virtualmin_models.py:402
 msgid "Why the node refused this account's tenant baseline (ADR-0078). Set only by the tenant gate and cleared only by a passing check; while set, the account is enabled only after its node verifies it while disabled"
 msgstr "De ce a refuzat nodul izolarea acestui cont (ADR-0078). Setat doar de verificarea izolării și șters doar de o verificare reușită; cât timp este setat, contul este activat doar după ce nodul îl verifică dezactivat"
+
+#: apps/provisioning/tenant_verification.py:230
+msgid "The account's tenant hold changed while it was being checked; it is checked again."
+msgstr "Blocarea pentru izolarea contului s-a schimbat în timpul verificării; contul este verificat din nou."

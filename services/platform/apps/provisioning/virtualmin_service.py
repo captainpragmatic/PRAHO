@@ -1858,7 +1858,8 @@ class VirtualminProvisioningService:
                 job.mark_failed(f"Superseded by current service state '{status}'")
                 return Err(f"Job superseded by current service state '{status}'")
             return None
-        set_tenant_hold(account.pk, tenancy.unwrap_err())
+        if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+            set_tenant_hold(account.pk, tenancy.unwrap_err())
         job.mark_attention(tenancy.unwrap_err(), {"tenant_refused": tenancy.unwrap_err(), "enabled": False})
         logger.error("🔥 [VirtualminService] Held %s still refused; not enabled", account.domain)
         return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
@@ -1882,8 +1883,15 @@ class VirtualminProvisioningService:
             "disable-domain", domain_state_params(account.domain), correlation_id=job.correlation_id
         )
         contained = disabled.is_ok() and disabled.unwrap().success and has_explicit_success(disabled.unwrap())
-        # Held whether or not the disable took: the next enable verifies first, while disabled (ADR-0078).
-        set_tenant_hold(account.pk, tenancy.unwrap_err())
+        if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+            # Held whether or not the disable took: the next enable verifies first, while disabled (ADR-0078). A node
+            # that could not judge yet is no refusal: undone, but not held.
+            set_tenant_hold(account.pk, tenancy.unwrap_err())
+        if not contained:
+            # Still serving: recorded as the active account it is, so the reconcile's contain branch disables it.
+            VirtualminAccount.objects.filter(pk=account.pk).update(  # fsm-bypass: observed native state
+                status="active", updated_at=timezone.now()
+            )
         job.mark_attention(
             tenancy.unwrap_err(), {**response_data, "tenant_refused": tenancy.unwrap_err(), "re_disabled": contained}
         )

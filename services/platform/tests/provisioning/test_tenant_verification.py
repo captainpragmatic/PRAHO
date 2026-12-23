@@ -23,7 +23,7 @@ from apps.provisioning.node_security_profiles import BASE_PROFILE, LAB_PROFILE, 
 from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
 from apps.provisioning.tenant_verification import receipt_refusal, verify_account_tenancy
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
-from apps.provisioning.virtualmin_gateway import VirtualminResponse
+from apps.provisioning.virtualmin_gateway import VirtualminAPIError, VirtualminResponse
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService
@@ -91,6 +91,30 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         with tenant_node(verified=False, error="Lock busy: /var/lib/praho/tenant/lock", **lock_busy):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1")
         self.assertIs(result.retriability, Retriability.RETRIABLE)
+
+    def test_a_pass_never_releases_a_refusal_recorded_while_it_ran(self) -> None:
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="older")
+
+        def newer_refusal_meanwhile(_server, request, **_options):
+            VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="newer")
+            return self.receipt(operation=request["operation"])
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=newer_refusal_meanwhile):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "newer")
+
+    def test_a_hold_and_its_audit_event_commit_together(self) -> None:
+        from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
+
+        with (
+            patch("apps.audit.services.AuditService.log_simple_event", side_effect=RuntimeError("audit down")),
+            self.assertRaises(RuntimeError),
+        ):
+            set_tenant_hold(self.account.pk, "drift")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
 
     def test_a_busy_account_never_hides_a_broken_baseline_a_foreign_receipt_or_seen_drift(self) -> None:
         busy = "Busy: a native operation still holds x"
@@ -549,6 +573,53 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.account.refresh_from_db()
         self.assertEqual(self.account.tenant_hold_reason, "")
 
+    def test_a_restore_onto_another_node_leaves_the_accounts_own_hold_and_status(self) -> None:
+        other = VirtualminServer.objects.create(
+            name="vm-other", hostname="other.example.com", api_username="praho-acl", status="active"
+        )
+        self.account.status = "active"
+        self.account.save(update_fields=["status"])
+        with patch("apps.provisioning.virtualmin_service.contain_unverified_domain", return_value=True):
+            VirtualminBackupService._hold_restored(other, self.account, "drift")
+        self.account.refresh_from_db()
+        self.assertEqual((self.account.status, self.account.tenant_hold_reason), ("active", ""))
+
+    def test_a_refused_enable_whose_disable_failed_is_recorded_serving_and_contained_next(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+
+        def refused_disable(_params: dict[str, object]) -> dict[str, object]:
+            raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+
+        with (
+            patch.object(gateway, "_handle_disable_domain", side_effect=refused_disable),
+            patch(GATEWAY, return_value=gateway),
+            tenant_node(**REFUSED),
+        ):
+            VirtualminProvisioningService(self.server).unsuspend_account(self.account)
+        self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertTrue(self.account.tenant_hold_reason)
+        # The reconcile's contain branch now disables it.
+        VirtualminProvisioningJob.objects.filter(account=self.account).delete()
+        with patch(GATEWAY, return_value=gateway):
+            reconcile_virtualmin_service_state(str(self.service.id))
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+
+    def test_an_enable_the_node_could_not_check_yet_is_undone_but_never_held(self) -> None:
+        self.account.status = "suspended"
+        self.account.save(update_fields=["status"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node(verified=False, error="Busy: a native operation x"):
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_err())
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+
     def test_a_suspend_never_erases_a_tenant_hold(self) -> None:
         # Held but still serving (its containment did not take), then suspended by billing: the suspend writes its
         # own reason, and the hold is not its to clear.
@@ -629,6 +700,7 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         migration = SimpleNamespace(
             pk=uuid.uuid4(),
             account=self.account,
+            account_id=self.account.pk,
             target_server=self.server,
             cutover_committed_at=timezone.now(),
             contract="cutover",
@@ -647,6 +719,10 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
             ):
                 service._activate(migration, uuid.uuid4())
             moved.assert_not_called()
+            # The committed account carries the refusal, so its next enable verifies first.
+            self.account.refresh_from_db()
+            self.assertTrue(self.account.tenant_hold_reason, name)
+            VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="")
 
 
 class TenantNodeAttestationTests(VirtualminTaskTestBase):

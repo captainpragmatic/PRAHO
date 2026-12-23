@@ -1298,9 +1298,13 @@ class VirtualminBackupService:
         from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
 
         contained = contain_unverified_domain(target_server, account.domain)
+        # A restore onto another node says nothing about the account where it lives: that node's domain is disabled,
+        # and the account's own hold and status stay as they are.
+        if not VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).exists():
+            return contained
         set_tenant_hold(account.pk, refusal)
         if contained:
-            VirtualminAccount.objects.filter(pk=account.pk).update(  # fsm-bypass: the observed native state
+            VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).update(  # fsm-bypass: observed
                 status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
             )
         return contained

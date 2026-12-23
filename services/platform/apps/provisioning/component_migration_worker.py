@@ -189,7 +189,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                     migration,
                     token,
                     component_target_activation_issued=True,
-                    component_target_activation_enabled=current_policy(migration.account).enabled,
+                    # A held account activates disabled: it is enabled only once the check below passes (ADR-0078).
+                    component_target_activation_enabled=current_policy(migration.account).enabled
+                    and not migration.account.tenant_hold_reason,
                 )
             enabled = migration.barrier_state.get("component_target_activation_enabled")
             if type(enabled) is not bool:
@@ -202,8 +204,10 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         # lease keeps the migration, and the guard below re-validates lease, state and account before acting.
         refusal = self._target_tenancy_refusal(migration)
         if refusal is not None:
-            # The target the node just activated may serve, so it is switched off.
-            self._contain_refused_target(migration, token, refusal)
+            # The target the node just activated may serve, so it is switched off, but only while this worker still
+            # owns a committed, unrestored account: the guard re-validates that first.
+            with activation_guard(migration, token):
+                self._contain_refused_target(migration, token, refusal)
             raise ValueError(refusal)
         with activation_guard(migration, token):
             policy = self._converge_policy(migration, token, check_enabled=False)
@@ -218,7 +222,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         """
         from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
 
-        set_tenant_hold(migration.account_id, refusal)
+        if not refusal.startswith(_TRANSIENT_CHECK):
+            # A check the node could not answer yet is undone like a refusal, but holds nothing against the account.
+            set_tenant_hold(migration.account_id, refusal)
         try:
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=False)

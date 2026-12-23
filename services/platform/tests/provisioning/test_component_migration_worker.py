@@ -265,6 +265,67 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertIs(self.migration.barrier_state["component_target_activation_native_complete"], True)
         self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
 
+    def _activating(self):
+        self.phase(
+            "activating",
+            cutover_committed_at=timezone.now(),
+            barrier_state={
+                "target_domain_id": "987654321",
+                "component_source_sealed": True,
+                "component_target_sealed": True,
+            },
+        )
+        self.account.server = self.target
+        self.account.save(update_fields=["server"])
+        self.migration.refresh_from_db()
+
+    def test_a_held_account_is_activated_disabled_and_enabled_only_once_its_check_passes(self):
+        self._activating()
+        type(self.account).objects.filter(pk=self.account.pk).update(tenant_hold_reason="drift")
+        self.migration.refresh_from_db()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native), tenant_node():
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(actions[0], ("target_activate", False))
+        self.assertIn(("target_policy", True), actions[1:])
+
+    def test_a_refusal_after_the_worker_lost_the_account_imposes_nothing(self):
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        self._activating()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append(action)
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        def restore_starts_during_a_refusing_check(_server, request, **_options):
+            type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["1001"], "drift": ["1001:htaccess"], "error": "", "verified": False,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            patch(
+                "apps.provisioning.hosting_node_transport.run_tenant_verification",
+                side_effect=restore_starts_during_a_refusing_check,
+            ),
+            self.assertRaisesMessage(ValueError, "no longer owns"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(actions, ["target_activate"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+
     def test_activation_checks_the_released_target_read_only_and_stops_on_drift(self):
         # The vhost is sealed for the ingress fence until target_activate releases it, so the target is judged
         # read-only after that release; drift stops before policy or the activation record (ADR-0078 section 5).

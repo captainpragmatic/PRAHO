@@ -12,7 +12,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
-from apps.common.types import Err, Ok, Result
+from apps.common.types import Err, Ok, Result, Retriability
 
 from . import account_hostname_service
 from .account_hostname_lifecycle import ensure_on_recreated_node
@@ -362,12 +362,15 @@ class VirtualminRecoveryService(VirtualminMigrationService):
         limits = ensure_managed_limits(migration.account, migration=migration, native_server=migration.target_server)
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
-        from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+        from .tenant_verification import set_tenant_hold, verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
         # The imported account is held to the tenant baseline before the target serves it (ADR-0078). A failed or
         # unknown verification is never deferred into a retry loop: the migration waits for an operator.
         tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
         if tenancy.is_err():
+            if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
+                # A refusal of the committed account is durable evidence: its next enable verifies first.
+                set_tenant_hold(migration.account_id, tenancy.unwrap_err())
             raise ValueError(f"Tenant baseline not verified on the target: {tenancy.unwrap_err()}")
         from .database_overage_migration import (  # noqa: PLC0415 -- episode boundary
             MigrationHoldReleaseError,
