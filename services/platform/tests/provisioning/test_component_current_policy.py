@@ -8,7 +8,9 @@ from django.utils import timezone
 
 from apps.provisioning.component_target_transport import target_operation_refusal, target_operation_variables
 from apps.provisioning.migration_enabled_state import reconcile_committed_target
+from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
+from tests.factories.node_security_factories import tenant_node
 from tests.provisioning.test_component_migration_admission import ComponentAdmissionTestBase
 
 
@@ -88,3 +90,24 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         )
         self.assertIsNone(reconcile_committed_target(str(self.service.pk), task_budget_seconds=600))
         self.native.assert_not_called()
+
+    def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
+        # The service was held (target disabled); the hold is released after the target drifted. Every enable is
+        # judged read-only first, as at activation, and a refusal keeps it off and releases the lease.
+        reconcile_committed_target(str(self.service.pk), task_budget_seconds=600)
+        self.assertFalse(self.remote["enabled"])
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        budget = 600 + TENANT_VERIFY_TIMEOUT
+        with tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node:
+            refused = reconcile_committed_target(str(self.service.pk), task_budget_seconds=budget)
+        self.assertFalse(refused["success"])
+        self.assertIn("did not converge", refused["error"])
+        self.assertEqual(node.call_args.kwargs, {"converge": False})
+        self.assertFalse(self.remote["enabled"])
+        self.migration.refresh_from_db()
+        self.assertIsNone(self.migration.lease_token)
+        # Once the node verifies, the same reconcile enables it.
+        with tenant_node():
+            enabled = reconcile_committed_target(str(self.service.pk), task_budget_seconds=budget)
+        self.assertEqual(enabled, {"success": True, "action": "migration_policy", "enabled": True})
+        self.assertTrue(self.remote["enabled"])

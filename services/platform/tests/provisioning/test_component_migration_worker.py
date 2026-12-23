@@ -261,6 +261,25 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 
+    def test_a_bridge_or_repoint_never_enables_a_drifted_target(self):
+        # Bridge and repoint converge the current policy; an enabled one is judged read-only before target_policy.
+        self.committed()
+        self.migration.refresh_from_db()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node,
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._bridge(self.migration, self.token)
+        self.assertEqual(actions, [])
+        self.assertEqual(node.call_args.kwargs, {"converge": False})
+
     def test_completed_component_cleanup_dispatch_never_enters_whole_source_deletion(self):
         self.phase("completed", cutover_committed_at=timezone.now())
         bridge = MigrationBridge.objects.create(

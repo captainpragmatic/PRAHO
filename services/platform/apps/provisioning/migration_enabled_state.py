@@ -142,6 +142,41 @@ def converge_before_release(
     raise MigrationDeferredError(timezone.now() + timedelta(seconds=1), "Hosting policy changed during activation")
 
 
+def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminAccount) -> dict[str, Any] | None:
+    """Hold an enabled policy to the tenant gate before it may enable the committed target (ADR-0078).
+
+    Any enabled policy may enable the native target, whatever the database last recorded. The committed identity is
+    checked before the node is asked, and the policy is read again afterwards: a hold that landed meanwhile is applied.
+    A component (website) target is judged read-only, as at activation: a converge could rewrite its sealed vhost.
+    """
+    from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+
+    _target(migration)
+    component = migration.contract == VirtualminMigration.Contract.IMPORTED_WEB
+    tenancy = verify_account_tenancy(
+        migration.target_server,
+        account.domain,
+        f"{migration.pk}-policy-check" if component else f"{migration.pk}-policy",
+        converge=not component,
+    )
+    policy = current_policy(account)
+    if tenancy.is_ok() or not policy.enabled:
+        return None
+    # The native target may already be enabled (a lost disable response): apply OFF, keep the record.
+    try:
+        apply_target_policy(migration, replace(policy, enabled=False))
+        contained = True
+    except (ValueError, RuntimeError):
+        contained = False
+    if contained:
+        # Recorded as the suspended native state it now is (desired state stays on the Service): after the
+        # migration completes, the ordinary reconcile enables it only through the gated unsuspend.
+        account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
+        account.status_message = f"Tenant baseline not verified: {tenancy.unwrap_err()}"[:255]
+        account.save(update_fields=["status", "status_message", "updated_at"])
+    return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err(), "re_disabled": contained}
+
+
 def _record_account_policy(account: VirtualminAccount, policy: EnabledPolicy) -> bool:
     desired = "active" if policy.enabled else "suspended"
     reason = "" if policy.enabled else policy.reason
@@ -205,7 +240,7 @@ def _other_operation(account: VirtualminAccount) -> bool:
     )
 
 
-def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct ownership, active operation, budget, tenant and native outcomes
+def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active operation, budget, tenant and native outcomes
     service_id: str, *, task_budget_seconds: int
 ) -> dict[str, Any] | None:
     """A dedicated reconciler branch; no general lifecycle writer gains migration permission."""
@@ -226,7 +261,7 @@ def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct owne
             return {"success": True, "action": "operation_active"}
         from .tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415 -- app cycle
 
-        gated = migration.contract != VirtualminMigration.Contract.IMPORTED_WEB and current_policy(account).enabled
+        gated = current_policy(account).enabled
         required = _MIN_POLICY_TASK_SECONDS + (TENANT_VERIFY_TIMEOUT if gated else 0)
         if task_budget_seconds < required:
             return {
@@ -241,39 +276,11 @@ def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct owne
                 return {"success": True, "action": "operation_active"}
             migration.refresh_from_db()
         migration.account = account
-        policy = current_policy(account)
-        if policy.enabled and migration.contract != VirtualminMigration.Contract.IMPORTED_WEB:
-            from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
-
-            # Any enabled policy may enable the native target, whatever the database last recorded, so each is held
-            # to the same tenant gate as activation (ADR-0078). The committed identity is checked before the node
-            # converges anything, and the policy is read again afterwards: a hold that landed meanwhile is applied.
-            try:
-                _target(migration)
-            except (ValueError, RuntimeError) as error:
-                return {"success": False, "action": "migration_policy", "error": str(error)}
-            tenancy = verify_account_tenancy(migration.target_server, account.domain, f"{migration.pk}-policy")
-            policy = current_policy(account)
-            if tenancy.is_err() and policy.enabled:
-                # The native target may already be enabled (a lost disable response): apply OFF, keep the record.
-                try:
-                    apply_target_policy(migration, replace(policy, enabled=False))
-                    contained = True
-                except (ValueError, RuntimeError):
-                    contained = False
-                if contained:
-                    # Recorded as the suspended native state it now is (desired state stays on the Service): after
-                    # the migration completes, the ordinary reconcile enables it only through the gated unsuspend.
-                    account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
-                    account.status_message = f"Tenant baseline not verified: {tenancy.unwrap_err()}"[:255]
-                    account.save(update_fields=["status", "status_message", "updated_at"])
-                return {
-                    "success": False,
-                    "action": "migration_policy",
-                    "error": tenancy.unwrap_err(),
-                    "re_disabled": contained,
-                }
         try:
+            policy = current_policy(account)
+            if policy.enabled and (refused := _enabled_target_refusal(migration, account)) is not None:
+                return refused
+            policy = current_policy(account)
             apply_target_policy(migration, policy)
             _record_account_policy(account, policy)
         except (ValueError, RuntimeError) as error:

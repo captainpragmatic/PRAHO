@@ -1842,7 +1842,7 @@ class VirtualminProvisioningService:
     @staticmethod
     def _created_tenancy(
         account: VirtualminAccount, job: VirtualminProvisioningJob, server: VirtualminServer, *, retry: bool
-    ) -> tuple[str | None, dict[str, str]]:
+    ) -> tuple[str | None, dict[str, str | bool]]:
         """Verify a created or adopted account; (refusal, settlement marker).
 
         The policy is read after the node answered: a retry whose intent was revoked meanwhile settles whatever the

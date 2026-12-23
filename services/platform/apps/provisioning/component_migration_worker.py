@@ -149,9 +149,15 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             self._prepare_bridge(migration, token)
         commit_component_cutover(self, migration, token)
 
-    def _converge_policy(self, migration: VirtualminMigration, token: UUID) -> EnabledPolicy:
+    def _converge_policy(
+        self, migration: VirtualminMigration, token: UUID, *, check_enabled: bool = True
+    ) -> EnabledPolicy:
         for _attempt in range(2):
             policy = current_policy(migration.account)
+            # Every enable is held to a fresh read-only check (ADR-0078 section 5): a payment or domain hold released
+            # after the target drifted would otherwise switch it on unverified. Activation checks before this itself.
+            if check_enabled and policy.enabled and (refusal := self._target_tenancy_refusal(migration)):
+                raise ValueError(refusal)
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=policy.enabled)
             if current_policy(migration.account) == policy:
@@ -187,7 +193,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             # commit first, so the resumed activation replays exactly what the node already did.
             refusal = self._target_tenancy_refusal(migration)
             if refusal is None:
-                policy = self._converge_policy(migration, token)
+                policy = self._converge_policy(migration, token, check_enabled=False)
                 self._state(migration, token, component_target_activation_complete=True)
                 record_activation(self, migration, token, policy, "bridging")
         if refusal is not None:
