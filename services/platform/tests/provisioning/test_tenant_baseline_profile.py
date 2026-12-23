@@ -373,9 +373,14 @@ class InspectorTenantRowTests(UnitTestCase):
         self.assertIn('PRAHO_TENANT_POLICY_SHA256: "{{ security_tenant_policy_sha256', read)
 
     def test_only_tenant_profiles_run_the_checker(self) -> None:
+        # The firewall reload hooks are the host's own /etc/ufw files, root-only on an Ubuntu runner: absent here.
+        hooks = {name: MagicMock(spec=Path) for name in ("/etc/ufw/before.init", "/etc/ufw/after.init")}
+        for hook in hooks.values():
+            hook.exists.return_value = False
         for profile in sorted(profiles.PROFILES):
             with (
                 self.subTest(profile=profile),
+                patch.object(self.module, "Path", side_effect=hooks.__getitem__),
                 patch.object(self.module, "inspect_tenant", return_value=["PRAHO_TENANT_V1 {}"]) as tenant,
                 patch.object(self.module, "inspect_crowdsec", return_value=[]),
                 patch.object(self.module, "inspect_ssh", return_value=[]),
