@@ -41,10 +41,11 @@ def task_binding_modules() -> list[str]:
     root = Path(next(iter(apps.__path__)))
     names = []
     for path in sorted(root.rglob("*.py")):
-        relative = path.relative_to(root.parent)
+        relative = path.relative_to(root.parent).with_suffix("")
         if "migrations" in relative.parts or not _binds_at_import(ast.parse(path.read_text(encoding="utf-8"))):
             continue
-        names.append(".".join(relative.with_suffix("").parts))
+        # A package's __init__.py is the package itself; importing it by "<pkg>.__init__" would load a second copy.
+        names.append(".".join(relative.parts[:-1] if relative.name == "__init__" else relative.parts))
     return names
 
 

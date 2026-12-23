@@ -41,10 +41,11 @@ print(hosting_limit_tasks.async_task is real)
 
 
 # Independently of the scan: import every app module and see which ones hold django-q's own task functions.
+# Every source file by path, so namespace packages (no __init__.py) are visited too.
 CENSUS = """
 import importlib
 import inspect
-import pkgutil
+from pathlib import Path
 
 import django
 
@@ -52,13 +53,22 @@ django.setup()
 import apps
 import django_q.tasks
 
-real = {id(value) for value in vars(django_q.tasks).values() if inspect.isfunction(value)}
-for info in pkgutil.walk_packages(apps.__path__, "apps."):
-    if ".migrations" in info.name:
+real = {
+    id(value)
+    for value in vars(django_q.tasks).values()
+    if inspect.isfunction(value) and value.__module__ == django_q.tasks.__name__
+}
+root = Path(next(iter(apps.__path__)))
+for path in sorted(root.rglob("*.py")):
+    relative = path.relative_to(root.parent).with_suffix("")
+    if "migrations" in relative.parts:
         continue
-    module = importlib.import_module(info.name)
+    parts = relative.parts[:-1] if relative.name == "__init__" else relative.parts
+    name = ".".join(parts)
+    module = importlib.import_module(name)
+    print("visited", name)
     if any(id(value) in real for value in vars(module).values()):
-        print(info.name)
+        print(name)
 """
 
 
@@ -84,8 +94,11 @@ class TaskQueueBindingTests(SimpleTestCase):
 
     def test_the_scan_finds_every_module_that_holds_a_task_function(self) -> None:
         # A new module that binds django_q.tasks names in a way the scan misses fails here.
-        held = sorted(line for line in self.fresh(CENSUS) if line.startswith("apps."))
+        lines = self.fresh(CENSUS)
+        held = sorted(line for line in lines if line.startswith("apps."))
         self.assertTrue(held)
+        # A command under a namespace package (no __init__.py) is visited too.
+        self.assertIn("visited apps.billing.management.commands.validate_vat_numbers", lines)
         self.assertEqual(sorted(set(held) - set(task_binding_modules())), [])
 
     def test_every_module_that_binds_task_names_is_covered(self) -> None:
