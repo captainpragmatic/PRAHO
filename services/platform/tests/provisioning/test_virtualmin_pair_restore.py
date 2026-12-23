@@ -276,6 +276,19 @@ class PairWorkflowTests(PairRestoreCase):
         self.assertEqual(prepare.call_count, 4)
         self.assertTrue(all(call.kwargs["restore_configuration"] is True for call in prepare.call_args_list))
 
+    def test_a_pair_rollback_of_an_acknowledged_source_keeps_its_own_verification_contract(self) -> None:
+        # Every inspected scope was admitted as the source's in-place rollback: verification follows that contract.
+        source = {"domain": self.account.domain, "source": "x", "all-features": "", "only-existing": ""}
+        ordinary = {"only-features": "", "feature": ["virtualmin", *WEB_ONLY_VIRTUALMIN_FEATURES]}
+        for scope, expected in ((source, True), (ordinary, False)):
+            with (
+                self.subTest(rollback=expected),
+                patch.object(pair, "prepare_restore_params", return_value=dict(scope)),
+                patch.object(VirtualminBackupService, "_verify_restored_domain", return_value=Ok(None)) as verify,
+            ):
+                self.execute(self.admit().unwrap())
+            self.assertEqual(verify.call_args.kwargs.get("source_rollback"), expected)
+
     def test_a_verified_pair_restore_runs_in_order_and_leaves_the_enabling_to_reconcile(self) -> None:
         job = self.execute(self.admit().unwrap())
         self.assertEqual(job.status, "completed", job.status_message)
