@@ -744,12 +744,14 @@ class VirtualminProvisioningService:
 
                     quotas = ensure_managed_limits(account, parent_job=job, native_server=account.server)
                     if quotas.is_err():
+                        # Owned and kept for the operator, but not serving unlimited and unverified while it waits.
+                        contained = contain_unverified_domain(account.server, account.domain, job.correlation_id)
                         park_changed_binding(
                             created_binding,
                             job.pk,
                             native_outcome="created",
                             reason=quotas.unwrap_err(),
-                            response_data=response.data,
+                            response_data={**response.data, "re_disabled": contained},
                         )
                         return Err(quotas.unwrap_err(), retriability=Retriability.UNKNOWN)
                     # The account serves only once its node shows it converged to the tenant baseline (ADR-0078).
@@ -1779,7 +1781,14 @@ class VirtualminProvisioningService:
         if create_retry_policy(account, job).allowed:
             verified = ensure_managed_limits(account, parent_job=job, native_server=job.server)
             if verified.is_err() and create_retry_policy(account, job).allowed:
-                park_changed_binding(binding, job.pk, native_outcome="adopted", reason=verified.unwrap_err())
+                contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+                park_changed_binding(
+                    binding,
+                    job.pk,
+                    native_outcome="adopted",
+                    reason=verified.unwrap_err(),
+                    response_data={"re_disabled": contained},
+                )
                 return Err(verified.unwrap_err(), retriability=Retriability.UNKNOWN)
         # An adopted domain is held to the same tenant baseline as a fresh one before it serves (ADR-0078).
         refusal, unverified = VirtualminProvisioningService._created_tenancy(account, job, job.server, retry=True)

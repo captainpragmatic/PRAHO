@@ -17,7 +17,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
-from apps.common.types import Ok, Retriability
+from apps.common.types import Err, Ok, Retriability
 from apps.provisioning.models import Service
 from apps.provisioning.node_security_profiles import BASE_PROFILE, LAB_PROFILE, TENANT_PROFILE
 from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS
@@ -343,6 +343,44 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(len(gateway.get_calls("create-domain")), 0)
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         self.assertIs(job.result["re_disabled"], True)
+
+    def test_a_create_or_adoption_whose_limits_fail_parks_without_serving(self) -> None:
+        limits = "apps.provisioning.hosting_limit_execution.ensure_managed_limits"
+        service = Service.objects.create(
+            customer=self.customer, service_plan=self.plan, currency=self.currency, service_name="lim.example.com",
+            domain="lim.example.com", username="limuser", billing_cycle="monthly", price=Decimal("10.00"),
+            status="active",
+        )
+        data = VirtualminAccountCreationData(
+            service=service, domain="lim.example.com", template="Default Settings", server=self.server
+        )
+        created = MockVirtualminGateway()
+        with patch(GATEWAY, return_value=created), patch(limits, return_value=Err("quota uncertain")), tenant_node():
+            self.assertTrue(VirtualminProvisioningService(self.server).create_virtualmin_account(data).is_err())
+        job = VirtualminProvisioningJob.objects.get(account__domain="lim.example.com", operation="create_domain")
+        self.assertFalse(created.domain_state_of("lim.example.com").enabled)
+        self.assertIs(job.result["re_disabled"], True)
+        adopted = MockVirtualminGateway()
+        adopted.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        retry = self._failed_job(status="pending", retry_count=1, claimed_at=timezone.now())
+        with patch(GATEWAY, return_value=adopted), patch(limits, return_value=Err("quota uncertain")), tenant_node():
+            self.assertFalse(retry_virtualmin_job(str(retry.id))["success"])
+        retry.refresh_from_db()
+        self.assertFalse(adopted.domain_state_of(self.account.domain).enabled)
+        self.assertIs(retry.result["re_disabled"], True)
+
+    def test_a_restore_whose_limits_fail_does_not_serve(self) -> None:
+        listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        with (
+            patch(GATEWAY, return_value=gateway),
+            patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Err("quota uncertain")),
+        ):
+            refused = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
+        self.assertTrue(refused.is_err())
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
 
     def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
         self.account.status = "suspended"

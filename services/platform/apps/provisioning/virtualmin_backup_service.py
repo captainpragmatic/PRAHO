@@ -1245,7 +1245,7 @@ class VirtualminBackupService:
         parent = getattr(self, "_quota_parent_job", None)
         return True if parent is None else mark_parent_limits_issued(parent)
 
-    def _verify_restored_domain(
+    def _verify_restored_domain(  # noqa: PLR0911 -- listing, ownership, limits, rollback and tenant outcomes
         self, target_server: VirtualminServer, account: VirtualminAccount, *, source_rollback: bool = False
     ) -> Result[None, str]:
         from .virtualmin_migration_service import list_migration_domains  # noqa: PLC0415
@@ -1265,7 +1265,14 @@ class VirtualminBackupService:
             native_server=target_server,
         )
         if repaired.is_err():
-            return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+            if source_rollback:
+                return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+            from .virtualmin_service import contain_unverified_domain  # noqa: PLC0415 -- app cycle
+
+            # The restored content is kept for review, but does not serve without its limits while it waits.
+            contained = contain_unverified_domain(target_server, account.domain)
+            suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
+            return Err(repaired.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         if source_rollback:
             # An acknowledged source's in-place rollback (ADR-0060) restores the account the node already served, on
             # a node that is no destination and carries no tenant program; its own contract was checked at admission.
