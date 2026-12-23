@@ -317,6 +317,23 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertIs(self.migration.barrier_state["component_target_activation_native_complete"], True)
 
+    def test_an_activation_the_node_could_not_check_yet_is_held_for_review_when_it_cannot_be_switched_off(self):
+        self._activating()
+
+        def native(_migration, _token, action, *, enabled=None):
+            if action == "target_policy":
+                raise RuntimeError("no answer")
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            tenant_node(verified=False, error="Lock busy: /var/lib/praho/tenant/lock"),
+            self.assertRaises(ValueError),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.tenant_hold_reason)
+
     def test_a_refusal_after_the_worker_lost_the_account_imposes_nothing(self):
         from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
 

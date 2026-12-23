@@ -116,7 +116,7 @@ class LegacyAccountNamePostgresRaceTests(AccountNameTransactionCase):
         # it, and its first materialization (and that application's own queueing) is not what this test is about.
         from apps.provisioning.hosting_limit_tasks import current_application  # noqa: PLC0415
 
-        with patch("django_q.tasks.async_task"):
+        with patch("apps.provisioning.hosting_limit_tasks.async_task"):
             current_application(self.account.service_id)
         self.enqueue = self.enterContext(patch("django_q.tasks.async_task", side_effect=AssertionError("No dispatch")))
 

@@ -231,12 +231,13 @@ class LifecycleTaskEffectsTests(VirtualminCoverageCase):
         )
         packages = self._packages()
         # The queued budget travels with each job so recovery can wait for it. The enable also budgets its tenant
-        # verify call (ADR-0078).
+        # verify calls: a held account is checked while disabled and again after the enable (ADR-0078).
+        enable = 600 + 2 * TENANT_VERIFY_TIMEOUT
         self.assertEqual(
             [cast("dict[str, object]", package["kwargs"]) for package in packages],
-            [{"task_budget_seconds": 600}, {"task_budget_seconds": 600 + TENANT_VERIFY_TIMEOUT}, {"task_budget_seconds": 900}],
+            [{"task_budget_seconds": 600}, {"task_budget_seconds": enable}, {"task_budget_seconds": 900}],
         )
-        self.assertEqual([package["timeout"] for package in packages], [600, 600 + TENANT_VERIFY_TIMEOUT, 900])
+        self.assertEqual([package["timeout"] for package in packages], [600, enable, 900])
 
 
 class PeriodicTaskEffectsTests(VirtualminCoverageCase):

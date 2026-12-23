@@ -250,11 +250,13 @@ class ProvisioningSettingsEffectTests(ProvisioningSettingsFixture, TestCase):
             self.set_value(SOFT_KEY, 19)
             later = virtualmin_tasks.unsuspend_virtualmin_account_async(str(self.account.pk))
         tasks = self.queued_tasks()
-        # Reconcile and unsuspend may enable an account, so they carry the tenant verify allowance (ADR-0078).
-        for task_id, extra in zip(task_ids, (TENANT_VERIFY_TIMEOUT, 0, TENANT_VERIFY_TIMEOUT), strict=True):
+        # Reconcile and unsuspend may enable an account, so they carry two tenant verify allowances: a held account is
+        # checked while disabled and again after the enable (ADR-0078).
+        enable = 2 * TENANT_VERIFY_TIMEOUT
+        for task_id, extra in zip(task_ids, (enable, 0, enable), strict=True):
             with self.subTest(task_id=task_id):
                 self.assertEqual(tasks[task_id]["timeout"], 17 + extra)
-        self.assertEqual(tasks[later]["timeout"], 19 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(tasks[later]["timeout"], 19 + enable)
 
     def test_task_time_limit_is_persisted_for_provision_and_delete(self) -> None:
         with patch("django_q.tasks.get_broker", return_value=self.broker), patch.object(Conf, "SYNC", False):

@@ -207,8 +207,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             # The target the node just activated may serve, so it is switched off, but only while this worker still
             # owns a committed, unrestored account: the guard re-validates that first.
             with activation_guard(migration, token):
-                self._contain_refused_target(migration, token, refusal)
-            if refusal.startswith(_TRANSIENT_CHECK):
+                contained = self._contain_refused_target(migration, token, refusal)
+            if refusal.startswith(_TRANSIENT_CHECK) and contained:
                 # Not judged yet: the checkpoint stands, and the resumed activation checks again, then converges the
                 # policy it decided (as the bridge and repoint steps defer).
                 raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
@@ -218,7 +218,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             self._state(migration, token, component_target_activation_complete=True)
             record_activation(self, migration, token, policy, "bridging")
 
-    def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> None:
+    def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> bool:
         """Under this worker's lease: switch the refused target off (it may be serving already) and record it held.
 
         Recorded as the suspended native state it then is, so the ordinary reconcile enables it only through the
@@ -226,18 +226,22 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         """
         from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
 
-        if not refusal.startswith(_TRANSIENT_CHECK):
-            # A check the node could not answer yet is undone like a refusal, but holds nothing against the account.
+        transient = refusal.startswith(_TRANSIENT_CHECK)
+        if not transient:
             set_tenant_hold(migration.account_id, refusal)
         try:
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=False)
         except (ValueError, RuntimeError, MigrationDeferredError):
             logger.error("🔥 [ComponentMigration] Refused target %s could not be disabled", migration.account.domain)
-            return
+            if transient:
+                # Not judged and possibly serving: held, so every later enable verifies first.
+                set_tenant_hold(migration.account_id, refusal)
+            return False
         VirtualminAccount.objects.filter(pk=migration.account_id).update(  # fsm-bypass: observed native state
             status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
         )
+        return True
 
     @staticmethod
     def _target_tenancy_refusal(migration: VirtualminMigration) -> str | None:

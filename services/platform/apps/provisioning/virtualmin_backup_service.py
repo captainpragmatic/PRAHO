@@ -1112,6 +1112,8 @@ class VirtualminBackupService:
                 )
 
             determinate = True
+            # Verification may have recorded the account suspended (a domain it disabled): read that, not the copy.
+            account.refresh_from_db(fields=["status"])
             if not domain_exists:
                 # Recreated from nothing: the archive carries the customer domain only, so its
                 # account name goes back with the account's own state (ADR-0061 P1.7).
@@ -1284,7 +1286,8 @@ class VirtualminBackupService:
             transient = getattr(tenancy, "retriability", None) is Retriability.RETRIABLE
             # The restored content is kept for review, but does not serve while it waits.
             contained = self._hold_restored(target_server, account, tenancy.unwrap_err(), hold=not transient)
-            if transient and contained:
+            own_node = VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).exists()
+            if transient and contained and own_node:
                 # The node could not judge it yet: the restore stands, the account waits disabled, and the reconcile
                 # brings it back only through the gated enable, which verifies it (and holds it on a refusal).
                 from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle

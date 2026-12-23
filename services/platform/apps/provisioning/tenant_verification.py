@@ -104,8 +104,9 @@ def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, 
             settled = False
             continue
         with transaction.atomic():
+            # The observed reason too: a revision another pass already released is not released (or audited) twice.
             cleared = VirtualminAccount.objects.filter(
-                pk=account.pk, server=server, tenant_hold_generation=generation
+                pk=account.pk, server=server, tenant_hold_generation=generation, tenant_hold_reason=reason
             ).update(tenant_hold_reason="", updated_at=timezone.now())
             if cleared:
                 AuditService.log_simple_event(

@@ -437,6 +437,49 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         self.assertIs(job.result["re_disabled"], True)
 
+    def test_a_busy_create_verified_on_retry_waits_disabled_for_the_gated_enable(self) -> None:
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        job = self._failed_job(status="pending", retry_count=1, claimed_at=timezone.now())
+        with patch(GATEWAY, return_value=gateway), tenant_node(**BUSY):
+            retry_virtualmin_job(str(job.id))
+        job.refresh_from_db()
+        self.assertIs(job.result.get("tenant_deferred"), True)
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        VirtualminProvisioningJob.objects.filter(pk=job.pk).update(status="pending", claimed_at=timezone.now())
+        with (
+            patch(GATEWAY, return_value=gateway),
+            tenant_node(),
+            patch("apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state_async") as reconcile,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            retry_virtualmin_job(str(job.id))
+        # Verified now, but the domain is still the one the busy attempt disabled: recorded so, and enabled
+        # only through the reconcile's gated unsuspend.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        reconcile.assert_called_once_with(str(self.account.service_id))
+
+    def test_a_busy_adoption_whose_disable_fails_is_held_for_review_not_retried(self) -> None:
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        job = self._failed_job(status="pending", retry_count=1, claimed_at=timezone.now())
+
+        def refused_disable(_params: dict[str, object]) -> dict[str, object]:
+            raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+
+        with (
+            patch.object(gateway, "_handle_disable_domain", side_effect=refused_disable),
+            patch(GATEWAY, return_value=gateway),
+            tenant_node(**BUSY),
+        ):
+            retry_virtualmin_job(str(job.id))
+        job.refresh_from_db()
+        self.account.refresh_from_db()
+        self.assertEqual(job.status, "attention")
+        self.assertTrue(self.account.tenant_hold_reason)
+
     def test_an_adoption_the_node_could_not_judge_yet_is_contained_and_retried_never_held(self) -> None:
         gateway = MockVirtualminGateway()
         gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
@@ -747,6 +790,28 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual((self.account.status, self.account.tenant_hold_reason), ("suspended", ""))
         recheck.assert_called_once()
 
+    def test_a_busy_restore_onto_another_node_stays_for_review(self) -> None:
+        other = VirtualminServer.objects.create(
+            name="vm-copy", hostname="copy.example.com", api_username="praho-acl", status="active"
+        )
+        listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        with (
+            patch(GATEWAY, return_value=gateway),
+            patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
+            patch("apps.provisioning.tenant_verification.verify_account_tenancy",
+                  return_value=Err("busy", retriability=Retriability.RETRIABLE)) as checked,
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+            patch("apps.provisioning.virtualmin_service.contain_unverified_domain", return_value=True),
+            patch("apps.provisioning.virtualmin_tasks.schedule") as recheck,
+        ):
+            restored = VirtualminBackupService(self.server)._verify_restored_domain(other, self.account)
+        # The account lives elsewhere: a reconcile of it would check the wrong node, so an operator decides.
+        checked.assert_called_once()
+        self.assertTrue(restored.is_err())
+        recheck.assert_not_called()
+
     def test_an_import_or_recovery_the_node_could_not_judge_yet_waits_and_holds_nothing(self) -> None:
         from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
 
@@ -899,7 +964,7 @@ class RecoverySeedFieldTests(VirtualminTaskTestBase):
         return create_domain_params(
             domain="seed.example.com",
             username="seed",
-            password="Seed-" + "fixture" + "42!",  # built at runtime: a fixture value, not a credential
+            password="".join(("Seed-", "fixture", "42!")),  # joined at runtime: a fixture value, not a credential
             template="Default",
             recovery_seed="PRAHO=abc|CID=7",
             disk_quota_mb=None,

@@ -773,20 +773,25 @@ class VirtualminProvisioningService:
                     tenancy_refusal, transient, unverified = self._created_tenancy(
                         account, job, dispatched, retry=settle_created is not None
                     )
-                    if tenancy_refusal is not None and transient:
-                        # The node could not judge it yet: not serving meanwhile, retried later, nothing held.
-                        contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                    contained = (
+                        contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                        if tenancy_refusal is not None
+                        else False
+                    )
+                    if tenancy_refusal is not None and transient and contained:
+                        # The node could not judge it yet: disabled meanwhile, retried later, nothing held. The
+                        # retry that verifies it settles it suspended, for the gated enable.
                         defer_unverified_binding(
                             created_binding,
                             job.pk,
                             native_outcome="created",
                             reason=tenancy_refusal,
-                            response_data={**response.data, "re_disabled": contained},
+                            response_data={**response.data, "re_disabled": True, "tenant_deferred": True},
                         )
                         return Err(tenancy_refusal, retriability=Retriability.RETRIABLE)
                     if tenancy_refusal is not None:
-                        # Kept for the operator, but not serving while it waits, and held for its next enable.
-                        contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                        # Kept for the operator, but not serving while it waits, and held for its next enable. A
+                        # domain that could not be disabled may serve unverified, so it is held too.
                         set_tenant_hold(account.pk, tenancy_refusal)
                         park_changed_binding(
                             created_binding,
@@ -1823,15 +1828,21 @@ class VirtualminProvisioningService:
         refusal, transient, unverified = VirtualminProvisioningService._created_tenancy(
             account, job, job.server, retry=True
         )
-        if refusal is not None and transient:
-            # Not judged yet: contained, retried later, nothing held.
-            contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+        contained = (
+            contain_unverified_domain(job.server, account.domain, job.correlation_id) if refusal is not None else False
+        )
+        if refusal is not None and transient and contained:
+            # Not judged yet: disabled, retried later, nothing held.
             defer_unverified_binding(
-                binding, job.pk, native_outcome="adopted", reason=refusal, response_data={"re_disabled": contained}
+                binding,
+                job.pk,
+                native_outcome="adopted",
+                reason=refusal,
+                response_data={"re_disabled": True, "tenant_deferred": True},
             )
             return Err(refusal, retriability=Retriability.RETRIABLE)
         if refusal is not None:
-            contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+            # Refused, or not judged and not disabled: an operator decides, and the next enable verifies first.
             set_tenant_hold(account.pk, refusal)
             park_changed_binding(
                 binding,
@@ -1848,7 +1859,12 @@ class VirtualminProvisioningService:
             return settle_retry_created(
                 binding,
                 job.pk,
-                {"recovered": "remote domain already present", **unverified},
+                # A domain an earlier attempt disabled while its node was busy stays disabled until the gated enable.
+                {
+                    "recovered": "remote domain already present",
+                    **unverified,
+                    **({"tenant_deferred": True} if (job.result or {}).get("tenant_deferred") is True else {}),
+                },
                 native_outcome="adopted",
                 publish_limits=verified.is_ok() and verified.unwrap(),
             )
@@ -1938,7 +1954,10 @@ class VirtualminProvisioningService:
             # Settled whatever the verdict, but never serving meanwhile: the exact domain is disabled now, and the
             # settled account is held suspended, so restored intent can reach it only through the gated enable.
             contained = contain_unverified_domain(server, account.domain, job.correlation_id)
-            return None, False, {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
+            marker: dict[str, str | bool] = {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
+            if transient and contained:
+                marker["tenant_transient"] = True
+            return None, False, marker
         return tenancy.unwrap_err(), transient, {}
 
     @staticmethod
@@ -1954,7 +1973,9 @@ class VirtualminProvisioningService:
         from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
 
         contained = result.get("re_disabled") is True
-        set_tenant_hold(account.pk, str(result["tenant_unverified"]))
+        if result.get("tenant_transient") is not True:
+            # A node that could not judge it yet, with the domain confirmed disabled, is no refusal.
+            set_tenant_hold(account.pk, str(result["tenant_unverified"]))
         # Unconfirmed, the account keeps its settled status, so the revoked create's own OFF or suspend recovery
         # still finds it serving; the hold message alone makes any reconcile that finds it active contain it first.
         VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
@@ -1974,6 +1995,16 @@ class VirtualminProvisioningService:
         job.refresh_from_db()
         unverified = bool((job.result or {}).get("tenant_unverified"))
         contained = VirtualminProvisioningService._hold_unverified(account, job.result) if unverified else True
+        if not unverified and (job.result or {}).get("tenant_deferred") is True:
+            # Verified now, but still disabled since the busy attempt: recorded as the suspended state it is, and
+            # the reconcile enables it through the gated unsuspend, under the current service policy.
+            from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
+
+            VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed
+                status="suspended", updated_at=timezone.now()
+            )
+            if account.service_id:
+                transaction.on_commit(lambda: reconcile_virtualmin_service_state_async(str(account.service_id)))
         policy = create_retry_policy(account, job)
         if policy.allowed:
             on_account_ready(account)
