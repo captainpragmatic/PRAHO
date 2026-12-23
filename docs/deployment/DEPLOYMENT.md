@@ -1518,16 +1518,17 @@ stops, the resume timer it armed restores them within three hours (`praho_apt_re
 reboot clears the holds (they live in `/run`); the three-hour timer is a recovery attempt, and a later run never
 releases another run's live hold. After the last run, check that `/run/praho-apt-pause/holders` is empty, that neither
 `/var/lib/praho/apt-pause/timers` nor `/var/lib/praho/apt-pause/resume-failed` exists, that
-`systemctl list-timers 'praho-apt-resume-*'` lists none, and that `apt-daily.timer` and `apt-daily-upgrade.timer` are
-active.
+`systemctl list-timers 'praho-apt-resume-*'` lists none, that `apt-daily-upgrade.timer` is enabled and active, and
+that `apt-daily.timer` is back in the state it had before the run.
 
 After that, the node repairs itself. `praho-tenant-repair.path` converges an account within seconds of any
 Virtualmin change, and `praho-tenant-retry.timer` re-queues failed repairs every 15 minutes. An account a component
 move holds still waits in `tenant/deferred` and is repaired after the move releases it. Drift, dirty and failed
 accounts appear in the node's security evidence and withdraw destination admission. To see why on the node, run
-`perl /usr/local/libexec/praho-tenant-policy check`: it summarises per account. The reason a repair failed, including
-the site or `.htaccess` it refused, is in the root-only `/var/lib/praho/tenant/failed/<account-id>` (truncated to
-200 characters).
+`perl /usr/local/libexec/praho-tenant-policy check`: it is a node summary, with a bounded list of drifted accounts
+and counts of pending and failed repairs. For the reasons, list the root-only `/var/lib/praho/tenant/failed/`
+directory (one file per account ID, possibly including accounts since deleted) and read each file: the reason a repair
+failed, including the site or `.htaccess` it refused, truncated to 200 characters.
 
 Rollback is a forward fix, not a revert. A tenant node is never moved back to a base profile: the profile selector
 refuses it (ADR-0078 section 6), and removing baseline controls by hand would leave a node Platform still admits
