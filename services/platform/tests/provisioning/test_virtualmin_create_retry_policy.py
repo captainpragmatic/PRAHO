@@ -669,11 +669,19 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         VirtualminAccount.objects.filter(pk=self.account.pk).update(status="active", tenant_hold_reason="drift")
         self.gateway.domain_state_of(self.account.domain).enabled = True
         disables = len(self.gateway.get_calls("disable-domain"))
-        with patch("apps.infrastructure.node_maintenance_gate.maintenance_refusal", return_value="Node maintenance"):
+        with (
+            patch("apps.infrastructure.node_maintenance_gate.maintenance_refusal", return_value="Node maintenance"),
+            patch("apps.provisioning.virtualmin_tasks.schedule") as recheck,
+        ):
             result = reconcile_virtualmin_service_state(str(self.service.pk))
         self.assertEqual(result["error"], "Node maintenance")
         self.assertIs(result["retriable"], True)
         self.assertEqual(len(self.gateway.get_calls("disable-domain")), disables)
+        # Asked again shortly, and the divergence sweep finds it if that is lost.
+        recheck.assert_called_once()
+        with patch("apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state_async") as queued:
+            reconcile_divergent_services_task()
+        self.assertIn(str(self.service.pk), [call.args[0] for call in queued.call_args_list])
         # Once the node is free, the next reconcile contains it.
         self.assertTrue(reconcile_virtualmin_service_state(str(self.service.pk))["success"])
         self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)

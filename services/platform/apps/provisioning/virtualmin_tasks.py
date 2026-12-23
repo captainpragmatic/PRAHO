@@ -1482,6 +1482,8 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
             else None
         )
         if busy:
+            # Asked again shortly; the divergence sweep (e) is the backstop if this recheck is lost.
+            schedule_reconcile_recheck(str(service.pk))
             return {"success": False, "action": "tenant_held", "error": busy, "retriable": True}
         if not contain_unverified_domain(account.server, account.domain):
             return {"success": False, "action": "tenant_held", "error": "The held account could not be disabled"}
@@ -1583,6 +1585,15 @@ def reconcile_divergent_services_task() -> dict[str, Any]:
     # bound under another name does not hold the account off, so it is never queued.
     for sid in (
         only_domain_disabled(VirtualminAccount.objects.filter(status="active", service__status="active"))
+        .order_by("pk")
+        .values_list("service_id", flat=True)[:50]
+    ):
+        divergent_ids.add(str(sid))
+    # (e) a tenant-held account still recorded serving (its containment was deferred or did not take, ADR-0078):
+    # the reconcile's contain branch disables it. Restores own their account and are left to finish.
+    for sid in (
+        VirtualminAccount.objects.filter(status="active", restore_hold="")
+        .exclude(tenant_hold_reason="")
         .order_by("pk")
         .values_list("service_id", flat=True)[:50]
     ):
