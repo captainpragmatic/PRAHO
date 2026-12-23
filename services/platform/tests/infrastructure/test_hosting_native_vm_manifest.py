@@ -58,6 +58,27 @@ class NativeVMManifestTests(SimpleTestCase):
             self.vm.kernel_tier(Path("vm.json"))
         self.assertEqual(written[-1]["kernel_tier_acceptance"], {"initial": initial, "reboot": None})
 
+    def test_polkit_is_activated_before_it_is_required_to_run(self):
+        # polkit is D-Bus activated: after a reboot it is inactive until first use, so it is asked first.
+        path = Path(settings.BASE_DIR).parents[1] / "tests/virtualmin_lab/native/kernel_tier_acceptance.py"
+        spec = importlib.util.spec_from_file_location("kernel_tier_acceptance", path)
+        acceptance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(acceptance)
+        calls = []
+
+        def run(argv, **_kwargs):
+            calls.append(argv)
+            return Mock(stdout="active\n", returncode=0)
+
+        with patch.object(acceptance, "run", side_effect=run):
+            acceptance.ensure_running("polkit.service")
+            acceptance.ensure_running("systemd-logind.service")
+        self.assertEqual(calls[0][:3], ["/usr/bin/busctl", "--system", "call"])
+        self.assertIn("org.freedesktop.PolicyKit1", calls[0])
+        self.assertEqual(calls[1], ["/usr/bin/systemctl", "is-active", "polkit.service"])
+        # A unit started at boot is only checked.
+        self.assertEqual(calls[2:], [["/usr/bin/systemctl", "is-active", "systemd-logind.service"]])
+
     def test_private_manifest_pins_provider_ownership_and_expiry(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "vm.json"

@@ -80,6 +80,18 @@ def sysctls() -> dict[str, object]:
     return live
 
 
+# polkit is static and D-Bus activated: after a boot it runs only once something asks it. A read-only Peer.Ping on
+# its bus name starts it, so the process that answers authorisation checks exists before its live groups are read.
+DBUS_ACTIVATED = {"polkit.service": "org.freedesktop.PolicyKit1"}
+
+
+def ensure_running(unit: str) -> None:
+    name = DBUS_ACTIVATED.get(unit)
+    if name is not None:
+        run(["/usr/bin/busctl", "--system", "call", name, "/", "org.freedesktop.DBus.Peer", "Ping"], timeout=60)
+    assert run(["/usr/bin/systemctl", "is-active", unit], check=False).stdout.strip() == "active", f"{unit} is not running"
+
+
 def hidepid() -> dict[str, object]:
     options = next(line.split()[3] for line in Path("/proc/mounts").read_text().splitlines() if line.split()[1] == "/proc")
     assert re.search(r"(?:^|,)hidepid=(?:invisible|2)(?:,|$)", options), options
@@ -101,7 +113,7 @@ def hidepid() -> dict[str, object]:
         if load == "not-found" and unit != "systemd-logind.service":
             continue
         assert load == "loaded", (unit, load)
-        assert run(["/usr/bin/systemctl", "is-active", unit], check=False).stdout.strip() == "active", f"{unit} is not running"
+        ensure_running(unit)
         configured = run(["/usr/bin/systemctl", "show", unit, "-p", "SupplementaryGroups", "--value"]).stdout.split()
         pid = run(["/usr/bin/systemctl", "show", unit, "-p", "MainPID", "--value"]).stdout.strip()
         assert pid.isdigit() and pid != "0", (unit, pid)
