@@ -768,8 +768,14 @@ def test_a_resume_that_cannot_restore_keeps_its_record_and_armed_resume_and_mark
         assert report(lab)["controls"]["update_safety"] == "fail"
         # Once the record is restorable, the armed resume brings the timers back and clears the marker.
         lab.exec("sed", "-i", "/bogus.timer/d", record)
-        unit = lab.exec("sh", "-c", armed).strip()
+        (unit,) = lab.exec("sh", "-c", armed).split()
+        service = shlex.quote(unit.removesuffix(".timer") + ".service")
         lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
+        # systemd-run's transient resume is Type=simple: start returns once the process launches, not when the
+        # resume finishes, so wait for it to stop before judging what it left behind.
+        lab.exec(
+            "sh", "-c", f"i=0; while systemctl is-active --quiet {service}; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 1; done"
+        )
         assert lab.exec("sh", "-c", f"test -e {marker} || echo cleared").strip() == "cleared"
         assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
         assert report(lab)["controls"]["update_safety"] == "pass"
