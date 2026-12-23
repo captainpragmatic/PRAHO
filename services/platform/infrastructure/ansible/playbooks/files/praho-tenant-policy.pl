@@ -469,7 +469,8 @@ sub tenant_host_default {
     my ($domain) = @_;
     return 0 unless $domain && !$domain->{'parent'} && !$domain->{'alias'};
     return 0 unless ($domain->{'defaultdomain'} // '') eq '1' && ($domain->{'defaulthostdomain'} // '') eq '1';
-    return 0 if tenant_praho_managed($domain);
+    # A PRAHO account, by its seed field or a seed still in its description from before the field existed.
+    return 0 if tenant_praho_managed($domain) || ($domain->{'owner'} // '') =~ /\APRAHO[=:]/;
     my $name = lc($domain->{'dom'} // '');
     return 0 unless $name ne '' && $name eq lc($config{'defaultdomain_name'} // '');
     # As Virtualmin names it: the system hostname, or its fully qualified form when that has no dot.
@@ -478,14 +479,25 @@ sub tenant_host_default {
     return $name eq lc($fqdn) ? 1 : 0;
 }
 
-# Every website a top-level account owns. The host-default domain owns none here: its vhost is the panel's own, so the
-# site controls (vhost, pool, logs) are not applied to it; its owner rules and the node-wide controls still are.
+# Every website a top-level account owns. The host-default domain's own site is left out: its vhost is the panel's, so
+# the site controls (vhost, pool, logs) are not applied to it. Any sub-server of it is still a website and is judged;
+# its owner rules and the node-wide controls still apply.
 sub tenant_web_domains {
     my ($top) = @_;
-    return () if tenant_host_default($top);
+    my $panel = tenant_host_default($top);
     return grep {
-        ($_->{'id'} eq $top->{'id'} || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'} && ($_->{'web'} || $_->{'ssl'})
+        (($_->{'id'} eq $top->{'id'} && !$panel) || ($_->{'parent'} // '') eq $top->{'id'}) && !$_->{'alias'}
+            && ($_->{'web'} || $_->{'ssl'})
     } &list_domains();
+}
+
+# Every site whose log destinations take part in exclusivity, the panel's own included: a destination the panel
+# writes is never handed to an account, even though the panel's logs are not repaired.
+sub tenant_claim_sites {
+    my ($top) = @_;
+    my @sites = tenant_web_domains($top);
+    unshift @sites, $top if tenant_host_default($top) && ($top->{'web'} || $top->{'ssl'});
+    return @sites;
 }
 
 # Every expected HTTP and HTTPS vhost; a route that cannot be resolved can be neither verified nor repaired.
@@ -1301,7 +1313,7 @@ sub tenant_log_ok {
 sub tenant_log_claims {
     my %claims = (by => {}, incomplete => 0);
     for my $top (tenant_top_domains()) {
-        for my $site (tenant_web_domains($top)) {
+        for my $site (tenant_claim_sites($top)) {
             my (undef, $all, $errors) = tenant_site_log_discovery($site);
             # A vhost that cannot be read could write to any log: no grant can be proven exclusive meanwhile.
             $claims{'incomplete'} = 1 if grep { !/\AAmbiguous account log path/ } @$errors;
@@ -1864,9 +1876,9 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my $converge = $mode eq 'verify';
     # Exactly one top-level account may hold the name; an ambiguous match is refused like an unknown one.
     my @tops = grep { $_->{'dom'} eq $name && !$_->{'parent'} && !$_->{'alias'} } &list_domains();
-    # The node's host-default domain is never a customer account, whatever it looks like.
-    @tops = grep { !tenant_host_default($_) } @tops;
-    my $top = @tops == 1 ? $tops[0] : undef;
+    # The node's host-default domain is never a customer account, whatever it looks like; a second record of the same
+    # name keeps the match ambiguous.
+    my $top = @tops == 1 && !tenant_host_default($tops[0]) ? $tops[0] : undef;
     my $id = $top ? $top->{'id'} : '';
     unless ($top) {
         print "PRAHO_TENANT_VERIFY ", $json->encode({

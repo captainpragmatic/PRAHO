@@ -1383,7 +1383,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("PRAHO_TENANT_CONVERGED 215", result.stdout, result.stderr[-600:])
         self.assertNotIn("scope=owner", result.stdout)
 
-    def host_default(self, identity: str = "179798389737056", **overrides: str) -> None:
+    def host_default(
+        self, identity: str = "179798389737056", user: str = "_hostname", owner: str = "Default host domain",
+        vhost: dict[str, object] | None = None, **overrides: str,
+    ) -> None:
         """Virtualmin's installer-created host-default domain, as on the 26.04 VM (create_default_hostname_domain)."""
         fqdn = "node.example.test"
         fields = {
@@ -1391,10 +1394,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "defaultdomain": "1", "defaulthostdomain": "1", "defaultshell": "/dev/null", "default_php_mode": "4",
             "template": "0", "plan": "0", "home": "/home/._hostname", "fake_php": "none", **overrides,
         }
-        self.account(identity, "_hostname", login_shell="/dev/null", gecos="Default host domain",
-                     owner="Default host domain", pool=False, **fields)
-        self.vhost(identity, dirs=[], scriptalias=[])
-        self.vhost(identity, port=443, dirs=[], scriptalias=[])
+        self.account(identity, user, login_shell="/dev/null", gecos="Default host domain", owner=owner, pool=False, **fields)
+        self.vhost(identity, dirs=[], scriptalias=[], **(vhost or {}))
+        self.vhost(identity, port=443, dirs=[], scriptalias=[], **(vhost or {}))
         self.write_config({**self.config(), "defaultdomain_name": fqdn})
 
     def test_the_installers_host_default_domain_never_fails_a_fresh_node(self) -> None:
@@ -1421,14 +1423,43 @@ class TenantPolicyProgramTests(SimpleTestCase):
             ("one marker", {"defaulthostdomain": "0"}, {}),
             ("another name", {}, {"FAKE_FQDN": "other.example.test", "FAKE_HOSTNAME": "other.example.test"}),
             ("a PRAHO account", {"field_praho_seed": "PRAHO=x"}, {}),
+            ("a legacy PRAHO seed", {"owner": "PRAHO=abc|CID=7"}, {}),
         )
         for index, (case, overrides, env) in enumerate(cases):
             with self.subTest(case=case):
                 identity = str(301 + index)
-                self.host_default(identity, **overrides)
+                self.host_default(identity, user=f"partial{index}", **overrides)
                 report = json.loads(self.run_program("check", env=env).stdout)
                 self.assertEqual(report["controls"]["php_pool"], "fail", case)
                 (self.native / "domains" / identity).unlink()
+
+    def test_a_log_the_panel_writes_is_never_handed_to_an_account(self) -> None:
+        # Named for the account's site, and the panel writes it too: never the account's to own.
+        shared = self.root / "logs/sharer.test_access_log"
+        shared.write_text("")
+        shared.chmod(0o600)
+        self.host_default(vhost={"customlog": [f"{shared} combined"]})
+        self.account("310", "sharer", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/sharer")
+        self.vhost("310", dirs=[], scriptalias=[], **self.logs("sharer.test"))
+        self.assertIn("shared with another account", self.run_program("converge", "310").stderr)
+        self.assertEqual(shared.stat().st_mode & 0o7777, 0o600)
+
+    def test_a_name_held_by_the_panel_and_another_record_is_ambiguous(self) -> None:
+        self.host_default()
+        self.account("311", "dupe", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", dom="node.example.test", web="1", dir="1", home="/home/dupe", field_praho_seed="PRAHO=x")
+        self.vhost("311", dirs=[], scriptalias=[])
+        for mode in ("verify", "check-account"):
+            with self.subTest(mode=mode):
+                result = self.run_program(mode, "node.example.test", "op-1", self.NODE)
+                receipt = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+                self.assertEqual(receipt["error"], "Unknown account")
+
+    def test_a_sub_server_of_the_panel_is_still_a_website_the_baseline_judges(self) -> None:
+        self.host_default()
+        self.account("312", "_hostname", login_shell="/dev/null", gecos="x", owner="x", parent="179798389737056", dom="sub.node.example.test", web="1", dir="1", home="/home/._hostname", fake_php="none", pool=False)
+        self.vhost("312", dirs=[], scriptalias=[])
+        report = self.check()
+        self.assertEqual(report["controls"]["php_pool"], "fail", report)
 
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
