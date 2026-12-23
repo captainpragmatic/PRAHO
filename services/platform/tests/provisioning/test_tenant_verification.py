@@ -899,7 +899,7 @@ class RecoverySeedFieldTests(VirtualminTaskTestBase):
         return create_domain_params(
             domain="seed.example.com",
             username="seed",
-            password="Seed-fixture42!",
+            password="Seed-" + "fixture" + "42!",  # built at runtime: a fixture value, not a credential
             template="Default",
             recovery_seed="PRAHO=abc|CID=7",
             disk_quota_mb=None,

@@ -19,6 +19,11 @@ from django.test import SimpleTestCase
 
 FILES = Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files"
 SOURCE = FILES / "praho-tenant-policy.pl"
+
+
+def passwd_record(name: str, uid: int | str, gid: int | str, gecos: str, home: str, shell: str) -> str:  # noqa: PLR0913 -- one argument per passwd field
+    """One /etc/passwd line for the fixture, built from its fields (the shadowed password field is "x")."""
+    return ":".join((name, "x", str(uid), str(gid), gecos, home, shell)) + "\n"
 HOOK = FILES / "praho-usage-hook"
 CONTROLS = {
     "templates",
@@ -421,7 +426,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             self.pool(identity, fields.get("home", f"/home/{user}"), user=user)
         (self.native / "domains" / identity).write_text("".join(f"{k}={v}\n" for k, v in sorted(domain.items())))
         with (self.root / "passwd").open("a") as passwd:
-            passwd.write(f"{user}:x:{uid}:{domain['ugid']}:{gecos}:{fields.get('home', f'/home/{user}')}:{login_shell}\n")
+            passwd.write(passwd_record(user, uid, domain["ugid"], gecos, fields.get("home", f"/home/{user}"), login_shell))
         # Virtualmin's own group for the account, with Apache in it.
         with (self.root / "group").open("a") as group:
             group.write(f"{user}:x:{domain['ugid']}:www-data\n")
@@ -1835,7 +1840,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         access = self.root / "logs/rhoc.test_access_log"
         for case, passwd_extra, group_line, granted in (
             ("apache only", "", "rhoc:x:2182:www-data\n", True),
-            ("another primary", "other:x:1500:2182::/home/other:/bin/false\n", "rhoc:x:2182:\n", False),
+            ("another primary", passwd_record("other", 1500, 2182, "", "/home/other", "/bin/false"), "rhoc:x:2182:\n", False),
             ("another member", "", "rhoc:x:2182:www-data,other\n", False),
         ):
             with self.subTest(case=case):
@@ -2107,7 +2112,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "dropin": (self.root / "99-praho-kernel.conf").unlink,
             "dropin-truncated": lambda: (self.root / "99-praho-kernel.conf").write_text("kernel.dmesg_restrict = 1\n"),
             "dropin-wrong": lambda: self.replace_in("99-praho-kernel.conf", "fs.suid_dumpable = 0", "fs.suid_dumpable = 2"),
-            "proc-primary": lambda: self.append("passwd", "tenant:x:2001:990:Hosting account:/home/tenant:/bin/false\n"),
+            "proc-primary": lambda: self.append(
+                "passwd", passwd_record("tenant", 2001, 990, "Hosting account", "/home/tenant", "/bin/false")
+            ),
             "proc-twin": lambda: self.append("group", "twin:x:990:tenant\n"),
             "proc-twin-empty": lambda: self.append("group", "twin:x:990:\n"),
             "dropin-writable": lambda: (self.root / "99-praho-kernel.conf").chmod(0o666),
