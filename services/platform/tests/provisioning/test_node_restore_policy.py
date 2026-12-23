@@ -13,6 +13,7 @@ from apps.provisioning.virtualmin_backup_service import RestoreConfig, restore_d
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_restore_policy import (
     inspect_web_archive,
+    is_source_rollback,
     prepare_restore_params,
     restore_destination_refusal,
     validate_source_rollback,
@@ -241,6 +242,43 @@ class SourceRollbackAdmissionTests(VirtualminTaskTestBase):
                 self.validate({**self.metadata, field: "other"})
         with self.assertRaises(ValidationError):
             self.validate(domain_id="")
+
+    def test_an_in_place_source_rollback_completes_on_a_node_with_no_tenant_program(self):
+        # The node is acknowledged as a source only: no tenant baseline, whatever its default profile says. Its
+        # permitted rollback is followed from admission through the restore's own verification step.
+        from apps.common.types import Ok  # noqa: PLC0415
+        from apps.provisioning.virtualmin_backup_service import VirtualminBackupService  # noqa: PLC0415
+        from apps.provisioning.virtualmin_node_capability import new_destination_refusal  # noqa: PLC0415
+        from tests.factories.node_security_factories import tenant_node  # noqa: PLC0415
+        from tests.mocks.virtualmin_mock import MockVirtualminGateway  # noqa: PLC0415
+
+        self.assertEqual(self.server.security_policy_version, "virtualmin-web-only-v3")
+        with patch(
+            "apps.provisioning.virtualmin_restore_policy._live_source_domain_id", return_value="1234567890"
+        ):
+            params = prepare_restore_params(
+                self.account, self.server, Path("/nonexistent"), self.metadata, source="/r/a.tar.gz", force=True
+            )
+        self.assertTrue(is_source_rollback(params))
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        with (
+            patch("apps.provisioning.virtualmin_service.VirtualminGateway", return_value=gateway),
+            patch("apps.provisioning.virtualmin_backup_service.VirtualminGateway", return_value=gateway),
+            patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+            tenant_node(verified=False, error="no tenant program") as node,
+        ):
+            verified = VirtualminBackupService(self.server)._verify_restored_domain(
+                self.server, self.account, source_rollback=is_source_rollback(params)
+            )
+        self.assertTrue(verified.is_ok(), verified)
+        node.assert_not_called()
+        self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
+        # The exception grants nothing else: no destination authority, and no ordinary restore to this node.
+        self.assertIsNotNone(new_destination_refusal(self.server))
+        self.assertIsNotNone(restore_destination_refusal(self.account, self.server, force=False))
 
     def test_website_repoint_revokes_original_source_rollback_authority(self):
         replacement = VirtualminServer.objects.create(hostname="replacement.example.test")

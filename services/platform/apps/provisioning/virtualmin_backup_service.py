@@ -1102,7 +1102,9 @@ class VirtualminBackupService:
 
             # Post-restore verification (uncertainty here is NOT a definite failure).
             self._update_restore_progress(restore_id, "verifying", 90)
-            verify = self._verify_restored_domain(target_server, account)
+            from .virtualmin_restore_policy import is_source_rollback  # noqa: PLC0415 -- app cycle
+
+            verify = self._verify_restored_domain(target_server, account, source_rollback=is_source_rollback(params))
             if verify.is_err():
                 return Err(
                     f"Restore issued but could not be verified: {verify.unwrap_err()}",
@@ -1243,7 +1245,9 @@ class VirtualminBackupService:
         parent = getattr(self, "_quota_parent_job", None)
         return True if parent is None else mark_parent_limits_issued(parent)
 
-    def _verify_restored_domain(self, target_server: VirtualminServer, account: VirtualminAccount) -> Result[None, str]:
+    def _verify_restored_domain(
+        self, target_server: VirtualminServer, account: VirtualminAccount, *, source_rollback: bool = False
+    ) -> Result[None, str]:
         from .virtualmin_migration_service import list_migration_domains  # noqa: PLC0415
 
         gateway = VirtualminGateway(VirtualminConfig(server=target_server))
@@ -1262,6 +1266,11 @@ class VirtualminBackupService:
         )
         if repaired.is_err():
             return Err(repaired.unwrap_err(), retriability=Retriability.UNKNOWN)
+        if source_rollback:
+            # An acknowledged source's in-place rollback (ADR-0060) restores the account the node already served, on
+            # a node that is no destination and carries no tenant program; its own contract was checked at admission.
+            logger.info("⏭️ [Restore] %s: in-place source rollback, no tenant verification", account.domain)
+            return Ok(None)
         from .tenant_verification import restore_operation, verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
         # A restored account (active or suspended) is held to the tenant baseline before the restore completes.

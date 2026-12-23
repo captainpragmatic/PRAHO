@@ -121,6 +121,14 @@ def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identit
     }
 
 
+def is_source_rollback(params: Mapping[str, object]) -> bool:
+    """Whether prepare_restore_params admitted this restore as an acknowledged source's in-place rollback.
+
+    Only that path selects every feature of the exact live domain (ADR-0060). It confers no destination authority.
+    """
+    return "all-features" in params
+
+
 def inplace_source_rollback_candidate(account: VirtualminAccount, server: VirtualminServer, *, force: bool) -> bool:
     """Admission exception only; execution still requires the exact live native domain ID."""
     return (
