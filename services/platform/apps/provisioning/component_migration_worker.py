@@ -208,6 +208,10 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             # owns a committed, unrestored account: the guard re-validates that first.
             with activation_guard(migration, token):
                 self._contain_refused_target(migration, token, refusal)
+            if refusal.startswith(_TRANSIENT_CHECK):
+                # Not judged yet: the checkpoint stands, and the resumed activation checks again, then converges the
+                # policy it decided (as the bridge and repoint steps defer).
+                raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
             raise ValueError(refusal)
         with activation_guard(migration, token):
             policy = self._converge_policy(migration, token, check_enabled=False)

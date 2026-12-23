@@ -39,6 +39,8 @@ from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning.test_virtualmin_tasks import VirtualminTaskTestBase
 
 REFUSED = {"verified": False, "drift": ["1001:php"], "error": ""}
+# The node could not judge the account yet: retried, never a refusal.
+BUSY = {"verified": False, "error": "Busy: a native operation still holds x"}
 GATEWAY = "apps.provisioning.virtualmin_service.VirtualminGateway"
 
 
@@ -93,10 +95,12 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         self.assertIs(result.retriability, Retriability.RETRIABLE)
 
     def test_a_pass_never_releases_a_refusal_recorded_while_it_ran(self) -> None:
-        VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="older")
+        from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
+
+        set_tenant_hold(self.account.pk, "older")
 
         def newer_refusal_meanwhile(_server, request, **_options):
-            VirtualminAccount.objects.filter(pk=self.account.pk).update(tenant_hold_reason="newer")
+            set_tenant_hold(self.account.pk, "newer")
             return self.receipt(operation=request["operation"])
 
         with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=newer_refusal_meanwhile):
@@ -104,6 +108,21 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         self.assertIs(result.retriability, Retriability.RETRIABLE)
         self.account.refresh_from_db()
         self.assertEqual(self.account.tenant_hold_reason, "newer")
+
+    def test_a_pass_never_releases_a_newer_refusal_with_the_same_reason(self) -> None:
+        from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
+
+        set_tenant_hold(self.account.pk, "drift")
+
+        def same_refusal_again(_server, request, **_options):
+            set_tenant_hold(self.account.pk, "drift")
+            return self.receipt(operation=request["operation"])
+
+        with patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=same_refusal_again):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "drift")
 
     def test_a_hold_and_its_audit_event_commit_together(self) -> None:
         from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
@@ -294,9 +313,10 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         with patch.object(virtualmin_tasks, "async_task", return_value="t") as enqueue:
             virtualmin_tasks.unsuspend_virtualmin_account_async(str(self.account.pk))
             virtualmin_tasks.reconcile_virtualmin_service_state_async(str(self.service.pk))
+        # Both may enable a held account, which is checked while disabled and again after the enable.
         for call in enqueue.call_args_list:
             self.assertEqual(
-                call.kwargs["timeout"], virtualmin_tasks.get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+                call.kwargs["timeout"], virtualmin_tasks.get_task_soft_time_limit() + 2 * TENANT_VERIFY_TIMEOUT
             )
         self.assertGreaterEqual(virtualmin_pair_restore.PAIR_VERIFY_MARGIN_SECONDS, 300 + TENANT_VERIFY_TIMEOUT)
         self.assertGreaterEqual(migration_enabled_state._MIN_POLICY_TASK_SECONDS, 600)
@@ -349,6 +369,26 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertFalse(gateway.domain_state_of("new.example.com").enabled)
         self.assertIs(job.result["re_disabled"], True)
 
+    def test_a_fresh_create_the_node_could_not_judge_yet_is_contained_and_retried_never_held(self) -> None:
+        service = Service.objects.create(
+            customer=self.customer, service_plan=self.plan, currency=self.currency, service_name="busy.example.com",
+            domain="busy.example.com", username="busyuser", billing_cycle="monthly", price=Decimal("10.00"),
+            status="active",
+        )
+        data = VirtualminAccountCreationData(
+            service=service, domain="busy.example.com", template="Default Settings", server=self.server
+        )
+        gateway = MockVirtualminGateway()
+        with patch(GATEWAY, return_value=gateway), tenant_node(**BUSY):
+            result = VirtualminProvisioningService(self.server).create_virtualmin_account(data)
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
+        job = VirtualminProvisioningJob.objects.get(account__domain="busy.example.com", operation="create_domain")
+        self.assertEqual(job.status, "failed")
+        self.assertIsNotNone(job.next_retry_at)
+        self.assertEqual(job.account.tenant_hold_reason, "")
+        self.assertFalse(gateway.domain_state_of("busy.example.com").enabled)
+        self.assertEqual(len(gateway.get_calls("delete-domain")), 0)
+
     def test_only_an_explicit_disable_counts_as_contained(self) -> None:
         # A bare JSON answer with no success marker is ambiguous: the domain is left for an operator, never recorded
         # as contained.
@@ -396,6 +436,19 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(len(gateway.get_calls("create-domain")), 0)
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         self.assertIs(job.result["re_disabled"], True)
+
+    def test_an_adoption_the_node_could_not_judge_yet_is_contained_and_retried_never_held(self) -> None:
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        job = self._failed_job(status="pending", retry_count=1, claimed_at=timezone.now())
+        with patch(GATEWAY, return_value=gateway), tenant_node(**BUSY):
+            self.assertFalse(retry_virtualmin_job(str(job.id))["success"])
+        job.refresh_from_db()
+        self.account.refresh_from_db()
+        self.assertEqual(job.status, "failed")
+        self.assertIsNotNone(job.next_retry_at)
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
 
     def test_a_create_or_adoption_whose_limits_fail_parks_without_serving(self) -> None:
         limits = "apps.provisioning.hosting_limit_execution.ensure_managed_limits"
@@ -452,7 +505,9 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         with patch(GATEWAY, return_value=gateway), tenant_node():
             self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
         unsuspend = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
-        self.assertEqual(unsuspend.parameters["task_budget_seconds"], get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(
+            unsuspend.parameters["task_budget_seconds"], get_task_soft_time_limit() + 2 * TENANT_VERIFY_TIMEOUT
+        )
         # An explicit enqueue snapshot is kept as it is, and an ungated operation gets no allowance.
         self.assertEqual(
             VirtualminProvisioningService(self.server, task_budget_seconds=777)._job_parameters({}, verified=True),
@@ -673,6 +728,63 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
         self.assertEqual(self.account.status, "suspended")
         self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
         self.assertEqual(len(gateway.get_calls("enable-domain")), 1)
+
+    def test_a_restore_the_node_could_not_judge_yet_waits_disabled_and_is_rechecked_never_held(self) -> None:
+        listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, username=self.account.virtualmin_username)
+        with (
+            patch(GATEWAY, return_value=gateway),
+            patch("apps.provisioning.virtualmin_migration_service.list_migration_domains", return_value=listing),
+            patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+            patch("apps.provisioning.virtualmin_tasks.schedule") as recheck,
+            tenant_node(**BUSY),
+        ):
+            restored = VirtualminBackupService(self.server)._verify_restored_domain(self.server, self.account)
+        self.assertTrue(restored.is_ok(), restored)
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual((self.account.status, self.account.tenant_hold_reason), ("suspended", ""))
+        recheck.assert_called_once()
+
+    def test_an_import_or_recovery_the_node_could_not_judge_yet_waits_and_holds_nothing(self) -> None:
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        migration = SimpleNamespace(
+            pk=uuid.uuid4(), account=self.account, account_id=self.account.pk, target_server=self.server,
+            target_server_id=self.server.pk, cutover_committed_at=timezone.now(), contract="cutover",
+        )
+        for name, service, module in (
+            ("migration", VirtualminMigrationService(), "virtualmin_migration_service"),
+            ("recovery", VirtualminRecoveryService(), "virtualmin_recovery_service"),
+        ):
+            with (
+                self.subTest(path=name),
+                patch(f"apps.provisioning.{module}.destination_refusal", return_value=None, create=True),
+                patch("apps.provisioning.hosting_limit_execution.ensure_managed_limits", return_value=Ok(False)),
+                patch.object(type(service), "_move", autospec=True) as moved,
+                tenant_node(**BUSY),
+                self.assertRaises(MigrationDeferredError),
+            ):
+                service._activate(migration, uuid.uuid4())
+            moved.assert_not_called()
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.tenant_hold_reason, "", name)
+
+    def test_an_enable_is_budgeted_for_both_of_its_checks(self) -> None:
+        from apps.provisioning.tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
+        from apps.provisioning.virtualmin_tasks import get_task_soft_time_limit  # noqa: PLC0415
+
+        # A held account is checked while disabled and again after the enable.
+        self.account.status = "suspended"
+        self.account.tenant_hold_reason = "drift"
+        self.account.save(update_fields=["status", "tenant_hold_reason"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node():
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertEqual(job.parameters["task_budget_seconds"], get_task_soft_time_limit() + 2 * TENANT_VERIFY_TIMEOUT)
 
     def test_a_restore_is_never_verified_without_the_node_receipt(self) -> None:
         listing = Ok([{"domain": self.account.domain, "username": self.account.virtualmin_username}])

@@ -367,6 +367,9 @@ class VirtualminRecoveryService(VirtualminMigrationService):
         # The imported account is held to the tenant baseline before the target serves it (ADR-0078). A failed or
         # unknown verification is never deferred into a retry loop: the migration waits for an operator.
         tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
+        if tenancy.is_err() and getattr(tenancy, "retriability", None) is Retriability.RETRIABLE:
+            # The node could not judge it yet: the step waits with the target still inactive, and checks again.
+            raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), tenancy.unwrap_err())
         if tenancy.is_err():
             if getattr(tenancy, "retriability", None) is not Retriability.RETRIABLE:
                 # A refusal of the committed account is durable evidence: its next enable verifies first.

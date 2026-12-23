@@ -1498,7 +1498,7 @@ check. The script does not roll back a partially restored database automatically
 
 `virtualmin_harden.yml` converges the tenant baseline on a Virtualmin node whose selected profile carries it
 (`virtualmin-web-only-v3`, `virtualmin-web-only-v3+crowdsec-v1`). A node on a base profile is hardened without it and
-moves no account. Moving a node to the tenant profile, and the deploy order around migrations 0048 and 0049, are in ADR-0078
+moves no account. Moving a node to the tenant profile, and the deploy order around migrations 0048 to 0050, are in ADR-0078
 "Deploying and rolling back"; follow that procedure, and complete the reconciliation checklist of ADR-0078
 section 6 before selecting each node's tenant profile. Plan for the first tenant run on an existing node:
 - It restarts Apache, for its new `UMask=0027`, and PHP-FPM, for `99-praho.ini` and the reverted `php.ini` lines.

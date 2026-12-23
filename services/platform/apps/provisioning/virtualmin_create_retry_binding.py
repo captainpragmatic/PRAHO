@@ -12,7 +12,7 @@ from uuid import UUID
 from django.db import models, transaction
 from django.utils import timezone
 
-from apps.common.types import Err, Ok, Result
+from apps.common.types import Err, Ok, Result, Retriability
 
 from .virtualmin_create_retry_policy import creation_service_binding_matches
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
@@ -146,6 +146,33 @@ def park_changed_binding(
                     },
                 },
             )
+
+
+def defer_unverified_binding(
+    binding: CreateRetryBinding,
+    job_id: UUID,
+    *,
+    native_outcome: str,
+    reason: str,
+    response_data: dict[str, Any] | None = None,
+) -> None:
+    """The node could not judge the created account yet: retried later (it is contained meanwhile), never parked.
+
+    Only the original delivery is touched, as when parking. Once its retries are spent it parks for review instead.
+    """
+    with transaction.atomic():
+        VirtualminAccount.objects.select_for_update().get(pk=binding.account_id)
+        job = VirtualminProvisioningJob.objects.select_for_update().get(pk=job_id)
+        current = (
+            job.status == binding.job_status
+            and job.claimed_at == binding.claimed_at
+            and job.started_at == binding.started_at
+        )
+        # Attempts left (can_retry also requires the failed state this sets).
+        if current and job.retry_count < job.max_retries:
+            job.mark_failed(reason, {**job.result, **(response_data or {})}, retriability=Retriability.RETRIABLE)
+            return
+    park_changed_binding(binding, job_id, native_outcome=native_outcome, reason=reason, response_data=response_data)
 
 
 def settle_retry_created(

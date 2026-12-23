@@ -134,11 +134,13 @@ selected after the caller loaded the node is the one judged.
 A receipt that only says the node could not judge yet is not a refusal: its deadline passed on a lock, a native
 operation still held the account, or a component fence was being changed. Such a result is retriable:
 
-- a committed target is left as it is and checked again on the next reconcile;
-- a component step is deferred;
+- a committed target is left as it is and checked again shortly;
+- a create or adoption is contained and its job retried, parking for review only once its retries are spent;
+- a restore stands, the account waits disabled, and a reconcile brings it back through the gated enable;
+- a migration, recovery or component activation is deferred with its target inactive or contained;
 - a step that has just enabled something still undoes it.
 
-Nothing is held against the account for it.
+Nothing is held against the account for it, unless the undo did not take.
 
 **The tenant hold.** An account its node refused carries the refusal in `VirtualminAccount.tenant_hold_reason`
 (migration 0049). The field is set only by the tenant gate, by `set_tenant_hold`:
@@ -150,7 +152,8 @@ Nothing is held against the account for it.
 
 A check the node could not answer yet sets nothing, and a restore onto another node leaves the account's own hold
 and status alone. Only a passing receipt from the account's node clears it (`verify_account_tenancy`), and only
-the hold that was there when the check began: a refusal recorded while the check ran is newer evidence, so it stays
+the hold revision that was there when the check began (`tenant_hold_generation`, advanced by every refusal, even one
+with the same reason, migration 0050): a refusal recorded while the check ran is newer evidence, so it stays
 and the caller does not enable. A refused enable whose re-disable did not take is recorded `active` with the hold,
 so the contain branch disables it. A held account in a component move is activated disabled, and enabled only once
 the check passes. Every change is audited as
@@ -265,7 +268,8 @@ A tenant node is never moved back to a base profile.
 
 Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
 drops `legacy_security_admission`. The same release adds `provisioning.0049_virtualminaccount_tenant_hold_reason`
-(an empty-default column) and `audit.0027_tenant_hold_actions` (two audit action choices). Both are additive and run
+(an empty-default column), `provisioning.0050_virtualminaccount_tenant_hold_generation` (a zero-default column)
+and `audit.0027_tenant_hold_actions` (two audit action choices). Both are additive and run
 in step 3 with 0048. Deploy order:
 
 1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps, the
@@ -277,7 +281,7 @@ in step 3 with 0048. Deploy order:
    (no verified review): deferred, parked or in-flight migrations, restores and recoveries. Finish or resolve them
    on the old release; after the migration such a node has no destination authority at all.
 2. Stop every old Platform process, web and workers, so nothing reads the server table while its column is dropped.
-3. Migrate (0048, 0049 and the audit migration together), then start Platform and its workers. Existing nodes with a valid verified review keep their base-profile
+3. Migrate (0048, 0049, 0050 and the audit migration together), then start Platform and its workers. Existing nodes with a valid verified review keep their base-profile
    selection and keep finishing the work bound to them; they take no new work.
 4. Move nodes to the tenant profile one at a time through the reviewed hardening workflow of the new release:
    select the profile, inspect, approve and apply the reviewed hardening, then confirm the node is `verified_web`.

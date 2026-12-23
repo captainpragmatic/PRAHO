@@ -35985,3 +35985,7 @@ msgstr "De ce a refuzat nodul izolarea acestui cont (ADR-0078). Setat doar de ve
 #: apps/provisioning/tenant_verification.py:230
 msgid "The account's tenant hold changed while it was being checked; it is checked again."
 msgstr "Blocarea pentru izolarea contului s-a schimbat în timpul verificării; contul este verificat din nou."
+
+#: apps/provisioning/virtualmin_models.py:417
+msgid "Advanced by every tenant refusal, even one with the same reason: a passing check releases only the hold revision that was current when it began"
+msgstr "Crește la fiecare refuz al izolării contului, chiar și cu același motiv: o verificare reușită ridică doar revizia blocării care era curentă când a început"

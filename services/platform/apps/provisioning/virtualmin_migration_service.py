@@ -1196,7 +1196,7 @@ class VirtualminMigrationService:
                 current_domains=F("current_domains") + 1, updated_at=timezone.now()
             )
 
-    def _activate(self, migration: VirtualminMigration, token: UUID) -> None:
+    def _activate(self, migration: VirtualminMigration, token: UUID) -> None:  # noqa: C901 -- one outcome per gate
         if refusal := destination_refusal(migration.target_server):
             raise ValueError(refusal)
         from .hosting_limit_execution import (  # noqa: PLC0415 -- Current canonical-target policy completion barrier.
@@ -1211,6 +1211,9 @@ class VirtualminMigrationService:
         # The imported account is held to the tenant baseline before the target serves it (ADR-0078). A failed or
         # unknown verification is never deferred into a retry loop: the migration waits for an operator.
         tenancy = verify_account_tenancy(migration.target_server, migration.account.domain, str(migration.pk))
+        if tenancy.is_err() and getattr(tenancy, "retriability", None) is Retriability.RETRIABLE:
+            # The node could not judge it yet: the step waits with the target still inactive, and checks again.
+            raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), tenancy.unwrap_err())
         if tenancy.is_err():
             committed = VirtualminAccount.objects.filter(
                 pk=migration.account_id, server_id=migration.target_server_id

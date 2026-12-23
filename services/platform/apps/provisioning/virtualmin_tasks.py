@@ -36,7 +36,7 @@ from .security_utils import (
     log_security_event_safe,
     sanitize_log_parameters,
 )
-from .tenant_verification import TENANT_VERIFY_TIMEOUT
+from .tenant_verification import TENANT_ENABLE_VERIFY_TIMEOUT, TENANT_VERIFY_TIMEOUT
 from .virtualmin_drain_service import NodeDrainService
 from .virtualmin_migration_models import NodeDrain, account_blocks_reconcile
 from .virtualmin_models import (
@@ -1418,7 +1418,7 @@ def reconcile_virtualmin_service_state(  # noqa: PLR0911  # Convergence matrix: 
             task_budget_seconds=(
                 task_budget_seconds
                 if task_budget_seconds is not None
-                else get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+                else get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
             ),
         )
         if committed_policy is not None:
@@ -1634,8 +1634,8 @@ def reconcile_divergent_services_task() -> dict[str, Any]:
 
 def reconcile_virtualmin_service_state_async(service_id: str) -> str:
     """Queue Virtualmin state reconciliation for a service."""
-    # An enable it issues is verified on the node before the account is active (ADR-0078).
-    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+    # An enable it issues is verified on the node before the account is active, twice when held (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state",
         service_id,
@@ -1650,7 +1650,7 @@ TENANT_RECHECK_SECONDS = 60
 
 def schedule_reconcile_recheck(service_id: str) -> bool:
     """Reconcile the service again shortly, for a tenant check the node could not answer yet. Never raises."""
-    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
     due = timezone.now() + timedelta(seconds=TENANT_RECHECK_SECONDS)
     try:
         schedule(
@@ -2104,7 +2104,11 @@ def process_failed_virtualmin_jobs(*, observed_job_id: str = "") -> dict[str, An
                             default_task_budget = get_task_time_limit()
                         # A retried create, enable or restore verifies its account on the node too (ADR-0078).
                         dispatch_timeout = default_task_budget + (
-                            TENANT_VERIFY_TIMEOUT if job.operation in VERIFIED_OPERATIONS else 0
+                            TENANT_ENABLE_VERIFY_TIMEOUT
+                            if job.operation == "unsuspend_domain"
+                            else TENANT_VERIFY_TIMEOUT
+                            if job.operation in VERIFIED_OPERATIONS
+                            else 0
                         )
                         job.parameters = {**job.parameters, "task_budget_seconds": dispatch_timeout}
                         if not VirtualminProvisioningJob.objects.filter(
@@ -2226,8 +2230,8 @@ def suspend_virtualmin_account_async(account_id: str, reason: str = "") -> str:
 
 def unsuspend_virtualmin_account_async(account_id: str) -> str:
     """Queue Virtualmin account unsuspension task."""
-    # The enable is verified on the node before the account is active (ADR-0078).
-    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+    # The enable is verified on the node before the account is active, twice when held (ADR-0078).
+    budget = get_task_soft_time_limit() + TENANT_ENABLE_VERIFY_TIMEOUT
     return async_task(
         "apps.provisioning.virtualmin_tasks.unsuspend_virtualmin_account",
         account_id,

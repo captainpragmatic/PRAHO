@@ -169,6 +169,7 @@
     "services/platform/apps/provisioning/migrations/0047_staged_archive_cleanup.py": "dbf5253206dc048e68b537b799654f08ee7bc5b68e60fc9fb96c9d7a1efb799d",
     "services/platform/apps/provisioning/migrations/0048_tenant_profile_default_and_no_legacy_admission.py": "a1c62a025e5be4681b88dfb7759abcd13f93fe9f82372d6d8cffeef2ffa7a47f",
     "services/platform/apps/provisioning/migrations/0049_virtualminaccount_tenant_hold_reason.py": "b28c86e11123899ee226f4cc8f6434d993f097c5a2e01f22e2b791c4aed99287",
+    "services/platform/apps/provisioning/migrations/0050_virtualminaccount_tenant_hold_generation.py": "dd0f9ae5244d82079877cc57d7b6ba3bee0640315f50d22274e6ee8482f36bfe",
     "services/platform/apps/security/migrations/0001_initial.py": "9ac8ff6a7df2ad1fc63a6347f38bae4bb6ad67fead62219f0c6e975ec2ec200a",
     "services/platform/apps/security/migrations/0002_actions.py": "3f864099e603c43882f95a69401af9890e0745d8c50add9c0a846f530e00f6f9",
     "services/platform/apps/security/migrations/0002_customer_ip_observations.py": "3b8d89961adadb9a8e49cb2ad266c1cbfa60d8d46522ef49e3dd42023f4b4344",

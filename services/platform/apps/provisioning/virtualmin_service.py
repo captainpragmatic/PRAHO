@@ -47,6 +47,7 @@ from .virtualmin_create_retry_binding import (
     CreateRetryBinding,
     binding_current,
     create_binding_snapshot,
+    defer_unverified_binding,
     park_changed_binding,
     password_fingerprint,
     retry_binding,
@@ -265,21 +266,21 @@ class VirtualminProvisioningService:
         self._task_budget_seconds = task_budget_seconds
 
     def _job_parameters(
-        self, parameters: dict[str, object], *, soft_limit: bool = False, verified: bool = False
+        self, parameters: dict[str, object], *, soft_limit: bool = False, verified: bool = False, enable: bool = False
     ) -> dict[str, object]:
         """Persist the worker's enqueue snapshot; direct callers resolve before job creation.
 
         verified: the operation runs the tenant gate (create, unsuspend). A direct caller's budget then includes that
         check, as the async enqueuers' snapshot already does, because a retry and the stale-claim sweep read it.
         """
-        from .tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415 -- app cycle
+        from .tenant_verification import TENANT_ENABLE_VERIFY_TIMEOUT, TENANT_VERIFY_TIMEOUT  # noqa: PLC0415
         from .virtualmin_tasks import get_task_soft_time_limit, get_task_time_limit  # noqa: PLC0415
 
         budget = self._task_budget_seconds
         if budget is None:
-            budget = (get_task_soft_time_limit() if soft_limit else get_task_time_limit()) + (
-                TENANT_VERIFY_TIMEOUT if verified else 0
-            )
+            # enable: a held account is checked while disabled and again after the enable, so twice the bound.
+            check = TENANT_ENABLE_VERIFY_TIMEOUT if enable else TENANT_VERIFY_TIMEOUT if verified else 0
+            budget = (get_task_soft_time_limit() if soft_limit else get_task_time_limit()) + check
         return {**parameters, "task_budget_seconds": budget}
 
     def _get_gateway(
@@ -690,7 +691,7 @@ class VirtualminProvisioningService:
             )
         return params
 
-    def _execute_domain_creation(  # noqa: PLR0911, PLR0912, PLR0915 -- Verified create, native quota, tenant gate and canonical ownership commit.
+    def _execute_domain_creation(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- Verified create, native quota, tenant gate and canonical ownership commit.
         self,
         account: VirtualminAccount,
         job: VirtualminProvisioningJob,
@@ -769,9 +770,20 @@ class VirtualminProvisioningService:
                         return Err(quotas.unwrap_err(), retriability=Retriability.UNKNOWN)
                     # The account serves only once its node shows it converged to the tenant baseline (ADR-0078).
                     # The domain is kept: a failed or unknown verification parks the job for an operator.
-                    tenancy_refusal, unverified = self._created_tenancy(
+                    tenancy_refusal, transient, unverified = self._created_tenancy(
                         account, job, dispatched, retry=settle_created is not None
                     )
+                    if tenancy_refusal is not None and transient:
+                        # The node could not judge it yet: not serving meanwhile, retried later, nothing held.
+                        contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
+                        defer_unverified_binding(
+                            created_binding,
+                            job.pk,
+                            native_outcome="created",
+                            reason=tenancy_refusal,
+                            response_data={**response.data, "re_disabled": contained},
+                        )
+                        return Err(tenancy_refusal, retriability=Retriability.RETRIABLE)
                     if tenancy_refusal is not None:
                         # Kept for the operator, but not serving while it waits, and held for its next enable.
                         contained = contain_unverified_domain(dispatched, account.domain, job.correlation_id)
@@ -1389,7 +1401,7 @@ class VirtualminProvisioningService:
                 operation="unsuspend_domain",
                 server=account.server,
                 account=account,
-                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True, verified=True),
+                parameters=self._job_parameters({"domain": account.domain}, soft_limit=True, enable=True),
                 correlation_id=f"unsuspend_domain_{account.id}",
             )
             from apps.infrastructure.node_maintenance_gate import begin_account_job  # noqa: PLC0415  # Native admission
@@ -1808,7 +1820,16 @@ class VirtualminProvisioningService:
                 )
                 return Err(verified.unwrap_err(), retriability=Retriability.UNKNOWN)
         # An adopted domain is held to the same tenant baseline as a fresh one before it serves (ADR-0078).
-        refusal, unverified = VirtualminProvisioningService._created_tenancy(account, job, job.server, retry=True)
+        refusal, transient, unverified = VirtualminProvisioningService._created_tenancy(
+            account, job, job.server, retry=True
+        )
+        if refusal is not None and transient:
+            # Not judged yet: contained, retried later, nothing held.
+            contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
+            defer_unverified_binding(
+                binding, job.pk, native_outcome="adopted", reason=refusal, response_data={"re_disabled": contained}
+            )
+            return Err(refusal, retriability=Retriability.RETRIABLE)
         if refusal is not None:
             contained = contain_unverified_domain(job.server, account.domain, job.correlation_id)
             set_tenant_hold(account.pk, refusal)
@@ -1903,21 +1924,22 @@ class VirtualminProvisioningService:
     @staticmethod
     def _created_tenancy(
         account: VirtualminAccount, job: VirtualminProvisioningJob, server: VirtualminServer, *, retry: bool
-    ) -> tuple[str | None, dict[str, str | bool]]:
-        """Verify a created or adopted account; (refusal, settlement marker).
+    ) -> tuple[str | None, bool, dict[str, str | bool]]:
+        """Verify a created or adopted account; (refusal, whether it is only "not judged yet", settlement marker).
 
         The policy is read after the node answered: a retry whose intent was revoked meanwhile settles whatever the
         verdict, so the claim-bound OFF turns it off, and the marker makes a later restoration verify before it serves.
         """
         tenancy = verify_account_tenancy(server, account.domain, str(job.pk))
         if tenancy.is_ok():
-            return None, {}
+            return None, False, {}
+        transient = getattr(tenancy, "retriability", None) is Retriability.RETRIABLE
         if retry and not create_retry_policy(account, job).allowed:
             # Settled whatever the verdict, but never serving meanwhile: the exact domain is disabled now, and the
             # settled account is held suspended, so restored intent can reach it only through the gated enable.
             contained = contain_unverified_domain(server, account.domain, job.correlation_id)
-            return None, {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
-        return tenancy.unwrap_err(), {}
+            return None, False, {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
+        return tenancy.unwrap_err(), transient, {}
 
     @staticmethod
     def _hold_unverified(account: VirtualminAccount, result: dict[str, Any]) -> bool:

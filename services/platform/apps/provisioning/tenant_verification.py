@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 # 300 s deadline; then one account's converge and the SSH around it. Every worker that runs a gated step budgets
 # this on top of its own work (virtualmin_tasks, migration_enabled_state, virtualmin_pair_restore).
 TENANT_VERIFY_TIMEOUT = 600
+# An enable may check twice: a held account is verified while still disabled, and every enable again afterwards.
+TENANT_ENABLE_VERIFY_TIMEOUT = 2 * TENANT_VERIFY_TIMEOUT
 
 # The display text of a held account's status message. The hold itself is VirtualminAccount.tenant_hold_reason,
 # which no lifecycle writer touches (ADR-0078): only set_tenant_hold sets it, and only a passing receipt clears it.
@@ -57,10 +60,15 @@ def set_tenant_hold(account_id: UUID | str, refusal: str) -> None:
     reason = refusal[:255] or "refused"
     with transaction.atomic():
         account = VirtualminAccount.objects.select_for_update(no_key=True).filter(pk=account_id).first()
-        if account is None or account.tenant_hold_reason == reason:
+        if account is None:
             return
         previous = account.tenant_hold_reason
-        VirtualminAccount.objects.filter(pk=account_id).update(tenant_hold_reason=reason, updated_at=timezone.now())
+        # Every refusal is a new revision, even with the same words: a pass taken before it can no longer release it.
+        VirtualminAccount.objects.filter(pk=account_id).update(
+            tenant_hold_reason=reason, tenant_hold_generation=F("tenant_hold_generation") + 1, updated_at=timezone.now()
+        )
+        if previous == reason:
+            return
         AuditService.log_simple_event(
             "tenant_hold_set",
             content_object=account,
@@ -71,13 +79,15 @@ def set_tenant_hold(account_id: UUID | str, refusal: str) -> None:
         )
 
 
-def _holds_before(server: VirtualminServer, domain: str) -> dict[Any, str]:
+def _holds_before(server: VirtualminServer, domain: str) -> dict[Any, int]:
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
-    return dict(VirtualminAccount.objects.filter(domain=domain, server=server).values_list("pk", "tenant_hold_reason"))
+    return dict(
+        VirtualminAccount.objects.filter(domain=domain, server=server).values_list("pk", "tenant_hold_generation")
+    )
 
 
-def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, str] | None = None) -> bool:
+def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, int] | None = None) -> bool:
     """Release the holds a passing check answers for; False if a hold changed while the check ran.
 
     Only the node that hosts the account releases its hold, and only the hold that was there when the check began: a
@@ -89,14 +99,14 @@ def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, 
 
     settled = True
     for account in VirtualminAccount.objects.filter(domain=domain, server=server).exclude(tenant_hold_reason=""):
-        reason = account.tenant_hold_reason
-        if before is not None and before.get(account.pk, "") != reason:
+        reason, generation = account.tenant_hold_reason, account.tenant_hold_generation
+        if before is not None and before.get(account.pk) != generation:
             settled = False
             continue
         with transaction.atomic():
-            cleared = VirtualminAccount.objects.filter(pk=account.pk, server=server, tenant_hold_reason=reason).update(
-                tenant_hold_reason="", updated_at=timezone.now()
-            )
+            cleared = VirtualminAccount.objects.filter(
+                pk=account.pk, server=server, tenant_hold_generation=generation
+            ).update(tenant_hold_reason="", updated_at=timezone.now())
             if cleared:
                 AuditService.log_simple_event(
                     "tenant_hold_cleared",

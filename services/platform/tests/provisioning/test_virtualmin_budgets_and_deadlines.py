@@ -182,9 +182,9 @@ class ProvisioningDeepReviewTests(TestCase):
                 self.account.refresh_from_db()
                 self.assertEqual(self.account.status, "active")
 
-    def run_queued(self, enqueue: Callable[[], str], *, verified: bool = False) -> None:
-        # A step that ends in the tenant verify call budgets that call on top (ADR-0078).
-        expected = 7200 + (TENANT_VERIFY_TIMEOUT if verified else 0)
+    def run_queued(self, enqueue: Callable[[], str], *, verified: bool = False, enable: bool = False) -> None:
+        # A step that ends in the tenant verify call budgets that call on top (ADR-0078); an enable may check twice.
+        expected = 7200 + (2 * TENANT_VERIFY_TIMEOUT if enable else TENANT_VERIFY_TIMEOUT if verified else 0)
         self.set_value("provisioning.task_time_limit", 7200)
         self.set_value("provisioning.task_soft_time_limit", 7200)
         task_id = enqueue()
@@ -226,7 +226,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_unsuspend_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)), verified=True)
+        self.run_queued(lambda: unsuspend_virtualmin_account_async(str(self.account.pk)), enable=True)
 
     def test_queued_delete_persists_enqueue_budget_before_recovery(self) -> None:
         self.account.status = "error"
@@ -236,7 +236,7 @@ class ProvisioningDeepReviewTests(TestCase):
     def test_queued_reconciliation_persists_enqueue_budget(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])
-        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)), verified=True)
+        self.run_queued(lambda: reconcile_virtualmin_service_state_async(str(self.service.pk)), enable=True)
 
     def test_reprovision_producer_persists_budget_before_recovery(self) -> None:
         self.set_value("provisioning.task_time_limit", 7200)

@@ -294,6 +294,29 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertEqual(actions[0], ("target_activate", False))
         self.assertIn(("target_policy", True), actions[1:])
 
+    def test_an_activation_the_node_could_not_check_yet_is_contained_and_deferred_never_held(self):
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        self._activating()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            tenant_node(verified=False, error="Lock busy: /var/lib/praho/tenant/lock"),
+            self.assertRaises(MigrationDeferredError),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        # The node activated it, so it is switched off meanwhile; the checkpoint stands for the resumed activation.
+        self.assertEqual(actions, [("target_activate", True), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_activation_native_complete"], True)
+
     def test_a_refusal_after_the_worker_lost_the_account_imposes_nothing(self):
         from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
 

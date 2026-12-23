@@ -1281,14 +1281,25 @@ class VirtualminBackupService:
         # A restored account (active or suspended) is held to the tenant baseline before the restore completes.
         tenancy = verify_account_tenancy(target_server, account.domain, restore_operation(account, target_server))
         if tenancy.is_err():
+            transient = getattr(tenancy, "retriability", None) is Retriability.RETRIABLE
             # The restored content is kept for review, but does not serve while it waits.
-            contained = self._hold_restored(target_server, account, tenancy.unwrap_err())
+            contained = self._hold_restored(target_server, account, tenancy.unwrap_err(), hold=not transient)
+            if transient and contained:
+                # The node could not judge it yet: the restore stands, the account waits disabled, and the reconcile
+                # brings it back only through the gated enable, which verifies it (and holds it on a refusal).
+                from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle
+
+                if account.service_id:
+                    schedule_reconcile_recheck(str(account.service_id))
+                return Ok(None)
             suffix = "" if contained else " (the domain could not be disabled: contain it by hand)"
             return Err(tenancy.unwrap_err() + suffix, retriability=Retriability.UNKNOWN)
         return Ok(None)
 
     @staticmethod
-    def _hold_restored(target_server: VirtualminServer, account: VirtualminAccount, refusal: str) -> bool:
+    def _hold_restored(
+        target_server: VirtualminServer, account: VirtualminAccount, refusal: str, *, hold: bool = True
+    ) -> bool:
         """Disable a restored domain that is not cleared to serve, hold it, and record what the node now shows.
 
         The hold (ADR-0078) makes its next enable verify first while disabled; a confirmed disable is recorded as the
@@ -1302,7 +1313,8 @@ class VirtualminBackupService:
         # and the account's own hold and status stay as they are.
         if not VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).exists():
             return contained
-        set_tenant_hold(account.pk, refusal)
+        if hold:
+            set_tenant_hold(account.pk, refusal)
         if contained:
             VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).update(  # fsm-bypass: observed
                 status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()

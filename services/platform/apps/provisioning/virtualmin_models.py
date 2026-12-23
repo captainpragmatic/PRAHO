@@ -410,6 +410,14 @@ class VirtualminAccount(models.Model):
             "by a passing check; while set, the account is enabled only after its node verifies it while disabled"
         ),
     )
+    tenant_hold_generation = models.PositiveBigIntegerField(
+        default=0,
+        editable=False,
+        help_text=_(
+            "Advanced by every tenant refusal, even one with the same reason: a passing check releases only the hold "
+            "revision that was current when it began"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )
