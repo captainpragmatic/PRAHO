@@ -1320,6 +1320,24 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertFalse((self.root / "tenant/deferred/207").exists())
         self.assertTrue((self.root / "tenant/dirty/207").exists())
 
+    def test_an_explicit_repair_of_an_incomplete_unseeded_record_is_not_reported_as_converged(self) -> None:
+        # No seed, so the bulk repairs treat it as not PRAHO's; an operator naming it still learns what it is, and
+        # nothing is recorded that would change admission.
+        self.account("208", "partial0", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/partial0")
+        native = self.native / "domains/208"
+        native.write_text(native.read_text().replace("unix=1", "unix=0"))
+        result = self.run_program("converge", "208")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("PRAHO_TENANT_CONVERGED", result.stdout)
+        self.assertIn("not a complete hosting account", result.stdout)
+        self.assertFalse((self.root / "tenant/failed/208").exists())
+        # A Unix account with no website (mail only) has its owner converged, and the result says only that.
+        self.account("209", "partial1", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", dir="1", home="/home/partial1")
+        owner_only = self.run_program("converge", "209")
+        self.assertEqual(owner_only.returncode, 0, owner_only.stderr)
+        self.assertIn("scope=owner (no website)", owner_only.stdout)
+        self.assertEqual(self.passwd("partial1")[6], "/bin/false")
+
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
         vhost = self.vhost("197", dirs=["/home/hardseal/cgi-bin"], scriptalias=[])
@@ -2173,7 +2191,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_a_native_record_without_a_praho_seed_is_not_judged_for_scope(self) -> None:
         self.account("180", "nativeonly", login_shell="/bin/false", gecos="x", owner="x")
         (self.native / "domains/180").write_text((self.native / "domains/180").read_text().replace("unix=1", "unix=0"))
-        self.assertEqual(self.run_program("converge", "180").returncode, 0)
+        # An operator naming it is told it is not a hosting account, and nothing is recorded against admission.
+        named = self.run_program("converge", "180")
+        self.assertNotEqual(named.returncode, 0)
+        self.assertIn("PRAHO_TENANT_NOT_HOSTING 180", named.stdout)
+        self.assertFalse((self.root / "tenant/failed/180").exists())
         self.assertNotIn("180:scope", self.check()["accounts"]["drift"])
         # The same record with PRAHO's seed is judged: the seed, not the missing feature, decides.
         self.account("186", "seededtoo", login_shell="/bin/false", gecos="x", owner="x", field_praho_seed="PRAHO=y")

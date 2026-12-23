@@ -1810,6 +1810,18 @@ elsif ($mode eq 'converge') {
     my $id = $ARGV[1];
     # Refused before anything is claimed or recorded: the move's release leads to its repair.
     tenant_refuse_held($id);
+    # An operator naming one record learns what it is. A seeded account missing a feature is refused below, after
+    # its owner is repaired. An unseeded record with no Unix owner has nothing to converge: it is reported as not a
+    # hosting account and exits non-zero, with nothing recorded (it may be a legitimate non-hosting domain, and a
+    # failed repair would withdraw the node's admission). A Unix account with no website (mail only) has its owner
+    # converged and says so. The bulk repairs keep their own classification.
+    my $named = &get_domain($id, undef, 1);
+    my $unseeded = $named && !$named->{'parent'} && !$named->{'alias'} && !tenant_praho_managed($named);
+    if ($unseeded && !$named->{'unix'}) {
+        print "PRAHO_TENANT_NOT_HOSTING $id missing=unix: not a complete hosting account\n";
+        exit(2);
+    }
+    my $scope = $unseeded && !$named->{'web'} ? ' scope=owner (no website)' : '';
     # Claim this account's marker before repairing: an event that arrives meanwhile writes a new one.
     tenant_claim($id);
     my $changes;
@@ -1818,7 +1830,7 @@ elsif ($mode eq 'converge') {
     tenant_record($id, $error) unless !$ok && $error eq "Unknown account\n";
     unlink("$state_root/processing/$id");
     die "Tenant baseline could not be applied to account $id: $error" unless $ok;
-    print "PRAHO_TENANT_CONVERGED $id changed=$changes\n";
+    print "PRAHO_TENANT_CONVERGED $id changed=$changes$scope\n";
 }
 elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my ($name, $operation, $identity) = @ARGV[1, 2, 3];
