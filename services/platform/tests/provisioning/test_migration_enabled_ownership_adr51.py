@@ -215,6 +215,31 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
         self.assertNotEqual(reconcile_virtualmin_service_state(str(self.service.pk))["action"], "migration_locked")
         self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
 
+    def test_a_contained_active_target_comes_back_online_once_verified_after_completion(self):
+        # Active, refused, disabled: recorded as the suspended native state it now is, so after the migration
+        # completes the ordinary reconcile enables it only through the gated unsuspend, once the node verifies.
+        migration, name = self._admit()
+        self._resume_committed_target(migration, name)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        with tenant_node(verified=False, drift=["1001:php"], error=""):
+            refused = reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertIs(refused["re_disabled"], True)
+        self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertIn("Tenant baseline not verified", self.account.status_message)
+        VirtualminMigration.objects.filter(pk=migration.pk).update(status="completed")
+        with patch("apps.provisioning.virtualmin_service.VirtualminGateway", return_value=self.target_gateway):
+            with tenant_node(verified=False, drift=["1001:php"], error=""):
+                reconcile_virtualmin_service_state(str(self.service.pk))
+            self.assertFalse(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+            reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(VirtualminRecoveryService()._domain(self.target, self.account.domain)["enabled"])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
+
     def test_a_hold_that_lands_during_verification_is_applied_instead_of_the_enable(self):
         migration, name = self._admit()
         self._resume_committed_target(migration, name)

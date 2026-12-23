@@ -39,6 +39,7 @@ from apps.provisioning.virtualmin_tasks import (
     process_failed_virtualmin_jobs,
     provision_virtualmin_account,
     reconcile_divergent_services_task,
+    reconcile_virtualmin_service_state,
 )
 from apps.settings.services import SettingsService
 from apps.users.models import User
@@ -570,6 +571,73 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
             self._deliver_owned(RECONCILE, str(self.service.pk))
         self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
         self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
+
+    def _refused_retry_while_customer_held(self, *, during_containment: Callable[[], None] | None = None) -> None:
+        self._failed_direct_create("active")
+        self.client.force_login(self.operator)
+
+        def hold() -> None:
+            held = self.client.post(reverse("customers:status_change", args=[self.customer.pk, "suspend"]))
+            self.assertEqual(held.status_code, 302)
+
+        self.gateway.after_accepted_create = hold
+        real = self.gateway._handle_disable_domain
+
+        def restore_then_disable(params: dict[str, Any]) -> dict[str, Any]:
+            if during_containment is not None:
+                during_containment()
+            return real(params)
+
+        with (
+            patch.object(self.gateway, "_handle_disable_domain", side_effect=restore_then_disable),
+            tenant_node(verified=False, drift=["1001:php"]),
+        ):
+            self._retry_through_public_sweep()
+        # Settled while revoked, but contained at once and held: never serving unverified.
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+
+    def _restore_intent(self) -> None:
+        resumed = self.client.post(reverse("customers:status_change", args=[self.customer.pk, "unsuspend"]))
+        self.assertEqual(resumed.status_code, 302)
+        approved = self.client.post(reverse("provisioning:service_activate", args=[self.service.pk]))
+        self.assertEqual(approved.status_code, 302)
+
+    def _serves_only_once_verified(self) -> None:
+        with tenant_node(verified=False, drift=["1001:php"]):
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled, "Refused account served")
+        self.assertEqual(len(self.gateway.get_calls("delete-domain")), 0)
+
+    def test_intent_restored_before_the_off_runs_serves_only_through_the_gated_enable(self) -> None:
+        self._refused_retry_while_customer_held()
+        self._restore_intent()
+        with tenant_node(verified=False, drift=["1001:php"]):
+            self._deliver_receipt_off()  # superseded: settles restored and queues the reconcile
+        self._serves_only_once_verified()
+
+    def test_intent_restored_while_the_off_runs_serves_only_through_the_gated_enable(self) -> None:
+        self._refused_retry_while_customer_held()
+        real = self.gateway.get_domain_state
+
+        def restore_while_observing(domain: str, *args: Any, **kwargs: Any) -> Any:
+            self._restore_intent()
+            return real(domain, *args, **kwargs)
+
+        with patch.object(self.gateway, "get_domain_state", side_effect=restore_while_observing):
+            self._deliver_receipt_off()
+        self._serves_only_once_verified()
+
+    def test_intent_restored_before_the_off_is_published_serves_only_through_the_gated_enable(self) -> None:
+        self._refused_retry_while_customer_held(during_containment=self._restore_intent)
+        self._serves_only_once_verified()
+        # Once the node verifies, the same gated path brings it online.
+        self._deliver_owned(RECONCILE, str(self.service.pk))
+        reconcile_virtualmin_service_state(str(self.service.pk))
+        self.assertTrue(self.gateway.domain_state_of(self.account.domain).enabled)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "active")
 
     def test_a_cancellation_during_verification_still_turns_the_created_domain_off(self) -> None:
         # The policy is read after the node answers: a cancellation that lands during a refused verification takes

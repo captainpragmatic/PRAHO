@@ -261,6 +261,12 @@ def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct owne
                     contained = True
                 except (ValueError, RuntimeError):
                     contained = False
+                if contained:
+                    # Recorded as the suspended native state it now is (desired state stays on the Service): after
+                    # the migration completes, the ordinary reconcile enables it only through the gated unsuspend.
+                    account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
+                    account.status_message = f"Tenant baseline not verified: {tenancy.unwrap_err()}"[:255]
+                    account.save(update_fields=["status", "status_message", "updated_at"])
                 return {
                     "success": False,
                     "action": "migration_policy",

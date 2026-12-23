@@ -1852,8 +1852,27 @@ class VirtualminProvisioningService:
         if tenancy.is_ok():
             return None, {}
         if retry and not create_retry_policy(account, job).allowed:
-            return None, {"tenant_unverified": tenancy.unwrap_err()[:500]}
+            # Settled whatever the verdict, but never serving meanwhile: the exact domain is disabled now, and the
+            # settled account is held suspended, so restored intent can reach it only through the gated enable.
+            contained = contain_unverified_domain(server, account.domain, job.correlation_id)
+            return None, {"tenant_unverified": tenancy.unwrap_err()[:500], "re_disabled": contained}
         return tenancy.unwrap_err(), {}
+
+    @staticmethod
+    def _hold_unverified(account: VirtualminAccount, result: dict[str, Any]) -> bool:
+        """Record a settled-unverified create as not serving; True when its domain was confirmed disabled.
+
+        Desired state stays on the Service. A confirmed disable is recorded as the suspended native state it is, so
+        whichever way intent returns (before the OFF is published, before it runs, or while it runs), the ordinary
+        reconcile enables it only through the gated unsuspend, which verifies first. An unconfirmed disable is an
+        error for an operator: the domain may still serve.
+        """
+        contained = result.get("re_disabled") is True
+        reason = f"Tenant baseline not verified: {result['tenant_unverified']}"[:255]
+        VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
+            status="suspended" if contained else "error", status_message=reason, updated_at=timezone.now()
+        )
+        return contained
 
     @staticmethod
     def _finish_create_retry(
@@ -1863,24 +1882,20 @@ class VirtualminProvisioningService:
         # its database-error compensation that deletes a freshly created domain.
         account = VirtualminAccount.objects.select_related("server").get(pk=account.pk)
         job.refresh_from_db()
+        unverified = bool((job.result or {}).get("tenant_unverified"))
+        contained = VirtualminProvisioningService._hold_unverified(account, job.result) if unverified else True
         policy = create_retry_policy(account, job)
         if policy.allowed:
-            # Settled unverified because its intent was revoked, and restored since: it serves only once verified.
-            if (job.result or {}).get("tenant_unverified"):
-                tenancy = verify_account_tenancy(account.server, account.domain, str(job.pk))
-                if tenancy.is_err():
-                    VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField
-                        status="error", status_message=tenancy.unwrap_err()[:255], updated_at=timezone.now()
-                    )
-                    # Contain the exact created domain while it waits for an operator; the domain itself is kept.
-                    contain_unverified_domain(account.server, account.domain, job.correlation_id)
-                    logger.error(
-                        "🔥 [VirtualminService] Restored create %s not verified: %s",
-                        account.domain,
-                        tenancy.unwrap_err(),
-                    )
-                    return Err(tenancy.unwrap_err(), retriability=Retriability.UNKNOWN)
             on_account_ready(account)
+            if unverified:
+                # Settled unverified because its intent was revoked, and restored since: held, it serves only once
+                # the gated unsuspend has verified it.
+                from .virtualmin_tasks import reconcile_virtualmin_service_state_async  # noqa: PLC0415
+
+                reconcile_virtualmin_service_state_async(str(account.service_id))
+                if not contained:
+                    logger.error("🔥 [VirtualminService] Unverified create %s could not be contained", account.domain)
+                    return Err(str(job.result["tenant_unverified"]), retriability=Retriability.UNKNOWN)
             return Ok(True)
         try:
             if (
