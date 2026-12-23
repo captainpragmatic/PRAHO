@@ -32,6 +32,15 @@ logger = logging.getLogger(__name__)
 # this on top of its own work (virtualmin_tasks, migration_enabled_state, virtualmin_pair_restore).
 TENANT_VERIFY_TIMEOUT = 600
 
+# The status_message of an account held suspended because its node refused it (ADR-0078). Its domain is disabled, and
+# an enable is allowed only once the node verifies it while still disabled (and again after the enable).
+TENANT_HOLD_PREFIX = "Tenant baseline not verified: "
+
+
+def tenant_hold_message(refusal: str) -> str:
+    return (TENANT_HOLD_PREFIX + refusal)[:255]
+
+
 RECEIPT_KEYS = frozenset(
     {
         "schema",

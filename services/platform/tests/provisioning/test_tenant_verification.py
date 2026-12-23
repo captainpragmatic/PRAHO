@@ -406,6 +406,29 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
             {"task_budget_seconds": get_task_soft_time_limit()},
         )
 
+    def test_a_held_account_is_verified_while_disabled_and_never_enabled_while_refused(self) -> None:
+        from apps.provisioning.tenant_verification import tenant_hold_message  # noqa: PLC0415
+
+        self.account.status = "suspended"
+        self.account.status_message = tenant_hold_message("drift")
+        self.account.save(update_fields=["status", "status_message"])
+        gateway = MockVirtualminGateway()
+        gateway.seed_domain(self.account.domain, enabled=False)
+        with patch(GATEWAY, return_value=gateway), tenant_node(**REFUSED):
+            refused = VirtualminProvisioningService(self.server).unsuspend_account(self.account)
+        self.assertTrue(refused.is_err())
+        self.assertEqual(gateway.get_calls("enable-domain"), [])
+        self.assertFalse(gateway.domain_state_of(self.account.domain).enabled)
+        job = VirtualminProvisioningJob.objects.get(account=self.account, operation="unsuspend_domain")
+        self.assertEqual(job.status, "attention")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        # Verified while disabled, then enabled and checked again: back online.
+        VirtualminProvisioningJob.objects.filter(pk=job.pk).delete()
+        with patch(GATEWAY, return_value=gateway), tenant_node():
+            self.assertTrue(VirtualminProvisioningService(self.server).unsuspend_account(self.account).is_ok())
+        self.assertTrue(gateway.domain_state_of(self.account.domain).enabled)
+
     def test_an_enable_waits_for_review_and_the_account_stays_suspended(self) -> None:
         self.account.status = "suspended"
         self.account.save(update_fields=["status"])

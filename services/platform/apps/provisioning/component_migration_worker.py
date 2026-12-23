@@ -156,8 +156,12 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             policy = current_policy(migration.account)
             # Every enable is held to a fresh read-only check (ADR-0078 section 5): a payment or domain hold released
             # after the target drifted would otherwise switch it on unverified. Activation checks before this itself.
-            if check_enabled and policy.enabled and (refusal := self._target_tenancy_refusal(migration)):
-                raise ValueError(refusal)
+            if check_enabled and policy.enabled:
+                if refusal := self._target_tenancy_refusal(migration):
+                    self._contain_refused_target(migration, token, refusal)
+                    raise ValueError(refusal)
+                if current_policy(migration.account) != policy:
+                    continue  # a hold that arrived during the check is applied, never the stale enable
             self._move(migration, token, migration.status)
             run_target_operation(migration, token, "target_policy", enabled=policy.enabled)
             if current_policy(migration.account) == policy:
@@ -198,6 +202,24 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 record_activation(self, migration, token, policy, "bridging")
         if refusal is not None:
             raise ValueError(refusal)
+
+    def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> None:
+        """Under this worker's lease: switch the refused target off (it may be serving already) and record it held.
+
+        Recorded as the suspended native state it then is, so the ordinary reconcile enables it only through the
+        gated unsuspend once the node verifies it. A failed disable leaves the record for the operator's review.
+        """
+        from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
+
+        try:
+            self._move(migration, token, migration.status)
+            run_target_operation(migration, token, "target_policy", enabled=False)
+        except (ValueError, RuntimeError, MigrationDeferredError):
+            logger.error("🔥 [ComponentMigration] Refused target %s could not be disabled", migration.account.domain)
+            return
+        VirtualminAccount.objects.filter(pk=migration.account_id).update(  # fsm-bypass: observed native state
+            status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
+        )
 
     @staticmethod
     def _target_tenancy_refusal(migration: VirtualminMigration) -> str | None:

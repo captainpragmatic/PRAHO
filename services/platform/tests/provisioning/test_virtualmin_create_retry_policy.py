@@ -598,6 +598,28 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")
 
+    def test_a_failed_containment_disable_still_leaves_the_cancellation_recovery_to_turn_it_off(self) -> None:
+        self._failed_public_create()
+        self.gateway.after_accepted_create = self._cancel_and_run_normal_reconcile
+        real = self.gateway._handle_disable_domain
+        failures = iter([True])
+
+        def first_disable_fails(params: dict[str, Any]) -> dict[str, Any]:
+            if next(failures, False):
+                raise VirtualminAPIError("disable not accepted", "test", "disable-domain")
+            return real(params)
+
+        with (
+            patch.object(self.gateway, "_handle_disable_domain", side_effect=first_disable_fails),
+            tenant_node(verified=False, drift=["1001:php"]),
+        ):
+            self._retry_through_public_sweep()
+            self.account.refresh_from_db()
+            self.assertNotEqual(self.account.status, "error")
+            self.assertTrue(reconcile_divergent_services_task()["success"])
+            self._deliver_owned(RECONCILE, str(self.service.pk))
+        self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
+
     def _restore_intent(self) -> None:
         resumed = self.client.post(reverse("customers:status_change", args=[self.customer.pk, "unsuspend"]))
         self.assertEqual(resumed.status_code, 302)

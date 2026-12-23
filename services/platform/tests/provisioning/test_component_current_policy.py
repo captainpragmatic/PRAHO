@@ -91,6 +91,33 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.assertIsNone(reconcile_committed_target(str(self.service.pk), task_budget_seconds=600))
         self.native.assert_not_called()
 
+    def test_a_hold_released_between_the_policy_reads_is_decided_again_never_enabled_unchecked(self):
+        from apps.provisioning import migration_enabled_state  # noqa: PLC0415
+
+        real = migration_enabled_state.current_policy
+        reads = []
+
+        def release_after_first_read(account):
+            policy = real(account)
+            reads.append(policy.enabled)
+            # The budget check reads first, then the decision: the hold is released right after the decision's read.
+            if len(reads) == 2:
+                type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+            return policy
+
+        with (
+            patch.object(migration_enabled_state, "current_policy", side_effect=release_after_first_read),
+            tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node,
+            self.captureOnCommitCallbacks(execute=False) as callbacks,
+        ):
+            result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertEqual(result["action"], "migration_policy_deferred")
+        self.assertTrue(callbacks)
+        node.assert_not_called()
+        self.native.assert_not_called()
+        self.migration.refresh_from_db()
+        self.assertIsNone(self.migration.lease_token)
+
     def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
         # The service was held (target disabled); the hold is released after the target drifted. Every enable is
         # judged read-only first, as at activation, and a refusal keeps it off and releases the lease.

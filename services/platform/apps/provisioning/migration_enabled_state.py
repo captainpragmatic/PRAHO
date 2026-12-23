@@ -149,7 +149,7 @@ def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminA
     checked before the node is asked, and the policy is read again afterwards: a hold that landed meanwhile is applied.
     A component (website) target is judged read-only, as at activation: a converge could rewrite its sealed vhost.
     """
-    from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+    from .tenant_verification import tenant_hold_message, verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
     _target(migration)
     component = migration.contract == VirtualminMigration.Contract.IMPORTED_WEB
@@ -172,7 +172,7 @@ def _enabled_target_refusal(migration: VirtualminMigration, account: VirtualminA
         # Recorded as the suspended native state it now is (desired state stays on the Service): after the
         # migration completes, the ordinary reconcile enables it only through the gated unsuspend.
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
-        account.status_message = f"Tenant baseline not verified: {tenancy.unwrap_err()}"[:255]
+        account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
     return {"success": False, "action": "migration_policy", "error": tenancy.unwrap_err(), "re_disabled": contained}
 
@@ -240,7 +240,7 @@ def _other_operation(account: VirtualminAccount) -> bool:
     )
 
 
-def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active operation, budget, tenant and native outcomes
+def reconcile_committed_target(  # noqa: C901, PLR0911, PLR0912 -- distinct ownership, active operation, budget, tenant and native outcomes
     service_id: str, *, task_budget_seconds: int
 ) -> dict[str, Any] | None:
     """A dedicated reconciler branch; no general lifecycle writer gains migration permission."""
@@ -276,11 +276,22 @@ def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active o
                 return {"success": True, "action": "operation_active"}
             migration.refresh_from_db()
         migration.account = account
+        from .virtualmin_migration_service import _reconcile_after_migration  # noqa: PLC0415  # Race follow-up
+
         try:
             policy = current_policy(account)
-            if policy.enabled and (refused := _enabled_target_refusal(migration, account)) is not None:
-                return refused
-            policy = current_policy(account)
+            verified = False
+            if policy.enabled:
+                if (refused := _enabled_target_refusal(migration, account)) is not None:
+                    return refused
+                verified = True
+            current = current_policy(account)
+            if current.enabled and not verified:
+                # A hold released after the first read: never enabled unchecked. The next reconcile decides again,
+                # gated and with the budget for it.
+                transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)
+                return {"success": True, "action": "migration_policy_deferred"}
+            policy = current
             apply_target_policy(migration, policy)
             _record_account_policy(account, policy)
         except (ValueError, RuntimeError) as error:
@@ -294,8 +305,6 @@ def reconcile_committed_target(  # noqa: PLR0911 -- distinct ownership, active o
                     lease_token=None,
                     worker_lease_expires_at=None,
                 )
-        from .virtualmin_migration_service import _reconcile_after_migration  # noqa: PLC0415  # Race follow-up
-
         if current_policy(account) != policy:
             transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)
         return {"success": True, "action": "migration_policy", "enabled": policy.enabled}

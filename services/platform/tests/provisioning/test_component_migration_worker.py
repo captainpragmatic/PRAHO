@@ -277,8 +277,41 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
         ):
             self.worker()._bridge(self.migration, self.token)
-        self.assertEqual(actions, [])
+        # Never enabled; the target, which may already serve, is switched off and the account held.
+        self.assertEqual(actions, [("target_policy", False)])
         self.assertEqual(node.call_args.kwargs, {"converge": False})
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertIn("Tenant baseline not verified", self.account.status_message)
+
+    def test_a_hold_that_arrives_during_the_workers_check_is_applied_instead_of_the_enable(self):
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        self.committed()
+        self.migration.refresh_from_db()
+        actions = []
+
+        def native(_migration, _token, action, *, enabled=None):
+            actions.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        def suspend_while_checking(_server, request):
+            type(self.account.service).objects.filter(pk=self.account.service_id).update(status="suspended")
+            return {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
+                "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "", "verified": True,
+                "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
+            }
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+            patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=suspend_while_checking),
+            self.assertRaises(ValueError),  # the bridge goes on to its certificate, absent in this fixture
+        ):
+            self.worker()._bridge(self.migration, self.token)
+        self.assertNotIn(("target_policy", True), actions)
+        self.assertIn(("target_policy", False), actions)
 
     def test_completed_component_cleanup_dispatch_never_enters_whole_source_deletion(self):
         self.phase("completed", cutover_committed_at=timezone.now())
