@@ -1972,10 +1972,8 @@ class VirtualminProvisioningService:
         """
         from .tenant_verification import tenant_hold_message  # noqa: PLC0415 -- app cycle
 
+        # The settlement already recorded the hold and, when the disable was confirmed, the suspended state.
         contained = result.get("re_disabled") is True
-        if result.get("tenant_transient") is not True:
-            # A node that could not judge it yet, with the domain confirmed disabled, is no refusal.
-            set_tenant_hold(account.pk, str(result["tenant_unverified"]))
         # Unconfirmed, the account keeps its settled status, so the revoked create's own OFF or suspend recovery
         # still finds it serving; the hold message alone makes any reconcile that finds it active contain it first.
         VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: CharField

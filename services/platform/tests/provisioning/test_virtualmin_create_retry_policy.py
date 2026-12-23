@@ -605,12 +605,21 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         with (
             patch.object(
                 VirtualminProvisioningService, "_finish_create_retry", side_effect=RuntimeError("worker stopped")
-            ),
-            contextlib.suppress(RuntimeError, AssertionError),  # the interruption, wherever the sweep surfaces it
+            ) as finish,
+            contextlib.suppress(RuntimeError),  # the injected interruption, if the sweep lets it through
         ):
             self._refused_retry_while_customer_held()
+        # Settlement ran to completion, and the worker stopped right after it.
+        finish.assert_called_once()
         self.account.refresh_from_db()
         self.assertTrue(self.account.tenant_hold_reason)
+        self.assertEqual(self.account.status, "suspended")
+        self.assertEqual(self.account.tenant_hold_generation, 1)  # a fresh account, one refusal
+
+    def test_one_refused_retry_advances_the_hold_revision_once(self) -> None:
+        self._refused_retry_while_customer_held()
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_generation, 1)  # a fresh account, one refusal
 
     def test_a_failed_containment_disable_still_leaves_the_cancellation_recovery_to_turn_it_off(self) -> None:
         self._failed_public_create()
