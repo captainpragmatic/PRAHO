@@ -1496,34 +1496,35 @@ check. The script does not roll back a partially restored database automatically
 
 ## Tenant isolation on hosting nodes (ADR-0078)
 
-`virtualmin_harden.yml` converges the tenant baseline on every Virtualmin node. Plan for the first run on an existing
-node:
+`virtualmin_harden.yml` converges the tenant baseline on a Virtualmin node whose selected profile carries it
+(`virtualmin-web-only-v3`, `virtualmin-web-only-v3+crowdsec-v1`). A node on a base profile is hardened without it and
+moves no account. Moving a node to the tenant profile, and the deploy order around migration 0048, are in ADR-0078
+"Deploying and rolling back"; follow that procedure. Plan for the first tenant run on an existing node:
 - It restarts Apache, for its new `UMask=0027`, and PHP-FPM, for `99-praho.ini` and the reverted `php.ini` lines.
-- It sets every owner to `/bin/false` and rewrites every PHP-FPM pool.
-- It narrows every `.htaccess` override. A site whose `.htaccess` asks for `ExecCGI`, `Includes` or `Indexes` then
-  answers 500 until the file changes, and the check names it.
+- It sets every owner to `/bin/false` and rewrites every PHP-FPM pool. Virtualmin's own host-default domain (the
+  installer's panel and hostname server) is not a tenant account and keeps its vhost and PHP mode.
+- It narrows every `.htaccess` override to `AuthConfig FileInfo Indexes Limit Options=Indexes,MultiViews,
+  SymLinksIfOwnerMatch`. A site whose `.htaccess` asks for more (`ExecCGI`, `Includes`) keeps serving under its old
+  override until the file changes; the check names it, and the node is not admitted until it is fixed. `Indexes` is
+  allowed (`DirectoryIndex` needs it).
 - It refuses a node whose unattended-upgrades blacklist holds anything beyond webmin, virtualmin and usermin, or whose
   `apt-daily-upgrade.timer` is disabled. Fix the node; the play makes no other patching change.
 
 Every package-mutating node playbook pauses `apt-daily.timer` and `apt-daily-upgrade.timer` for its run. It waits for
-an apt job already running, and brings the timers back at the end. If a run stops, the resume timer it armed restores
-them within three hours (`praho_apt_resume_after`), or the next run does. Check `ls /var/lib/praho/apt-pause` (empty)
-and `systemctl list-timers 'praho-apt-resume-*'` (none) after a run.
+an apt job already running, and brings the timers back once the last overlapping run releases its hold. If a run
+stops, the resume timer it armed restores them within three hours (`praho_apt_resume_after`), or the next run does; a
+reboot clears the holds (they live in `/run`). Check `ls /run/praho-apt-pause/holders` (empty) and
+`systemctl list-timers 'praho-apt-resume-*'` (none) after a run.
 
 After that, the node repairs itself. `praho-tenant-repair.path` converges an account within seconds of any
-Virtualmin change, and `praho-tenant-retry.timer` re-queues failed repairs every 15 minutes. Drift, dirty and failed
+Virtualmin change, and `praho-tenant-retry.timer` re-queues failed repairs every 15 minutes. An account a component
+move holds still waits in `tenant/deferred` and is repaired after the move releases it. Drift, dirty and failed
 accounts appear in the node's security evidence and withdraw destination admission. To see why on the node, run
 `perl /usr/local/libexec/praho-tenant-policy check`.
 
-Rollback: the baseline lives in drop-ins and Virtualmin keys, so reverting means re-selecting the v2 profile and
-removing:
-- `/etc/sysctl.d/99-praho-kernel.conf`;
-- the fstab `/proc` line;
-- `/etc/systemd/system/apache2.service.d/praho-umask.conf`;
-- the statoverrides (`dpkg-statoverride --remove`);
-- the two tenant units.
-
-Owner shells and pools stay as converged until changed.
+Rollback is a forward fix, not a revert. A tenant node is never moved back to a base profile: the profile selector
+refuses it (ADR-0078 section 6), and removing baseline controls by hand would leave a node Platform still admits
+without them. A fault in the baseline is fixed by a new release, re-hardened through the reviewed workflow.
 
 ## Hosting usage observations
 
