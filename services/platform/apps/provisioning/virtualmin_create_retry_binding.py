@@ -235,6 +235,12 @@ def _settle_retry_created(
         account.status_message = ""
         account.provisioned_at = account.provisioned_at or timezone.now()
         account.save(update_fields=["server", "status", "status_message", "provisioned_at", "updated_at"])
+        if data.get("tenant_unverified") and data.get("tenant_transient") is not True:
+            # A refused account is held in this same commit: no interruption before the caller's own bookkeeping can
+            # leave it eligible for an ungated enable (ADR-0078).
+            from .tenant_verification import set_tenant_hold  # noqa: PLC0415 -- app cycle
+
+            set_tenant_hold(account.pk, str(data["tenant_unverified"]))
         if not counted:
             VirtualminServer.objects.filter(pk=binding.target_server_id).update(
                 current_domains=models.F("current_domains") + 1, updated_at=timezone.now()

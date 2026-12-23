@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
@@ -597,6 +598,19 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
         self.assertFalse(self.gateway.domain_state_of(self.account.domain).enabled)
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")
+
+    def test_a_refused_retry_settled_while_revoked_is_held_even_if_the_worker_stops_after_settlement(self) -> None:
+        from apps.provisioning.virtualmin_service import VirtualminProvisioningService  # noqa: PLC0415
+
+        with (
+            patch.object(
+                VirtualminProvisioningService, "_finish_create_retry", side_effect=RuntimeError("worker stopped")
+            ),
+            contextlib.suppress(RuntimeError, AssertionError),  # the interruption, wherever the sweep surfaces it
+        ):
+            self._refused_retry_while_customer_held()
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.tenant_hold_reason)
 
     def test_a_failed_containment_disable_still_leaves_the_cancellation_recovery_to_turn_it_off(self) -> None:
         self._failed_public_create()
