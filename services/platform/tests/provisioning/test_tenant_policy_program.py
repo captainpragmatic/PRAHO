@@ -1338,6 +1338,50 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("scope=owner (no website)", owner_only.stdout)
         self.assertEqual(self.passwd("partial1")[6], "/bin/false")
 
+    def test_an_explicit_repair_or_verify_judges_the_hold_under_its_lock_and_keeps_the_pending_repair(self) -> None:
+        import fcntl  # noqa: PLC0415
+
+        self.account("213", "lockop", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/lockop", field_praho_seed="PRAHO=x")
+        vhost = self.vhost("213", dirs=["/home/lockop/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        web = self.root / "web-fences"
+        web.mkdir(mode=0o700)
+        (self.root / "tenant").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty").mkdir(exist_ok=True)
+        (self.root / "tenant/dirty/213").write_text("1\n")
+        # A publisher holds the journal lock before its receipt exists: both explicit modes refuse.
+        with (web / "213.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            converge = self.run_program("converge", "213")
+            code, evidence = self.verify("213")
+        self.assertNotEqual(converge.returncode, 0)
+        self.assertIn("component move", converge.stderr)
+        self.assertNotEqual(code, 0)
+        self.assertIn("component move", evidence["error"])
+        self.assertEqual(vhost.read_text(), sealed)
+        self.assertFalse((self.root / "tenant/failed/213").exists())
+        # The refused verify did not consume the pending repair.
+        self.assertTrue((self.root / "tenant/dirty/213").exists())
+
+    def test_a_web_journal_of_another_schema_is_never_read_as_released(self) -> None:
+        self.account("214", "schemaweb", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/schemaweb", field_praho_seed="PRAHO=x")
+        vhost = self.vhost("214", dirs=["/home/schemaweb/cgi-bin"], scriptalias=[])
+        sealed = vhost.read_text()
+        (self.root / "web-fences").mkdir()
+        for schema in ("1", 2, None):
+            with self.subTest(schema=schema):
+                (self.root / "web-fences/214.json").write_text(json.dumps({"schema": schema, "phase": "released"}))
+                self.assertNotEqual(self.run_program("converge", "214").returncode, 0)
+                self.assertEqual(vhost.read_text(), sealed)
+
+    def test_an_owner_only_report_needs_the_account_to_own_no_website_at_all(self) -> None:
+        self.account("215", "ownerweb", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", dir="1", home="/home/ownerweb")
+        self.account("216", "ownerweb", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", parent="215", dom="blog.ownerweb.test", web="1", dir="1", home="/home/ownerweb")
+        self.vhost("216", dirs=[], scriptalias=[])
+        result = self.run_program("converge", "215")
+        self.assertIn("PRAHO_TENANT_CONVERGED 215", result.stdout, result.stderr[-600:])
+        self.assertNotIn("scope=owner", result.stdout)
+
     def test_hardening_defers_a_sealed_account_instead_of_failing_or_rewriting_it(self) -> None:
         self.account("197", "hardseal", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/hardseal", field_praho_seed="PRAHO=x")
         vhost = self.vhost("197", dirs=["/home/hardseal/cgi-bin"], scriptalias=[])

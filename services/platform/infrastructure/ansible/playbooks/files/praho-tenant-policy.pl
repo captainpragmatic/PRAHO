@@ -955,7 +955,8 @@ sub tenant_held_ids {
             my $id = $1;
             my $state = $read->("$web_fence_dir/$name");
             # Applying (an interrupted apply), held, releasing and retiring all still need the original vhost.
-            $ids{$id} = 1 unless $state && $web_hold_over{$state->{'phase'} // ''};
+            $ids{$id} = 1 unless $state && tenant_json_integer($state->{'schema'}, 1)
+                && $web_hold_over{$state->{'phase'} // ''};
         }
         closedir($dir);
     }
@@ -1020,12 +1021,15 @@ sub tenant_hold_still {
     return $reason ? ($reason, []) : (undef, \@handles);
 }
 
-# An explicit repair or a lifecycle verify never rewrites an account a component move holds still.
+# An explicit repair or a lifecycle verify never rewrites an account a component move holds still: judged under the
+# fence locks, which it keeps (return them) until its converge is done, as the async repair does.
 sub tenant_refuse_held {
     my ($id) = @_;
     my ($held, $unknown) = tenant_held_ids();
-    my $reason = tenant_deferral($id, $held, $unknown);
+    my ($reason, $still) = tenant_deferral($id, $held, $unknown);
+    ($reason, $still) = tenant_hold_still($id) unless $reason;
     die "Held by a component move: $reason\n" if $reason;
+    return $still;
 }
 
 # Park the repair in deferred/, outside the queue the path unit watches: left in dirty/ it would re-trigger the unit
@@ -1809,7 +1813,7 @@ if ($mode eq 'apply-templates') {
 elsif ($mode eq 'converge') {
     my $id = $ARGV[1];
     # Refused before anything is claimed or recorded: the move's release leads to its repair.
-    tenant_refuse_held($id);
+    my $still = tenant_refuse_held($id);
     # An operator naming one record learns what it is. A seeded account missing a feature is refused below, after
     # its owner is repaired. An unseeded record with no Unix owner has nothing to converge: it is reported as not a
     # hosting account and exits non-zero, with nothing recorded (it may be a legitimate non-hosting domain, and a
@@ -1821,7 +1825,8 @@ elsif ($mode eq 'converge') {
         print "PRAHO_TENANT_NOT_HOSTING $id missing=unix: not a complete hosting account\n";
         exit(2);
     }
-    my $scope = $unseeded && !$named->{'web'} ? ' scope=owner (no website)' : '';
+    # Owner-only means no website at all, its own or a sub-server's.
+    my $scope = $unseeded && !tenant_web_domains($named) ? ' scope=owner (no website)' : '';
     # Claim this account's marker before repairing: an event that arrives meanwhile writes a new one.
     tenant_claim($id);
     my $changes;
@@ -1849,11 +1854,17 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         }), "\n";
         exit(1);
     }
-    tenant_claim($id) if $converge;
+    # A held account is not rewritten and its pending repair is not consumed: judged before the claim, under the
+    # fence locks it keeps through the converge. Its receipt says why; the move's release leads to its repair.
+    my ($still, $held_error) = ([], undef);
+    if ($converge) {
+        $still = eval { tenant_refuse_held($id) };
+        $held_error = $@ unless defined $still;
+    }
+    tenant_claim($id) if $converge && !defined $held_error;
     my $changes;
     my $ok = eval {
-        # A held account is not rewritten, and not recorded as failed: the move's release repairs it.
-        tenant_refuse_held($id) if $converge;
+        die $held_error if defined $held_error;
         # A lifecycle gate certifies only a complete hosting account, whether or not PRAHO's seed is in place yet.
         my $before = &get_domain($id, undef, 1);
         if ($before && (my @missing = tenant_missing_features($before))) {
@@ -1867,7 +1878,7 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     if ($converge) {
         tenant_record($id, $ok ? undef : $error)
             unless !$ok && ($error eq "Unknown account\n" || $error =~ /\AHeld by a component move/);
-        unlink("$state_root/processing/$id");
+        unlink("$state_root/processing/$id") unless defined $held_error;
     }
     chomp($error);
     my $domain = &get_domain($id, undef, 1);
