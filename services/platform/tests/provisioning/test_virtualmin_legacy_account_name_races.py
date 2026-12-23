@@ -17,7 +17,7 @@ from apps.provisioning.virtualmin_migration_models import VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.settings.services import SettingsService
-from tests.factories.node_security_factories import verified_destination_server
+from tests.factories.node_security_factories import attest_verified_destination, verified_destination_server
 from tests.helpers.fake_dns_gateway import FakeDnsGateway
 from tests.mocks.virtualmin_mock import MockVirtualminGateway
 from tests.provisioning.test_account_hostname_service import AccountNameTransactionCase
@@ -86,6 +86,8 @@ class LegacyAccountNamePostgresRaceTests(AccountNameTransactionCase):
                 ipv4_address=f"203.0.113.{number}",
                 virtualmin_server=server,
             )
+        # The deployment is the target's transport, so its review is taken after it, as a node's inspection would be.
+        attest_verified_destination(self.target)
         spool = self.enterContext(TemporaryDirectory())
         for key, value in (("provisioning.migration_enabled", True), ("provisioning.migration_spool_dir", spool)):
             self.assertTrue(SettingsService.update_setting(key, value).is_ok())
@@ -110,6 +112,12 @@ class LegacyAccountNamePostgresRaceTests(AccountNameTransactionCase):
                 side_effect=AssertionError("No native mutation belongs to admission/publication"),
             )
         )
+        # The service's limits application exists before the race, as on any provisioned account: admission freezes
+        # it, and its first materialization (and that application's own queueing) is not what this test is about.
+        from apps.provisioning.hosting_limit_tasks import current_application  # noqa: PLC0415
+
+        with patch("django_q.tasks.async_task"):
+            current_application(self.account.service_id)
         self.enqueue = self.enterContext(patch("django_q.tasks.async_task", side_effect=AssertionError("No dispatch")))
 
     def _publish(self):

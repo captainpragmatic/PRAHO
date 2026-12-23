@@ -400,6 +400,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         """What hardening records after Apache reloaded with the guard: its sha1 and the enabling link's inode."""
         sha1 = hashlib.sha1((self.root / "guard-available").read_bytes()).hexdigest()  # noqa: S324 -- Ansible's copy checksum
         (self.root / "guard-loaded").write_text(f"{sha1} {(self.root / 'guard-enabled').lstat().st_ino}\n")
+        (self.root / "guard-loaded").chmod(0o644)  # as hardening writes it, whatever the runner's umask
 
     def write_module_tools(self) -> None:
         a2dismod = self.root / "a2dismod"
