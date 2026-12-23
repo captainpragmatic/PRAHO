@@ -228,9 +228,11 @@ A tenant node is never moved back to a base profile.
 Migration `provisioning.0048_tenant_profile_default_and_no_legacy_admission` makes the tenant profile the default and
 drops `legacy_security_admission`. Deploy order:
 
-1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps and
-   migration dispatch), let running and queued jobs drain, and resolve pending and attention jobs on each node
-   that will be moved. The security workers stay available for step 4.
+1. Hold ordinary lifecycle work: pause the scheduled producers (the reconcile, retry and divergence sweeps, the
+   scheduled hosting-limit applications, and the dispatch of new migrations; migrations already in flight run to
+   completion), let running and queued jobs drain, and resolve pending and attention jobs on each node that will be
+   moved, including failed creates awaiting a retry or an ownership review. The security workers stay available for
+   step 4.
    Before migrating, list the unfinished operations on every node admitted only by the withdrawn legacy grant
    (no verified review): deferred, parked or in-flight migrations, restores and recoveries. Finish or resolve them
    on the old release; after the migration such a node has no destination authority at all.
