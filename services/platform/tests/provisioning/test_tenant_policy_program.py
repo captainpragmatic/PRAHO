@@ -1674,7 +1674,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
     def test_node_files_pass_only_with_every_mode_and_the_apache_umask(self) -> None:
         self.node_files()
         self.assertEqual(self.check()["controls"]["files"], "pass")
-        for breaks in ("home", "logs", "umask", "dropin", "running", "tmpfiles", "tmpfiles-0755", "tmpfiles-writable"):
+        for breaks in ("home", "logs", "umask", "dropin", "running", "tmpfiles", "tmpfiles-0755", "tmpfiles-writable", "tmpfiles-quoted", "tmpfiles-slash"):
             with self.subTest(breaks=breaks):
                 self.node_files()
                 if breaks == "tmpfiles":
@@ -1682,6 +1682,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
                     (self.root / "home-tmpfiles.conf").unlink()
                 elif breaks == "tmpfiles-0755":
                     (self.root / "home-tmpfiles.conf").write_text("Q /home 0711 root root -\nd /home 0755 - - -\n")
+                elif breaks in ("tmpfiles-quoted", "tmpfiles-slash"):
+                    # tmpfiles reads a quoted path, or one with trailing slashes, as /home itself.
+                    other = 'z "/home" 0755 root root -' if breaks == "tmpfiles-quoted" else "d /home// 0755 - - -"
+                    (self.root / "home-tmpfiles.conf").write_text(f"Q /home 0711 root root -\n{other}\n")
                 elif breaks == "tmpfiles-writable":
                     (self.root / "home-tmpfiles.conf").chmod(0o666)
                 elif breaks == "umask":

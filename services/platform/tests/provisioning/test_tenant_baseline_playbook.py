@@ -149,9 +149,14 @@ class RebootPersistenceTests(SimpleTestCase):
         distro = (
             "#  SPDX-License-Identifier: LGPL-2.1-or-later\n#\n#  This file is part of systemd.\n"
             "\n# See tmpfiles.d(5) for details.\n\nQ /home 0755 - - -\nq /srv 0755 - - -\n"
+            'z "/home" 0755 root root -\nd /home/ 0755 - - -\n'
         )
         rendered = [line for line in self.render_home_override(distro).splitlines() if line and not line.startswith("#")]
         self.assertEqual(rendered, ["Q /home 0711 root root -", "q /srv 0755 - - -"])
+        # The distribution file is read whenever it exists, and a failed read stops the run.
+        read = self.tasks()["Read the distribution's tmpfiles rule for /home"]
+        self.assertNotIn("failed_when", read)
+        self.assertEqual(read["when"], "tenant_home_tmpfiles_distro_file.stat.exists")
         # A node without the distribution file still gets the /home line.
         rendered = [line for line in self.render_home_override("").splitlines() if line and not line.startswith("#")]
         self.assertEqual(rendered, ["Q /home 0711 root root -"])

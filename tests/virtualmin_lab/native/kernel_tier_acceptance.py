@@ -218,7 +218,8 @@ def apt_collision() -> dict[str, object]:
 def kernel_checks() -> dict[str, object]:
     verdicts = report()
     controls = verdicts["controls"]
-    for control in ("kernel", "suid", "update_safety"):
+    # files: /home 0711 and its tmpfiles override, which a reboot would otherwise undo.
+    for control in ("kernel", "suid", "update_safety", "files"):
         assert controls[control] == "pass", controls
     return {
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),

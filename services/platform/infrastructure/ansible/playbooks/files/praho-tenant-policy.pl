@@ -1541,7 +1541,11 @@ sub tenant_home_tmpfiles_ok {
     my $kept = 0;
     while (my $line = <$conf>) {
         my ($type, $path, $mode, $user, $group) = split(' ', $line);
-        next unless defined($path) && $path eq '/home' && $type !~ /\A#/;
+        next unless defined($path) && $type !~ /\A#/;
+        # tmpfiles reads a quoted path and trailing slashes as the same directory.
+        (my $plain = $path) =~ s/\A"(.*)"\z/$1/;
+        $plain =~ s{/+\z}{};
+        next unless $plain eq '/home';
         return 0 unless ($mode // '') eq '0711' && ($user // '') =~ /\A(?:root|-)\z/ && ($group // '') =~ /\A(?:root|-)\z/;
         $kept = 1;
     }

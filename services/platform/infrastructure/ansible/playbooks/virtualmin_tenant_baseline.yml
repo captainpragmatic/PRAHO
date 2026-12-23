@@ -36,11 +36,18 @@
     - {path: /home, mode: '0711'}
     - {path: /var/log/virtualmin, mode: '0751'}
 
+- name: Find the distribution's tmpfiles rule for /home
+  ansible.builtin.stat:
+    path: /usr/lib/tmpfiles.d/home.conf
+  register: tenant_home_tmpfiles_distro_file
+
+# Read whenever it exists, and a failed read stops the run: the override replaces the whole file, so its other
+# lines must never be dropped by a read that did not happen.
 - name: Read the distribution's tmpfiles rule for /home
   ansible.builtin.slurp:
     src: /usr/lib/tmpfiles.d/home.conf
   register: tenant_home_tmpfiles_distro
-  failed_when: false
+  when: tenant_home_tmpfiles_distro_file.stat.exists
 
 # systemd-tmpfiles sets /home back to 0755 at every boot (home.conf: Q /home 0755). A file of the same name in
 # /etc/tmpfiles.d replaces the distribution's, so it carries the distribution's other lines too.
@@ -55,7 +62,7 @@
     content: |
       # Managed by PRAHO (ADR-0078). Replaces /usr/lib/tmpfiles.d/home.conf, keeping its other lines.
       Q /home 0711 root root -
-      {% for line in tenant_home_distro_lines | reject('search', '^\\s*\\S+\\s+/home(\\s|$)') | select('search', '^\\s*[^#\\s]') %}
+      {% for line in tenant_home_distro_lines | reject('search', '^\\s*\\S+\\s+"?/home/*"?(\\s|$)') | select('search', '^\\s*[^#\\s]') %}
       {{ line }}
       {% endfor %}
 
