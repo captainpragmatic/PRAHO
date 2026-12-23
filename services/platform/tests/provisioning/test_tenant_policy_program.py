@@ -2215,7 +2215,22 @@ class TenantPolicyProgramTests(SimpleTestCase):
         threading.Timer(4.5, lambda: (fcntl.flock(tenant, fcntl.LOCK_UN), tenant.close())).start()
         result = self.run_program("verify", self.domain("189")["dom"], "op-1", self.NODE)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Lock busy", result.stderr)
+        # Still a receipt, naming the busy lock, so Platform retries instead of reading a refusal.
+        receipt = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
+        self.assertTrue(receipt["error"].startswith("Lock busy: "), receipt)
+        self.assertIs(receipt["verified"], False)
+
+    def test_platforms_transient_errors_are_the_programs_own_words(self) -> None:
+        from apps.provisioning.tenant_verification import _TRANSIENT_ERRORS  # noqa: PLC0415
+
+        source = self.program.read_text()
+        for prefix in _TRANSIENT_ERRORS:
+            with self.subTest(prefix=prefix):
+                self.assertIn(prefix.rstrip(": ").split(": ")[0], source)
+        self.assertIn('die "Lock busy: ', source)
+        self.assertIn('die "Busy: a native operation still holds', source)
+        self.assertIn("'a component fence is being changed'", source)
+        self.assertIn('die "Held by a component move: $reason', source)
 
     def test_check_account_judges_without_repairing_or_recording(self) -> None:
         self.account("187", "judged", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/judged", field_praho_seed="PRAHO=x")

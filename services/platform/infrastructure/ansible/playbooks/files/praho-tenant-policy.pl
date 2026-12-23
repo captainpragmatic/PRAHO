@@ -1792,7 +1792,24 @@ if ($mode eq 'verify') {
     $lock_seconds = $verify_lock_seconds;
     $wait_deadline = Time::HiRes::time() + $verify_lock_seconds;
 }
-my @locks = $mode eq 'check-account' ? () : tenant_locks();
+my @locks;
+if ($mode eq 'verify') {
+    @locks = eval { tenant_locks() };
+    if (my $busy = $@) {
+        chomp($busy);
+        # A verify that could not take its locks by its deadline still answers with a receipt that says so, so Platform
+        # retries it as not judged yet rather than reading a busy node as a refusal.
+        print "PRAHO_TENANT_VERIFY ", $json->encode({
+            schema => 1, identity => $ARGV[3], operation => $ARGV[2], domain => $ARGV[1], domain_id => '',
+            owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => $busy,
+            verified => JSON::PP::false, node => tenant_check(1)->{'controls'},
+        }), "\n";
+        exit(1);
+    }
+}
+elsif ($mode ne 'check-account') {
+    @locks = tenant_locks();
+}
 if ($mode eq 'retry-failed') {
     my %queue = map { $_ => 1 } tenant_list_dir("$state_root/failed");
     my ($held, $unknown) = tenant_held_ids();
