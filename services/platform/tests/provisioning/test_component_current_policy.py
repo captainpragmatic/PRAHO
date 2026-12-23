@@ -210,9 +210,18 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
 
     def test_a_target_the_node_could_not_judge_yet_is_left_as_it_is_and_checked_again(self):
         type(self.service).objects.filter(pk=self.service.pk).update(status="active")
-        with tenant_node(verified=False, error="Busy: a native operation still holds x"):
+        with (
+            tenant_node(verified=False, error="Busy: a native operation still holds x"),
+            patch("apps.provisioning.virtualmin_tasks.schedule") as scheduled,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
         self.assertIs(result.get("retriable"), True)
+        # Nothing else would look again, so the check is asked for once more, shortly.
+        scheduled.assert_called_once()
+        self.assertEqual(scheduled.call_args.args, (
+            "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state", str(self.service.pk)
+        ))
         self.native.assert_not_called()
         self.assertTrue(self.remote["enabled"])
         self.account.refresh_from_db()

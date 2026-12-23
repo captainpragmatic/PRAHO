@@ -92,6 +92,18 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1")
         self.assertIs(result.retriability, Retriability.RETRIABLE)
 
+    def test_a_busy_account_never_hides_a_broken_baseline_a_foreign_receipt_or_seen_drift(self) -> None:
+        busy = "Busy: a native operation still holds x"
+        broken = dict.fromkeys(TENANT_CONTROLS, "pass") | {"dispatcher": "fail"}
+        for case, fields in (
+            ("broken baseline", {"node": broken}),
+            ("another operation", {"operation": "op-other"}),
+            ("drift seen", {"drift": ["1001:php"]}),
+        ):
+            with self.subTest(case=case), tenant_node(verified=False, error=busy, **fields):
+                result = verify_account_tenancy(self.server, self.account.domain, "op-1")
+            self.assertIs(result.retriability, Retriability.NOT_RETRIABLE, case)
+
     def test_the_node_wide_baseline_must_still_hold_between_inspections(self) -> None:
         # A verified account on a node whose own baseline broke since its last inspection still waits.
         for control, verdict in (("dispatcher", "fail"), ("cgi", "fail"), ("update_safety", "fail"), ("kernel", "skipped")):

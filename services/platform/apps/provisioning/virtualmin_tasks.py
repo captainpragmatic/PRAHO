@@ -1633,6 +1633,30 @@ def reconcile_virtualmin_service_state_async(service_id: str) -> str:
     )
 
 
+# A node that could not judge an account yet (a busy lock or account) is asked again after this long.
+TENANT_RECHECK_SECONDS = 60
+
+
+def schedule_reconcile_recheck(service_id: str) -> bool:
+    """Reconcile the service again shortly, for a tenant check the node could not answer yet. Never raises."""
+    budget = get_task_soft_time_limit() + TENANT_VERIFY_TIMEOUT
+    due = timezone.now() + timedelta(seconds=TENANT_RECHECK_SECONDS)
+    try:
+        schedule(
+            "apps.provisioning.virtualmin_tasks.reconcile_virtualmin_service_state",
+            service_id,
+            task_budget_seconds=budget,
+            name=f"tenant-recheck-{service_id}-{int(due.timestamp())}",
+            schedule_type=ScheduleModel.ONCE,
+            next_run=due,
+            q_options={"timeout": budget},
+        )
+    except Exception:
+        logger.exception("🔥 [VirtualminTask] Tenant recheck not scheduled: service=%s", service_id)
+        return False
+    return True
+
+
 def suspend_virtualmin_account(
     account_id: str, reason: str = "", *, task_budget_seconds: int | None = None
 ) -> dict[str, Any]:

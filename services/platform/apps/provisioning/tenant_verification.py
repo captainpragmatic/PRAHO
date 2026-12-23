@@ -148,7 +148,10 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, tr
             retriability=Retriability.UNKNOWN,
         )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
-        if is_transient_receipt(receipt):
+        # Only an answer that binds, with the node's baseline whole and no drift, can be "not judged yet": a busy
+        # account never hides a broken baseline, another node's receipt or drift the node did see.
+        binds = not _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile)
+        if binds and not receipt["drift"] and is_transient_receipt(receipt):
             # The node could not judge the account yet (a lock, a native operation or a component fence changing):
             # not a refusal. The caller retries; nothing is held against the account for it.
             return Err(
@@ -172,7 +175,7 @@ _TRANSIENT_ERRORS = (
 
 def is_transient_receipt(receipt: dict[str, Any]) -> bool:
     error = receipt.get("error")
-    return receipt.get("verified") is not True and type(error) is str and error.startswith(_TRANSIENT_ERRORS)
+    return receipt.get("verified") is False and type(error) is str and error.startswith(_TRANSIENT_ERRORS)
 
 
 def restore_operation(account: VirtualminAccount, server: VirtualminServer) -> str:
@@ -205,10 +208,17 @@ def _well_formed(receipt: object) -> bool:
     )
 
 
-def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail to bind
+def receipt_refusal(receipt: dict[str, Any], *, identity: str, domain: str, operation: str, profile: str) -> str | None:
+    """Why this receipt does not verify this account for this operation on this node, if it does not."""
+    if refusal := _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        return refusal
+    return _account_refusal(receipt)
+
+
+def _binding_refusal(
     receipt: dict[str, Any], *, identity: str, domain: str, operation: str, profile: str
 ) -> str | None:
-    """Why this receipt does not verify this account for this operation on this node, if it does not."""
+    """Whether the receipt is this node's answer for this account and operation, with its baseline whole."""
     if not _well_formed(receipt):
         return _("The node returned an unsupported tenant verification receipt.")
     if receipt["identity"] != identity:
@@ -226,6 +236,10 @@ def receipt_refusal(  # noqa: PLR0911 -- one refusal per way a receipt can fail 
     ]
     if broken:
         return _("The node's tenant isolation baseline no longer holds: %(detail)s") % {"detail": ", ".join(broken)}
+    return None
+
+
+def _account_refusal(receipt: dict[str, Any]) -> str | None:
     if receipt["verified"] is not True:
         detail = (receipt["error"] or ", ".join(receipt["drift"]))[:200]
         return _("The account did not converge to the tenant baseline: %(detail)s") % {"detail": detail}

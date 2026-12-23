@@ -346,6 +346,11 @@ def _apply_checked_target(  # noqa: PLR0911 -- ownership, lease, operation, refu
             if tenancy is not None:
                 refused, verified = _act_on_target_tenancy(migration, account, tenancy)
                 if refused is not None:
+                    if refused.get("retriable"):
+                        # Nothing else would look again (the divergence sweep skips an active, unheld account).
+                        from .virtualmin_tasks import schedule_reconcile_recheck  # noqa: PLC0415 -- app cycle
+
+                        transaction.on_commit(lambda: schedule_reconcile_recheck(service_id), robust=True)
                     return refused
             policy = current_policy(account)
             if policy.enabled and not verified:
