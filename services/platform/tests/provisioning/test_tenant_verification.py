@@ -110,6 +110,28 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         with tenant_node():
             self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant")).is_ok())
 
+    def test_only_a_bound_drift_receipt_for_the_pinned_account_is_repairable(self) -> None:
+        from apps.provisioning.tenant_verification import REPAIRABLE_DRIFT  # noqa: PLC0415
+
+        drift = {"verified": False, "drift": ["1001:htaccess"]}
+        with tenant_node(**drift):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", converge=False, expect=("1001", "tenant"))
+        self.assertTrue(result.unwrap_err().startswith(REPAIRABLE_DRIFT), result.unwrap_err())
+        for name, answer in (
+            ("baseline broken", {**drift, "node": {**dict.fromkeys(TENANT_CONTROLS, "pass"), "dispatcher": "fail"}}),
+            ("an error too", {**drift, "error": "Account still drifts: shell"}),
+            ("another operation", {**drift, "operation": "op-2"}),
+        ):
+            with self.subTest(name=name), tenant_node(**answer):
+                result = verify_account_tenancy(
+                    self.server, self.account.domain, "op-1", converge=False, expect=("1001", "tenant")
+                )
+            self.assertFalse(result.unwrap_err().startswith(REPAIRABLE_DRIFT), result.unwrap_err())
+        # A converge never reports drift as repairable: its own drift is the refusal.
+        with tenant_node(**drift):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertFalse(result.unwrap_err().startswith(REPAIRABLE_DRIFT))
+
     def test_a_pinned_verify_judges_a_busy_answer_as_busy_not_as_another_account(self) -> None:
         # A busy receipt names no account (empty id): it is retried, never read as a different one.
         busy = {"domain_id": "", "owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}

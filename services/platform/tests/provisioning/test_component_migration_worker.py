@@ -432,6 +432,51 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertIs(state["component_target_activation_native_complete"], True)
         self.assertNotIn("component_target_activation_complete", state)
 
+    def test_only_bound_drift_on_the_pinned_account_lets_the_converge_run(self):
+        # An unknown account, a malformed receipt or a broken node baseline is no evidence about the pinned account:
+        # each stops before any write, and the target stays off.
+        for name, answer in (
+            ("unknown account", {"verified": False, "error": "Unknown account", "domain_id": "", "sites": [], "drift": []}),
+            ("malformed", {"verified": False, "drift": ["987654321:htaccess"], "unexpected": 1}),
+            ("baseline broken", {"verified": False, "drift": ["987654321:htaccess"], "node": {}}),
+        ):
+            with self.subTest(name=name):
+                self._activating()
+                order, calls = [], []
+                with (
+                    self._recording(order),
+                    self._node({"check": answer}, calls),
+                    self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+                ):
+                    self.worker()._activate(self.migration, self.token)
+                self.assertEqual(calls, ["check"])
+                self.assertNotIn(("target_policy", True), order)
+
+    def test_a_hold_that_arrives_after_the_verify_stops_the_enable(self):
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        self._activating()
+        order, calls = [], []
+        original = ComponentMigrationWorker._target_tenancy_refusal
+
+        def then_held(migration, **options):
+            refusal = original(migration, **options)
+            type(self.account).objects.filter(pk=self.account.pk).update(tenant_hold_reason="newer drift")
+            return refusal
+
+        with (
+            self._recording(order),
+            self._node({}, calls),
+            patch.object(ComponentMigrationWorker, "_target_tenancy_refusal", staticmethod(then_held)),
+            self.assertRaisesMessage(ValueError, "newer drift"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertNotIn(("target_policy", True), order)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "newer drift")
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
     def test_a_resumed_activation_replays_its_checkpoint_without_the_node_step(self):
         # A worker stopped after the node activated: the resumed one converges and enables, never activating again.
         self._activating()

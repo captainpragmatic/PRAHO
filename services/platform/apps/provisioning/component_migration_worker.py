@@ -43,8 +43,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 # A read-only check the node could not run yet (a lock, a native operation): retried, never a refusal.
 _TRANSIENT_CHECK = "Tenant check deferred on the target: "
-# The pinned-identity refusal (tenant_verification.IDENTITY_MISMATCH), matched without importing the module here.
-_IDENTITY_MISMATCH = "The tenant receipt names another native account"
+# The pinned check's drift verdict (tenant_verification.REPAIRABLE_DRIFT), matched without importing the module here.
+_REPAIRABLE_DRIFT = "The pinned account drifts from the tenant baseline"
 _FORWARD_PHASES = frozenset({"activating", "bridging", "repointing"})
 
 
@@ -276,8 +276,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 continue
             if getattr(checked, "retriability", None) is Retriability.RETRIABLE:
                 return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
-            if index == 0 and converge and not checked.unwrap_err().startswith(_IDENTITY_MISMATCH):
-                # Drift the converge is there to repair: only another account stops it before any write.
+            if index == 0 and converge and checked.unwrap_err().startswith(_REPAIRABLE_DRIFT):
+                # Drift on the pinned account, from a bound receipt: what the converge is for. Any other answer
+                # (another account, a malformed or unbound receipt, a transport failure) stops before any write.
                 continue
             return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
         return None

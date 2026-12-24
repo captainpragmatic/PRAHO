@@ -144,6 +144,8 @@ RECEIPT_KEYS = frozenset(
 
 # A receipt naming another native account than the caller pinned: never this account's verdict.
 IDENTITY_MISMATCH = "The tenant receipt names another native account"
+# A pinned read-only check that bound to the pinned account and found only drift: what a converge is for.
+REPAIRABLE_DRIFT = "The pinned account drifts from the tenant baseline"
 
 
 def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pin, transient, refusal and verified
@@ -206,6 +208,17 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
             retriability=Retriability.NOT_RETRIABLE,
         )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        if (
+            expect is not None
+            and not converge
+            and _repairable_drift(receipt, expect, identity, domain, operation, profile)
+        ):
+            # Bound, well formed, the pinned account, the node's baseline whole, and drift with no error: the one
+            # read-only answer that lets a caller converge. Every other refusal keeps its own class.
+            return Err(
+                _("%(prefix)s: %(drift)s") % {"prefix": REPAIRABLE_DRIFT, "drift": ", ".join(receipt["drift"])[:200]},
+                retriability=Retriability.NOT_RETRIABLE,
+            )
         # Only an answer that binds, with the node's baseline whole and no drift, can be "not judged yet": a busy
         # account never hides a broken baseline, another node's receipt or drift the node did see.
         binds = not _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile)
@@ -244,6 +257,23 @@ def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
         return False
     named = receipt["verified"] is True or receipt["domain_id"] != ""
     return named and (receipt["domain_id"], receipt["owner"]) != expect
+
+
+def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must bind to
+    receipt: dict[str, Any], expect: tuple[str, str], identity: str, domain: str, operation: str, profile: str
+) -> bool:
+    if _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        return False
+    return bool(
+        receipt["verified"] is False
+        and receipt["drift"]
+        and receipt["error"] == ""
+        and (receipt["domain_id"], receipt["owner"]) == expect
+        and re.fullmatch(r"[0-9]{1,20}", receipt["domain_id"])
+        and receipt["domain_id"] in receipt["sites"]
+        and receipt["uid"] > 0
+        and receipt["gid"] > 0
+    )
 
 
 def is_transient_receipt(receipt: dict[str, Any]) -> bool:
