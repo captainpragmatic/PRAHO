@@ -69,6 +69,8 @@ my $idle_seconds = 180;
 # owner. shadow's usermod refuses to run while one of them names a live process, this program's own included.
 my $user_db_dir = '/etc';
 my @user_db_files = map { "$user_db_dir/$_" } qw(passwd shadow group gshadow);
+# Changes every attempt of the current account repair made: an attempt that ends Contended keeps what it did.
+my $tenant_changes = 0;
 # In verify mode every wait (the usage lock, the tenant lock, an idle account) shares one deadline, so Platform's
 # bound (TENANT_VERIFY_TIMEOUT) covers the waits, one converge and the SSH around it with margin.
 my $wait_deadline;
@@ -567,6 +569,8 @@ sub tenant_site_of {
     die "Site no longer belongs to the account\n"
         unless ($domain->{'id'} eq $top->{'id'} || ($domain->{'parent'} // '') eq $top->{'id'}) && !$domain->{'alias'}
             && ($domain->{'user'} // '') eq $top->{'user'};
+    # The owner too, every time: no user-database lock is held, so its UID may change between two reads.
+    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($top, tenant_user($top));
     return $domain;
 }
 
@@ -582,7 +586,8 @@ sub tenant_converge_vhosts {
         # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
         my $error = &save_domain_cgi_mode($domain, '');
         die "CGI could not be turned off: $error\n" if $error;
-        $changes++;
+        # Counted for the whole repair at once: a later lock in this site may still end the attempt Contended.
+        $tenant_changes++;
     }
     tenant_try_lock_free(tenant_web_lock_files($domain));
     &obtain_lock_web($domain);
@@ -1622,14 +1627,19 @@ sub tenant_web_lock_files {
 sub tenant_converge_domain {
     my ($domain) = @_;
     my $until = tenant_idle_deadline();
+    $tenant_changes = 0;
     while (1) {
-        my $changes;
-        return $changes if eval { $changes = tenant_converge_attempt($domain, $until); 1 };
+        return $tenant_changes if eval { tenant_converge_attempt($domain, $until); 1 };
         my $error = $@;
         die $error unless $error =~ /\AContended: (.*)\n\z/;
-        die "Busy: a native operation still holds $1\n" if Time::HiRes::time() >= $until;
+        my $holder = $1;
+        # A vhost already repaired in this attempt is applied now, holding nothing: a node never waits with a pending
+        # reload, which its report would read as a broken control rather than a busy account.
+        eval { &run_post_actions(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
+        die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
         # Jitter, so a repair and a native operation never retry in step.
         tenant_nap($until, 0.2 + rand(0.8));
+        die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
     }
 }
 
@@ -1648,7 +1658,8 @@ sub tenant_usermod {
     close($output);
     my $status = $?;
     return if $status == 0;
-    die "Contended: the user database (usermod)\n" if $said =~ /cannot lock/ || defined(tenant_user_db_holder());
+    # Only usermod's own words: a holder that appears after it failed for another reason must not hide that reason.
+    die "Contended: the user database (usermod)\n" if $status >> 8 == 1 && $said =~ /cannot lock/;
     my $decoded = $status & 127 ? 'signal ' . ($status & 127) : 'status ' . ($status >> 8);
     $said =~ s/\s+/ /g;
     die "Native account change failed: $usermod ($decoded): " . substr($said, 0, 120) . "\n";
@@ -1680,7 +1691,6 @@ sub tenant_converge_attempt {
     die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
     my $owner = tenant_user($current);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
-    my $changes = 0;
     # Every site's .htaccess is inspected before any vhost changes, as the owner validated above. A site that asks for
     # more than the narrowed override keeps serving under its old override and is reported after the other repairs.
     my (@refusals, %incompatible);
@@ -1692,7 +1702,7 @@ sub tenant_converge_attempt {
         $incompatible{$site->{'id'}}++;
     }
     # Native web changes take Virtualmin's web and domain locks themselves, so they run before this one.
-    $changes += tenant_converge_vhosts($_, $current, $incompatible{$_->{'id'}}, \@refusals) for tenant_web_domains($current);
+    $tenant_changes += tenant_converge_vhosts($_, $current, $incompatible{$_->{'id'}}, \@refusals) for tenant_web_domains($current);
     &run_post_actions();
     tenant_apply_reload();
     # A pool that cannot change now (an active component fence, a refused pool) waits like a refusal.
@@ -1701,13 +1711,13 @@ sub tenant_converge_attempt {
     my $claims = tenant_log_claims();
     for my $site (tenant_web_domains($current)) {
         my $edits = eval { tenant_converge_logs($site, $owner, $current->{'id'}, $claims) };
-        if (defined($edits)) { $changes += $edits; next; }
+        if (defined($edits)) { $tenant_changes += $edits; next; }
         chomp(my $error = $@);
         push @log_errors, "$site->{'dom'}: $error";
     }
     for my $site (tenant_web_domains($current)) {
         my $edits = eval { tenant_converge_pool($site, $current) };
-        if (defined($edits)) { $changes += $edits; next; }
+        if (defined($edits)) { $tenant_changes += $edits; next; }
         chomp(my $error = $@);
         push @deferred, "$site->{'dom'}: $error";
     }
@@ -1735,20 +1745,20 @@ sub tenant_converge_attempt {
             }
             unless ($no_login_shells{$user->[8] // ''}) {
                 tenant_usermod($fresh, '-s', $owner_shell);
-                $changes++;
+                $tenant_changes++;
             }
         }
         else {
             if ($fresh->{'disabled_shell'}) { delete($fresh->{'disabled_shell'}); $save++; }
             if (($user->[8] // '') ne $owner_shell) {
                 tenant_usermod($fresh, '-s', $owner_shell);
-                $changes++;
+                $tenant_changes++;
             }
         }
-        if ($save) { &save_domain($fresh); $changes += $save; }
+        if ($save) { &save_domain($fresh); $tenant_changes += $save; }
         if (($user->[6] // '') ne $neutral_description) {
             tenant_usermod($fresh, '-c', $neutral_description);
-            $changes++;
+            $tenant_changes++;
         }
         1;
     };
@@ -1758,7 +1768,7 @@ sub tenant_converge_attempt {
     die "PHP-FPM pool not converged: @deferred\n" if @deferred;
     die "Account logs not converged: @log_errors\n" if @log_errors;
     die "Refused .htaccess in @refusals\n" if @refusals;
-    return $changes;
+    return $tenant_changes;
 }
 
 # An account PRAHO created carries its recovery seed field; a native record without it is not PRAHO's to judge.

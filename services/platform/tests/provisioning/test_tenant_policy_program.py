@@ -6,10 +6,12 @@ account and dispatcher logic run unmodified.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -111,7 +113,15 @@ sub lock_domain {
     my $id = ref($_[0]) ? $_[0]->{'id'} : $_[0];
     # A repair unit's timeout, killing the run in the middle of this account.
     POSIX::_exit(137) if -e "$root/killed-at-$id";
-    main::fake_take_lock("$domains_dir/$id") if -e "$root/real-locks";
+    if (-e "$root/real-locks") {
+        # Recorded when the repair would block here behind a live holder instead of backing off.
+        if (open(my $l, '<', "$domains_dir/$id.lock")) {
+            my $pid = int(<$l> // 0);
+            close $l;
+            if ($pid && $pid != $$ && kill(0, $pid)) { open(my $b, '>', "$root/lock-domain-blocked") or die; close $b; }
+        }
+        main::fake_take_lock("$domains_dir/$id");
+    }
     lock_file("$domains_dir/$id");
 }
 sub unlock_domain {
@@ -131,9 +141,12 @@ sub obtain_lock_web {
     main::fake_take_lock(get_website_file($_[0]));
 }
 sub release_lock_web {
-    return unless -e "$root/real-locks";
-    main::fake_drop_lock(get_website_file($_[0]));
-    main::fake_drop_lock("$domains_dir/$_[0]->{'id'}");
+    if (-e "$root/real-locks") {
+        main::fake_drop_lock(get_website_file($_[0]));
+        main::fake_drop_lock("$domains_dir/$_[0]->{'id'}");
+    }
+    # A test can start a native operation the moment the repair lets go of its web locks.
+    system('/bin/sh', "$root/after-web-release") if -x "$root/after-web-release";
 }
 sub register_post_action { open(my $l, '>>', "$root/post-actions") or die; print $l "registered\n"; close $l; }
 sub run_post_actions {}
@@ -192,7 +205,11 @@ sub restart_php_fpm_server {
     return !-e "$root/fpm-fails";
 }
 sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
-sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
+sub save_domain_cgi_mode {
+    my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d);
+    system('/bin/sh', "$root/after-cgi-change") if -x "$root/after-cgi-change";
+    return undef;
+}
 sub get_apache_virtual {
     my ($name, $port) = @_;
     my ($d) = grep { $_->{'dom'} eq $name } list_domains();
@@ -240,7 +257,17 @@ read_file("$module_config_directory/config", \%config);
 USERMOD = r"""#!/usr/bin/perl
 use strict; use warnings;
 my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
-if (-e "$root/usermod-fails") { print STDERR "usermod: user udbf is currently used by process 1\n"; exit(9); }
+if (-e "$root/usermod-fails") {
+    if (-e "$root/holder-at-failure") {
+        # Another process takes the user database just as this fails, for a reason of its own.
+        my $pid = fork() // die;
+        if (!$pid) { close(STDOUT); close(STDERR); exec('/bin/sleep', '3'); }
+        open(my $l, '>', "$root/etc/passwd.lock") or die; print $l "$pid\n"; close $l;
+    }
+    print STDERR "usermod: user udbf is currently used by process 1\n";
+    exit(9);
+}
+if (-e "$root/refuse-always") { print STDERR "usermod: cannot lock /etc/passwd; try again later.\n"; exit(1); }
 # shadow's refusal with no holder left to see: only its own words say the user database was locked.
 if (-e "$root/refuse-at-usermod") { unlink("$root/refuse-at-usermod"); print STDERR "usermod: cannot lock /etc/passwd; try again later.\n"; exit(1); }
 # As shadow does: a user-database lock file naming a live process (Webmin's lock_file) refuses the change at once.
@@ -1738,24 +1765,89 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertLess(time.monotonic() - started, 8)
 
     def test_a_repair_that_finds_the_domain_held_after_its_vhost_work_waits_holding_nothing(self) -> None:
-        self.account("160", "udbn", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbn")
-        vhost = self.vhost("160", dirs=[], scriptalias=[])
+        # The owner is already converged; only the vhost drifts. The domain is taken the moment the repair lets go of
+        # its web locks, so the owner step finds it held: the repair backs off holding nothing, never blocks in
+        # lock_domain, and still reports the vhost repair it made before the back-off.
+        self.account("160", "udbn", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbn")
+        vhost = self.vhost("160", dirs=["/home/udbn/cgi-bin"], scriptalias=[])
         (self.root / "real-locks").write_text("")
-        # Takes the domain once the repair has let go of its web locks, holds it for a second, and records any moment
-        # the repair still held the vhost lock meanwhile.
         holder = self._script(
             "domain-holder",
-            f'while [ -e "{vhost}.lock" ]; do sleep 0.01; done\ntake "{self.native}/domains/160"\n'
-            f'i=0; while [ $i -lt 20 ]; do [ -e "{vhost}.lock" ] && touch "{self.root}/held-vhost-while-waiting"; sleep 0.05; i=$((i+1)); done\n'
+            f'take "{self.native}/domains/160"\ntouch "{self.root}/domain-taken"\n'
+            f'i=0; while [ $i -lt 8 ]; do [ -e "{vhost}.lock" ] && touch "{self.root}/held-vhost-while-waiting"; sleep 0.05; i=$((i+1)); done\n'
             f'rm -f "{self.native}/domains/160.lock"\ntouch "{self.root}/holder-done"\n',
         )
-        self._start_during_vhost_work(holder)
+        self._script(
+            "after-web-release",
+            f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n"{holder}" >/dev/null 2>&1 &\n'
+            f'while [ ! -e "{self.root}/domain-taken" ]; do sleep 0.01; done\n',
+        )
         result = self.run_program("converge", "160")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self._finished("holder-done"))
+        self.assertFalse((self.root / "lock-domain-blocked").exists(), "the repair blocked in lock_domain")
         self.assertFalse((self.root / "held-vhost-while-waiting").exists())
-        self.assertEqual(self.passwd("udbn")[6], "/bin/false")
+        self.assertRegex(result.stdout, r"PRAHO_TENANT_CONVERGED 160 changed=[1-9]")
+        self.assertIn("PRAHO_TENANT_CONVERGED 160 changed=0", self.run_program("converge", "160").stdout)
 
+    def test_contention_after_a_cgi_repair_leaves_no_pending_reload(self) -> None:
+        # CGI is turned off (a pending Apache reload), then the site's domain is taken and kept past the budget: Busy,
+        # with the reload already applied, so the node's report never reads the busy account as a broken control.
+        self.account("163", "udbp", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbp", fake_cgi="fcgiwrap")
+        self.vhost("163", dirs=[], scriptalias=[])
+        (self.root / "real-locks").write_text("")
+        lock = self.native / "domains/163.lock"
+        holder = self._script("domain-holder", f'take "{self.native}/domains/163"\nexec sleep 30\n')
+        self._script(
+            "after-cgi-change",
+            f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{lock}" ]; do sleep 0.01; done\n',
+        )
+
+        def stop_holder() -> None:
+            if lock.exists() and lock.read_text().strip().isdigit():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(lock.read_text().strip()), signal.SIGKILL)
+
+        self.addCleanup(stop_holder)
+        busy = self.run_program("converge", "163")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+        self.assertIn("reload", (self.root / "reloads").read_text())
+        self.assertTrue((self.root / "tenant/failed/163").exists())
+    def test_an_owner_changed_under_the_web_lock_leaves_the_site_untouched(self) -> None:
+        self.account("164", "udbu", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbu")
+        vhost = self.vhost("164", dirs=["/home/udbu/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        # Runs inside the web lock step, after the account-wide inspection: the owner's UID changes under its name.
+        self._script(
+            "while-waiting",
+            f'sed "s/^udbu:x:1001:/udbu:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new" && mv "{self.root}/passwd.new" "{self.root}/passwd"\n',
+        )
+        refused = self.run_program("converge", "164")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
+    def test_a_lock_refusal_that_never_ends_is_a_recorded_busy_failure(self) -> None:
+        self.account("165", "udbr", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "refuse-always").write_text("")
+        started = time.monotonic()
+        busy = self.run_program("converge", "165")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertTrue((self.root / "tenant/failed/165").exists())
+
+    def test_a_holder_appearing_as_usermod_fails_keeps_usermods_own_reason(self) -> None:
+        self.account("166", "udbf", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        (self.root / "usermod-fails").write_text("")
+        (self.root / "holder-at-failure").write_text("")
+        self.assertNotEqual(self.run_program("converge", "166").returncode, 0)
+        recorded = (self.root / "tenant/failed/166").read_text()
+        self.assertIn("(status 9)", recorded)
+        self.assertNotIn("Busy", recorded)
     def test_an_owner_changed_while_the_repair_waited_leaves_the_site_untouched(self) -> None:
         # The holder changes the owner's UID before it lets go: the attempt judges the owner after its wait, before
         # any site change.
