@@ -5,6 +5,8 @@
   hosts: all
   become: true
   gather_facts: true
+  vars_files:
+    - vars/node_security_profiles.yml
 
   tasks:
     - name: Read the installed Webmin version for policy qualification
@@ -69,7 +71,7 @@
       vars:
         # The unchanged base profile keeps its existing purge. An explicitly selected
         # extension leaves legacy protection until qualified CrowdSec retirement.
-        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default('virtualmin-web-only-v2') in ['virtualmin-web-only-v2+crowdsec-v1', 'virtualmin-web-only-v3+crowdsec-v1'] else '^(fail2ban|usermin|proftpd.*)$' }}"
+        praho_unused_auth_pattern: "{{ '^(usermin|proftpd.*)$' if security_policy_version | default(praho_profile_base) in praho_profiles_crowdsec else '^(fail2ban|usermin|proftpd.*)$' }}"
       ansible.builtin.apt:
         name: "{{ ansible_facts.packages.keys() | select('match', praho_unused_auth_pattern) | list }}"
         state: absent
@@ -436,9 +438,13 @@
     # accounts. A generated deploy of a node not yet registered gets the default profile, which is the tenant one.
     - name: Converge the tenant isolation baseline
       ansible.builtin.import_tasks: virtualmin_tenant_baseline.yml
-      when: >-
-        security_policy_version | default('virtualmin-web-only-v3') in
-        ['virtualmin-web-only-v3', 'virtualmin-web-only-v3+crowdsec-v1', 'virtualmin-web-only-v3+lab-v1']
+      when: security_policy_version | default(praho_profile_tenant) in praho_profiles_tenant
+
+    # Customer SFTP (#787, ADR-0073): the helper and its pinned key, only for a profile that offers it. It needs the
+    # tenant baseline above: owners without a shell and a /home that cannot be listed.
+    - name: Converge customer SFTP
+      ansible.builtin.import_tasks: virtualmin_customer_sftp.yml
+      when: security_policy_version | default(praho_profile_tenant) in praho_profiles_customer_sftp
 
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers

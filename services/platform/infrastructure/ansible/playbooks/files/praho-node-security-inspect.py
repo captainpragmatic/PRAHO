@@ -27,9 +27,16 @@ CROWDSEC_PROFILE = "virtualmin-web-only-v2+crowdsec-v1"
 TENANT_PROFILE = "virtualmin-web-only-v3"
 TENANT_CROWDSEC_PROFILE = "virtualmin-web-only-v3+crowdsec-v1"
 LAB_PROFILE = "virtualmin-web-only-v3+lab-v1"
-PROFILES = frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
-CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE})
-TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
+SFTP_PROFILE = "virtualmin-web-only-v4"
+SFTP_CROWDSEC_PROFILE = "virtualmin-web-only-v4+crowdsec-v1"
+SFTP_LAB_PROFILE = "virtualmin-web-only-v4+lab-v1"
+# The node copy of apps/provisioning/node_security_profiles.py; a Platform test keeps them equal.
+SFTP_PROFILES = frozenset({SFTP_PROFILE, SFTP_CROWDSEC_PROFILE, SFTP_LAB_PROFILE})
+PROFILES = (
+    frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE}) | SFTP_PROFILES
+)
+CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE, SFTP_CROWDSEC_PROFILE})
+TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE}) | SFTP_PROFILES
 TENANT_POLICY = "/usr/local/libexec/praho-tenant-policy"
 # Well inside the 120-second budget Platform gives the whole inspection play.
 TENANT_CHECK_TIMEOUT = 45

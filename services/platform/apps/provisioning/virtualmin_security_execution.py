@@ -18,7 +18,7 @@ from apps.infrastructure.ansible_service import AnsibleService, node_admin_allow
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from .crowdsec_policy import gateway_public_key
-from .node_security_profiles import has_crowdsec
+from .node_security_profiles import has_crowdsec, has_customer_sftp
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import (
     MAX_REASON_LENGTH,
@@ -82,7 +82,22 @@ def reviewed_transport_policy(server: VirtualminServer, token: str) -> dict[str,
             crowdsec_gateway_public_key=gateway_public_key(),
             security_configuration_digest=server.security_configuration_digest,
         )
+    if has_customer_sftp(profile):
+        from .sftp_keys import reviewed_sftp_policy  # noqa: PLC0415 -- light module
+
+        policy.update(reviewed_sftp_policy(proposals, _deployment_public_key(server)))
     return policy
+
+
+def _deployment_public_key(server: VirtualminServer) -> str:
+    """The managed deployment's own key, compared with the SFTP helper key before anything is written."""
+    from apps.infrastructure.ssh_key_manager import get_ssh_key_manager  # noqa: PLC0415 -- avoids transport cycle
+
+    deployment = getattr(server, "node_deployment", None)
+    if deployment is None:
+        return ""
+    found = get_ssh_key_manager().get_public_key(deployment)
+    return found.unwrap() if found.is_ok() else ""
 
 
 def frozen_transport_policy() -> dict[str, object] | None:

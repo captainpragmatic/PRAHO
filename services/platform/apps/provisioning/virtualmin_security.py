@@ -24,6 +24,7 @@ from .node_security_profiles import (
     BASE_PROFILE,
     PROFILES,
     has_crowdsec,
+    has_customer_sftp,
     has_tenant_baseline,
     is_lab_profile,
     lab_qualification_enabled,
@@ -175,6 +176,14 @@ def _connection_identity(
             crowdsec_artifact_lock=crowdsec_policy.EXPECTED_ARTIFACT_LOCK_SHA256,
             crowdsec_helper=crowdsec_policy.EXPECTED_HELPER_SHA256,
         )
+    if has_customer_sftp(profile):
+        # Bound only for v4, so every other profile keeps its exact serialization (ADR-0073).
+        from .sftp_keys import platform_egress_cidrs  # noqa: PLC0415 -- light module
+
+        inputs.update(
+            sftp_allow_public_key=_configured_file_identity("PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH"),
+            platform_egress=platform_egress_cidrs(),
+        )
     return _digest(inputs)
 
 
@@ -209,6 +218,11 @@ def select_security_profile(
     current = selected_profile(locked)
     if not _selectable(profile):
         raise ValidationError(_("The selected node security policy is unsupported."))
+    if has_customer_sftp(current) and not has_customer_sftp(profile):
+        raise ValidationError(_("Customer SFTP cannot automatically restore an earlier security policy."))
+    if has_customer_sftp(profile) and getattr(locked, "node_deployment", None) is None:
+        # The SFTP allowlist reaches a node only through a managed deployment's pinned transport (ADR-0073).
+        raise ValidationError(_("Customer SFTP needs a managed node deployment; an imported node cannot select it."))
     if has_crowdsec(current) and not has_crowdsec(profile):
         raise ValidationError(_("CrowdSec adoption cannot automatically restore an earlier security policy."))
     if has_tenant_baseline(current) and not has_tenant_baseline(profile):

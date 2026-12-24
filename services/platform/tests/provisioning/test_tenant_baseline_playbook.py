@@ -606,9 +606,11 @@ class BaselineScopeTests(SimpleTestCase):
         (task,) = [task for task in play["tasks"] if task.get("ansible.builtin.import_tasks") == "virtualmin_tenant_baseline.yml"]
         condition = task["when"]
         # A node not yet registered gets the default profile, which is the tenant one.
-        self.assertIn("default('virtualmin-web-only-v3')", condition)
-        named = set(condition.split("[", 1)[1].rsplit("]", 1)[0].replace("'", "").replace(" ", "").split(","))
-        self.assertEqual(named, set(_TENANT_PROFILES))
+        self.assertEqual(condition, "security_policy_version | default(praho_profile_tenant) in praho_profiles_tenant")
+        shared = yaml.safe_load((PLAYBOOKS / "vars/node_security_profiles.yml").read_text())
+        self.assertEqual(shared["praho_profile_tenant"], "virtualmin-web-only-v3")
+        self.assertEqual(set(shared["praho_profiles_tenant"]), set(_TENANT_PROFILES))
+        self.assertIn("vars/node_security_profiles.yml", play["vars_files"])
 
 
 class ConvergeAllScopeTests(SimpleTestCase):

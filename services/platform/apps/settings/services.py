@@ -34,10 +34,33 @@ from .catalog import CATALOG_BY_KEY, is_sensitive_key, validation_rules_for_key
 from .catalog import DEFAULTS as CATALOG_DEFAULTS
 from .models import SystemSetting
 
+ADMIN_CIDRS_KEY: Final = "infrastructure.node_admin_allowed_cidrs"
+EGRESS_CIDRS_KEY: Final = "infrastructure.platform_egress_cidrs"
+# Locked and judged together: the egress networks must stay inside the admin allowlist (ADR-0073).
+NETWORK_PAIR_KEYS: Final = (ADMIN_CIDRS_KEY, EGRESS_CIDRS_KEY)
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
+
+
+def _network_covered(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+    allowed: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    for candidate in allowed:
+        if isinstance(network, ipaddress.IPv4Network) and isinstance(candidate, ipaddress.IPv4Network):
+            if network.subnet_of(candidate):
+                return True
+        elif (
+            isinstance(network, ipaddress.IPv6Network)
+            and isinstance(candidate, ipaddress.IPv6Network)
+            and network.subnet_of(candidate)
+        ):
+            return True
+    return False
+
 
 # Context-local no-row previews reuse consumers without altering other requests or tasks.
 _DEPLOYMENT_READ_KEYS: ContextVar[frozenset[str]] = ContextVar("deployment_read_keys", default=frozenset())
@@ -492,14 +515,21 @@ class SettingsService:
         reason: str | None = None,
         change_set_id: str | None = None,
         require_absent_on_create: bool = False,
+        pending: dict[str, object] | None = None,
     ) -> Result[SystemSetting, SettingValidationError]:
         """
         🔒 Write one setting under row lock. The caller owns the enclosing transaction.
+
+        ``pending`` is the rest of a change set: a paired setting is judged against the
+        values the whole set leaves behind, not the ones it is replacing.
 
         No retry decorator and no broad exception handling here — callers decide
         retry and rollback policy. Creation happens inside a savepoint so a lost
         create race cannot poison the caller's transaction.
         """
+        if key in NETWORK_PAIR_KEYS:
+            # Both rows of the pair, in key order, before either is read: the same order the change set uses.
+            cls._lock_network_pair()
         try:
             setting = SystemSetting.objects.select_for_update(of=("self",)).get(key=key)
         except SystemSetting.DoesNotExist:
@@ -512,6 +542,8 @@ class SettingsService:
             if isinstance(normalised, Err):
                 return normalised
             coerced = normalised.value
+            if pair_refusal := cls._network_pair_guard(key, coerced, pending):
+                return Err(pair_refusal)
             try:
                 with transaction.atomic():
                     setting = SystemSetting(
@@ -560,6 +592,8 @@ class SettingsService:
         if isinstance(normalised, Err):
             return normalised
         coerced = normalised.value
+        if pair_refusal := cls._network_pair_guard(key, coerced, pending):
+            return Err(pair_refusal)
 
         setting.value = cls._prepare_value_for_json(coerced, setting.data_type)
         setting._audit_context = {
@@ -576,6 +610,70 @@ class SettingsService:
         setting.save(update_fields=["value", "updated_at"])
         cls._log_setting_write(setting, user_id=user_id, reason=reason)
         return Ok(setting)
+
+    @staticmethod
+    def _lock_network_pair() -> dict[str, SystemSetting]:
+        """Lock the existing rows of the admin and egress pair, in key order.
+
+        A row that does not exist yet holds its catalog default, an empty list. A first write racing
+        the other key's first write can then only be refused (an egress needs a non-empty admin list),
+        never leave an egress network outside the admin allowlist.
+        """
+        return {
+            row.key: row
+            for row in SystemSetting.objects.select_for_update(of=("self",))
+            .filter(key__in=NETWORK_PAIR_KEYS)
+            .order_by("key")
+        }
+
+    @classmethod
+    def _network_pair_guard(
+        cls, key: str, value: object, pending: dict[str, object] | None
+    ) -> SettingValidationError | None:
+        """Platform's egress must stay inside the node admin allowlist (ADR-0073), judged on final values."""
+        if key not in NETWORK_PAIR_KEYS:
+            return None
+        rows = cls._lock_network_pair()
+
+        def final(name: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+            if name == key:
+                raw: object = value
+            elif pending is not None and name in pending:
+                raw = pending[name]
+            elif name in rows:
+                raw = rows[name].get_typed_value()
+            else:
+                raw = []
+            networks = []
+            for item in raw if isinstance(raw, list) else []:
+                try:
+                    networks.append(ipaddress.ip_network(str(item).strip(), strict=False))
+                except ValueError:
+                    continue  # Its own key's validation refuses it; this guard judges coverage only.
+            return networks
+
+        egress = final(EGRESS_CIDRS_KEY)
+        admin = final(ADMIN_CIDRS_KEY)
+        outside = [str(network) for network in egress if not _network_covered(network, admin)]
+        if outside:
+            return SettingValidationError(
+                key=key,
+                field="value",
+                message="Platform egress must stay inside the node admin allowlist: " + ", ".join(outside),
+                code="egress_not_admin",
+            )
+        if not egress and key == EGRESS_CIDRS_KEY:
+            from apps.provisioning.node_security_profiles import _SFTP_PROFILES  # noqa: PLC0415  # ADR-0007
+            from apps.provisioning.virtualmin_models import VirtualminServer  # noqa: PLC0415  # ADR-0007
+
+            if VirtualminServer.objects.filter(security_policy_version__in=_SFTP_PROFILES).exists():
+                return SettingValidationError(
+                    key=key,
+                    field="value",
+                    message="Platform egress is required while any node offers customer SFTP",
+                    code="egress_required",
+                )
+        return None
 
     @classmethod
     def _log_setting_write(cls, setting: SystemSetting, *, user_id: int | None, reason: str | None) -> None:
@@ -770,10 +868,15 @@ class SettingsService:
         conflicts: list[ChangeSetConflict] = []
         with transaction.atomic():
             sorted_keys = sorted(changes)
+            # A set touching either network key also locks the other, so every writer of the pair takes
+            # the same global key order.
+            lock_keys = sorted(
+                set(sorted_keys) | (set(NETWORK_PAIR_KEYS) if set(changes) & set(NETWORK_PAIR_KEYS) else set())
+            )
             locked = {
                 setting.key: setting
                 for setting in SystemSetting.objects.select_for_update(of=("self",))
-                .filter(key__in=sorted_keys)
+                .filter(key__in=lock_keys)
                 .order_by("key")
             }
             for key in sorted_keys:
@@ -816,6 +919,7 @@ class SettingsService:
                     reason=reason,
                     change_set_id=change_set_id,
                     require_absent_on_create=key not in locked,
+                    pending=changes,
                 )
                 match result:
                     case Ok(setting):

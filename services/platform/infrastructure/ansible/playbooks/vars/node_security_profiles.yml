@@ -1,0 +1,25 @@
+---
+# Node security profiles by capability, for the playbooks (ADR-0078, ADR-0073).
+# The Ansible copy of apps/provisioning/node_security_profiles.py: a Platform test keeps them equal, and another
+# refuses a profile string written anywhere else in the playbooks or roles. Branch on a capability list, never on
+# one profile string.
+praho_profile_base: virtualmin-web-only-v2
+praho_profile_tenant: virtualmin-web-only-v3
+praho_profiles_crowdsec:
+  - virtualmin-web-only-v2+crowdsec-v1
+  - virtualmin-web-only-v3+crowdsec-v1
+  - virtualmin-web-only-v4+crowdsec-v1
+praho_profiles_tenant:
+  - virtualmin-web-only-v3
+  - virtualmin-web-only-v3+crowdsec-v1
+  - virtualmin-web-only-v3+lab-v1
+  - virtualmin-web-only-v4
+  - virtualmin-web-only-v4+crowdsec-v1
+  - virtualmin-web-only-v4+lab-v1
+praho_profiles_customer_sftp:
+  - virtualmin-web-only-v4
+  - virtualmin-web-only-v4+crowdsec-v1
+  - virtualmin-web-only-v4+lab-v1
+praho_profiles_lab:
+  - virtualmin-web-only-v3+lab-v1
+  - virtualmin-web-only-v4+lab-v1

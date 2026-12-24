@@ -15,6 +15,7 @@ from apps.infrastructure.ansible_service import AnsibleService, node_admin_allow
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from .crowdsec_policy import EXPECTED_ARTIFACT_LOCK_SHA256, EXPECTED_HELPER_SHA256
+from .sftp_keys import sftp_proposals
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import (
     MAX_EVIDENCE_BYTES,
@@ -88,6 +89,7 @@ def collect_inspection(server: VirtualminServer) -> dict[str, object]:
         proposals.append("Operator SSH key bundle is unavailable; prepare it before applying conversion.")
     else:
         proposals.extend(operator_key_fingerprints(operator_keys))
+    proposals.extend(sftp_proposals(server))
     server.refresh_from_db()
     if connection_identity(server) != identity:
         raise ValidationError(_("Node connection changed during inspection. Inspect it again."))

@@ -6,7 +6,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils.translation import gettext as _
 
-from .node_security_profiles import has_tenant_baseline
+from .node_security_profiles import has_customer_sftp, has_tenant_baseline
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import _evidence_digest, connection_identity, selected_profile
 from .virtualmin_security_models import NodeSecurityReview
@@ -61,6 +61,8 @@ def new_destination_refusal(server: VirtualminServer) -> str | None:
     """
     # One read for both judgements: a proof for one profile and a selection of another never combine.
     current = _fresh(server)
+    if has_customer_sftp(current.security_policy_version) and getattr(current, "node_deployment", None) is None:
+        return _("Customer SFTP needs a managed node deployment; an imported node is not a destination for it.")
     if refusal := _judged_destination(current):
         return refusal
     if not has_tenant_baseline(selected_profile(current)):
