@@ -18,6 +18,7 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory
 
+from apps.api.services.serializers import ServiceListSerializer
 from apps.api.services.views import customer_service_detail_api, customer_services_api, customer_services_summary_api
 from apps.billing.currency_models import Currency
 from apps.billing.subscription_models import Subscription
@@ -121,3 +122,20 @@ class ServicesApiRenewalDateTests(TestCase):
             self._service(index, renews_in_days=5 + index)
 
         self.assertEqual(summary_queries(), one)
+
+    def test_a_batch_loaded_without_the_join_still_reads_subscriptions_in_one_query(self) -> None:
+        def batch_queries() -> int:
+            queryset = Service.objects.filter(customer=self.customer).select_related(
+                "customer", "service_plan", "currency", "hosting_limits"
+            )
+            with CaptureQueriesContext(connection) as captured:
+                rows = ServiceListSerializer(queryset, many=True).data
+            self.assertTrue(all(row["next_billing_date"] for row in rows))
+            return len(captured)
+
+        self._service(1, renews_in_days=5)
+        one = batch_queries()
+        for index in range(2, 6):
+            self._service(index, renews_in_days=5 + index)
+
+        self.assertEqual(batch_queries(), one)

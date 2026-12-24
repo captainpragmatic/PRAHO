@@ -162,7 +162,10 @@ class HostingLimitSurfaceTests(TestCase):
                 for index in range(4)
             ]
         )
-        queryset = Service.objects.select_related("hosting_limits", "service_plan", "customer", "currency")
+        # The services API joins the subscription for the renewal date (#787); this batch mirrors that queryset.
+        queryset = Service.objects.select_related(
+            "hosting_limits", "service_plan", "customer", "currency", "subscription"
+        )
         for identifiers in ([self.service.pk], list(queryset.values_list("pk", flat=True))):
             # Root/account reads, one overlay batch and two warning reads;
             # no account IDs means the warning cursor query needs no SQL.
@@ -485,7 +488,10 @@ class VerifiedHostingLimitSurfaceTests(HMACTestMixin, VirtualminTaskTestBase):
                 for index in range(4)
             ]
         )
-        queryset = Service.objects.select_related("hosting_limits", "service_plan", "customer", "currency")
+        # The services API joins the subscription for the renewal date (#787); this batch mirrors that queryset.
+        queryset = Service.objects.select_related(
+            "hosting_limits", "service_plan", "customer", "currency", "subscription"
+        )
         enabled()
         for identifiers in ([self.service.pk], list(queryset.values_list("pk", flat=True))):
             # The eight proof/overlay reads plus three warning reads remain

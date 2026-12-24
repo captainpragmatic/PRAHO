@@ -5,6 +5,7 @@
 from decimal import Decimal
 from typing import Any, ClassVar, cast
 
+from django.db.models import prefetch_related_objects
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -127,6 +128,9 @@ class ServiceUsageListSerializer(serializers.ListSerializer):
         from apps.provisioning.virtualmin_usage_service import prime_service_usage  # noqa: PLC0415
 
         records = list(data.all() if hasattr(data, "all") else data)
+        # The renewal date reads each service's subscription: one query for the batch, none when the
+        # caller already joined it (ADR-0039, #787).
+        prefetch_related_objects(records, "subscription")
         prime_service_usage(records)
         prime_hosting_raises(records)
         prime_hosting_warnings(records)
