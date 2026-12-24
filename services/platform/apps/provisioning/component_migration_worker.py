@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 # A read-only check the node could not run yet (a lock, a native operation): retried, never a refusal.
 _TRANSIENT_CHECK = "Tenant check deferred on the target: "
+# The pinned-identity refusal (tenant_verification.IDENTITY_MISMATCH), matched without importing the module here.
+_IDENTITY_MISMATCH = "The tenant receipt names another native account"
 _FORWARD_PHASES = frozenset({"activating", "bridging", "repointing"})
 
 
@@ -189,8 +191,11 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                     migration,
                     token,
                     component_target_activation_issued=True,
-                    # A held account activates disabled: it is enabled only once the check below passes (ADR-0078).
-                    component_target_activation_enabled=current_policy(migration.account).enabled
+                    # Disabled first (ADR-0078 section 5): the restored configuration never serves before the node
+                    # converges and verifies it below; the policy it was meant to have is recorded with it. An
+                    # activation issued before this rule keeps the decision it recorded.
+                    component_target_activation_enabled=False,
+                    component_target_activation_intended=current_policy(migration.account).enabled
                     and not migration.account.tenant_hold_reason,
                 )
             enabled = migration.barrier_state.get("component_target_activation_enabled")
@@ -200,9 +205,10 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 run_target_operation(migration, token, "target_activate", enabled=enabled)
                 self._state(migration, token, component_target_activation_native_complete=True)
         # The activation decision and its confirmed native checkpoint are committed, so a resumed activation replays
-        # exactly what the node already did. The check runs with no row locked (it can take minutes); this worker's
-        # lease keeps the migration, and the guard below re-validates lease, state and account before acting.
-        refusal = self._target_tenancy_refusal(migration)
+        # exactly what the node already did. The ingress fence is released, so the node now converges the account and
+        # verifies it, pinned to the target's native id and owner; it runs with no row locked (it can take minutes),
+        # this worker's lease keeps the migration, and the guard below re-validates lease, state and account first.
+        refusal = self._target_tenancy_refusal(migration, converge=True)
         if refusal is not None:
             # The target the node just activated may serve, so it is switched off, but only while this worker still
             # owns a committed, unrestored account: the guard re-validates that first.
@@ -214,6 +220,10 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
             raise ValueError(refusal)
         with activation_guard(migration, token):
+            # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
+            migration.account.refresh_from_db(fields=["tenant_hold_reason"])
+            if migration.account.tenant_hold_reason:
+                raise ValueError(f"Tenant baseline not verified on the target: {migration.account.tenant_hold_reason}")
             policy = self._converge_policy(migration, token, check_enabled=False)
             self._state(migration, token, component_target_activation_complete=True)
             record_activation(self, migration, token, policy, "bridging")
@@ -244,23 +254,33 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         return True
 
     @staticmethod
-    def _target_tenancy_refusal(migration: VirtualminMigration) -> str | None:
-        """A read-only tenant check of the target account once its ingress fence is released (ADR-0078 section 5).
+    def _target_tenancy_refusal(migration: VirtualminMigration, *, converge: bool = False) -> str | None:
+        """The target account's tenant verdict, pinned to its native id and owner (ADR-0078 section 5).
 
-        The restored vhost is sealed for the fence until target_activate releases it, so a converge before that could
-        strand the forward-only move. The check never writes or locks; drift sends the move to review, the operator
-        converges the now-unfenced account, and the resumed activation checks again.
+        converge=True only at activation, after target_activate released the ingress fence: the restored vhost is
+        sealed for the fence until then, so an earlier converge could strand the forward-only move. A read-only check
+        first proves the account the converge will change is the pinned one. Bridge, repoint and committed-target
+        checks stay read-only. A failed converge or remaining drift is a refusal (contained and held for review); an
+        answer the node could not give yet is transient.
         """
         from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
 
-        checked = verify_account_tenancy(
-            migration.target_server, migration.account.domain, f"{migration.pk}-check", converge=False
-        )
-        if checked.is_ok():
-            return None
-        if getattr(checked, "retriability", None) is Retriability.RETRIABLE:
-            return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
-        return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
+        expect = (str(migration.barrier_state.get("target_domain_id") or ""), migration.account.virtualmin_username)
+        server, domain = migration.target_server, migration.account.domain
+        steps = [("check", False), ("converge", True)] if converge else [("check", False)]
+        for index, (suffix, mutate) in enumerate(steps):
+            checked = verify_account_tenancy(server, domain, f"{migration.pk}-{suffix}", converge=mutate, expect=expect)
+            if checked.is_ok():
+                if mutate or len(steps) == 1:
+                    return None
+                continue
+            if getattr(checked, "retriability", None) is Retriability.RETRIABLE:
+                return f"{_TRANSIENT_CHECK}{checked.unwrap_err()}"
+            if index == 0 and converge and not checked.unwrap_err().startswith(_IDENTITY_MISMATCH):
+                # Drift the converge is there to repair: only another account stops it before any write.
+                continue
+            return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
+        return None
 
     def _bridge(self, migration: VirtualminMigration, token: UUID) -> None:
         self._converge_policy(migration, token)

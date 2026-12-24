@@ -94,6 +94,29 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1")
         self.assertIs(result.retriability, Retriability.RETRIABLE)
 
+    def test_a_pinned_verify_refuses_a_receipt_for_another_native_account(self) -> None:
+        from apps.provisioning.tenant_verification import IDENTITY_MISMATCH, set_tenant_hold  # noqa: PLC0415
+
+        set_tenant_hold(self.account.pk, "drift")
+        for answer in ({"domain_id": "2002", "sites": ["2002"]}, {"owner": "someone-else"}):
+            with self.subTest(answer=answer), tenant_node(**answer):
+                result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+            self.assertTrue(result.is_err())
+            self.assertTrue(result.unwrap_err().startswith(IDENTITY_MISMATCH), result.unwrap_err())
+            self.assertIs(result.retriability, Retriability.NOT_RETRIABLE)
+        # A refused pin never releases the hold the pinned account carries.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "drift")
+        with tenant_node():
+            self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant")).is_ok())
+
+    def test_a_pinned_verify_judges_a_busy_answer_as_busy_not_as_another_account(self) -> None:
+        # A busy receipt names no account (empty id): it is retried, never read as a different one.
+        busy = {"domain_id": "", "owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
+
     def test_a_pass_never_releases_a_refusal_recorded_while_it_ran(self) -> None:
         from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
 

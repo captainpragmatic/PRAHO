@@ -142,13 +142,25 @@ RECEIPT_KEYS = frozenset(
 )
 
 
-def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, transient, refusal and verified
-    server: VirtualminServer, domain: str, operation: str, *, converge: bool = True
+# A receipt naming another native account than the caller pinned: never this account's verdict.
+IDENTITY_MISMATCH = "The tenant receipt names another native account"
+
+
+def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pin, transient, refusal and verified
+    server: VirtualminServer,
+    domain: str,
+    operation: str,
+    *,
+    converge: bool = True,
+    expect: tuple[str, str] | None = None,
 ) -> Result[dict[str, Any], str]:
     """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation.
 
     The node row is read afresh, so a profile or credential changed since the caller loaded it is the one judged, and
     its identity is read again after the call: a credential or endpoint that changed meanwhile voids the receipt.
+
+    expect: the native (domain id, owner) the caller pinned. A receipt that names any other account is refused, so a
+    read-only check before a converge proves which account the converge will change.
     """
     from .hosting_node_transport import run_tenant_verification  # noqa: PLC0415 -- transport boundary
     from .virtualmin_models import VirtualminServer as ServerRow  # noqa: PLC0415 -- app cycle
@@ -183,6 +195,16 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, tr
             _("The tenant verification receipt belongs to another node or credential."),
             retriability=Retriability.UNKNOWN,
         )
+    if expect is not None and _names_another_account(receipt, expect):
+        return Err(
+            _("%(prefix)s: the node answered for %(found)s, not %(expected)s.")
+            % {
+                "prefix": IDENTITY_MISMATCH,
+                "found": f"{receipt.get('domain_id')!s}/{receipt.get('owner')!s}",
+                "expected": f"{expect[0]}/{expect[1]}",
+            },
+            retriability=Retriability.NOT_RETRIABLE,
+        )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
         # Only an answer that binds, with the node's baseline whole and no drift, can be "not judged yet": a busy
         # account never hides a broken baseline, another node's receipt or drift the node did see.
@@ -211,6 +233,17 @@ _TRANSIENT_ERRORS = (
     "Busy: a native operation",
     "Held by a component move: a component fence is being changed",
 )
+
+
+def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
+    """A receipt that names an account (any verified one does) must name the pinned one.
+
+    A busy or unknown-account answer names none (empty id); it is judged by the ordinary refusal rules instead.
+    """
+    if not isinstance(receipt, dict) or not _well_formed(receipt):
+        return False
+    named = receipt["verified"] is True or receipt["domain_id"] != ""
+    return named and (receipt["domain_id"], receipt["owner"]) != expect
 
 
 def is_transient_receipt(receipt: dict[str, Any]) -> bool:
