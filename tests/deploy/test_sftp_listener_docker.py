@@ -1,0 +1,230 @@
+"""The customer SFTP listener on a real systemd node, proven by real password logins (#787, ADR-0073).
+
+The listener tasks run from the node playbooks on an Ubuntu systemd container. The allowlist is applied
+with praho-sftp-allow exactly as Platform's RPC would send it. Every claim about who may log in is a
+real `sftp` password login against the listener, not an `sshd -T` projection: `UsePAM no` must still
+check shadow passwords and refuse locked accounts on both supported Ubuntu releases.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass
+from importlib.machinery import SourceFileLoader
+
+import pytest
+from test_ssh_hardening_docker import (
+    ROOT,
+    docker,
+    ssh_target,  # noqa: F401 -- the shared systemd node fixture, used by name
+)
+
+pytestmark = pytest.mark.docker
+PLAYBOOKS = ROOT / "services/platform/infrastructure/ansible/playbooks"
+LAB_PROFILE = "virtualmin-web-only-v4+lab-v1"
+WRAPPER = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars/node_security_profiles.yml]
+  tasks:
+    - ansible.builtin.import_tasks: virtualmin_customer_sftp.yml
+"""
+
+
+@dataclass(frozen=True)
+class Owner:
+    user: str
+    uid: int
+    domain_id: str
+    password: str
+
+    def account(self, *cidrs: str, expires_at: int = 4_000_000_000) -> dict[str, object]:
+        return {
+            "domain_id": self.domain_id,
+            "user": self.user,
+            "uid": self.uid,
+            "home": f"/home/{self.user}",
+            "networks": [{"cidr": cidr, "expires_at": expires_at} for cidr in cidrs],
+        }
+
+
+@dataclass(frozen=True)
+class Node:
+    container: str
+    address: str
+    alice: Owner
+    bob: Owner
+
+
+def run(node: Node | str, *argv: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    container = node.container if isinstance(node, Node) else node
+    return docker("exec", "-i", container, *argv, input_text=input_text, check=False)
+
+
+def converge(container: str, *, listener: bool) -> subprocess.CompletedProcess[str]:
+    extra = json.dumps({"security_policy_version": LAB_PROFILE, "praho_sftp_listener_enabled": listener})
+    return docker(
+        "exec", "-w", "/work/node", container, "/opt/controller/bin/ansible-playbook", "-i", "localhost,",
+        "-e", extra, "sftp-test.yml", check=False,
+    )
+
+
+def owner(container: str, user: str, uid: int, domain_id: str) -> Owner:
+    password = secrets.token_urlsafe(18)
+    run(container, "useradd", "--uid", str(uid), "--create-home", "--shell", "/bin/false", user)
+    run(container, "chmod", "0750", f"/home/{user}")
+    run(container, "chpasswd", input_text=f"{user}:{password}\n")
+    fields = {"id": domain_id, "user": user, "home": f"/home/{user}", "unix": "1"}
+    run(
+        container, "tee", f"/etc/webmin/virtual-server/domains/{domain_id}",
+        input_text="".join(f"{key}={value}\n" for key, value in fields.items()),
+    )
+    run(container, "tee", f"/root/askpass-{user}", input_text=f"#!/bin/sh\necho '{password}'\n")
+    run(container, "chmod", "0700", f"/root/askpass-{user}")
+    return Owner(user, uid, domain_id, password)
+
+
+@pytest.fixture
+def node(ssh_target: str) -> Iterator[Node]:  # noqa: F811 -- the imported fixture, by name
+    container = ssh_target
+    docker("cp", str(PLAYBOOKS), f"{container}:/work/node")
+    run(container, "tee", "/work/node/sftp-test.yml", input_text=WRAPPER)
+    run(container, "mkdir", "-p", "/etc/webmin/virtual-server/domains")
+    run(
+        container, "tee", "/etc/webmin/virtual-server/config",
+        input_text="home_base=/home\nhome_style=0\nhashpass=1\n",
+    )
+    run(container, "chmod", "0711", "/home")
+    run(container, "chmod", "0750", "/home/ssh-test-user")
+    alice = owner(container, "alice", 1501, "11")
+    bob = owner(container, "bob", 1502, "12")
+    address = run(container, "hostname", "-I").stdout.split()[0]
+    yield Node(container, address, alice, bob)
+
+
+def apply(node: Node, generation: int, *accounts: dict[str, object]) -> dict[str, object]:
+    payload = {"mode": "apply", "schema": 1, "generation": generation, "accounts": list(accounts)}
+    result = run(node, "/usr/local/sbin/praho-sftp-allow", input_text=json.dumps(payload))
+    lines = [line for line in result.stdout.splitlines() if line.startswith("SFTP_ALLOW_RESULT=")]
+    assert result.returncode == 0 and len(lines) == 1, result.stdout + result.stderr
+    return json.loads(base64.b64decode(lines[0].split("=", 1)[1]))
+
+
+def login(node: Node, who: Owner | str, *, host: str | None = None, commands: str = "pwd\n") -> subprocess.CompletedProcess[str]:
+    """A real password login over the listener; only the account's own askpass answers the prompt."""
+    user = who.user if isinstance(who, Owner) else who
+    askpass = f"/root/askpass-{user}" if isinstance(who, Owner) else "/bin/false"
+    return docker(
+        "exec", "-i", "-e", f"SSH_ASKPASS={askpass}", "-e", "SSH_ASKPASS_REQUIRE=force", "-e", "DISPLAY=none",
+        node.container, "setsid", "-w", "sftp", "-F", "/dev/null", "-P", "2222",
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=5",
+        f"{user}@{host or node.address}",
+        input_text=commands, check=False,
+    )
+
+
+def listening(node: Node) -> bool:
+    return bool(run(node, "ss", "-Htln", "sport", "=", ":2222").stdout.strip())
+
+
+def test_the_listener_is_installed_disabled_and_2222_is_rejected_before_anything_listens(node: Node) -> None:
+    result = converge(node.container, listener=False)
+    assert result.returncode == 0, result.stdout[-6000:]
+    assert run(node, "systemctl", "is-enabled", "sshd-sftp.service").stdout.strip() == "disabled"
+    assert not listening(node)
+    assert run(node, "systemctl", "is-active", "praho-sftp-firewall.service").stdout.strip() == "active"
+    assert run(node, "systemctl", "is-enabled", "praho-sftp-check.timer").stdout.strip() == "enabled"
+    table = run(node, "nft", "-j", "-t", "list", "table", "inet", "praho_sftp")
+    assert table.returncode == 0, table.stderr
+    # The table the role loads, as this release's nft lists it, is exactly the one the helper checks every minute.
+    helper = SourceFileLoader("praho_sftp_allow_on_node", str(PLAYBOOKS / "files/praho-sftp-allow.py")).load_module()
+    assert helper.table_projection(json.loads(table.stdout)["nftables"]) == helper.TABLE_CONTRACT
+    # The helper never starts a listener the policy keeps off.
+    assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "disabled"
+    assert not listening(node)
+    # A repeat run changes nothing.
+    again = converge(node.container, listener=False)
+    assert again.returncode == 0 and "changed=0" in again.stdout, again.stdout[-3000:]
+
+
+def test_only_listed_owners_log_in_and_only_from_their_own_networks(node: Node) -> None:
+    assert converge(node.container, listener=True).returncode == 0
+    run(node, "systemctl", "stop", "praho-sftp-check.timer")  # the test drives the check itself
+    receipt = apply(
+        node, 1, node.alice.account(f"{node.address}/32"), node.bob.account("198.51.100.9/32"),
+        {"domain_id": "13", "user": "root", "uid": 0, "home": "/root", "networks": []},
+    )
+    assert receipt["listener"] == "active", receipt
+    assert {item["user"] for item in receipt["omitted"]} == {"root"}
+    assert listening(node)
+
+    # Listed, from a listed address, with the right password: in, chrooted to /home, starting in its own home.
+    run(node, "tee", "/root/payload", input_text="uploaded\n")
+    allowed = login(node, node.alice, commands="pwd\nput /root/payload proof\nls /bob\n")
+    assert "Remote working directory: /alice" in allowed.stdout, allowed.stdout + allowed.stderr
+    assert run(node, "cat", "/home/alice/proof").stdout == "uploaded\n"
+    assert "permission denied" in (allowed.stdout + allowed.stderr).lower()  # another tenant's home stays closed
+
+    # Bob is listed only from another address. The firewall admits this source for alice; sshd still refuses bob.
+    assert login(node, node.bob).returncode != 0
+    # Root and the reserved names never log in, listed or not.
+    assert login(node, "root").returncode != 0
+    # A source address nobody listed is rejected before sshd.
+    assert login(node, node.alice, host="127.0.0.1").returncode != 0
+    # UsePAM no still refuses a locked account.
+    run(node, "passwd", "-l", "alice")
+    assert login(node, node.alice).returncode != 0
+    run(node, "passwd", "-u", "alice")
+    assert login(node, node.alice).returncode == 0
+
+    # An empty list admits nobody: the static sentinel keeps AllowUsers from ever being empty.
+    assert apply(node, 2)["listener"] == "active"
+    assert login(node, node.alice).returncode != 0
+    # Even with the firewall opened by hand, the empty include admits nobody.
+    run(node, "nft", "add", "element", "inet", "praho_sftp", "allowed4", f"{{ {node.address} }}")
+    assert login(node, node.alice).returncode != 0
+
+    # Several accounts and networks; each owner only from its own.
+    receipt = apply(
+        node, 3, node.alice.account(f"{node.address}/32", "203.0.113.0/24"),
+        node.bob.account(f"{node.address}/32", "2001:db8:5::/64"),
+    )
+    assert receipt["listener"] == "active"
+    assert login(node, node.alice).returncode == 0
+    assert login(node, node.bob).returncode == 0
+
+
+def test_a_lost_or_hand_edited_include_never_starts_the_listener(node: Node) -> None:
+    assert converge(node.container, listener=True).returncode == 0
+    run(node, "systemctl", "stop", "praho-sftp-check.timer")
+    assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "active"
+    include = "/var/lib/praho/sftp/allow-users.conf"
+    for damage in ("rm -f " + include, f"echo 'AllowUsers alice' > {include}; chmod 0600 {include}"):
+        run(node, "systemctl", "stop", "sshd-sftp.service")
+        run(node, "sh", "-c", damage)
+        assert run(node, "systemctl", "start", "sshd-sftp.service").returncode != 0
+        assert not listening(node)
+        # A clean push repairs the include and brings the listener back.
+        apply(node, 2 if damage.startswith("rm") else 3, node.alice.account(f"{node.address}/32"))
+        assert listening(node)
+        assert login(node, node.alice).returncode == 0
+
+
+def test_the_check_stops_the_listener_when_the_table_is_flushed(node: Node) -> None:
+    assert converge(node.container, listener=True).returncode == 0
+    run(node, "systemctl", "stop", "praho-sftp-check.timer")
+    assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "active"
+    run(node, "nft", "flush", "table", "inet", "praho_sftp")
+    assert run(node, "/usr/local/sbin/praho-sftp-allow", "check").returncode == 1
+    assert run(node, "systemctl", "is-active", "sshd-sftp.service").stdout.strip() != "active"
+    assert "table_shape" in run(node, "cat", "/var/lib/praho/sftp/drift").stdout
+    # A manual start is refused while the drift is recorded; reloading the table and a clean push restore it.
+    assert run(node, "systemctl", "start", "sshd-sftp.service").returncode != 0
+    run(node, "systemctl", "restart", "praho-sftp-firewall.service")
+    assert apply(node, 2, node.alice.account(f"{node.address}/32"))["listener"] == "active"
+    assert login(node, node.alice).returncode == 0

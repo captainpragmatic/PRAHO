@@ -489,10 +489,13 @@ def apply_live(accounts: dict[str, Any], listener: bool) -> str:
     DRIFT.unlink(missing_ok=True)
     if run([command("systemctl"), "reload" if active else "start", UNIT]).returncode:
         raise UncertainError("listener_not_started")
-    listening = run([command("ss"), "-Htln", "sport", "=", f":{PORT}"])
-    if listening.returncode or not listening.stdout.strip():
-        raise UncertainError("listener_not_listening")
-    return "active"
+    # A reload re-executes sshd, which closes and reopens its socket: give it a few seconds to come back.
+    for _ in range(25):
+        listening = run([command("ss"), "-Htln", "sport", "=", f":{PORT}"])
+        if listening.returncode == 0 and listening.stdout.strip():
+            return "active"
+        time.sleep(0.2)
+    raise UncertainError("listener_not_listening")
 
 
 def listener_stopped() -> bool:
@@ -806,8 +809,20 @@ def home_refusal(accounts: dict[str, Any]) -> str | None:
     return None
 
 
+KIND_ORDER = {"table": 0, "set": 1, "chain": 2, "rule": 3}
+
+
 def table_projection(entries: list[object]) -> list[object]:
-    """The listing without what changes on every load: handles and the version banner."""
+    """The listing without what changes on every load or between nft releases: handles, the version banner, and
+    the order of object kinds (1.1 lists the chain before the sets). Rules keep their order; it is the policy."""
+    return sorted(_projected_entries(entries), key=_kind_rank)  # stable: rules keep their order
+
+
+def _kind_rank(entry: object) -> int:
+    return KIND_ORDER.get(next(iter(entry)), len(KIND_ORDER)) if isinstance(entry, dict) and entry else len(KIND_ORDER)
+
+
+def _projected_entries(entries: list[object]) -> list[object]:
     projected: list[object] = []
     for entry in entries:
         if not isinstance(entry, dict) or len(entry) != 1:
@@ -968,7 +983,7 @@ def main(argv: list[str]) -> int:
     except RefusedError as refusal:
         emit({"status": "refused", "reason": str(refusal)})
     except (UncertainError, OSError, subprocess.SubprocessError, ValueError) as error:
-        print(f"praho-sftp-allow: uncertain {type(error).__name__}", file=sys.stderr)
+        print(f"praho-sftp-allow: uncertain {type(error).__name__}: {error}", file=sys.stderr)
         return 75
     return 0
 

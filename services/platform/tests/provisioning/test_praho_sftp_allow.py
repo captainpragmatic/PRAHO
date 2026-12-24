@@ -623,6 +623,11 @@ class TableContractTests(HelperTestCase):
         self.assertEqual(self.helper.table_projection(PROBE_TABLE["nftables"]), self.helper.TABLE_CONTRACT)
         self.assertIsNone(self.helper.table_refusal())
 
+    def test_nft_1_1_listing_the_chain_before_the_sets_is_the_same_table(self) -> None:
+        entries = PROBE_TABLE["nftables"]
+        reordered = [entries[0], entries[1], entries[4], entries[2], entries[3], *entries[5:]]
+        self.assertEqual(self.helper.table_projection(reordered), self.helper.TABLE_CONTRACT)
+
     def test_each_essential_field_of_the_table_is_checked(self) -> None:
         def mutated(change: Any) -> dict[str, Any]:
             listing = json.loads(json.dumps(PROBE_TABLE))

@@ -6,7 +6,7 @@ ENV container=docker
 # the CrowdSec gateway's sudoers grant is qualified under each (update-alternatives selects one per test).
 # A new sudo-rs in the archive fails this pin on purpose: it needs requalifying.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    systemd systemd-sysv openssh-server python3 python3-apt python3-venv sudo ufw iproute2 \
+    systemd systemd-sysv openssh-server python3 python3-apt python3-venv sudo ufw iproute2 nftables \
     && if [ "$UBUNTU_VERSION" = "26.04" ]; then \
          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
            sudo-rs=0.2.13-0ubuntu1.3; \

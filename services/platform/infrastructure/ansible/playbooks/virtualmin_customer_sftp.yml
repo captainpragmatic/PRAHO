@@ -18,7 +18,7 @@
     owner: root
     group: root
     mode: '0700'
-  loop: [/var/lib/praho/sftp, /etc/praho-sftp]
+  loop: [/var/lib/praho/sftp, /etc/praho-sftp, /usr/local/lib/praho/sftp]
 
 # The listener stays off until the migration write barrier fences it (ADR-0073): the helper never starts it while
 # this says false. Private networks are accepted only on a container lab node.
@@ -29,6 +29,87 @@
     owner: root
     group: root
     mode: '0644'
+
+# The chroot is the shared /home: it holds only if Virtualmin keeps every home directly under it, named for its
+# owner, with hashed passwords sshd can check without PAM (ADR-0073).
+- name: Read the Virtualmin home and password settings
+  ansible.builtin.slurp:
+    src: /etc/webmin/virtual-server/config
+  register: sftp_virtualmin_config
+
+- name: Read /home
+  ansible.builtin.stat:
+    path: /home
+  register: sftp_home
+
+- name: Read whether nftables.service is enabled
+  ansible.builtin.command:
+    argv: [systemctl, is-enabled, nftables.service]
+  register: sftp_nftables_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a node the customer SFTP chroot cannot hold on
+  vars:
+    sftp_virtualmin: "{{ dict((sftp_virtualmin_config.content | b64decode) | regex_findall('(?m)^([a-z_]+)=(.*)$')) }}"
+  ansible.builtin.assert:
+    that:
+      - sftp_virtualmin.home_format | default('') == ''
+      - sftp_virtualmin.home_style | default('0') == '0'
+      - sftp_virtualmin.home_base | default('/home') == '/home'
+      - sftp_virtualmin.hashpass | default('') == '1'
+      - sftp_home.stat.isdir and sftp_home.stat.pw_name == 'root' and sftp_home.stat.gr_name == 'root'
+      - sftp_home.stat.mode == '0711'
+      # Its flush ruleset at a restart would drop the allowlist table; the check timer would catch it, too late.
+      - sftp_nftables_enabled.stdout | trim != 'enabled'
+      - security_policy_version | default('') not in praho_profiles_crowdsec or crowdsec_ssh_acquisition | default('journalctl') == 'journalctl'
+    fail_msg: "Customer SFTP needs Virtualmin homes under /home named for their owner, hashed passwords, /home 0711 root:root and nftables.service disabled."
+
+- name: Install the SFTP allowlist table and the listener configuration
+  ansible.builtin.copy:
+    src: "files/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {src: praho-sftp-table.nft, dest: /usr/local/lib/praho/sftp/table.nft, mode: '0644'}
+    - {src: praho-sshd-config-sftp, dest: /etc/ssh/sshd_config_sftp, mode: '0644'}
+    - {src: sshd-sftp.service, dest: /etc/systemd/system/sshd-sftp.service, mode: '0644'}
+    - {src: praho-sftp-firewall.service, dest: /etc/systemd/system/praho-sftp-firewall.service, mode: '0644'}
+    - {src: praho-sftp-check.service, dest: /etc/systemd/system/praho-sftp-check.service, mode: '0644'}
+    - {src: praho-sftp-check.timer, dest: /etc/systemd/system/praho-sftp-check.timer, mode: '0644'}
+  register: sftp_static_files
+
+- name: Validate the listener configuration
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -t, -f, /etc/ssh/sshd_config_sftp]
+  changed_when: false
+  check_mode: false
+
+# The table loads now, empty or with the last applied lists, so 2222 is rejected from everywhere even while
+# nothing listens there.
+- name: Load the SFTP allowlist table and keep it loaded at boot
+  ansible.builtin.systemd_service:
+    name: praho-sftp-firewall.service
+    enabled: true
+    state: "{{ 'restarted' if sftp_static_files.changed else 'started' }}"
+    daemon_reload: true
+
+- name: Run the minute check of the allowlist
+  ansible.builtin.systemd_service:
+    name: praho-sftp-check.timer
+    enabled: true
+    state: started
+
+# Off until the migration write barrier fences it (commit 4 turns praho_sftp_listener_enabled on). Enabled, it is
+# still started only by praho-sftp-allow, after a clean apply.
+- name: Keep the listener disabled until it is turned on
+  ansible.builtin.systemd_service:
+    name: sshd-sftp.service
+    enabled: "{{ praho_sftp_listener_enabled | default(false) | bool }}"
+    state: "{{ omit if praho_sftp_listener_enabled | default(false) | bool else 'stopped' }}"
 
 # The helper key is pinned only by a reviewed hardening, which supplies the exact record (sftp_keys.py). Any other run
 # leaves root's key files alone.

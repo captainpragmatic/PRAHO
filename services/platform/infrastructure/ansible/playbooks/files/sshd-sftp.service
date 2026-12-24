@@ -1,0 +1,27 @@
+# Customer SFTP listener on 2222 (#787, ADR-0073). Installed disabled; praho-sftp-allow starts it only
+# when /etc/praho-sftp/policy.json enables it and an allowlist has been applied cleanly.
+[Unit]
+Description=PRAHO customer SFTP listener
+Requires=praho-sftp-firewall.service
+After=network.target praho-sftp-firewall.service
+ConditionPathExists=/etc/ssh/sshd_config_sftp
+
+[Service]
+# sshd reports readiness once it listens, so a start returns only then.
+Type=notify
+# Refuses a missing, non-root-0600 or non-canonical include, and any recorded drift.
+ExecStartPre=/usr/local/sbin/praho-sftp-allow check --include
+ExecStartPre=/usr/sbin/sshd -t -f /etc/ssh/sshd_config_sftp
+ExecStart=/usr/sbin/sshd -D -f /etc/ssh/sshd_config_sftp
+ExecReload=/usr/local/sbin/praho-sftp-allow check --include
+ExecReload=/usr/sbin/sshd -t -f /etc/ssh/sshd_config_sftp
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartPreventExitStatus=255
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target
