@@ -40,7 +40,6 @@ use Time::HiRes ();
 package virtual_server;
 our ($first_print, $second_print, $indent_print, $outdent_print);
 our ($module_config_directory, $templates_dir, $custom_fields_file, $domains_dir, @list_templates_cache, %config);
-our $usermodule;
 
 my $state_root = '/var/lib/praho/tenant';
 my $usage_lock_path = '/var/lib/praho/usage/lock';
@@ -576,6 +575,8 @@ sub tenant_converge_vhosts {
     my $changes = 0;
     # Re-read first: the site must still belong to this account before anything changes.
     my $domain = tenant_site_of($site->{'id'}, $top);
+    # Native web changes take the site's domain, vhost and httpd.conf locks: free now, or Contended.
+    tenant_try_lock_free(tenant_web_lock_files($domain));
     if (&get_domain_cgi_mode($domain)) {
         tenant_private_write($reload_pending, time()."\n");
         # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
@@ -583,7 +584,7 @@ sub tenant_converge_vhosts {
         die "CGI could not be turned off: $error\n" if $error;
         $changes++;
     }
-    &require_apache();
+    tenant_try_lock_free(tenant_web_lock_files($domain));
     &obtain_lock_web($domain);
     my %snapshots;
     my $ok = eval {
@@ -1591,44 +1592,70 @@ sub tenant_nap { my ($until, $step) = @_; my $left = $until - Time::HiRes::time(
 
 sub tenant_user_db_holder { my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @user_db_files; return $busy[0]; }
 
-# One idle budget per account repair: every wait in it (the idle check, the user-database locks) shares it, so the
-# repair stays inside the repair unit's timeout and a lock that outlasts it is recorded as Busy. A verify keeps its own
+# One idle budget per account repair: every attempt and wait in it shares it, so the repair stays inside the repair
+# unit's timeout (TimeoutStartSec 300) and a native lock that outlasts it is recorded as Busy. A verify keeps its own
 # bound.
 sub tenant_idle_deadline {
     my $until = Time::HiRes::time() + $idle_seconds;
     return defined($wait_deadline) && $wait_deadline < $until ? $wait_deadline : $until;
 }
 
-# The user-database locks, through Webmin's own protocol, before any vhost or domain lock, held across the converge. A
-# restore takes them in the same order (the owner first, then the domain), so the two serialise: neither ever waits
-# for the other while holding what the other needs. Only a live holder is waited for, within the account's budget.
-sub tenant_lock_user_db {
-    my ($until) = @_;
-    while (defined(my $holder = tenant_user_db_holder())) {
-        die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
-        tenant_nap($until, 0.5);
+# No hold-and-wait (ADR-0078 section 1). Virtualmin takes an account's domain lock and the user-database locks in both
+# orders: obtain_lock_unix() takes the domain first (via obtain_lock_anything), a restore creating the owner takes the
+# user database first. So no lock order is safe, and the repair never waits for a native lock while it holds another:
+# - its only blocking waits are taken holding nothing (the idle wait below);
+# - every later native lock is a try-lock: the holder is looked for first (test_lock), and a live one is Contended;
+# - a Contended attempt releases everything it holds, backs off with jitter, and starts again from a fresh read.
+# Webmin's lock_file has no non-blocking form, so a lock taken between the look and lock_file still blocks inside
+# Webmin; that window is the native protocol's own and is as narrow as its read-then-write lock file.
+sub tenant_holder { my @busy = grep { defined && length && do { my $pid = &test_lock($_); $pid && $pid != $$ } } @_; return $busy[0]; }
+
+sub tenant_try_lock_free { my $holder = tenant_holder(@_); die "Contended: $holder\n" if defined($holder); }
+
+sub tenant_web_lock_files {
+    my ($domain) = @_;
+    &require_apache();
+    my ($httpd) = &apache::find_httpd_conf();
+    return ("$domains_dir/$domain->{'id'}", &get_website_file($domain), $httpd);
+}
+
+sub tenant_converge_domain {
+    my ($domain) = @_;
+    my $until = tenant_idle_deadline();
+    while (1) {
+        my $changes;
+        return $changes if eval { $changes = tenant_converge_attempt($domain, $until); 1 };
+        my $error = $@;
+        die $error unless $error =~ /\AContended: (.*)\n\z/;
+        die "Busy: a native operation still holds $1\n" if Time::HiRes::time() >= $until;
+        # Jitter, so a repair and a native operation never retry in step.
+        tenant_nap($until, 0.2 + rand(0.8));
     }
-    &require_useradmin();
-    &foreign_call($usermodule, 'lock_user_files');
 }
 
-sub tenant_unlock_user_db { &foreign_call($usermodule, 'unlock_user_files'); }
-
-# The owner's shell or description, written through Webmin's user API under the held user-database locks (usermod
-# cannot run under them). The record written is the one judged: its UID and GID must still be the domain's own.
-sub tenant_set_owner {
-    my ($domain, %change) = @_;
-    my ($old) = grep { $_->{'user'} eq $domain->{'user'} } &foreign_call($usermodule, 'list_users');
-    die "Account owner identity does not match its domain\n"
-        unless $old && tenant_owner_matches($domain, [$old->{'user'}, '', $old->{'uid'}, $old->{'gid'}]);
-    my %new = (%$old, %change);
-    return if eval { &foreign_call($usermodule, 'modify_user', $old, \%new); 1 };
-    chomp(my $error = $@ // '');
-    $error =~ s/\s+/ /g;
-    die "Native account change failed: modify_user: " . substr($error, 0, 120) . "\n";
+# usermod for the owner, under the domain lock. shadow takes its own user-database lock; one already held by a live
+# process (Webmin's lock_file, a restore creating the owner) refuses at once, which is contention, not a failure.
+sub tenant_usermod {
+    my ($domain, @args) = @_;
+    my $usermod = '/usr/sbin/usermod';
+    tenant_try_lock_free(@user_db_files);
+    my $pid = open(my $output, '-|') // die "Native account change failed: $usermod could not start\n";
+    if (!$pid) {
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(127);
+        exec({$usermod} $usermod, @args, $domain->{'user'}) or POSIX::_exit(127);
+    }
+    my $said = do { local $/; <$output> } // '';
+    close($output);
+    my $status = $?;
+    return if $status == 0;
+    die "Contended: the user database (usermod)\n" if $said =~ /cannot lock/ || defined(tenant_user_db_holder());
+    my $decoded = $status & 127 ? 'signal ' . ($status & 127) : 'status ' . ($status >> 8);
+    $said =~ s/\s+/ /g;
+    die "Native account change failed: $usermod ($decoded): " . substr($said, 0, 120) . "\n";
 }
 
-# Wait until no other live process holds a Virtualmin lock on the account's domain records, vhosts or httpd.conf.
+# Wait until no other live process holds a Virtualmin lock on the account's domain records, vhosts, httpd.conf or the
+# user database. Taken holding nothing: the one blocking wait of an attempt.
 sub tenant_wait_idle {
     my ($until, @sites) = @_;
     &require_apache();
@@ -1643,27 +1670,16 @@ sub tenant_wait_idle {
     }
 }
 
-sub tenant_converge_domain {
-    my ($domain) = @_;
+# One attempt, from a fresh read: the owner is judged after the idle wait, before any change.
+sub tenant_converge_attempt {
+    my ($domain, $until) = @_;
+    my $first = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
+    tenant_wait_idle($until, $first, tenant_web_domains($first));
     # Nothing changes for an account whose name no longer belongs to its own owner.
     my $current = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
     die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
     my $owner = tenant_user($current);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
-    my $idle_until = tenant_idle_deadline();
-    tenant_wait_idle($idle_until, $current, tenant_web_domains($current));
-    tenant_lock_user_db($idle_until);
-    my $changes;
-    my $ok = eval { $changes = tenant_converge_domain_held($domain, $current, $owner); 1 };
-    my $failure = $@;
-    tenant_unlock_user_db();
-    die $failure unless $ok;
-    return $changes;
-}
-
-# The converge itself, under the account's user-database locks.
-sub tenant_converge_domain_held {
-    my ($domain, $current, $owner) = @_;
     my $changes = 0;
     # Every site's .htaccess is inspected before any vhost changes, as the owner validated above. A site that asks for
     # more than the narrowed override keeps serving under its old override and is reported after the other repairs.
@@ -1695,6 +1711,7 @@ sub tenant_converge_domain_held {
         chomp(my $error = $@);
         push @deferred, "$site->{'dom'}: $error";
     }
+    tenant_try_lock_free("$domains_dir/$domain->{'id'}");
     &lock_domain($domain);
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
@@ -1717,20 +1734,20 @@ sub tenant_converge_domain_held {
                 $save++;
             }
             unless ($no_login_shells{$user->[8] // ''}) {
-                tenant_set_owner($fresh, shell => $owner_shell);
+                tenant_usermod($fresh, '-s', $owner_shell);
                 $changes++;
             }
         }
         else {
             if ($fresh->{'disabled_shell'}) { delete($fresh->{'disabled_shell'}); $save++; }
             if (($user->[8] // '') ne $owner_shell) {
-                tenant_set_owner($fresh, shell => $owner_shell);
+                tenant_usermod($fresh, '-s', $owner_shell);
                 $changes++;
             }
         }
         if ($save) { &save_domain($fresh); $changes += $save; }
         if (($user->[6] // '') ne $neutral_description) {
-            tenant_set_owner($fresh, real => $neutral_description);
+            tenant_usermod($fresh, '-c', $neutral_description);
             $changes++;
         }
         1;
