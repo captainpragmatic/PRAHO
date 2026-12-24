@@ -498,3 +498,94 @@ COMMIT
             self.assertTrue(self.policy.owned(token))
             self.assertEqual((target / "state").read_text(), "pending")
             commands.assert_called_once_with(["iptables-save", "-t", "filter"])
+
+
+class CustomerSftpFirewallTests(TestCase):
+    """2222 from anywhere only on a customer SFTP node (#787); its own nftables table narrows it to the allowlist."""
+
+    def setUp(self):
+        path = Path(__file__).resolve().parents[4] / "deploy/ansible/roles/virtualmin-web-only/files/firewall.py"
+        spec = importlib.util.spec_from_file_location("firewall_policy_sftp", path)
+        self.policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.policy)
+        self.networks = [ipaddress.ip_network("192.0.2.1/32"), ipaddress.ip_network("2001:db8::1/128")]
+
+    def test_the_guard_returns_2222_only_when_the_node_serves_sftp(self):
+        rule = ["-p", "tcp", "--dport", "2222", "-j", "RETURN"]
+        for ipv6 in (False, True):
+            with self.subTest(ipv6=ipv6):
+                self.assertIn(rule, self.policy.guard_rules(self.networks, 9876, ipv6=ipv6, sftp=True))
+                self.assertNotIn(rule, self.policy.guard_rules(self.networks, 9876, ipv6=ipv6))
+
+    def test_2222_is_added_on_and_pruned_off(self):
+        with patch.object(self.policy, "run", return_value="") as execute:
+            self.policy.add_allowed(self.networks, 9876, sftp=True)
+        self.assertIn(["ufw", "allow", "2222/tcp"], [call.args[0] for call in execute.call_args_list])
+        added = "ufw allow 80/tcp\nufw allow 443/tcp\nufw allow 2222/tcp\n"
+        self.assertEqual(self.policy.obsolete_commands(added, ["192.0.2.1/32"], 9876, sftp=True), [])
+        self.assertEqual(self.policy.obsolete_commands(added, ["192.0.2.1/32"], 9876), [["allow", "2222/tcp"]])
+        status = "[ 1] 2222/tcp ALLOW IN Anywhere\n[ 2] 2222/tcp (v6) ALLOW IN Anywhere (v6)\n"
+        self.assertEqual(self.policy.obsolete_rules(status, ["192.0.2.1/32"], 9876, sftp=True), [])
+        self.assertEqual(self.policy.obsolete_rules(status, ["192.0.2.1/32"], 9876), [2, 1])
+
+    def test_verification_and_recovery_follow_the_recorded_flag(self):
+        token = "b" * 32
+        name = self.policy.guard_name(token)
+        request = {"cidrs": ["192.0.2.1/32"], "port": 9876, "sftp": True}
+        rules = self.policy.guard_rules([self.networks[0]], 9876, ipv6=False, sftp=True)
+        saved = "\n".join(
+            [
+                ":INPUT DROP [0:0]",
+                f":{name} - [0:0]",
+                ":ufw-user-input - [0:0]",
+                f"-A INPUT -j {name}",
+                "-A INPUT -j ufw-before-input",
+                "-A ufw-before-input -j ufw-user-input",
+            ]
+            + ["-A " + name + " " + " ".join(rule) for rule in rules]
+            + ["-A ufw-user-input " + " ".join([*rule[:-1], "ACCEPT"]) for rule in rules if "--dport" in rule and "tcp" in rule]
+        )
+        self.policy.verify_guarded_filter(saved, token, request, ipv6=False)
+        with self.assertRaisesRegex(RuntimeError, "guard|policy|INPUT"):
+            self.policy.verify_guarded_filter(saved, token, {**request, "sftp": False}, ipv6=False)
+        with self.assertRaisesRegex(RuntimeError, "guard|policy|INPUT"):
+            self.policy.verify_guarded_filter(
+                saved.replace("-A ufw-user-input -p tcp --dport 2222 -j ACCEPT", ""), token, request, ipv6=False
+            )
+
+    def test_only_a_boolean_flag_is_accepted_before_anything_changes(self):
+        with (
+            patch.dict(self.policy.os.environ, {"SSH_CONNECTION": "192.0.2.1 5000 192.0.2.10 9876"}),
+            patch.object(self.policy, "run") as execute,
+        ):
+            for flag in ("true", 1, None):
+                with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "SFTP flag"):
+                    self.policy.activate("c" * 32, {"cidrs": ["192.0.2.1/32"], "sftp": flag})
+        execute.assert_not_called()
+
+    def test_the_rendered_request_carries_the_flag_for_each_profile(self):
+        import yaml  # noqa: PLC0415
+        from ansible.parsing.dataloader import DataLoader  # noqa: PLC0415
+        from ansible.template import Templar, trust_as_template  # noqa: PLC0415
+
+        root = Path(__file__).resolve().parents[4]
+        tasks = yaml.safe_load((root / "deploy/ansible/roles/virtualmin-web-only/tasks/main.yml").read_text())
+        block = next(task for task in tasks if "block" in task and any("activate" in str(t) for t in task["block"]))
+        stdin = next(t for t in block["block"] if "activate" in str(t))["ansible.builtin.command"]["stdin"]
+        profiles = yaml.safe_load(
+            (root / "services/platform/infrastructure/ansible/playbooks/vars/node_security_profiles.yml").read_text()
+        )
+        base = {"node_admin_allowed_cidrs": ["192.0.2.1/32"]}
+        for label, variables, expected in (
+            ("v3 managed", {**profiles, "security_policy_version": "virtualmin-web-only-v3", "praho_sftp_enabled": False}, False),
+            ("v4 managed", {**profiles, "security_policy_version": "virtualmin-web-only-v4", "praho_sftp_enabled": True}, True),
+            ("v4 from the profile alone", {**profiles, "security_policy_version": "virtualmin-web-only-v4"}, True),
+            ("bootstrap", {}, False),
+        ):
+            with self.subTest(label):
+                rendered = Templar(loader=DataLoader(), variables={**base, **variables}).template(trust_as_template(stdin))
+                request = json.loads(rendered) if isinstance(rendered, str) else dict(rendered)
+                self.assertIs(request["sftp"], expected)
+                # The recorded request drives the guard check exactly as activation recorded it.
+                rules = self.policy.guard_rules([self.networks[0]], 9876, ipv6=False, sftp=request["sftp"])
+                self.assertEqual(["-p", "tcp", "--dport", "2222", "-j", "RETURN"] in rules, expected)

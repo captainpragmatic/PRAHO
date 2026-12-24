@@ -37,6 +37,7 @@ CONFIG_FILES = [Path("/etc/default/ufw")] + [
 VENDOR = Path("/usr/share/ufw/iptables")
 DEFAULTS = Path("/etc/default/ufw")
 MAX_PORT = 65535
+SFTP_PORT = "2222"  # customer SFTP (#787); its own nftables table admits only allowlisted sources
 PUBLIC_RULE_WORDS = 3
 ADMIN_RULE_WORDS = 10
 HOOK_FILES = [Path("/etc/ufw") / name for name in ("before.init", "after.init")]
@@ -141,7 +142,12 @@ def baseline(source: str) -> str:
     return "\n".join(line for line in source.splitlines() if not re.search(r"--dport (5353|1900)\b", line)) + "\n"
 
 
-def obsolete_rules(status: str, networks: list[str], port: int) -> list[int]:
+def public_ports(sftp: bool) -> tuple[str, ...]:
+    """Web from anywhere; customer SFTP from anywhere too, narrowed by its own allowlist table (ADR-0073)."""
+    return ("80", "443", SFTP_PORT) if sftp else ("80", "443")
+
+
+def obsolete_rules(status: str, networks: list[str], port: int, *, sftp: bool = False) -> list[int]:
     allowed = {ipaddress.ip_network(network, strict=True) for network in networks}
     obsolete = []
     for line in status.splitlines():
@@ -152,7 +158,7 @@ def obsolete_rules(status: str, networks: list[str], port: int) -> list[int]:
         keep = False
         if rule:
             source = re.sub(r"\s*\(v6\)$", "", rule[2]).strip()
-            if rule[1] in {"80", "443"} and source == "Anywhere":
+            if rule[1] in public_ports(sftp) and source == "Anywhere":
                 keep = True
             elif rule[1] in {str(port), "10000"}:
                 with suppress(ValueError):
@@ -200,7 +206,7 @@ def foreign_input_rules(saved: str, *, ipv6: bool) -> list[str]:
     return foreign
 
 
-def obsolete_commands(added: str, networks: list[str], port: int) -> list[list[str]]:
+def obsolete_commands(added: str, networks: list[str], port: int, *, sftp: bool = False) -> list[list[str]]:
     """Inspect saved rules even when UFW is inactive; never enable stale application allows."""
     allowed = {ipaddress.ip_network(value, strict=True) for value in networks}
     result = []
@@ -215,7 +221,10 @@ def obsolete_commands(added: str, networks: list[str], port: int) -> list[list[s
         original = words[1:]
         if "comment" in words:
             words = words[: words.index("comment")]
-        keep = words[1:3] in [["allow", "80/tcp"], ["allow", "443/tcp"]] and len(words) == PUBLIC_RULE_WORDS
+        keep = (
+            words[1:3] in [["allow", public + "/tcp"] for public in public_ports(sftp)]
+            and len(words) == PUBLIC_RULE_WORDS
+        )
         if (
             words[1] == "allow"
             and len(words) == ADMIN_RULE_WORDS
@@ -230,8 +239,8 @@ def obsolete_commands(added: str, networks: list[str], port: int) -> list[list[s
     return result
 
 
-def add_allowed(networks: list, port: int) -> None:
-    for public in ("80", "443"):
+def add_allowed(networks: list, port: int, *, sftp: bool = False) -> None:
+    for public in public_ports(sftp):
         run(["ufw", "allow", public + "/tcp"])
     for network in networks:
         for administrative in (str(port), "10000"):
@@ -243,10 +252,10 @@ def guard_name(token: str) -> str:
     return "praho-" + token[:20]  # Both xtables families limit user chain names to 28 bytes.
 
 
-def guard_rules(networks: list, port: int, *, ipv6: bool) -> list[list[str]]:
+def guard_rules(networks: list, port: int, *, ipv6: bool, sftp: bool = False) -> list[list[str]]:
     """Return approved traffic to UFW; keep all other INPUT closed during its restart."""
     rules = [["-i", "lo", "-j", "RETURN"], ["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "RETURN"]]
-    rules.extend(["-p", "tcp", "--dport", public, "-j", "RETURN"] for public in ("80", "443"))
+    rules.extend(["-p", "tcp", "--dport", public, "-j", "RETURN"] for public in public_ports(sftp))
     for network in networks:
         if isinstance(network, ipaddress.IPv6Network) == ipv6:
             rules.extend(
@@ -330,7 +339,7 @@ def ensure_guard(token: str, request: dict) -> None:
     for executable, ipv6 in (("iptables", False), ("ip6tables", True)):
         saved = run([executable + "-save", "-t", "filter"])
         chains = filter_chains(saved)
-        wanted = guard_rules(networks, request["port"], ipv6=ipv6)
+        wanted = guard_rules(networks, request["port"], ipv6=ipv6, sftp=request.get("sftp") is True)
         attached = ["-j", name] in chains.get("INPUT", [])
         if attached:
             if chains["INPUT"][0] != ["-j", name] or [normalized_rule(rule) for rule in chains[name]] != [
@@ -361,7 +370,7 @@ def verify_guarded_filter(saved: str, token: str, request: dict, *, ipv6: bool) 
     name = guard_name(token)
     chains = filter_chains(saved)
     networks = [ipaddress.ip_network(value, strict=True) for value in request["cidrs"]]
-    wanted = guard_rules(networks, request["port"], ipv6=ipv6)
+    wanted = guard_rules(networks, request["port"], ipv6=ipv6, sftp=request.get("sftp") is True)
     without_guard = "\n".join(line for line in saved.splitlines() if line != f"-A INPUT -j {name}")
     if (
         not any(line.startswith(":INPUT DROP ") for line in saved.splitlines())
@@ -448,6 +457,13 @@ def configure_baselines() -> None:
         atomic(defaults, updated.encode(), 0o644)
 
 
+def sftp_flag(request: dict) -> bool:
+    sftp = request.get("sftp", False)
+    if type(sftp) is not bool:
+        raise ValueError("The customer SFTP flag must be true or false")
+    return sftp
+
+
 def activate(token: str, request: dict) -> None:  # noqa: C901 -- ordered access transition keeps recovery boundaries explicit
     networks = [ipaddress.ip_network(value, strict=True) for value in request["cidrs"]]
     connection = os.environ["SSH_CONNECTION"].split()
@@ -461,6 +477,7 @@ def activate(token: str, request: dict) -> None:  # noqa: C901 -- ordered access
         raise ValueError("Current SSH peer must belong to a nonempty administrative allowlist")
     if not 1 <= port <= MAX_PORT:
         raise ValueError("Invalid current SSH port")
+    sftp = sftp_flag(request)
     hooks = HOOK_FILES
     reviewed_hooks = request.get("reviewed_hooks", {})
     for path in hooks:
@@ -486,7 +503,7 @@ def activate(token: str, request: dict) -> None:  # noqa: C901 -- ordered access
         # Recovery must not execute unknown reload hooks when preflight rejected before mutation.
         before = fingerprint()
         active = "Status: active" in run(["ufw", "status"])
-        request = {"cidrs": [str(network) for network in networks], "port": port}
+        request = {"cidrs": [str(network) for network in networks], "port": port, "sftp": sftp}
         atomic(target / "guard.json", json.dumps(request).encode())
         atomic(target / "state", b"guarding")
         ensure_guard(token, request)
@@ -495,13 +512,15 @@ def activate(token: str, request: dict) -> None:  # noqa: C901 -- ordered access
         for path in hooks:
             if path.exists() and os.access(path, os.X_OK):
                 path.chmod(path.stat().st_mode & ~0o111)
-        add_allowed(networks, port)
+        add_allowed(networks, port, sftp=sftp)
         configure_baselines()
         # Add again after enabling IPv6 support, so both families receive the policy.
-        add_allowed(networks, port)
-        for rule in obsolete_commands(run(["ufw", "show", "added"]), [str(value) for value in networks], port):
+        add_allowed(networks, port, sftp=sftp)
+        for rule in obsolete_commands(
+            run(["ufw", "show", "added"]), [str(value) for value in networks], port, sftp=sftp
+        ):
             run(delete_command(rule))
-        add_allowed(networks, port)
+        add_allowed(networks, port, sftp=sftp)
         run(["ufw", "default", "deny", "incoming"])
         run(["ufw", "default", "allow", "outgoing"])
         run(["ufw", "--force", "enable"])
