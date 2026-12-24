@@ -389,13 +389,20 @@ class InspectorTenantRowTests(UnitTestCase):
 
     def test_only_tenant_profiles_run_the_checker(self) -> None:
         # The firewall reload hooks are the host's own /etc/ufw files, root-only on an Ubuntu runner: absent here.
-        hooks = {name: MagicMock(spec=Path) for name in ("/etc/ufw/before.init", "/etc/ufw/after.init")}
-        for hook in hooks.values():
-            hook.exists.return_value = False
+        # So are the customer SFTP files (#787) a v4 profile looks for: a fresh node, nothing installed.
+        hooks: dict[str, MagicMock] = {}
+
+        def absent(name: object) -> MagicMock:
+            path = hooks.setdefault(str(name), MagicMock(spec=Path))
+            path.exists.return_value = False
+            path.__truediv__ = lambda own, other: absent(f"{own}/{other}")
+            path.__str__ = lambda own, name=str(name): name
+            return path
+
         for profile in sorted(profiles.PROFILES):
             with (
                 self.subTest(profile=profile),
-                patch.object(self.module, "Path", side_effect=hooks.__getitem__),
+                patch.object(self.module, "Path", side_effect=absent),
                 patch.object(self.module, "inspect_tenant", return_value=["PRAHO_TENANT_V1 {}"]) as tenant,
                 patch.object(self.module, "inspect_crowdsec", return_value=[]),
                 patch.object(self.module, "inspect_ssh", return_value=[]),
