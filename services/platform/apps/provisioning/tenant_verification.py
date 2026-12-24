@@ -215,9 +215,9 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
         ):
             # Bound, well formed, the pinned account, the node's baseline whole, and drift with no error: the one
             # read-only answer that lets a caller converge. Every other refusal keeps its own class.
+            # Not translated: a caller matches this verdict, and a translation must never change what it decides.
             return Err(
-                _("%(prefix)s: %(drift)s") % {"prefix": REPAIRABLE_DRIFT, "drift": ", ".join(receipt["drift"])[:200]},
-                retriability=Retriability.NOT_RETRIABLE,
+                f"{REPAIRABLE_DRIFT}: {', '.join(receipt['drift'])[:200]}", retriability=Retriability.NOT_RETRIABLE
             )
         # Only an answer that binds, with the node's baseline whole and no drift, can be "not judged yet": a busy
         # account never hides a broken baseline, another node's receipt or drift the node did see.
@@ -267,6 +267,9 @@ def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must b
     return bool(
         receipt["verified"] is False
         and receipt["drift"]
+        # Each drift entry names a control, as the node writes them ("shell", "php_pool"; a site may prefix its id).
+        and all(re.fullmatch(r"(?:[0-9]{1,20}:)?[a-z_]{1,40}", entry) for entry in receipt["drift"])
+        and receipt["home"].startswith("/")
         and receipt["error"] == ""
         and (receipt["domain_id"], receipt["owner"]) == expect
         and re.fullmatch(r"[0-9]{1,20}", receipt["domain_id"])
