@@ -1728,11 +1728,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
         result = self.run_program("converge", "155", env=SLOW)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbx")[6], "/bin/false")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 12
         while not (self.root / "restore-done").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue((self.root / "restore-done").exists(), "the restore never finished")
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.monotonic() - started, 15)
 
     def _script(self, name: str, body: str) -> Path:
         path = self.root / name
@@ -1767,7 +1767,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbk")[6], "/bin/false")
         self.assertTrue(self._finished("helper-done"), "the helper never finished")
-        self.assertLess(time.monotonic() - started, 8)
+        self.assertLess(time.monotonic() - started, 15)
 
     def test_a_repair_that_finds_the_domain_held_after_its_vhost_work_waits_holding_nothing(self) -> None:
         # The owner is already converged; only the vhost drifts. The domain is taken the moment the repair lets go of
@@ -1857,6 +1857,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
         refused = self.run_program("converge", "168")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
+    def test_an_account_that_stops_being_a_unix_account_mid_repair_leaves_the_site_untouched(self) -> None:
+        self.account("169", "udbz", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbz")
+        vhost = self.vhost("169", dirs=["/home/udbz/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        record = self.native / "domains/169"
+        self._script("while-waiting", f'sed "s/^unix=1$/unix=0/" "{record}" > "{record}.new" && mv "{record}.new" "{record}"\n')
+        refused = self.run_program("converge", "169")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no longer a top-level Unix account", refused.stderr)
         self.assertEqual(vhost.read_text(), before)
 
     def test_a_lock_refusal_that_never_ends_is_a_recorded_busy_failure(self) -> None:

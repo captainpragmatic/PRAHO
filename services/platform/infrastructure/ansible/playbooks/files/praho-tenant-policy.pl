@@ -572,9 +572,11 @@ sub tenant_site_of {
     die "Account owner identity does not match its domain\n"
         unless ($account->{'user'} // '') eq $top->{'user'} && ($account->{'uid'} // '') eq ($top->{'uid'} // '')
             && ($account->{'ugid'} // $account->{'gid'} // '') eq ($top->{'ugid'} // $top->{'gid'} // '');
+    die "Account is no longer a top-level Unix account\n" if $account->{'parent'} || $account->{'alias'} || !$account->{'unix'};
     my $owner = tenant_user($account);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($account, $owner);
-    my $domain = &get_domain($id, undef, 1) or die "Site disappeared\n";
+    # The account's own site is the record just validated, never a second read of it.
+    my $domain = $id eq $top->{'id'} ? $account : (&get_domain($id, undef, 1) or die "Site disappeared\n");
     die "Site no longer belongs to the account\n"
         unless ($domain->{'id'} eq $top->{'id'} || ($domain->{'parent'} // '') eq $top->{'id'}) && !$domain->{'alias'}
             && ($domain->{'user'} // '') eq $top->{'user'};
