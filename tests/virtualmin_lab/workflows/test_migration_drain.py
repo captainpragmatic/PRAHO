@@ -102,7 +102,12 @@ def test_drain_moves_every_account_off_a_node_and_the_lab_is_put_back(bench: Ben
             assert [run.error for run in runs if run.error] == []
 
             drain.refresh_from_db()
-            assert drain.status == "completed", (drain.status, drain.error_detail)
+            # A failed drain names each migration's own reason (a rejected restore, say), not only "rolled_back".
+            reasons = [
+                (str(m.pk), m.status, " ".join((m.error_detail or "").split())[:300])
+                for m in VirtualminMigration.objects.filter(drain=drain).exclude(status="completed")
+            ]
+            assert drain.status == "completed", (drain.status, drain.error_detail, reasons)
             assert (drain.accounts_migrated, drain.accounts_skipped) == (2, 0)
             assert {"node_drain_started", "node_drain_completed"} <= set(bench.audit_actions(drain))
             for moved in (account, roundtrip):
