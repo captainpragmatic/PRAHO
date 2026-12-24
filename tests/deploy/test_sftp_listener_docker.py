@@ -141,6 +141,9 @@ def test_the_listener_is_installed_disabled_and_2222_is_rejected_before_anything
     assert not listening(node)
     assert run(node, "systemctl", "is-active", "praho-sftp-firewall.service").stdout.strip() == "active"
     assert run(node, "systemctl", "is-enabled", "praho-sftp-check.timer").stdout.strip() == "enabled"
+    # At boot the table loads before UFW restores its 2222 allowance, and before the listener.
+    before = run(node, "systemctl", "show", "--property=Before", "--value", "praho-sftp-firewall.service").stdout.split()
+    assert {"ufw.service", "network-pre.target", "sshd-sftp.service"} <= set(before), before
     table = run(node, "nft", "-j", "-t", "list", "table", "inet", "praho_sftp")
     assert table.returncode == 0, table.stderr
     # The table the role loads, as this release's nft lists it, is exactly the one the helper checks every minute.

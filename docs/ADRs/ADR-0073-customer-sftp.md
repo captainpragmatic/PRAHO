@@ -51,8 +51,9 @@ A second sshd, `sshd-sftp.service`, on port 2222, from `/etc/ssh/sshd_config_sft
   the shadow hash itself and still refuses `!`-locked and expired accounts; no PAM session, so no user manager;
 - `ChrootDirectory /home`, `ForceCommand internal-sftp -d /%u`, `Subsystem sftp internal-sftp`;
 - `PermitRootLogin no`, `DenyUsers root praho-*`; forwarding, agent, X11, tunnels, TTY and user rc all off;
-- a static `AllowUsers praho-sftp-nobody@127.0.0.255/32` sentinel **before** the include, so an empty, lost or
-  truncated include admits nobody (OpenSSH silently skips an `Include` that matches no file);
+- a static `AllowUsers praho-sftp-nobody@127.0.0.255/32` sentinel **before** the include, so an empty or lost include
+  admits nobody (OpenSSH silently skips an `Include` that matches no file); an include that still parses but differs
+  from the applied state is caught by the minute check;
 - `Include /var/lib/praho/sftp/allow-users.conf`, one `AllowUsers user@cidr` token per line;
 - `SyslogFacility LOCAL5`, so the admin sshd's CrowdSec scenarios never see 2222 failures.
 
@@ -75,9 +76,9 @@ The allowlist exists twice, built by one root helper from one applied state:
   input chain (priority -5) that returns 2222 traffic from the sets and resets the rest;
 - the sshd include, binding each network to its account, so an address one account allowed can't log in as another.
 
-The table loads at boot (`praho-sftp-firewall.service`) **before** the host firewall converges and before the
-listener can start. The host firewall admits 2222 from anywhere only on a v4 node, and only once the helper confirms
-the loaded table is exactly the reviewed one with the applied members; until then 2222 stays closed in UFW too.
+The table loads at boot (`praho-sftp-firewall.service`) before UFW restores its rules and before the listener can
+start. During hardening it loads before the host firewall converges, and the firewall adds its 2222 allowance (on a v4
+node only) once the helper confirms the loaded table is exactly the reviewed one with the applied members.
 
 ### 4. The helper and its pinned key
 
@@ -98,7 +99,8 @@ The helper:
 - records every transition as pending, with every uid whose sessions it may end, before anything live changes; then
   writes both layers, verifies them, promotes, and ends the sessions the change took away, inside the listener's
   cgroup only (a uid change counts as a removal); an interrupted transition is undone before the next one;
-- refuses a lower generation and reports the applied one; an identical retry gets the original receipt back;
+- refuses a lower generation and reports the applied one; an identical retry gets the same generation, digest and
+  omissions back, with the accounts and listener state as they are now (a local revocation may have narrowed them);
 - answers with one line and exit 0 only when the outcome is certain; anything else is exit 75, uncertain.
 
 ### 5. The node enforces expiry and drift on its own
@@ -108,8 +110,9 @@ owners locally, then compares the table, the sets, the include and the homes wit
 failure it can't finish, stops the listener, records why, and is uncertain unless systemd confirms the unit down. The
 check never repairs and never starts a stopped listener; only a clean Platform push clears the drift and starts it.
 
-Revocation bounds: a node-local expiry takes effect within a minute whatever Platform's state; a Platform-driven
-revocation within 5 minutes while the node is reachable (the reconcile task pushes the full list every 5 minutes when
+Revocation bounds: a node-local expiry takes effect at the next minute check (about a minute, plus scheduling and any
+transition holding the helper's lock), whatever Platform's state; a Platform-driven revocation within 5 minutes while
+the node is reachable (the reconcile task pushes the full list every 5 minutes when
 anything is unacknowledged, and at least hourly).
 
 ### 6. Platform owns the list and pushes all of it

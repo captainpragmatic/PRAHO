@@ -2,8 +2,12 @@
 # applied allowlist is loaded, before the listener can start. Enabled whether or not the listener is.
 [Unit]
 Description=PRAHO customer SFTP allowlist table
-Before=sshd-sftp.service
+# Before the host firewall restores its 2222 allowance at boot, and before the listener.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target ufw.service sshd-sftp.service
 After=local-fs.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
