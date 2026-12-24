@@ -17,7 +17,7 @@ from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
 from apps.provisioning.virtualmin_gateway import listing_enabled
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
-from tests.virtualmin_lab.workflows.harness import Bench, DomainData
+from tests.virtualmin_lab.workflows.harness import Bench, DomainData, mark_configuration
 
 DOMAIN = "wfchain.example.com"
 
@@ -42,7 +42,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     data.write("keep.txt", "keep")
     data.write("change.txt", "v0")
     data.write("delete-me.txt", "gone soon")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "base-config-at-backup@example.test"})
+    mark_configuration(lab, DOMAIN, "base-config-at-backup@example.test")
     bench.clear_queue()
     admitted = management.take_base_backup(account, initiated_by="workflow")
     assert admitted.is_ok(), admitted
@@ -61,7 +61,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     data.write("change.txt", "v1")
     data.write("added.txt", "added")
     data.remove("delete-me.txt")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "differential-config-at-backup@example.test"})
+    mark_configuration(lab, DOMAIN, "differential-config-at-backup@example.test")
     bench.clear_queue()
     admitted = management.take_differential_backup(account, initiated_by="workflow")
     assert admitted.is_ok(), admitted
@@ -86,7 +86,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     # Damage, then restore the pair. It takes the domain offline behind a write barrier (proved in check 4d).
     data.write("change.txt", "damaged")
     data.remove("added.txt")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "config-after-both-backups@example.test"})
+    mark_configuration(lab, DOMAIN, "config-after-both-backups@example.test")
     bench.clear_queue()
     admitted = management.create_pair_restore_job(
         extended, base.result["backup_id"], diff.result["backup_id"], force_restore=True, initiated_by="workflow"

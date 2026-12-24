@@ -16,7 +16,7 @@ import pytest
 from apps.provisioning.virtualmin_backup_service import BackupConfig, VirtualminBackupService
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
-from tests.virtualmin_lab.workflows.harness import Bench, DomainData
+from tests.virtualmin_lab.workflows.harness import Bench, DomainData, mark_configuration
 
 DOMAIN = "wfbackup.example.com"
 
@@ -75,9 +75,7 @@ def test_config_only_backup_restores_the_configuration_and_leaves_the_data(
     data = DomainData(lab, account)
     data.seed(secrets.token_hex(6))
     rows_at_backup = data.sql(f"SELECT id, body FROM {data.TABLE} ORDER BY id")  # noqa: S608
-    # The contact address marks the configuration: the description is not durable, because the tenant baseline
-    # (#771) resets every owner description to its neutral value after any Virtualmin change.
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "config-at-backup@example.test"})
+    mark_configuration(lab, DOMAIN, "config-at-backup@example.test")
 
     job = bench.backup(account, BackupConfig(backup_type="config_only"))
     assert job.status == "completed", (job.status, job.status_message)
@@ -85,7 +83,7 @@ def test_config_only_backup_restores_the_configuration_and_leaves_the_data(
     assert manifest["backup_type"] == "config_only"
     assert bench.staged(account) == []
 
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "config-after-backup@example.test"})
+    mark_configuration(lab, DOMAIN, "config-after-backup@example.test")
     data.sql(f"DELETE FROM {data.TABLE} WHERE id = 1")  # noqa: S608
     rows_after_damage = data.sql(f"SELECT id, body FROM {data.TABLE} ORDER BY id")  # noqa: S608
     assert rows_after_damage != rows_at_backup
@@ -108,13 +106,12 @@ def test_full_backup_restores_configuration_and_data_on_the_existing_domain(
     data = DomainData(lab, account)
     data.seed(secrets.token_hex(6))
     before = data.snapshot()
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "full-config-at-backup@example.test"})
-    assert lab.domain_values(DOMAIN)["contact_address"] == ["full-config-at-backup@example.test"]
+    mark_configuration(lab, DOMAIN, "full-config-at-backup@example.test")
     backup = bench.backup(account, BackupConfig())
     assert backup.status == "completed", backup.status_message
     manifest = VirtualminBackupService(account.server).read_manifest(backup.result["backup_id"]).unwrap()
     assert manifest["virtualmin_domain_id"] == lab.domain_values(DOMAIN)["id"][0]
-    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "full-config-after-backup@example.test"})
+    mark_configuration(lab, DOMAIN, "full-config-after-backup@example.test")
     data.write("data/marker.txt", "damaged after backup")
     data.sql(f"DELETE FROM {data.TABLE} WHERE id = 2")  # noqa: S608 -- fixed fixture table
     restored = bench.restore(account, backup.result["backup_id"], force=True)

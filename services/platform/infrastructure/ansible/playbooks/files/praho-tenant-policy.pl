@@ -1587,13 +1587,19 @@ sub tenant_apache_umask {
 
 sub tenant_user_db_holder { my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @user_db_files; return $busy[0]; }
 
-# usermod, waited out like any native holder: a restore can take Webmin's user-database lock after the idle check, and
-# shadow then refuses at once. Bounded by the same deadline; a lock that outlasts it is a Busy failure, recorded as any
-# other failure. A refusal with no live holder fails as before.
-sub tenant_usermod {
-    my (@args) = @_;
+# One idle budget per account repair: every wait in it (the idle check, each usermod) shares it, so the whole repair
+# stays inside the repair unit's timeout and a lock that outlasts it is recorded as Busy. A verify keeps its own bound.
+sub tenant_idle_deadline {
     my $until = Time::HiRes::time() + $idle_seconds;
-    $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
+    return defined($wait_deadline) && $wait_deadline < $until ? $wait_deadline : $until;
+}
+
+# usermod for the account's owner, waited out like any native holder. A restore can take Webmin's user-database lock
+# after the idle check, and shadow then refuses at once ("cannot lock"). The owner is judged again before every
+# attempt: the user database may have changed while this waited. A refusal with no lock evidence fails as before; a
+# lock that outlasts the deadline is a Busy failure. Either is recorded like any other failure.
+sub tenant_usermod {
+    my ($until, $domain, @args) = @_;
     my $usermod = '/usr/sbin/usermod';
     while (1) {
         if (defined(my $holder = tenant_user_db_holder())) {
@@ -1601,22 +1607,32 @@ sub tenant_usermod {
             Time::HiRes::sleep(0.5);
             next;
         }
-        return if system({$usermod} $usermod, @args) == 0;
-        # The holder may already be gone by now: one more look after a short pause before calling it a failure.
+        die "Account owner identity does not match its domain\n"
+            unless tenant_owner_matches($domain, tenant_user($domain));
+        my $pid = open(my $output, '-|') // die "Native account change failed: $usermod\n";
+        if (!$pid) {
+            open(STDERR, '>&', \*STDOUT) or POSIX::_exit(127);
+            exec({$usermod} $usermod, @args, $domain->{'user'}) or POSIX::_exit(127);
+        }
+        my $said = do { local $/; <$output> } // '';
+        close($output);
+        return if $? == 0;
+        print STDERR $said;
+        # shadow's own lock refusal, or a holder still in place: contention, waited out within the deadline.
+        my $contended = $said =~ /cannot lock/ || defined(tenant_user_db_holder());
+        die "Native account change failed: $usermod\n" unless $contended;
+        die "Busy: the user database stayed locked\n" if Time::HiRes::time() >= $until;
         Time::HiRes::sleep(0.2);
-        die "Native account change failed: $usermod\n" unless defined(tenant_user_db_holder());
     }
 }
 
 # Wait until no other live process holds a Virtualmin lock on the account's domain records, vhosts or httpd.conf.
 sub tenant_wait_idle {
-    my (@sites) = @_;
+    my ($until, @sites) = @_;
     &require_apache();
     my ($httpd) = &apache::find_httpd_conf();
     my @files = grep { defined && length }
         ((map { ("$domains_dir/$_->{'id'}", &get_website_file($_)) } @sites), $httpd, @user_db_files);
-    my $until = Time::HiRes::time() + $idle_seconds;
-    $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
     while (1) {
         my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @files;
         return unless @busy;
@@ -1633,7 +1649,8 @@ sub tenant_converge_domain {
     die "Account is no longer a top-level Unix account\n" if $current->{'parent'} || $current->{'alias'} || !$current->{'unix'};
     my $owner = tenant_user($current);
     die "Account owner identity does not match its domain\n" unless tenant_owner_matches($current, $owner);
-    tenant_wait_idle($current, tenant_web_domains($current));
+    my $idle_until = tenant_idle_deadline();
+    tenant_wait_idle($idle_until, $current, tenant_web_domains($current));
     # Every site's .htaccess is inspected before any vhost changes, as the owner validated above. A site that asks for
     # more than the narrowed override keeps serving under its old override and is reported after the other repairs.
     my (@refusals, %incompatible);
@@ -1686,20 +1703,20 @@ sub tenant_converge_domain {
                 $save++;
             }
             unless ($no_login_shells{$user->[8] // ''}) {
-                tenant_usermod('-s', $owner_shell, $fresh->{'user'});
+                tenant_usermod($idle_until, $fresh, '-s', $owner_shell);
                 $changes++;
             }
         }
         else {
             if ($fresh->{'disabled_shell'}) { delete($fresh->{'disabled_shell'}); $save++; }
             if (($user->[8] // '') ne $owner_shell) {
-                tenant_usermod('-s', $owner_shell, $fresh->{'user'});
+                tenant_usermod($idle_until, $fresh, '-s', $owner_shell);
                 $changes++;
             }
         }
         if ($save) { &save_domain($fresh); $changes += $save; }
         if (($user->[6] // '') ne $neutral_description) {
-            tenant_usermod('-c', $neutral_description, $fresh->{'user'});
+            tenant_usermod($idle_until, $fresh, '-c', $neutral_description);
             $changes++;
         }
         1;
