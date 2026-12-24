@@ -483,9 +483,9 @@ def update_service_auto_renew_api(request: HttpRequest, customer: Customer, serv
     try:
         # Get service with customer access control for the authenticated customer
         try:
-            service = Service.objects.select_related(
-                "customer", "service_plan", "currency", "hosting_limits", "subscription"
-            ).get(id=service_id, customer=customer)
+            service = Service.objects.select_related("customer", "service_plan", "currency", "hosting_limits").get(
+                id=service_id, customer=customer
+            )
         except Service.DoesNotExist:
             return Response({"success": False, "error": "Service not found or access denied"}, status=404)
 

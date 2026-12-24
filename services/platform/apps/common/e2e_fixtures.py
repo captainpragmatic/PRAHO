@@ -210,7 +210,6 @@ def seed_stripe_test_mode() -> None:
             )
 
 
-@transaction.atomic
 def _renewal_subscription(customer: Any, product: Any, service: Any, key: str) -> None:
     from apps.billing.subscription_models import Subscription  # noqa: PLC0415 -- cross-domain fixture orchestration
 
@@ -233,6 +232,7 @@ def _renewal_subscription(customer: Any, product: Any, service: Any, key: str) -
     )
 
 
+@transaction.atomic
 def seed_baseline() -> dict[str, Any]:
     """Read-only page prerequisites. Mutating workflows use their own scenarios."""
     from apps.products.models import Product, ProductPrice  # noqa: PLC0415 -- cross-domain fixture orchestration

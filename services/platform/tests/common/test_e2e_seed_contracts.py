@@ -83,6 +83,16 @@ class E2EFixtureTests(TestCase):
         self.assertIsNotNone(unscheduled.expires_at)
         self.assertIsNone(unscheduled.get_next_billing_date())
 
+    def test_a_baseline_that_fails_late_leaves_nothing_behind(self) -> None:
+        with (
+            patch("apps.common.e2e_fixtures.validate_baseline", side_effect=CommandError("late failure")),
+            self.assertRaisesRegex(CommandError, "late failure"),
+        ):
+            seed_baseline()
+
+        self.assertFalse(Service.objects.filter(username__startswith="e2e-").exists())
+        self.assertEqual(seed_baseline()["customers"][0]["email"], "e2e-customer@test.local")
+
     def test_baseline_creates_the_local_portal_origin_without_an_existing_override(self) -> None:
         from apps.users.services import portal_public_origin  # noqa: PLC0415
 
