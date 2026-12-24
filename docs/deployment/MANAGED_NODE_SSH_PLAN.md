@@ -126,6 +126,28 @@ DigitalOcean, Linode and Vultr modules are unsupported for nodes (ADR-0076): eac
 refuses creating a server at plan time, whatever image or Vultr `os_id` it is
 given, and still destroys existing state.
 
+## Customer SFTP helper key (ADR-0073)
+
+A v4 node pins one more root key: the customer SFTP allowlist helper's, as
+`restrict,from="<Platform egress>",command="/usr/local/sbin/praho-sftp-allow"`.
+
+- Generate a dedicated ed25519 pair for it and point
+  `PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH` and `PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH`
+  at it. Native deployment refuses a key file others can read or replace, like
+  the CrowdSec key; container operators mount both files into Platform and
+  Q-cluster.
+- Set `infrastructure.platform_egress_cidrs` to Platform's own outbound
+  addresses. It must stay inside `infrastructure.node_admin_allowed_cidrs`; the
+  settings chokepoint refuses either change that would break that, and refuses
+  emptying it while a v4 node exists.
+- The reviewed hardening pins the key: it refuses a key that is already another
+  record, removes an earlier helper record (a rotation included) with a timed
+  restore armed, and keeps the change only after a fresh controller connection
+  on 9876. The preview records the egress and the key fingerprint; final
+  verification refuses a node whose inputs changed since.
+- Platform reaches the helper on 9876 against the node's enrolled host key,
+  with one absolute deadline per request.
+
 ## Container operator keys
 
 Native deployment installs the approved public-key bundle automatically. Container
