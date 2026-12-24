@@ -6,6 +6,7 @@ authorized_keys record pinned to `restrict,from="<Platform egress>",command="/us
 and sends one JSON request on stdin. Local root units call it with arguments:
 
   check [--include]   the minute timer and the listener's start/reload pre-step
+  check --table       whether the loaded table is exactly the reviewed one
   boot                the firewall loader, before the listener starts
 
 Two layers are built from the same applied state: the `inet praho_sftp` nftables sets (the union of
@@ -465,8 +466,12 @@ def include_refusal(text: str) -> str | None:
     return None
 
 
-def apply_live(accounts: dict[str, Any], listener: bool) -> str:
-    """Write both layers, check the sshd include first, and bring the listener to its intended state."""
+def apply_live(accounts: dict[str, Any], listener: bool, *, may_start: bool = True) -> str:
+    """Write both layers, check the sshd include first, and bring the listener to its intended state.
+
+    Without `may_start` (the minute check) a running listener is reloaded but a stopped one stays stopped:
+    only a Platform push clears recorded drift and starts it.
+    """
     text = include_text(accounts)
     staged = INCLUDE.with_name(INCLUDE.name + ".new")
     write_atomic(staged, text)
@@ -486,6 +491,8 @@ def apply_live(accounts: dict[str, Any], listener: bool) -> str:
         hold_listener(reasons)
         return "drift"
     active = run([command("systemctl"), "is-active", "--quiet", UNIT]).returncode == 0
+    if not may_start and not active:
+        return "stopped"
     DRIFT.unlink(missing_ok=True)
     if run([command("systemctl"), "reload" if active else "start", UNIT]).returncode:
         raise UncertainError("listener_not_started")
@@ -653,12 +660,12 @@ def _identities(user: str, *entries: dict[str, Any] | None) -> list[int]:
     return sorted(uid for uid in uids if uid >= MIN_UID)
 
 
-def recover(listener: bool) -> None:
+def recover(listener: bool, *, may_start: bool = True) -> None:
     """An unpromoted transition is undone before anything else: the applied state back, its sessions ended."""
     pending = load(PENDING)
     current = applied_state()
     if pending is not None:
-        apply_live(current["accounts"], listener)
+        apply_live(current["accounts"], listener, may_start=may_start)
         exposed = _uids(pending)
         end_connections(uids=exposed, preauth=True)
         if surviving(exposed):
@@ -675,6 +682,7 @@ def transition(  # noqa: PLR0913 -- one transition record
     listener: bool,
     reason: str,
     omitted: list[dict[str, str]],
+    may_start: bool = True,
 ) -> dict[str, Any]:
     """Record, publish, verify, promote, then end the sessions the change takes away.
 
@@ -694,7 +702,7 @@ def transition(  # noqa: PLR0913 -- one transition record
         if replaced or not new.get(user, set()) >= old.get(user, set()):
             shrunk[user] = identities
     write_atomic(PENDING, canonical({"generation": generation, "cleanup_users": changed}))
-    state_listener = apply_live(new_accounts, listener)
+    state_listener = apply_live(new_accounts, listener, may_start=may_start)
     verify_live(new_accounts)
     state = {
         "generation": generation,
@@ -872,7 +880,7 @@ def include_check() -> int:
 def _local_review() -> list[str]:
     """Undo, revoke and compare; the reasons the listener must stop, if any."""
     settings = policy()
-    recover(settings["listener"])
+    recover(settings["listener"], may_start=False)
     current = applied_state()
     now = time.time()
     kept: dict[str, Any] = {}
@@ -889,6 +897,7 @@ def _local_review() -> list[str]:
             listener=settings["listener"],
             reason="local_revoke",
             omitted=current.get("omitted", []),
+            may_start=False,
         )
     reasons = [
         reason
@@ -955,14 +964,30 @@ def emit(result: dict[str, Any]) -> None:
     print("SFTP_ALLOW_RESULT=" + base64.b64encode(canonical(result).encode()).decode())
 
 
+def table_check() -> int:
+    """The play's own check that the loaded table is the reviewed one; read-only."""
+    if reason := table_refusal():
+        print(f"praho-sftp-allow: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def locked_check() -> int:
+    with locked():
+        return check()
+
+
+LOCAL_COMMANDS = {
+    ("check", "--include"): include_check,
+    ("check", "--table"): table_check,
+    ("check",): locked_check,
+    ("boot",): boot,
+}
+
+
 def main(argv: list[str]) -> int:
-    if argv[1:] == ["check", "--include"]:
-        return include_check()
-    if argv[1:] == ["check"]:
-        with locked():
-            return check()
-    if argv[1:] == ["boot"]:
-        return boot()
+    if local := LOCAL_COMMANDS.get(tuple(argv[1:])):
+        return local()
     if len(argv) != 1:
         print("praho-sftp-allow: unexpected arguments", file=sys.stderr)
         return 64

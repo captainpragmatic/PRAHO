@@ -59,6 +59,11 @@
         name: apt-pause
         tasks_from: pause
 
+    # The firewall admits 2222 only once the table that narrows it to the allowlist is loaded (ADR-0073).
+    - name: Load the customer SFTP allowlist table
+      ansible.builtin.import_tasks: virtualmin_customer_sftp_table.yml
+      when: security_policy_version | default(praho_profile_tenant) in praho_profiles_customer_sftp
+
     - name: Converge the reviewed host firewall
       ansible.builtin.include_role:
         name: virtualmin-web-only

@@ -151,8 +151,16 @@ class HelperKeyPlaybookTests(SimpleTestCase):
         self.assertLess(imports.index("virtualmin_tenant_baseline.yml"), sftp)
         self.assertEqual(tasks[sftp]["when"], "security_policy_version | default(praho_profile_tenant) in praho_profiles_customer_sftp")
 
+    def test_the_table_loads_before_the_host_firewall_opens_2222(self) -> None:
+        tasks = yaml.safe_load((PLAYBOOKS / "virtualmin_harden.yml").read_text())[0]["tasks"]
+        names = [task.get("name") for task in tasks]
+        table = names.index("Load the customer SFTP allowlist table")
+        self.assertLess(table, names.index("Converge the reviewed host firewall"))
+        self.assertIn("praho_profiles_customer_sftp", tasks[table]["when"])
+
     def test_the_listener_is_off_until_the_barrier_turns_it_on(self) -> None:
-        (policy,) = [task for task in self.tasks if task.get("name") == "Write the SFTP allowlist policy"]
+        table = yaml.safe_load((PLAYBOOKS / "virtualmin_customer_sftp_table.yml").read_text())
+        (policy,) = [task for task in table if task.get("name") == "Write the SFTP allowlist policy"]
         self.assertIn("praho_sftp_listener_enabled | default(false)", policy["ansible.builtin.copy"]["content"])
 
 

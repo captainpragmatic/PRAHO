@@ -589,3 +589,34 @@ class CustomerSftpFirewallTests(TestCase):
                 # The recorded request drives the guard check exactly as activation recorded it.
                 rules = self.policy.guard_rules([self.networks[0]], 9876, ipv6=False, sftp=request["sftp"])
                 self.assertEqual(["-p", "tcp", "--dport", "2222", "-j", "RETURN"] in rules, expected)
+
+    def test_2222_opens_only_once_the_allowlist_table_is_loaded(self):
+        for loaded in (False, True):
+            with self.subTest(loaded=loaded), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.policy.BASE, self.policy.LOCK = root / "snapshots", root / "lock"
+                self.policy.CONFIG_FILES, self.policy.HOOK_FILES = [], []
+                self.policy.DEFAULTS = root / "defaults"
+                self.policy.DEFAULTS.write_text("MANAGE_BUILTINS=no\n")
+                with patch.object(self.policy, "run", return_value="Status: active"):
+                    self.policy.begin("d" * 32)
+                commands: list[list[str]] = []
+
+                def run(argv: list[str], loaded: bool = loaded, commands: list[list[str]] = commands) -> str:
+                    commands.append(argv)
+                    if argv[0] == "nft" and not loaded:
+                        raise subprocess.CalledProcessError(1, argv)
+                    return "Status: active"
+
+                with (
+                    patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 9876"}),
+                    patch.object(self.policy, "run", side_effect=run),
+                    patch.object(self.policy, "configure_baselines"),
+                    patch.object(self.policy, "verify_guarded_filter") as verify,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.policy.activate("d" * 32, {"cidrs": ["192.0.2.1/32"], "sftp": True})
+                recorded = json.loads((self.policy.snapshot("d" * 32) / "guard.json").read_text())
+                self.assertIs(recorded["sftp"], loaded)
+                self.assertEqual(["ufw", "allow", "2222/tcp"] in commands, loaded)
+                self.assertIs(verify.call_args.args[2]["sftp"], loaded)

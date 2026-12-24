@@ -9,6 +9,10 @@ After=local-fs.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/praho-sftp-allow boot
+# boot validates the listener configuration with sshd -t, which needs the privilege separation directory.
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target

@@ -862,6 +862,28 @@ class FailClosedListenerTests(HelperTestCase):
         self.assertFalse((self.node.root / "unit-active").exists())
         self.assertEqual(self.push(2)[0], 75)
 
+    def test_the_minute_check_never_restarts_a_listener_drift_stopped(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32", NOW + 30), network("86.120.15.0/24")]})
+        include = self.node.root / "var/lib/praho/sftp/allow-users.conf"
+        include.write_text("AllowUsers examplecom\n")
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        # A network expires: the check rewrites the include locally, but the listener stays down for Platform.
+        with self.later():
+            self.helper.main(["praho-sftp-allow", "check"])
+        self.assertEqual(self.node.include(), "AllowUsers examplecom@86.120.15.0/24\n")
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertTrue(self.helper.DRIFT.exists())
+        _, result = self.push(2, {**self.a, "networks": [network("86.120.15.0/24")]})
+        self.assertEqual(result["listener"], "active")
+
+    def test_the_table_check_names_an_altered_table(self) -> None:
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 0)
+        listing = json.loads(json.dumps(PROBE_TABLE))
+        listing["nftables"][7]["rule"]["expr"][1] = {"accept": None}
+        self.node.nft_state(listing=listing)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 1)
+
 
 class EarlierStateTests(HelperTestCase):
     def test_cleanup_records_with_one_uid_per_user_are_still_read(self) -> None:

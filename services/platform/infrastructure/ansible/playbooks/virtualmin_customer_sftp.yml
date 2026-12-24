@@ -1,34 +1,7 @@
 ---
 # Customer SFTP (#787, ADR-0073), imported by virtualmin_harden.yml for a profile with customer SFTP, after the tenant
-# baseline it relies on. Everything here is idempotent. Runtime allowlist state lives under /var/lib/praho/sftp and is
+# baseline it relies on. Its allowlist table, helper and policy come first, from virtualmin_customer_sftp_table.yml. Everything here is idempotent. Runtime allowlist state lives under /var/lib/praho/sftp and is
 # written only by praho-sftp-allow; this play manages only the static parts.
-
-- name: Install the SFTP allowlist helper
-  ansible.builtin.copy:
-    src: files/praho-sftp-allow.py
-    dest: /usr/local/sbin/praho-sftp-allow
-    owner: root
-    group: root
-    mode: '0700'
-
-- name: Create the private SFTP allowlist state
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: root
-    group: root
-    mode: '0700'
-  loop: [/var/lib/praho/sftp, /etc/praho-sftp, /usr/local/lib/praho/sftp]
-
-# The listener stays off until the migration write barrier fences it (ADR-0073): the helper never starts it while
-# this says false. Private networks are accepted only on a container lab node.
-- name: Write the SFTP allowlist policy
-  ansible.builtin.copy:
-    content: "{{ {'allow_private': security_policy_version | default('') in praho_profiles_lab, 'listener': praho_sftp_listener_enabled | default(false) | bool} | to_json }}\n"
-    dest: /etc/praho-sftp/policy.json
-    owner: root
-    group: root
-    mode: '0644'
 
 # The chroot is the shared /home: it holds only if Virtualmin keeps every home directly under it, named for its
 # owner, with hashed passwords sshd can check without PAM (ADR-0073).
@@ -66,21 +39,18 @@
       - security_policy_version | default('') not in praho_profiles_crowdsec or crowdsec_ssh_acquisition | default('journalctl') == 'journalctl'
     fail_msg: "Customer SFTP needs Virtualmin homes under /home named for their owner, hashed passwords, /home 0711 root:root and nftables.service disabled."
 
-- name: Install the SFTP allowlist table and the listener configuration
+- name: Install the listener configuration and the minute check
   ansible.builtin.copy:
     src: "files/{{ item.src }}"
     dest: "{{ item.dest }}"
     owner: root
     group: root
-    mode: "{{ item.mode }}"
+    mode: '0644'
   loop:
-    - {src: praho-sftp-table.nft, dest: /usr/local/lib/praho/sftp/table.nft, mode: '0644'}
-    - {src: praho-sshd-config-sftp, dest: /etc/ssh/sshd_config_sftp, mode: '0644'}
-    - {src: sshd-sftp.service, dest: /etc/systemd/system/sshd-sftp.service, mode: '0644'}
-    - {src: praho-sftp-firewall.service, dest: /etc/systemd/system/praho-sftp-firewall.service, mode: '0644'}
-    - {src: praho-sftp-check.service, dest: /etc/systemd/system/praho-sftp-check.service, mode: '0644'}
-    - {src: praho-sftp-check.timer, dest: /etc/systemd/system/praho-sftp-check.timer, mode: '0644'}
-  register: sftp_static_files
+    - {src: praho-sshd-config-sftp, dest: /etc/ssh/sshd_config_sftp}
+    - {src: sshd-sftp.service, dest: /etc/systemd/system/sshd-sftp.service}
+    - {src: praho-sftp-check.service, dest: /etc/systemd/system/praho-sftp-check.service}
+    - {src: praho-sftp-check.timer, dest: /etc/systemd/system/praho-sftp-check.timer}
 
 - name: Validate the listener configuration
   ansible.builtin.command:
@@ -88,20 +58,12 @@
   changed_when: false
   check_mode: false
 
-# The table loads now, empty or with the last applied lists, so 2222 is rejected from everywhere even while
-# nothing listens there.
-- name: Load the SFTP allowlist table and keep it loaded at boot
-  ansible.builtin.systemd_service:
-    name: praho-sftp-firewall.service
-    enabled: true
-    state: "{{ 'restarted' if sftp_static_files.changed else 'started' }}"
-    daemon_reload: true
-
 - name: Run the minute check of the allowlist
   ansible.builtin.systemd_service:
     name: praho-sftp-check.timer
     enabled: true
     state: started
+    daemon_reload: true
 
 # Off until the migration write barrier fences it (commit 4 turns praho_sftp_listener_enabled on). Enabled, it is
 # still started only by praho-sftp-allow, after a clean apply.

@@ -457,6 +457,14 @@ def configure_baselines() -> None:
         atomic(defaults, updated.encode(), 0o644)
 
 
+def sftp_table_loaded() -> bool:
+    try:
+        run(["nft", "list", "table", "inet", "praho_sftp"])
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return True
+
+
 def sftp_flag(request: dict) -> bool:
     sftp = request.get("sftp", False)
     if type(sftp) is not bool:
@@ -503,6 +511,8 @@ def activate(token: str, request: dict) -> None:  # noqa: C901 -- ordered access
         # Recovery must not execute unknown reload hooks when preflight rejected before mutation.
         before = fingerprint()
         active = "Status: active" in run(["ufw", "status"])
+        # 2222 opens only behind the table that rejects every source not on the allowlist (ADR-0073).
+        sftp = sftp and sftp_table_loaded()
         request = {"cidrs": [str(network) for network in networks], "port": port, "sftp": sftp}
         atomic(target / "guard.json", json.dumps(request).encode())
         atomic(target / "state", b"guarding")

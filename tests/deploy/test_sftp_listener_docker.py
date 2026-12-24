@@ -18,6 +18,7 @@ from importlib.machinery import SourceFileLoader
 
 import pytest
 from test_ssh_hardening_docker import (
+    DOCKER,
     ROOT,
     docker,
     ssh_target,  # noqa: F401 -- the shared systemd node fixture, used by name
@@ -31,6 +32,7 @@ WRAPPER = """- hosts: localhost
   gather_facts: false
   vars_files: [vars/node_security_profiles.yml]
   tasks:
+    - ansible.builtin.import_tasks: virtualmin_customer_sftp_table.yml
     - ansible.builtin.import_tasks: virtualmin_customer_sftp.yml
 """
 
@@ -213,6 +215,41 @@ def test_a_lost_or_hand_edited_include_never_starts_the_listener(node: Node) -> 
         apply(node, 2 if damage.startswith("rm") else 3, node.alice.account(f"{node.address}/32"))
         assert listening(node)
         assert login(node, node.alice).returncode == 0
+
+
+def test_a_drift_stop_ends_established_sessions(node: Node) -> None:
+    assert converge(node.container, listener=True).returncode == 0
+    run(node, "systemctl", "stop", "praho-sftp-check.timer")
+    assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "active"
+    session = subprocess.Popen(  # noqa: S603 -- the docker CLI and fixed arguments
+        [
+            DOCKER, "exec", "-i", "-e", "SSH_ASKPASS=/root/askpass-alice", "-e", "SSH_ASKPASS_REQUIRE=force",
+            "-e", "DISPLAY=none", node.container, "setsid", "-w", "sftp", "-F", "/dev/null", "-P", "2222",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PubkeyAuthentication=no",
+            "-o", "PreferredAuthentications=password", f"alice@{node.address}",
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(50):
+            if run(node, "pgrep", "-u", "alice").stdout.strip():
+                break
+            run(node, "sleep", "0.2")
+        assert run(node, "pgrep", "-u", "alice").stdout.strip(), "the session never started"
+        run(node, "chmod", "0755", "/home/bob")  # another tenant's home opened to everyone
+        assert run(node, "/usr/local/sbin/praho-sftp-allow", "check").returncode == 1
+        assert not run(node, "pgrep", "-u", "alice").stdout.strip(), "a session outlived the drift stop"
+    finally:
+        session.kill()
+        session.wait()
+
+
+def test_a_repeat_run_reloads_a_flushed_table(node: Node) -> None:
+    assert converge(node.container, listener=False).returncode == 0
+    run(node, "nft", "flush", "table", "inet", "praho_sftp")
+    assert run(node, "/usr/local/sbin/praho-sftp-allow", "check", "--table").returncode == 1
+    assert converge(node.container, listener=False).returncode == 0
+    assert run(node, "/usr/local/sbin/praho-sftp-allow", "check", "--table").returncode == 0
 
 
 def test_the_check_stops_the_listener_when_the_table_is_flushed(node: Node) -> None:
