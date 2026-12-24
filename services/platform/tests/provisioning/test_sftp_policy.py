@@ -131,6 +131,9 @@ class NodeTests(SimpleTestCase):
             )
         with self.assertRaisesMessage(ValidationError, "more than one root key record"):
             sftp_policy.verify_sftp_node(node_rows(keys=[pinned_key(), pinned_key()]), V4, required=False)
+        conflict = [pinned_key(), {**pinned_key(), "helper": False, "options_sha256": ""}]
+        with self.assertRaisesMessage(ValidationError, "also another root key record"):
+            sftp_policy.verify_sftp_node(node_rows(keys=conflict), V4, required=False)
 
     def test_an_inspection_error_or_a_partial_state_is_refused(self) -> None:
         with self.assertRaisesMessage(ValidationError, "could not report"):

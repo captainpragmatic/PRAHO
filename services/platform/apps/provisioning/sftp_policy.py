@@ -38,6 +38,7 @@ REQUIRED_STATE = {
     "include_canonical": True,
     "include_matches": True,
     "sets_match": True,
+    "modes": True,
     "drift": False,
     "pending": False,
 }
@@ -229,5 +230,10 @@ def _verify_helper_keys(records: list[Any], expected_helper_line: str) -> None:
         }
         if same_key != [wanted] or helpers != [wanted]:
             _fail("the SFTP helper key is not pinned exactly once with its reviewed options")
-    elif len(helpers) > 1:
-        _fail("more than one root key record runs the SFTP helper")
+    else:
+        if len(helpers) > 1:
+            _fail("more than one root key record runs the SFTP helper")
+        # The pinned key used for anything else is a conflict the deployment checker refuses too.
+        for helper in helpers:
+            if sum(record.get("fingerprint") == helper.get("fingerprint") for record in records) != 1:
+                _fail("the SFTP helper key is also another root key record")

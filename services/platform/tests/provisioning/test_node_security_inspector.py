@@ -1,5 +1,6 @@
 """The node inspector emits technical observations without leaking native passwords."""
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -514,7 +515,7 @@ class SftpInspectorTests(TestCase):
         ).read_bytes()
         calls = []
 
-        def command(argv, timeout=20):
+        def command(argv, timeout=20, limit=0):
             calls.append(argv)
             if argv[0] == "systemctl":
                 return "UnitFileState=disabled\nActiveState=inactive\n"
@@ -538,9 +539,52 @@ class SftpInspectorTests(TestCase):
             patch.object(self.module.subprocess, "run", side_effect=AssertionError("no process beyond command()")),
             patch.object(self.module.Path, "mkdir"),
             patch.object(self.module.Path, "write_text"),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
         ):
             rows = self.module.inspect_sftp()
         self.assertEqual(rows[0], "PRAHO_SFTP_V1")
         self.assertTrue(calls)
         self.assertFalse(any("praho-sftp-allow" in " ".join(argv) for argv in calls))
         self.assertEqual({argv[0] for argv in calls}, {"systemctl", "/usr/sbin/sshd", "nft"})
+
+    def test_leftover_runtime_state_is_a_partial_installation_not_an_absence(self):
+        with patch.object(self.module.Path, "exists", lambda path: str(path).endswith("applied.json")):
+            self.assertEqual(self.module.inspect_sftp(), ['PRAHO_SFTP_ERROR {"status":"unreviewed"}'])
+
+    def test_hardware_backed_root_keys_are_read_like_the_deployment_checker_reads_them(self):
+        blob = base64.b64encode(b"\x00\x00\x00\x1ask-ssh-ed25519@openssh.com" + b"K" * 40).decode()
+        self.assertNotEqual(
+            self.module._sftp_record_fingerprint(f"sk-ssh-ed25519@openssh.com {blob} yubikey"), "unparsable"
+        )
+
+    def test_an_expired_grant_still_in_the_include_is_not_clean(self):
+        applied = {"accounts": {"alice": {"networks": [{"cidr": "203.0.113.0/24", "expires_at": 1}]}}, "cleanup": "done"}
+
+        def root_file(path, limit=0):
+            if str(path).endswith("applied.json"):
+                return json.dumps(applied).encode()
+            return b"AllowUsers alice@203.0.113.0/24\n"
+
+        live = {"allowed4": [], "allowed6": []}
+        with (
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module, "_root_file", side_effect=root_file),
+            patch.object(self.module, "_sftp_live_union", return_value=live),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
+        ):
+            state = self.module._sftp_state()
+        self.assertFalse(state["include_matches"])
+        self.assertTrue(state["sets_match"])  # the live sets already dropped it; the include did not
+
+    def test_an_unfinished_cleanup_is_reported_pending(self):
+        applied = {"accounts": {}, "cleanup": "pending"}
+        with (
+            patch.object(self.module.Path, "exists", lambda path: not str(path).endswith("pending.json")),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module, "_root_file", side_effect=lambda path, limit=0: json.dumps(applied).encode() if str(path).endswith("applied.json") else b""),
+            patch.object(self.module, "_sftp_live_union", return_value={"allowed4": [], "allowed6": []}),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
+        ):
+            self.assertTrue(self.module._sftp_state()["pending"])
