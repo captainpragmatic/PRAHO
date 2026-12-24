@@ -1585,6 +1585,9 @@ sub tenant_apache_umask {
     return '';
 }
 
+# Sleep at most what is left of the budget, so a wait never ends after its deadline without being judged there.
+sub tenant_nap { my ($until, $step) = @_; my $left = $until - Time::HiRes::time(); Time::HiRes::sleep($left < $step ? ($left > 0.01 ? $left : 0.01) : $step); }
+
 sub tenant_user_db_holder { my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @user_db_files; return $busy[0]; }
 
 # One idle budget per account repair: every wait in it (the idle check, each usermod) shares it, so the whole repair
@@ -1601,12 +1604,16 @@ sub tenant_idle_deadline {
 sub tenant_usermod {
     my ($until, $domain, @args) = @_;
     my $usermod = '/usr/sbin/usermod';
+    my $contended = 0;
     while (1) {
         if (defined(my $holder = tenant_user_db_holder())) {
             die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
-            Time::HiRes::sleep(0.5);
+            $contended = 1;
+            tenant_nap($until, 0.5);
             next;
         }
+        # Contention that lasted past the budget is Busy, even if the lock has just gone: never a late write.
+        die "Busy: a native operation held the user database\n" if $contended && Time::HiRes::time() >= $until;
         die "Account owner identity does not match its domain\n"
             unless tenant_owner_matches($domain, tenant_user($domain));
         my $pid = open(my $output, '-|') // die "Native account change failed: $usermod\n";
@@ -1619,10 +1626,10 @@ sub tenant_usermod {
         return if $? == 0;
         print STDERR $said;
         # shadow's own lock refusal, or a holder still in place: contention, waited out within the deadline.
-        my $contended = $said =~ /cannot lock/ || defined(tenant_user_db_holder());
-        die "Native account change failed: $usermod\n" unless $contended;
-        die "Busy: the user database stayed locked\n" if Time::HiRes::time() >= $until;
-        Time::HiRes::sleep(0.2);
+        die "Native account change failed: $usermod\n" unless $said =~ /cannot lock/ || defined(tenant_user_db_holder());
+        $contended = 1;
+        die "Busy: a native operation held the user database\n" if Time::HiRes::time() >= $until;
+        tenant_nap($until, 0.2);
     }
 }
 
@@ -1637,7 +1644,7 @@ sub tenant_wait_idle {
         my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @files;
         return unless @busy;
         die "Busy: a native operation still holds $busy[0]\n" if Time::HiRes::time() >= $until;
-        Time::HiRes::sleep(0.5);
+        tenant_nap($until, 0.5);
     }
 }
 

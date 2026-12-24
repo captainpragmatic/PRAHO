@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -206,6 +207,12 @@ use strict; use warnings;
 my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
 exit(9) if -e "$root/usermod-fails";
 # As shadow does: a user-database lock file naming a live process (Webmin's lock_file) refuses the change at once.
+# shadow's refusal with no holder left to see: only its own words say the user database was locked.
+if (-e "$root/refuse-at-usermod") {
+    unlink("$root/refuse-at-usermod");
+    print STDERR "usermod: cannot lock /etc/passwd; try again later.\n";
+    exit(1);
+}
 if (-e "$root/lock-at-usermod") {
     # The lock is taken just as usermod runs, after any idle check: a holder that lets go after the file's seconds.
     my $seconds = `cat $root/lock-at-usermod`;
@@ -1646,11 +1653,20 @@ class TenantPolicyProgramTests(SimpleTestCase):
         # shadow's own refusal is the evidence: the holder may be gone before the repair can look for it.
         self.account("151", "udbq", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
         (self.root / "etc").mkdir()
-        (self.root / "lock-at-usermod").write_text("0.01")
+        (self.root / "refuse-at-usermod").write_text("")
         result = self.run_program("converge", "151")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbq")[6], "/bin/false")
         self.assertFalse((self.root / "tenant/failed/151").exists())
+
+    def test_every_busy_the_program_reports_is_retried_by_platform(self) -> None:
+        # A Busy receipt is transient; a wording the classifier does not know would refuse the account for good.
+        from apps.provisioning.tenant_verification import is_transient_receipt  # noqa: PLC0415 -- test-only import
+
+        messages = re.findall(r'die "(Busy: [^"$\\]*)', SOURCE.read_text())
+        self.assertGreaterEqual(len(messages), 3)
+        for message in messages:
+            self.assertTrue(is_transient_receipt({"verified": False, "error": message}), message)
 
     def test_every_wait_in_one_repair_shares_one_deadline(self) -> None:
         # Two holders in turn, each shorter than the idle budget, together longer: the repair stops at its budget.
