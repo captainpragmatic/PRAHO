@@ -1829,6 +1829,31 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("owner identity does not match", refused.stderr)
         self.assertEqual(vhost.read_text(), before)
 
+    def test_an_owner_refused_after_a_cgi_repair_leaves_no_pending_reload(self) -> None:
+        self.account("167", "udbc", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbc", fake_cgi="fcgiwrap")
+        self.vhost("167", dirs=[], scriptalias=[])
+        self._script(
+            "while-waiting",
+            f'sed "s/^udbc:x:1001:/udbc:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new" && mv "{self.root}/passwd.new" "{self.root}/passwd"\n',
+        )
+        refused = self.run_program("converge", "167")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+        self.assertIn("reload", (self.root / "reloads").read_text())
+
+    def test_an_account_record_whose_uid_changed_leaves_the_site_untouched(self) -> None:
+        # The account's own record changes identity while passwd still holds the old one: refused before any edit.
+        self.account("168", "udbm", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbm")
+        vhost = self.vhost("168", dirs=["/home/udbm/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        record = self.native / "domains/168"
+        self._script("while-waiting", f'sed "s/^uid=1001$/uid=2002/" "{record}" > "{record}.new" && mv "{record}.new" "{record}"\n')
+        refused = self.run_program("converge", "168")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
     def test_a_lock_refusal_that_never_ends_is_a_recorded_busy_failure(self) -> None:
         self.account("165", "udbr", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
         (self.root / "refuse-always").write_text("")

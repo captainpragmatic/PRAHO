@@ -563,15 +563,22 @@ sub tenant_snapshot {
 # Repair one web domain's vhosts. Every edited file is restored if Apache would refuse the result.
 # $keep_override: the site's .htaccess asks for more than the narrowed override, so narrowing it now would make
 # Apache answer 500 for a site that serves today. Its override stays as it is, and the account is reported failed.
+# The site, and the owner it is judged as, both read now. No user-database lock is held, so the account's record and
+# its passwd entry are read again at every site step: the account must keep the identity the attempt started with,
+# and the owner returned is the one just validated (the caller inspects as exactly that owner).
 sub tenant_site_of {
     my ($id, $top) = @_;
+    my $account = &get_domain($top->{'id'}, undef, 1) or die "Account disappeared\n";
+    die "Account owner identity does not match its domain\n"
+        unless ($account->{'user'} // '') eq $top->{'user'} && ($account->{'uid'} // '') eq ($top->{'uid'} // '')
+            && ($account->{'ugid'} // $account->{'gid'} // '') eq ($top->{'ugid'} // $top->{'gid'} // '');
+    my $owner = tenant_user($account);
+    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($account, $owner);
     my $domain = &get_domain($id, undef, 1) or die "Site disappeared\n";
     die "Site no longer belongs to the account\n"
         unless ($domain->{'id'} eq $top->{'id'} || ($domain->{'parent'} // '') eq $top->{'id'}) && !$domain->{'alias'}
             && ($domain->{'user'} // '') eq $top->{'user'};
-    # The owner too, every time: no user-database lock is held, so its UID may change between two reads.
-    die "Account owner identity does not match its domain\n" unless tenant_owner_matches($top, tenant_user($top));
-    return $domain;
+    return wantarray ? ($domain, $owner) : $domain;
 }
 
 sub tenant_converge_vhosts {
@@ -595,9 +602,9 @@ sub tenant_converge_vhosts {
     my $ok = eval {
         # Judged again under the web lock: ownership may have moved, and the site's .htaccess may have changed since
         # the account-wide inspection. A site that now needs more keeps its override and is reported.
-        $domain = tenant_site_of($site->{'id'}, $top);
+        ($domain, my $owner) = tenant_site_of($site->{'id'}, $top);
         unless ($keep_override) {
-            my @again = eval { tenant_htaccess_refusals($domain, tenant_user($top)) };
+            my @again = eval { tenant_htaccess_refusals($domain, $owner) };
             chomp(my $error = $@ // '');
             if ($error || @again) {
                 push @$late_refusals, "$domain->{'dom'}: ".($error || "@again[0 .. ($#again < 2 ? $#again : 2)]");
@@ -1631,11 +1638,11 @@ sub tenant_converge_domain {
     while (1) {
         return $tenant_changes if eval { tenant_converge_attempt($domain, $until); 1 };
         my $error = $@;
+        # Whatever ended the attempt, a vhost it already repaired is applied now, holding nothing: a pending reload left
+        # behind would read in the node's report as a broken control. A reload that fails stays pending, as before.
+        eval { &run_post_actions(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
         die $error unless $error =~ /\AContended: (.*)\n\z/;
         my $holder = $1;
-        # A vhost already repaired in this attempt is applied now, holding nothing: a node never waits with a pending
-        # reload, which its report would read as a broken control rather than a busy account.
-        eval { &run_post_actions(); tenant_apply_reload(); 1 } or print STDERR "PRAHO tenant reload pending: $@";
         die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
         # Jitter, so a repair and a native operation never retry in step.
         tenant_nap($until, 0.2 + rand(0.8));
