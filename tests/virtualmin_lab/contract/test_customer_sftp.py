@@ -21,7 +21,9 @@ import pytest
 from apps.infrastructure.ansible_service import AnsibleService
 from apps.provisioning.node_security_profiles import SFTP_LAB_PROFILE
 from apps.provisioning.sftp_policy import verify_sftp_network, verify_sftp_node
+from apps.provisioning.virtualmin_models import VirtualminServer
 from tests.virtualmin_lab.contract.harness import Lab
+from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
 
 HELPER = "/usr/local/sbin/praho-sftp-allow"
 POLICY = "/etc/praho-sftp/policy.json"
@@ -32,34 +34,69 @@ INSPECTOR = (
 )
 
 
+ARTEFACTS = (
+    "/var/lib/praho/sftp",
+    "/etc/praho-sftp",
+    "/usr/local/lib/praho/sftp",
+    "/etc/ssh/sshd_config_sftp",
+    "/usr/local/sbin/praho-sftp-allow",
+    "/etc/systemd/system/sshd-sftp.service",
+    "/etc/systemd/system/praho-sftp-firewall.service",
+    "/etc/systemd/system/praho-sftp-check.service",
+    "/etc/systemd/system/praho-sftp-check.timer",
+)
+UNITS = ("sshd-sftp.service", "praho-sftp-check.timer", "praho-sftp-check.service", "praho-sftp-firewall.service")
+
+
+def unit_state(lab: Lab, unit: str) -> tuple[str, str]:
+    shown = lab.exec("systemctl", "show", "--property=UnitFileState,ActiveState", unit)
+    properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    return properties.get("UnitFileState", ""), properties.get("ActiveState", "")
+
+
+def listening_on_2222(lab: Lab) -> bool:
+    return bool(lab.exec("ss", "-Htln", "sport", "=", ":2222").strip())
+
+
 @pytest.fixture(autouse=True, scope="module")
-def back_to_the_tenant_profile(lab: Lab) -> Iterator[None]:
-    """The rest of the suite inspects this node as v3, which may show no SFTP artefact: take them all away after."""
-    yield
-    lab.exec(
-        "sh", "-c",
-        "systemctl disable --now sshd-sftp.service praho-sftp-check.timer praho-sftp-firewall.service 2>/dev/null;"
-        " nft delete table inet praho_sftp 2>/dev/null;"
-        " rm -rf /var/lib/praho/sftp /etc/praho-sftp /usr/local/lib/praho/sftp /etc/ssh/sshd_config_sftp"
-        " /usr/local/sbin/praho-sftp-allow /etc/systemd/system/sshd-sftp.service"
-        " /etc/systemd/system/praho-sftp-firewall.service /etc/systemd/system/praho-sftp-check.service"
-        " /etc/systemd/system/praho-sftp-check.timer; systemctl daemon-reload; true",
-    )
+def v4_for_this_module(lab: Lab) -> Iterator[None]:
+    """Hardening reads the registered profile, so the node is v4 for this module only.
+
+    Afterwards the registered profile goes back, every SFTP artefact is removed, and a v3 hardening closes 2222 in
+    the host firewall again, so the rest of the suite inspects the v3 node it expects.
+    """
+    original = lab.server.security_policy_version
+    VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=SFTP_LAB_PROFILE)
+    lab.server.refresh_from_db()
+    try:
+        yield
+    finally:
+        VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=original)
+        lab.server.refresh_from_db()
+        for unit in UNITS:
+            lab.exec("sh", "-c", f"systemctl disable --now {unit} 2>/dev/null || true")
+        lab.exec("sh", "-c", "nft delete table inet praho_sftp 2>/dev/null || true")
+        lab.exec("rm", "-rf", *ARTEFACTS)
+        lab.exec("systemctl", "daemon-reload")
+        harden_webmin(lab)
+        assert not listening_on_2222(lab)
+        assert "2222" not in lab.exec("ufw", "status")
+        assert lab.exec("sh", "-c", "nft list table inet praho_sftp >/dev/null 2>&1; echo $?").strip() != "0"
+        for unit in UNITS:
+            assert unit_state(lab, unit)[1] in {"inactive", ""}, unit
 
 
 def harden_v4(lab: Lab) -> None:
+    assert lab.server.security_policy_version == SFTP_LAB_PROFILE
     result = AnsibleService().run_playbook(
         lab.server.node_deployment,
         "virtualmin_harden.yml",
-        {
-            "security_hardening_approved": True,
-            "praho_api_user": lab.server.api_username,
-            "security_policy_version": SFTP_LAB_PROFILE,
-        },
+        {"security_hardening_approved": True, "praho_api_user": lab.server.api_username},
         timeout_seconds=1200,
     )
     assert result.is_ok(), "hardening transport failed"
     assert result.unwrap().success, "native v4 hardening did not complete"
+    assert lab.exec("test", "-x", HELPER) == ""  # the v4 tasks really ran
 
 
 def address(container: str) -> str:
@@ -80,7 +117,7 @@ def owner(lab: Lab, domain: str) -> dict[str, Any]:
     return {"domain_id": identity, "user": user, "uid": uid, "home": fields["home"]}
 
 
-def apply(lab: Lab, generation: int, *accounts: dict[str, Any]) -> dict[str, Any]:
+def apply(lab: Lab, generation: int, *accounts: dict[str, Any], accepted: bool = True) -> dict[str, Any]:
     payload = json.dumps({"mode": "apply", "schema": 1, "generation": generation, "accounts": list(accounts)})
     completed = subprocess.run(  # noqa: S603 -- the helper on the lab node, stdin JSON as Platform sends it
         ["docker", "exec", "-i", lab.node.container, HELPER],  # noqa: S607
@@ -88,7 +125,10 @@ def apply(lab: Lab, generation: int, *accounts: dict[str, Any]) -> dict[str, Any
     )
     lines = [line for line in completed.stdout.splitlines() if line.startswith("SFTP_ALLOW_RESULT=")]
     assert completed.returncode == 0 and len(lines) == 1, completed.stdout + completed.stderr
-    return json.loads(base64.b64decode(lines[0].split("=", 1)[1]))
+    receipt = json.loads(base64.b64decode(lines[0].split("=", 1)[1]))
+    if accepted:
+        assert (receipt.get("status"), receipt.get("applied_generation")) == ("ok", generation), receipt
+    return receipt
 
 
 def networks(*cidrs: str, expires_at: int = 4_000_000_000) -> list[dict[str, object]]:
@@ -122,16 +162,20 @@ def listener_on(lab: Lab) -> Iterator[None]:
     try:
         yield
     finally:
-        lab.exec("sh", "-c", f"printf '%s' '{saved}' > {POLICY}")
-        lab.exec("systemctl", "stop", "sshd-sftp.service")
+        try:
+            lab.exec("sh", "-c", f"printf '%s' '{saved}' > {POLICY}")
+        finally:
+            lab.exec("systemctl", "stop", "sshd-sftp.service")
+            assert unit_state(lab, "sshd-sftp.service")[1] in {"inactive", "failed"}
+            assert not listening_on_2222(lab)
 
 
 def test_v4_hardening_installs_the_listener_disabled_behind_a_rejecting_table(lab: Lab) -> None:
     harden_v4(lab)
-    assert lab.exec("systemctl", "is-enabled", "sshd-sftp.service").strip() == "disabled"
-    assert not lab.exec("ss", "-Htln", "sport", "=", ":2222").strip()
-    assert lab.exec("systemctl", "is-active", "praho-sftp-firewall.service").strip() == "active"
-    assert lab.exec("systemctl", "is-active", "praho-sftp-check.timer").strip() == "active"
+    assert unit_state(lab, "sshd-sftp.service") == ("disabled", "inactive")
+    assert not listening_on_2222(lab)
+    assert unit_state(lab, "praho-sftp-firewall.service") == ("enabled", "active")
+    assert unit_state(lab, "praho-sftp-check.timer") == ("enabled", "active")
     lab.exec(HELPER, "check", "--table")  # exits 0 only for the exact reviewed table and the applied members
     assert json.loads(lab.exec("cat", POLICY)) == {"allow_private": True, "listener": False}
     # A repeat hardening changes nothing it owns.
@@ -160,30 +204,42 @@ def test_only_real_top_level_owners_are_written_and_a_bad_member_rejects_its_acc
 def test_an_owner_logs_in_only_from_its_own_network_and_a_deleted_owner_loses_access(lab: Lab) -> None:
     harden_v4(lab)
     node, client = address(lab.node.container), address(CLIENT)
-    with listener_on(lab), lab.domain("contract-sftp-b.praho.test", "contractsb") as domain:
-        account = owner(lab, domain)
-        receipt = apply(lab, 10, {**account, "networks": networks(f"{client}/32")})
+    with (
+        listener_on(lab),
+        lab.domain("contract-sftp-b.praho.test", "contractsb") as first,
+        lab.domain("contract-sftp-d.praho.test", "contractsd") as second,
+    ):
+        a, b = owner(lab, first), owner(lab, second)
+        root = {"domain_id": a["domain_id"], "user": "root", "uid": 0, "home": "/root"}
+        receipt = apply(
+            lab, 10, {**a, "networks": networks(f"{client}/32")}, {**b, "networks": networks("198.51.100.0/24")},
+            {**root, "networks": networks(f"{client}/32")},
+        )
         assert receipt["listener"] == "active", receipt
-        allowed = login(lab, (account["user"], lab.password), node, commands="pwd\nls /\n")
+        assert receipt["omitted"] == [{"user": "root", "reason": "identity_reserved"}]
+        allowed = login(lab, (a["user"], lab.password), node, commands="pwd\nls /\n")
         assert allowed.returncode == 0, allowed.stderr
-        assert f"Remote working directory: /{account['user']}" in allowed.stdout
-        # From the node itself the source is not listed: rejected before sshd.
-        assert login(lab, (account["user"], lab.password), "127.0.0.1", client=lab.node.container).returncode != 0
-        # Root and the API identity never log in.
-        assert login(lab, ("root", lab.password), node).returncode != 0
-        assert login(lab, (lab.server.api_username, lab.password), node).returncode != 0
-        lab.remove_domain(domain)
+        assert f"Remote working directory: /{a['user']}" in allowed.stdout
+        # B has the right password and the firewall admits this source (A listed it), but B listed another network.
+        refused = login(lab, (b["user"], lab.password), node)
+        assert refused.returncode != 0 and "Connection refused" not in refused.stderr, refused.stderr
+        # A source nobody listed is reset by the table before sshd sees it.
+        unlisted = login(lab, (a["user"], lab.password), "127.0.0.1", client=lab.node.container)
+        assert unlisted.returncode != 0 and "Connection refused" in unlisted.stderr, unlisted.stderr
+        lab.remove_domain(first)
         lab.exec(HELPER, "check")
-        assert lab.exec("cat", "/var/lib/praho/sftp/allow-users.conf") == ""
-        assert login(lab, (account["user"], lab.password), node).returncode != 0
-    assert lab.exec("systemctl", "is-active", "sshd-sftp.service").strip() != "active"
+        assert lab.exec("cat", "/var/lib/praho/sftp/allow-users.conf") == f"AllowUsers {b['user']}@198.51.100.0/24\n"
+        assert login(lab, (a["user"], lab.password), node).returncode != 0
+    assert unit_state(lab, "sshd-sftp.service")[1] in {"inactive", "failed"}
 
 
 def test_the_inspector_evidence_passes_the_judge_and_carries_no_allowlist_entry(lab: Lab) -> None:
     harden_v4(lab)
     with lab.domain("contract-sftp-c.praho.test", "contractsc") as domain:
         account = owner(lab, domain)
-        apply(lab, 20, {**account, "networks": networks("203.0.113.0/24")})
+        receipt = apply(lab, 20, {**account, "networks": networks("203.0.113.0/24")})
+        assert receipt["omitted"] == [] and receipt["users"] == {account["user"]: ["203.0.113.0/24"]}, receipt
+        assert "203.0.113.0/24" in lab.exec("cat", "/var/lib/praho/sftp/allow-users.conf")
         subprocess.run(  # noqa: S603 -- copy the shipped inspector onto the lab node
             ["docker", "cp", str(INSPECTOR), f"{lab.node.container}:/root/praho-inspect.py"],  # noqa: S607
             check=True, timeout=60,

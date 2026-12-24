@@ -53,6 +53,15 @@ TABLE = "praho_sftp"
 SETS = {4: "allowed4", 6: "allowed6"}
 UNIT = "sshd-sftp.service"
 CGROUP = "0::/system.slice/sshd-sftp.service"
+CGROUP_SUFFIX = "/system.slice/sshd-sftp.service"
+
+
+def in_listener(cgroup: str) -> bool:
+    """The listener unit's own cgroup (v2): exact on a host; under a container that shares the host's cgroup
+    namespace (the lab) the same unit path sits below the container's own."""
+    return cgroup == CGROUP or (cgroup.startswith("0::/") and cgroup.endswith(CGROUP_SUFFIX))
+
+
 PORT = "2222"
 INCLUDE_MODE = 0o600
 TEREDO = ipaddress.ip_network("2001::/32")
@@ -568,7 +577,7 @@ def _main_pid(processes: dict[int, tuple[int, int, str]]) -> int:
     if shown.returncode or not value.isdigit():
         raise UncertainError("listener_pid_unknown")
     main = int(value)
-    if main and processes.get(main, (0, 0, ""))[2] != CGROUP:
+    if main and not in_listener(processes.get(main, (0, 0, ""))[2]):
         raise UncertainError("listener_pid_mismatch")
     return main
 
@@ -584,10 +593,10 @@ def connections() -> dict[int, set[int]]:
     children: dict[int, list[int]] = {}
     roots: list[int] = []
     for pid, (parent, _, cgroup) in processes.items():
-        if cgroup != CGROUP or pid == main:
+        if not in_listener(cgroup) or pid == main:
             continue
         children.setdefault(parent, []).append(pid)
-        if parent == main or processes.get(parent, (0, 0, ""))[2] != CGROUP:
+        if parent == main or not in_listener(processes.get(parent, (0, 0, ""))[2]):
             roots.append(pid)
     result: dict[int, set[int]] = {}
     for connection in roots:
@@ -605,7 +614,7 @@ def _subtree(connection: int) -> list[int]:
     order, stack = [], [connection]
     while stack:
         pid = stack.pop()
-        if pid in processes and processes[pid][2] == CGROUP:
+        if pid in processes and in_listener(processes[pid][2]):
             order.append(pid)
             stack.extend(child for child, (parent, _, _) in processes.items() if parent == pid)
     return order
