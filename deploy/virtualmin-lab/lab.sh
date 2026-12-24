@@ -4,7 +4,7 @@
 #   lab.sh build              build praho-virtualmin-lab:<version> and praho-debian-node:12
 #   lab.sh up                 start the lab and wait until every node is healthy
 #   lab.sh ensure-image       validate/build the current base image without changing running containers
-#   lab.sh down               stop the lab and remove its containers and data
+#   lab.sh down               stop the lab and remove its containers, data and its Platform database
 #   lab.sh apply-credentials  re-apply .state/<node>/inject on running nodes
 #   lab.sh status             show container health
 #   lab.sh healthy            exit 0 only when both nodes and MinIO are up and healthy (no output on success path beyond one line)
@@ -35,6 +35,10 @@ NODES="vmlab-a vmlab-b"
 # Production nodes get this file from virtualmin_harden.yml; the lab nodes get the same one, so a web root (and an
 # account name's sub-server link) is served exactly as on a production node.
 WEB_ROOT_GUARD="${LAB_DIR}/../../services/platform/infrastructure/ansible/playbooks/files/praho-home-symlinks.conf"
+# The lab's own Platform database (config.settings.lab) and the e2e copy of it. They describe these containers only:
+# a server registered against a removed container would outlive it and fail the next lab's health checks.
+PLATFORM_DIR="${LAB_DIR}/../../services/platform"
+LAB_DATABASES="db-virtualmin-lab.sqlite3 db-virtualmin-lab-e2e.sqlite3"
 
 if [ -n "${LAB_DOCKER_CONFIG:-}" ]; then
   export DOCKER_CONFIG="${LAB_DOCKER_CONFIG}"
@@ -177,10 +181,24 @@ cmd_up() {
     "MinIO http://127.0.0.1:${LAB_MINIO_PORT:-19000}"
 }
 
+reset_lab_database() {
+  local name suffix
+  for name in ${LAB_DATABASES}; do
+    for suffix in "" -journal -wal -shm; do
+      rm -f -- "${PLATFORM_DIR}/${name}${suffix}"
+    done
+  done
+}
+
 cmd_down() {
-  [ -s "${ENV_FILE}" ] || { info "no lab state; nothing to stop"; return 0; }
-  compose --profile debian-node --profile component-source down --volumes --remove-orphans
-  info "lab down"
+  if [ -s "${ENV_FILE}" ]; then
+    compose --profile debian-node --profile component-source down --volumes --remove-orphans
+  else
+    info "no lab state; nothing to stop"
+  fi
+  # Removed even when no container was left: the next lab registers its nodes into a fresh database.
+  reset_lab_database
+  info "lab down; lab database removed"
 }
 
 cmd_apply_credentials() {
