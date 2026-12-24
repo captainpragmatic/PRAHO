@@ -90,7 +90,7 @@ def customer_services_api(request: HttpRequest, customer: Customer) -> Response:
 
         # Build base queryset for the authenticated customer
         queryset = Service.objects.filter(customer=customer).select_related(
-            "customer", "service_plan", "currency", "hosting_limits"
+            "customer", "service_plan", "currency", "hosting_limits", "subscription"
         )
 
         # Apply filters from request body
@@ -193,9 +193,9 @@ def customer_service_detail_api(request: HttpRequest, customer: Customer, servic
     try:
         # Get service with customer access control for the authenticated customer
         try:
-            service = Service.objects.select_related("customer", "service_plan", "currency", "hosting_limits").get(
-                id=service_id, customer=customer
-            )
+            service = Service.objects.select_related(
+                "customer", "service_plan", "currency", "hosting_limits", "subscription"
+            ).get(id=service_id, customer=customer)
         except Service.DoesNotExist:
             return Response({"success": False, "error": "Service not found or access denied"}, status=404)
 
@@ -285,7 +285,7 @@ def customer_services_summary_api(request: HttpRequest, customer: Customer) -> R
     try:
         # Get services for the authenticated customer
         services = Service.objects.filter(customer=customer).select_related(
-            "customer", "service_plan", "currency", "hosting_limits"
+            "customer", "service_plan", "currency", "hosting_limits", "subscription"
         )
 
         # Calculate stats
@@ -483,9 +483,9 @@ def update_service_auto_renew_api(request: HttpRequest, customer: Customer, serv
     try:
         # Get service with customer access control for the authenticated customer
         try:
-            service = Service.objects.select_related("customer", "service_plan", "currency", "hosting_limits").get(
-                id=service_id, customer=customer
-            )
+            service = Service.objects.select_related(
+                "customer", "service_plan", "currency", "hosting_limits", "subscription"
+            ).get(id=service_id, customer=customer)
         except Service.DoesNotExist:
             return Response({"success": False, "error": "Service not found or access denied"}, status=404)
 

@@ -211,6 +211,28 @@ def seed_stripe_test_mode() -> None:
 
 
 @transaction.atomic
+def _renewal_subscription(customer: Any, product: Any, service: Any, key: str) -> None:
+    from apps.billing.subscription_models import Subscription  # noqa: PLC0415 -- cross-domain fixture orchestration
+
+    period_start = timezone.now() - timedelta(days=10)
+    Subscription.objects.get_or_create(
+        service=service,
+        defaults={
+            "customer": customer,
+            "product": product,
+            "currency_id": "RON",
+            "subscription_number": f"SUB-E2E-{key}",
+            "status": "active",
+            "billing_cycle": "monthly",
+            "unit_price_cents": 10000,
+            "quantity": 1,
+            "current_period_start": period_start,
+            "current_period_end": period_start + timedelta(days=30),
+            "next_billing_date": period_start + timedelta(days=30),
+        },
+    )
+
+
 def seed_baseline() -> dict[str, Any]:
     """Read-only page prerequisites. Mutating workflows use their own scenarios."""
     from apps.products.models import Product, ProductPrice  # noqa: PLC0415 -- cross-domain fixture orchestration
@@ -316,6 +338,10 @@ def seed_baseline() -> dict[str, Any]:
                     "disk_usage_mb": 120,
                 },
             )
+            if sequence == 1:
+                # The page reads the renewal from the PRAHO-owned subscription (ADR-0039). The other services keep
+                # no subscription, so the baseline also holds the "no scheduled renewal" case, with an expiry.
+                _renewal_subscription(customer, product, service, key)
             ticket, created = Ticket.objects.get_or_create(
                 ticket_number=f"E2E-{key}",
                 defaults={

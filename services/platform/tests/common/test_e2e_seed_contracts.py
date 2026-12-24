@@ -69,6 +69,20 @@ class E2EFixtureTests(TestCase):
             memberships = CustomerMembership.objects.filter(user__email=customer["email"])
             self.assertEqual(list(memberships.values_list("customer_id", flat=True)), [customer["id"]])
 
+    def test_baseline_renewal_comes_from_a_subscription_and_keeps_an_unscheduled_service(self) -> None:
+        from apps.common.utils import operator_local_date  # noqa: PLC0415
+        from apps.provisioning.models import Service  # noqa: PLC0415
+
+        seed_baseline()
+
+        renewing = Service.objects.get(username="e2e-1-01")
+        self.assertEqual(
+            renewing.get_next_billing_date(), operator_local_date(renewing.subscription.next_billing_date)
+        )
+        unscheduled = Service.objects.get(username="e2e-1-02")
+        self.assertIsNotNone(unscheduled.expires_at)
+        self.assertIsNone(unscheduled.get_next_billing_date())
+
     def test_baseline_creates_the_local_portal_origin_without_an_existing_override(self) -> None:
         from apps.users.services import portal_public_origin  # noqa: PLC0415
 

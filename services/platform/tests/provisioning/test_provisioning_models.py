@@ -282,53 +282,78 @@ class ServiceModelTestCase(TestCase):
         expected = f"Test Hosting - {self.customer.get_display_name()}"
         self.assertEqual(str(self.service), expected)
 
+    def _subscribe(self, next_billing_date):
+        """Attach the PRAHO-owned subscription (ADR-0039) whose next billing date the service reports."""
+        from apps.billing.subscription_models import Subscription  # noqa: PLC0415 -- cross-app test fixture
+        from apps.products.models import Product  # noqa: PLC0415 -- cross-app test fixture
+
+        product = Product.objects.create(
+            slug=f"renewal-{self.service.pk}", name="Renewal Plan", product_type="hosting"
+        )
+        now = timezone.now()
+        return Subscription.objects.create(
+            customer=self.customer,
+            product=product,
+            currency=Currency.objects.get(code="RON"),
+            service=self.service,
+            subscription_number=f"SUB-REN-{str(self.service.pk)[:8]}",
+            status="active",
+            billing_cycle=self.service.billing_cycle,
+            unit_price_cents=5000,
+            quantity=1,
+            current_period_start=now - relativedelta(months=1),
+            current_period_end=next_billing_date,
+            next_billing_date=next_billing_date,
+        )
+
     def test_get_next_billing_date_no_activation(self):
-        """Test get_next_billing_date returns None when not activated"""
+        """A service with no subscription has no scheduled renewal."""
         self.assertIsNone(self.service.get_next_billing_date())
 
-    def test_get_next_billing_date_monthly(self):
-        """Test get_next_billing_date for monthly billing"""
-        activation_date = timezone.now()
-        self.service.activated_at = activation_date
+    def test_next_billing_date_none_without_subscription(self):
+        """An activated service without a subscription reports None, never activation plus one cycle."""
+        self.service.activated_at = timezone.now() - relativedelta(months=14)
+        self.service.save()
+        self.assertIsNone(self.service.get_next_billing_date())
+
+    def test_next_billing_date_follows_subscription_not_activation(self):
+        """Activated 14 months ago, monthly: the renewal is the subscription's next billing date, next month."""
+        self.service.activated_at = timezone.now() - relativedelta(months=14)
         self.service.billing_cycle = "monthly"
         self.service.save()
+        next_billing = timezone.now() + relativedelta(months=1)
+        self._subscribe(next_billing)
 
-        expected = operator_local_date(activation_date) + relativedelta(months=1)
-        result = self.service.get_next_billing_date()
-        self.assertEqual(result, expected)
+        result = Service.objects.get(pk=self.service.pk).get_next_billing_date()
+        self.assertEqual(result, operator_local_date(next_billing))
+        self.assertGreater(result, operator_local_date(timezone.now()))
+
+    def test_get_next_billing_date_monthly(self):
+        """A monthly service reads its subscription's date."""
+        self._assert_reads_subscription("monthly", relativedelta(days=12))
 
     def test_get_next_billing_date_quarterly(self):
-        """Test get_next_billing_date for quarterly billing"""
-        activation_date = timezone.now()
-        self.service.activated_at = activation_date
-        self.service.billing_cycle = "quarterly"
-        self.service.save()
-
-        expected = operator_local_date(activation_date) + relativedelta(months=3)
-        result = self.service.get_next_billing_date()
-        self.assertEqual(result, expected)
+        """A quarterly service reads its subscription's date, not activation plus three months."""
+        self._assert_reads_subscription("quarterly", relativedelta(months=2))
 
     def test_get_next_billing_date_semi_annual(self):
-        """Test get_next_billing_date for semi-annual billing"""
-        activation_date = timezone.now()
-        self.service.activated_at = activation_date
-        self.service.billing_cycle = "semi_annual"
-        self.service.save()
-
-        expected = operator_local_date(activation_date) + relativedelta(months=6)
-        result = self.service.get_next_billing_date()
-        self.assertEqual(result, expected)
+        """A semi-annual service reads its subscription's date, not activation plus six months."""
+        self._assert_reads_subscription("semi_annual", relativedelta(months=4))
 
     def test_get_next_billing_date_annual(self):
-        """Test get_next_billing_date for annual billing"""
-        activation_date = timezone.now()
-        self.service.activated_at = activation_date
-        self.service.billing_cycle = "annual"
-        self.service.save()
+        """An annual service reads its subscription's date, not activation plus one year."""
+        self._assert_reads_subscription("annual", relativedelta(months=9))
 
-        expected = operator_local_date(activation_date) + relativedelta(years=1)
-        result = self.service.get_next_billing_date()
-        self.assertEqual(result, expected)
+    def _assert_reads_subscription(self, cycle, ahead):
+        activation_date = timezone.now() - relativedelta(years=2)
+        self.service.activated_at = activation_date
+        self.service.billing_cycle = cycle
+        self.service.save()
+        next_billing = timezone.now() + ahead
+        self._subscribe(next_billing)
+
+        result = Service.objects.get(pk=self.service.pk).get_next_billing_date()
+        self.assertEqual(result, operator_local_date(next_billing))
 
     def test_is_overdue_no_expiry(self):
         """Test is_overdue returns False when no expiry date"""
