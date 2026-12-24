@@ -54,6 +54,9 @@ _IPV6 = re.compile(
     r"(?<![\w:])(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}(?![\w:])"
     r"|(?<![\w:])(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?(?![\w:])"
 )
+# A UUID: the node's own installation id in the usage CustomLog line (praho_usage.py generates one per lab), and any
+# other per-install identifier. A rebuilt lab must not read as a contract change.
+_UUID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z-])")
 _LONG_HEX = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{16,}(?![0-9A-Za-z])")
 _LONG_NUMBER = re.compile(r"(?<!\w)\d{9,}(?!\w)")
 _OWNER_ID = re.compile(r"(?i)\b((?:user|group|uid|gid)(?: ID)?(?: is)?[: ]+)\d+")
@@ -88,6 +91,8 @@ def sanitise_text(text: str, *, dates: bool = True) -> str:
     cleaned = _STALE_READ_WARNING.sub("", cleaned)
     cleaned = _SECRET_LINE.sub(rf"\1 {REDACTED}", cleaned)
     cleaned = _PASSWORD_HASH.sub("<hash>", cleaned)
+    # Before the timestamps: a UUID's last group can end in ten digits that read as Unix time.
+    cleaned = _UUID.sub("<uuid>", cleaned)
     for pattern in _TIMESTAMPS:
         cleaned = pattern.sub("<timestamp>", cleaned)
     if dates:
