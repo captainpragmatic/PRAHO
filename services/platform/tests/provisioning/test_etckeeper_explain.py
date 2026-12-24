@@ -6,7 +6,9 @@ never writes there and never takes git's index lock; it reports file names and c
 
 from __future__ import annotations
 
+import argparse
 import base64
+import importlib.util
 import json
 import os
 import shutil
@@ -16,6 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from django.conf import settings
 from django.test import SimpleTestCase
@@ -366,3 +369,67 @@ class ExplainerTests(SimpleTestCase):
         self.assertLessEqual(len(line), 1024)
         self.assertIn("daily autocommit", line)
         self.assertTrue(line.startswith("since the last clean observation"))
+
+
+class ObservationStabilityTests(SimpleTestCase):
+    """P1-10: one head for the whole explanation, and "stable" judged after the explainer's last read."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.node = Node(self.root)
+        spec = importlib.util.spec_from_file_location("praho_etckeeper_explain", PROGRAM)
+        assert spec is not None and spec.loader is not None
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.module.ETC = self.node.etc
+        self.module.JOURNAL = self.node.journal
+        self.module._deadline = time.monotonic() + 30
+
+    def _explain(self, since: str, start: str) -> dict[str, Any]:
+        arguments = argparse.Namespace(
+            expect_head=start, since_head=since, journal_playbook=None, tenant_b64=None, format="json"
+        )
+        return self.module.explain(arguments)
+
+    def _late_commit(self) -> None:
+        self.node.write("late.conf", "1\n")
+        self.node.commit("daily autocommit")
+
+    def test_a_commit_after_the_head_is_read_is_neither_listed_nor_judged_stable(self) -> None:
+        self.node.write("early.conf", "1\n")
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("early.conf", "2\n")
+        start = self.node.commit("praho: virtualmin_harden.yml run2")
+        original = self.module.boundary
+
+        def boundary_then_commit(*arguments: Any) -> dict[str, object]:
+            edge = original(*arguments)
+            self._late_commit()
+            return edge
+
+        with patch.object(self.module, "boundary", boundary_then_commit):
+            result = self._explain(clean, start)
+        self.assertEqual([entry["path"] for entry in result["files"]], ["early.conf"])
+        self.assertEqual(result["head_start"], start)
+        self.assertEqual(result["head_end"], self.node.head())
+        self.assertFalse(result["stable"])
+
+    def test_a_commit_during_the_last_read_is_caught_by_the_closing_head(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        start = self.node.head()
+        original = self.module.uncommitted
+
+        def commit_then_status() -> set[bytes]:
+            self._late_commit()
+            return original()
+
+        with patch.object(self.module, "uncommitted", commit_then_status):
+            result = self._explain(clean, start)
+        self.assertNotEqual(result["head_end"], start)
+        self.assertFalse(result["stable"])
+
+    def test_an_undisturbed_explanation_is_stable(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        result = self._explain(clean, self.node.head())
+        self.assertTrue(result["stable"])
+        self.assertEqual(result["head_end"], result["head_start"])

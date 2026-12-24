@@ -38,6 +38,10 @@ class HardeningCheckModeAttributionTests(SimpleTestCase):
         self.assertIs(self.read["check_mode"], False)
         self.assertIs(self.read["changed_when"], False)
         self.assertIs(self.read["failed_when"], False)
+        self.assertIs(self.read["ignore_errors"], True)
+        self.assertIs(self.read["no_log"], True)
+        # Its own budget, above the explainer's internal 10 seconds: a hung git never holds the dry run.
+        self.assertEqual(self.read["timeout"], 15)
         self.assertEqual(self.read["register"], "etc_drift_attribution")
         script = self.read["ansible.builtin.script"]
         self.assertEqual(script["executable"], "/usr/bin/python3")
@@ -54,6 +58,10 @@ class HardeningCheckModeAttributionTests(SimpleTestCase):
             "Drift attribution: since x: a.conf (uncommitted)",
         )
         self.assertEqual(render(message), "Drift attribution: unavailable")
+        # A failed or timed-out explainer leaves empty output, or none.
+        for failed in ({"stdout": "", "rc": 1}, {"msg": "The task exceeded the timeout", "failed": True}):
+            with self.subTest(failed=failed):
+                self.assertEqual(render(message, etc_drift_attribution=failed), "Drift attribution: unavailable")
 
     def test_the_tenant_report_reaches_the_explainer_or_nothing_does_on_a_base_profile(self) -> None:
         command = self.read["ansible.builtin.script"]["cmd"]

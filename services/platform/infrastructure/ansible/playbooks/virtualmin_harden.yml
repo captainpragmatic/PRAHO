@@ -469,11 +469,14 @@
       check_mode: false
       changed_when: false
       failed_when: false
+      ignore_errors: true
+      no_log: true
+      timeout: 15
       when: ansible_check_mode
 
     - name: Report the /etc commits behind the drift
       ansible.builtin.debug:
-        msg: "Drift attribution: {{ etc_drift_attribution.stdout | default('unavailable') | trim }}"
+        msg: "Drift attribution: {{ (etc_drift_attribution.stdout | default('') | trim) or 'unavailable' }}"
       when: ansible_check_mode
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.

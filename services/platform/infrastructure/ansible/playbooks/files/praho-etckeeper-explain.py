@@ -14,7 +14,8 @@ The boundary is, in order: --since-head (the head Platform recorded at the start
 it is an ancestor of HEAD; else the journal's last completed run of --journal-playbook (approximate: a completed run
 is not proof the node was clean); else the last 20 commits. --tenant-b64 carries the tenant baseline report, as raw
 JSON, as its PRAHO_TENANT_V1 row, or inside a whole inspection; the drifted accounts' files are listed first.
---expect-head is the head read when the observation started: "stable" says whether it is still the head now.
+--expect-head is the head read when the observation started. The explainer resolves HEAD once, reads only up to
+that commit, and reads HEAD again after its last read: "stable" means all three are the same commit.
 
 PRAHO_EXPLAIN_ETC and PRAHO_EXPLAIN_JOURNAL exist for the tests.
 """
@@ -30,7 +31,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 ETC = Path(os.environ.get("PRAHO_EXPLAIN_ETC", "/etc"))
@@ -102,8 +103,8 @@ def head() -> str | None:
     return text if SHA.fullmatch(text) else None
 
 
-def is_ancestor(sha: str) -> bool:
-    return git("merge-base", "--is-ancestor", sha, "HEAD") is not None
+def is_ancestor(sha: str, tip: str) -> bool:
+    return git("merge-base", "--is-ancestor", sha, tip) is not None
 
 
 def commit_time(sha: str) -> str | None:
@@ -112,7 +113,7 @@ def commit_time(sha: str) -> str | None:
 
 
 def iso(seconds: int) -> str:
-    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def printable(text: str, limit: int) -> str:
@@ -134,7 +135,7 @@ def path_of(raw: bytes) -> str | None:
     return raw.decode("ascii")
 
 
-def journal_boundary(playbook: str) -> tuple[str, str] | None:
+def journal_boundary(playbook: str, tip: str) -> tuple[str, str] | None:
     """The head and time of the playbook's last completed run, from the PRAHO recording journal."""
     if not PLAYBOOK.fullmatch(playbook):
         return None
@@ -151,15 +152,15 @@ def journal_boundary(playbook: str) -> tuple[str, str] | None:
         if match is None:
             continue
         at, mode, name, sha, result = match.groups()
-        if name == playbook and result in COMPLETED[mode] and is_ancestor(sha):
+        if name == playbook and result in COMPLETED[mode] and is_ancestor(sha, tip):
             return sha, at
     return None
 
 
-def boundary(since: str | None, playbook: str | None) -> dict[str, object]:
-    if since and SHA.fullmatch(since) and is_ancestor(since):
+def boundary(since: str | None, playbook: str | None, tip: str | None) -> dict[str, object]:
+    if tip is not None and since and SHA.fullmatch(since) and is_ancestor(since, tip):
         return {"kind": "review", "head": since, "at": commit_time(since), "approximate": False}
-    found = journal_boundary(playbook) if playbook else None
+    found = journal_boundary(playbook, tip) if playbook and tip is not None else None
     if found is not None:
         return {"kind": "journal", "head": found[0], "at": found[1], "approximate": True}
     return {"kind": "none", "head": None, "at": None, "approximate": True}
@@ -171,7 +172,7 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
     if current is None:
         return touched, False
     limit = MAX_LOG_COMMITS if since else NO_BOUNDARY_COMMITS
-    revision = f"{since}..HEAD" if since else "HEAD"
+    revision = f"{since}..{current}" if since else current
     output = git(
         "log",
         "--no-renames",
@@ -287,9 +288,11 @@ def account_paths(identities: set[str]) -> list[tuple[re.Pattern[str], str]]:
 
 
 def explain(arguments: argparse.Namespace) -> dict[str, object]:
+    # One resolved head for every read below: a commit landing meanwhile is never listed, and the closing read of
+    # HEAD reports it as an unstable observation.
     current = head()
     expected = arguments.expect_head if arguments.expect_head and SHA.fullmatch(arguments.expect_head) else None
-    edge = boundary(arguments.since_head, arguments.journal_playbook)
+    edge = boundary(arguments.since_head, arguments.journal_playbook, current)
     since = edge["head"] if isinstance(edge["head"], str) else None
     touched, truncated = touched_by_commits(since, current)
     pending = uncommitted()
@@ -318,12 +321,13 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
         }
         for _rank, _recency, path, account, is_pending, commits in entries[:MAX_FILES]
     ]
+    closing = head()
     result: dict[str, object] = {
         "schema": 1,
         "absent": False,
         "head_start": expected,
-        "head_end": current,
-        "stable": expected is not None and expected == current,
+        "head_end": closing,
+        "stable": expected is not None and expected == current == closing,
         "boundary": edge,
         "files": files,
         "omitted": unlisted + max(0, len(entries) - MAX_FILES),
