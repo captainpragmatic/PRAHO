@@ -230,6 +230,7 @@ def inspect(
             + inspect_ssh(profile)
             + (inspect_crowdsec(helper_sha256, lock_sha256) if profile in CROWDSEC_PROFILES else [])
             + (inspect_tenant() if profile in TENANT_PROFILES else [])
+            + (inspect_sftp() if profile in SFTP_PROFILES else [])
         ),
         "firewall": inspect_firewall(profile),
         "proposed_changes": proposed,
@@ -257,6 +258,116 @@ def _qualified_checker() -> bool:
     except (OSError, ValueError):
         return False
     return hashlib.sha256(content).hexdigest() == expected
+
+
+SFTP_ALLOW = "/usr/local/sbin/praho-sftp-allow"
+SFTP_HELPER_OPTION = 'command="/usr/local/sbin/praho-sftp-allow"'
+SFTP_FILES = (
+    "/etc/ssh/sshd_config_sftp",
+    "/etc/systemd/system/sshd-sftp.service",
+    "/etc/systemd/system/praho-sftp-firewall.service",
+    "/etc/systemd/system/praho-sftp-check.service",
+    "/etc/systemd/system/praho-sftp-check.timer",
+    SFTP_ALLOW,
+    "/usr/local/lib/praho/sftp/table.nft",
+)
+SFTP_UNITS = ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")
+SFTP_ROOT_KEYS = (Path("/root/.ssh/authorized_keys"), Path("/root/.ssh/authorized_keys2"))
+# The static listener settings the judge compares; runtime AllowUsers lines never leave the node.
+SFTP_SSHD_KEYS = (
+    "port",
+    "usepam",
+    "permitrootlogin",
+    "passwordauthentication",
+    "pubkeyauthentication",
+    "kbdinteractiveauthentication",
+    "authenticationmethods",
+    "permitemptypasswords",
+    "chrootdirectory",
+    "forcecommand",
+    "subsystem",
+    "allowtcpforwarding",
+    "allowstreamlocalforwarding",
+    "allowagentforwarding",
+    "x11forwarding",
+    "permittunnel",
+    "permittty",
+    "permituserrc",
+    "gatewayports",
+    "allowusers",
+    "denyusers",
+    "hostkey",
+    "maxauthtries",
+)
+
+
+def _sftp_static_projection() -> dict[str, list[str]]:
+    """sshd -T of a private copy whose Include names an empty file, so no allowlist entry enters the output."""
+    work = Path("/run/praho-sftp-inspect-" + uuid4().hex)
+    work.mkdir(mode=0o700)
+    try:
+        empty = work / "empty.conf"
+        empty.write_text("")
+        copy = work / "sshd_config"
+        copy.write_text(
+            _root_file(Path("/etc/ssh/sshd_config_sftp"))
+            .decode()
+            .replace("Include /var/lib/praho/sftp/allow-users.conf", f"Include {empty}")
+        )
+        projection: dict[str, list[str]] = {}
+        for line in command(["/usr/sbin/sshd", "-T", "-f", str(copy)]).splitlines():
+            key, _, value = line.partition(" ")
+            if key in SFTP_SSHD_KEYS:
+                projection.setdefault(key, []).append(" ".join(value.split()))  # 9.6 pads some values
+        return projection
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _sftp_helper_records() -> list[dict[str, str]]:
+    """Every root key record that runs the helper: its exact options prefix and key fingerprint."""
+    records = []
+    for path in SFTP_ROOT_KEYS:
+        if not path.exists():
+            continue
+        for line in _root_file(path).decode().splitlines():
+            if SFTP_HELPER_OPTION not in line:
+                continue
+            prefix, _, rest = line.strip().partition(" ")
+            fields = rest.split()
+            fingerprint = _key_fingerprint(fields[0], fields[1]) if len(fields) >= 2 else "unparsable"  # noqa: PLR2004 -- algorithm and key
+            records.append({"file": str(path), "options": prefix, "fingerprint": fingerprint})
+    return records
+
+
+def inspect_sftp() -> list[str]:
+    """Customer SFTP's static parts (#787): digests, unit states, the table check and the pinned helper key.
+
+    Only a bounded summary of the include leaves the node, never its entries.
+    """
+    try:
+        units = {}
+        for unit in SFTP_UNITS:
+            shown = command(["systemctl", "show", "--property=UnitFileState,ActiveState", unit])
+            properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+            units[unit] = [properties.get("UnitFileState", ""), properties.get("ActiveState", "")]
+        include = Path("/var/lib/praho/sftp/allow-users.conf")
+        content = _root_file(include, limit=LIMIT * 64) if include.exists() else b""
+        table = subprocess.run(  # noqa: S603 -- the fixed helper path, a read-only mode
+            [SFTP_ALLOW, "check", "--table"], capture_output=True, timeout=20, check=False
+        )
+        summary = {
+            "files": {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES},
+            "units": units,
+            "table_reviewed": table.returncode == 0,
+            "include": {"lines": content.count(b"\n"), "sha256": hashlib.sha256(content).hexdigest()},
+            "drift": Path("/var/lib/praho/sftp/drift").exists(),
+            "helper_keys": _sftp_helper_records(),
+            "listener": _sftp_static_projection(),
+        }
+        return ["PRAHO_SFTP_V1 " + json.dumps(summary, sort_keys=True, separators=(",", ":"))]
+    except (OSError, ValueError, KeyError, UnicodeError, subprocess.SubprocessError):
+        return ['PRAHO_SFTP_ERROR {"status":"unreviewed"}']
 
 
 def inspect_tenant() -> list[str]:
@@ -884,6 +995,18 @@ def inspect_network(native: dict | None, profile: str = BASE_PROFILE) -> list[st
             rows += [f"PRAHO_{family}_NAT_BEGIN", *saved, f"PRAHO_{family}_NAT_END"]
         rows.append(_network_row("PRAHO_XTABLES_BACKEND", backends))
         for entry in native["nftables"]:
+            if profile in SFTP_PROFILES and len(entry) == 1:
+                kind, value = next(iter(entry.items()))
+                if (
+                    isinstance(value, dict)
+                    and value.get("family") == "inet"
+                    and value.get("name" if kind == "table" else "table") == "praho_sftp"
+                ):
+                    stable = _stable_native(entry)
+                    if kind == "set":
+                        stable["set"].pop("elem", None)  # the allowlist itself never enters evidence
+                    rows.append(_network_row("PRAHO_SFTP_NFT", stable))
+                    continue
             if profile in CROWDSEC_PROFILES and len(entry) == 1:
                 kind, value = next(iter(entry.items()))
                 if (
@@ -939,7 +1062,9 @@ def inspect_firewall(profile: str = BASE_PROFILE) -> list[str]:  # noqa: C901, P
     if shutil.which("nft"):
         try:
             native = json.loads(
-                command(["nft", "-j", *(["-t"] if profile in CROWDSEC_PROFILES else []), "list", "ruleset"])
+                command(
+                    ["nft", "-j", *(["-t"] if profile in CROWDSEC_PROFILES | SFTP_PROFILES else []), "list", "ruleset"]
+                )
             )
             if not isinstance(native, dict) or not isinstance(native.get("nftables"), list):
                 raise ValueError("Native ruleset is incomplete")

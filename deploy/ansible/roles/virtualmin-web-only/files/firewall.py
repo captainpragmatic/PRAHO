@@ -464,8 +464,8 @@ def sftp_table_loaded() -> bool:
     """Only the exact reviewed table, as the SFTP helper judges it; an empty or altered table is not enough."""
     try:
         run([SFTP_ALLOW, "check", "--table"])
-    except (subprocess.CalledProcessError, OSError):
-        return False
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False  # unconfirmed, a busy helper included: 2222 stays closed and the next run opens it
     return True
 
 

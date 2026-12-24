@@ -265,3 +265,38 @@ def test_the_check_stops_the_listener_when_the_table_is_flushed(node: Node) -> N
     run(node, "systemctl", "restart", "praho-sftp-firewall.service")
     assert apply(node, 2, node.alice.account(f"{node.address}/32"))["listener"] == "active"
     assert login(node, node.alice).returncode == 0
+
+
+INSPECT = (
+    "import importlib.machinery,json,sys;"
+    "m=importlib.machinery.SourceFileLoader('inspect_node','/root/inspect.py').load_module();"
+    "print(json.dumps({'services': m.inspect_sftp(), 'firewall': m.inspect_firewall(sys.argv[1])}))"
+)
+
+
+def inspect(node: Node) -> dict[str, list[str]]:
+    result = run(node, "/usr/bin/python3", "-I", "-c", INSPECT, LAB_PROFILE)
+    assert result.returncode == 0, result.stderr[-3000:]
+    return json.loads(result.stdout)
+
+
+def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(node: Node) -> None:
+    from apps.provisioning.sftp_policy import verify_sftp_network, verify_sftp_node  # noqa: PLC0415
+
+    docker("cp", str(PLAYBOOKS / "files/praho-node-security-inspect.py"), f"{node.container}:/root/inspect.py")
+    assert converge(node.container, listener=False).returncode == 0
+    apply(node, 1, node.alice.account(f"{node.address}/32", "203.0.113.0/24"))
+    evidence = inspect(node)
+    verify_sftp_node(evidence["services"], LAB_PROFILE, required=True)
+    verify_sftp_network(evidence["firewall"], LAB_PROFILE, required=True)
+    assert "inet:praho_sftp:input" in " ".join(evidence["firewall"])
+    text = json.dumps(evidence)
+    # The node's own address appears in its interface facts; the allowlist entries never do.
+    assert f"{node.address}/32" not in text and "203.0.113.0" not in text and "alice" not in text
+    # A changed listener setting or a widened table is refused.
+    run(node, "sh", "-c", "echo 'X11Forwarding yes' >> /etc/ssh/sshd_config_sftp")
+    with pytest.raises(Exception, match="SFTP"):
+        verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    run(node, "nft", "add", "rule", "inet", "praho_sftp", "input", "tcp", "dport", "2222", "accept")
+    with pytest.raises(Exception, match="SFTP"):
+        verify_sftp_network(inspect(node)["firewall"], LAB_PROFILE, required=True)

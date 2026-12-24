@@ -620,3 +620,10 @@ class CustomerSftpFirewallTests(TestCase):
                 self.assertIs(recorded["sftp"], loaded)
                 self.assertEqual(["ufw", "allow", "2222/tcp"] in commands, loaded)
                 self.assertIs(verify.call_args.args[2]["sftp"], loaded)
+
+    def test_a_helper_that_cannot_answer_in_time_keeps_2222_closed(self):
+        def run(argv: list[str]) -> str:
+            raise subprocess.TimeoutExpired(argv, 30)
+
+        with patch.object(self.policy, "run", side_effect=run):
+            self.assertFalse(self.policy.sftp_table_loaded())

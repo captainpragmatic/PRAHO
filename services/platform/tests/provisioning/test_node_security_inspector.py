@@ -434,3 +434,72 @@ class InspectionTransportTests(SimpleTestCase):
             self.assertEqual(transport.run_playbook(deployment, "virtualmin_security_read.yml").unwrap_err(), "Offline")
         recover.assert_not_called()
         transport._ensure_ssh_policy.assert_not_called()
+
+
+class SftpInspectorTests(TestCase):
+    """Customer SFTP (#787): the praho_sftp table is reported as owned rows, never with its members."""
+
+    def setUp(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "infrastructure/ansible/playbooks/files/praho-node-security-inspect.py"
+        )
+        spec = importlib.util.spec_from_file_location("node_inspector_sftp", path)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def rows(self, profile):
+        native = {
+            "nftables": [
+                {"table": {"family": "inet", "name": "praho_sftp", "handle": 7}},
+                {
+                    "set": {
+                        "family": "inet",
+                        "table": "praho_sftp",
+                        "name": "allowed4",
+                        "type": "ipv4_addr",
+                        "handle": 2,
+                        "flags": ["interval"],
+                        "elem": [{"prefix": {"addr": "203.0.113.0", "len": 24}}],
+                    }
+                },
+                {
+                    "chain": {
+                        "family": "inet",
+                        "table": "praho_sftp",
+                        "name": "input",
+                        "handle": 1,
+                        "type": "filter",
+                        "hook": "input",
+                        "prio": -5,
+                        "policy": "accept",
+                    }
+                },
+            ]
+        }
+
+        def command(argv):
+            if argv[-1] == "--version":
+                return "iptables-save v1.8.9 (nf_tables)"
+            if argv[0] == "ip":
+                return "[]"
+            return "*nat\nCOMMIT"
+
+        with (
+            patch.object(self.module.shutil, "which", return_value="/sbin/present"),
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module, "forwarding_flags", return_value={"ipv4": 0, "ipv6": {"all": 0}}),
+        ):
+            return self.module.inspect_network(native, profile)
+
+    def test_a_v4_node_reports_its_table_as_owned_rows_without_members(self):
+        rows = self.rows(self.module.SFTP_PROFILE)
+        owned = [row for row in rows if row.startswith("PRAHO_SFTP_NFT ")]
+        self.assertEqual(len(owned), 3)
+        self.assertFalse(any("203.0.113.0" in row for row in rows))
+        self.assertFalse(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+
+    def test_another_profile_reports_the_same_table_as_unclassified_native_rows(self):
+        rows = self.rows(self.module.TENANT_PROFILE)
+        self.assertFalse(any(row.startswith("PRAHO_SFTP_NFT") for row in rows))
+        self.assertTrue(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
