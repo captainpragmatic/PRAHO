@@ -197,7 +197,7 @@ verified enable.
 | Restore, active or suspended, archive or pair | inside restore verification | the restored domain is disabled and the account held (recorded `suspended` when the disable is confirmed), and the restore is uncertain and needs review |
 | Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
-| A component (website) migration's target | a read-only `check-account` (its own playbook, `virtualmin_tenant_check.yml`, with no etckeeper bracket) once `target_activate` has released the ingress fence, before activation is recorded | the activation decision and the node's confirmed activation are kept, the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again without repeating the node step |
+| A component (website) migration's target | a new activation is issued disabled (the policy it was meant to have is recorded beside it). Once `target_activate` has released the ingress fence and its checkpoint is committed, with no row locked: a read-only `check-account` pinned to the target's native domain id and owner (a receipt for any other account is refused before anything is written), then the bounded, etckeeper-bracketed verify converges the account, pinned again. Only a passing verify lets the guarded policy step enable it, after the policy and the hold are read again. An activation issued before this rule keeps the decision it recorded | a failed converge or drift left after it: the target is kept off and held, the activation decision and the node's confirmed activation are kept, and the migration goes to review; the operator resolves the account and the resumed activation converges and verifies again without repeating the node step. An answer the node could not give yet defers the activation, with the target kept off |
 
 No check runs while a row is locked: it can take minutes, and billing, lifecycle and admin writers would wait
 behind it. The committed-target reconcile and the component activation commit what they decided, check, then lock
@@ -212,9 +212,10 @@ read after the node answers. If the intent is restored later, the account must v
 
 Not gated:
 
-- **A converge on a component (website) migration's target.** Its vhost bytes are sealed for the ingress fence at
-  restoration, and a converge could rewrite them and strand the forward-only move. It gets the read-only check
-  above instead: no converge, no lock, nothing recorded, so it can neither disturb the seal nor wait behind it.
+- **A converge on a component (website) migration's target before its ingress fence is released.** Its vhost bytes
+  are sealed for the fence from restoration to `target_activate`, and a converge then could rewrite them and strand
+  the forward-only move. The node defers its own repairs of a sealed target (section 1), and Platform converges it
+  only after the release (the row above). The bridge, repoint and committed-target checks stay read-only.
 - **Rollback re-enables.** A failed suspend's rollback and a migration rollback's source re-enable restore a state the
   account held, verified, before the failed step.
 - **An account hostname's sub-server.** It follows its parent account, whose converge covers every web domain it
@@ -279,10 +280,13 @@ A tenant node is never moved back to a base profile.
 - The first hardening run on an existing node:
   - restarts Apache and PHP-FPM;
   - sets every owner to `/bin/false`;
-  - narrows every `.htaccess` override, so sites that asked for `ExecCGI` or `Includes` answer 500 until
-    the file is changed;
+  - narrows `.htaccess` overrides; a site whose `.htaccess` asks for more (`ExecCGI`, `Includes`) keeps its old
+    override and its account is refused, with the evidence, until the file is changed;
   - rewrites every pool.
 - WordPress plugins that shell out (ImageMagick through `exec`) stop working.
+- A website moved from an imported, never-hardened source is converged on the target as part of its activation: CGI
+  is turned off and its PHP pool is restricted there, so a site that depended on either stops working after the move.
+  Only a converge that fails or leaves drift sends the move to staff review.
 - Hardening refuses a node whose apt blacklist holds anything beyond the three panel packages, or whose upgrade timer
   is disabled.
 
