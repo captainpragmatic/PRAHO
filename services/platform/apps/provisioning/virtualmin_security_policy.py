@@ -603,6 +603,8 @@ def verify_selected_network(
     verify_network_ingress(
         cast("list[str]", evidence["firewall"]), policy_version=policy_version, protected_cidrs=protected
     )
+    # Before any change: a clean absence passes, and whatever SFTP state the node already reports must be sound.
+    verify_sftp_node(cast("list[str]", evidence["services"]), policy_version, required=False)
 
 
 def selected_network_preparation(

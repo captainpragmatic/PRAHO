@@ -260,7 +260,6 @@ def _qualified_checker() -> bool:
     return hashlib.sha256(content).hexdigest() == expected
 
 
-SFTP_ALLOW = "/usr/local/sbin/praho-sftp-allow"
 SFTP_HELPER_OPTION = 'command="/usr/local/sbin/praho-sftp-allow"'
 SFTP_FILES = (
     "/etc/ssh/sshd_config_sftp",
@@ -268,11 +267,10 @@ SFTP_FILES = (
     "/etc/systemd/system/praho-sftp-firewall.service",
     "/etc/systemd/system/praho-sftp-check.service",
     "/etc/systemd/system/praho-sftp-check.timer",
-    SFTP_ALLOW,
+    "/usr/local/sbin/praho-sftp-allow",
     "/usr/local/lib/praho/sftp/table.nft",
 )
 SFTP_UNITS = ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")
-SFTP_ROOT_KEYS = (Path("/root/.ssh/authorized_keys"), Path("/root/.ssh/authorized_keys2"))
 # The static listener settings the judge compares; runtime AllowUsers lines never leave the node.
 SFTP_SSHD_KEYS = (
     "port",
@@ -301,73 +299,136 @@ SFTP_SSHD_KEYS = (
 )
 
 
-def _sftp_static_projection() -> dict[str, list[str]]:
-    """sshd -T of a private copy whose Include names an empty file, so no allowlist entry enters the output."""
+SFTP_INCLUDE_DIRECTIVE = "Include /var/lib/praho/sftp/allow-users.conf"
+SFTP_STATE = Path("/var/lib/praho/sftp")
+SFTP_INCLUDE_LINE = re.compile(r"AllowUsers [a-z0-9_][a-z0-9_-]{0,31}@[0-9a-f.:]{2,39}/[0-9]{1,3}")
+
+
+def _sftp_static_projection() -> dict[str, object]:
+    """sshd -T of a private copy whose include names an empty file, so no allowlist entry enters the output.
+
+    Only a configuration whose one Include is the managed one, with no Match block, is projected; anything
+    else could pull the live entries into the output and is reported unreviewed instead.
+    """
+    text = _root_file(Path("/etc/ssh/sshd_config_sftp")).decode()
+    directives = [
+        line.strip() for line in text.splitlines() if line.split() and line.split()[0].lower() in {"include", "match"}
+    ]
+    if directives != [SFTP_INCLUDE_DIRECTIVE] or text.count(SFTP_INCLUDE_DIRECTIVE) != 1:
+        return {"status": "unreviewed"}
     work = Path("/run/praho-sftp-inspect-" + uuid4().hex)
     work.mkdir(mode=0o700)
     try:
         empty = work / "empty.conf"
         empty.write_text("")
         copy = work / "sshd_config"
-        copy.write_text(
-            _root_file(Path("/etc/ssh/sshd_config_sftp"))
-            .decode()
-            .replace("Include /var/lib/praho/sftp/allow-users.conf", f"Include {empty}")
-        )
+        copy.write_text(text.replace(SFTP_INCLUDE_DIRECTIVE, f"Include {empty}"))
         projection: dict[str, list[str]] = {}
         for line in command(["/usr/sbin/sshd", "-T", "-f", str(copy)]).splitlines():
             key, _, value = line.partition(" ")
             if key in SFTP_SSHD_KEYS:
                 projection.setdefault(key, []).append(" ".join(value.split()))  # 9.6 pads some values
-        return projection
+        return dict(projection)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _sftp_helper_records() -> list[dict[str, str]]:
-    """Every root key record that runs the helper: its exact options prefix and key fingerprint."""
-    records = []
-    for path in SFTP_ROOT_KEYS:
+def _sftp_root_keys() -> list[dict[str, object]]:
+    """Every record in root's effective key files: its fingerprint, and for one that runs the helper a digest
+    of its exact options (an egress list can be long). Public key fingerprints only; no key material."""
+    shown = command(["/usr/sbin/sshd", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1"])
+    files = next((line.split()[1:] for line in shown.splitlines() if line.startswith("authorizedkeysfile ")), [])
+    records: list[dict[str, object]] = []
+    for name in files:
+        path = Path(name if name.startswith("/") else "/root/" + name)
         if not path.exists():
             continue
         for line in _root_file(path).decode().splitlines():
-            if SFTP_HELPER_OPTION not in line:
+            if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            prefix, _, rest = line.strip().partition(" ")
-            fields = rest.split()
-            fingerprint = _key_fingerprint(fields[0], fields[1]) if len(fields) >= 2 else "unparsable"  # noqa: PLR2004 -- algorithm and key
-            records.append({"file": str(path), "options": prefix, "fingerprint": fingerprint})
+            helper = SFTP_HELPER_OPTION in line
+            try:
+                fingerprint = str(_authorized_key(line)["fingerprint"])
+            except (ValueError, StopIteration):
+                fingerprint = "unparsable"
+            prefix = line.strip().split(" ", 1)[0] if helper else ""
+            records.append(
+                {
+                    "fingerprint": fingerprint,
+                    "helper": helper,
+                    "options_sha256": hashlib.sha256(prefix.encode()).hexdigest() if helper else "",
+                }
+            )
     return records
 
 
-def inspect_sftp() -> list[str]:
-    """Customer SFTP's static parts (#787): digests, unit states, the table check and the pinned helper key.
+def _sftp_state() -> dict[str, object]:
+    """The include and the live sets against the applied state, compared here; only the verdicts leave."""
+    applied_file = SFTP_STATE / "applied.json"
+    applied = json.loads(_root_file(applied_file, limit=LIMIT * 64)) if applied_file.exists() else {"accounts": {}}
+    accounts = applied["accounts"]
+    expected_include = "".join(
+        f"AllowUsers {user}@{network['cidr']}\n" for user in sorted(accounts) for network in accounts[user]["networks"]
+    )
+    include = SFTP_STATE / "allow-users.conf"
+    present = include.exists()
+    text = _root_file(include, limit=LIMIT * 64).decode() if present else ""
+    networks = [ipaddress.ip_network(n["cidr"]) for entry in accounts.values() for n in entry["networks"]]
+    union = {
+        name: sorted(str(item) for item in ipaddress.collapse_addresses(n for n in networks if n.version == version))
+        for version, name in ((4, "allowed4"), (6, "allowed6"))
+    }
+    live = {}
+    for name in ("allowed4", "allowed6"):
+        listed = json.loads(command(["nft", "-j", "list", "set", "inet", "praho_sftp", name]))
+        members = []
+        for entry in listed["nftables"]:
+            for element in entry.get("set", {}).get("elem", []):
+                if isinstance(element, str):
+                    members.append(ipaddress.ip_network(element))
+                elif set(element) == {"prefix"}:
+                    members.append(ipaddress.ip_network(f"{element['prefix']['addr']}/{element['prefix']['len']}"))
+                elif set(element) == {"range"}:
+                    first, last = (ipaddress.ip_address(item) for item in element["range"])
+                    members.extend(ipaddress.summarize_address_range(first, last))
+                else:
+                    raise ValueError("Unclassified SFTP set element")
+        live[name] = sorted(str(item) for item in ipaddress.collapse_addresses(members))
+    return {
+        "include_present": present,
+        "include_canonical": all(SFTP_INCLUDE_LINE.fullmatch(line) for line in text.splitlines()),
+        "include_matches": present and text == expected_include,
+        "sets_match": live == union,
+        "drift": (SFTP_STATE / "drift").exists(),
+        "pending": (SFTP_STATE / "pending.json").exists(),
+    }
 
-    Only a bounded summary of the include leaves the node, never its entries.
+
+def inspect_sftp() -> list[str]:
+    """Customer SFTP (#787): bounded rows of static facts and verdicts; never an allowlist entry or a username.
+
+    Nothing installed is a clean absence (no rows). Nothing on the node is executed but sshd -T, systemctl and nft.
     """
+    if not any(Path(name).exists() for name in SFTP_FILES):
+        return []
     try:
         units = {}
         for unit in SFTP_UNITS:
             shown = command(["systemctl", "show", "--property=UnitFileState,ActiveState", unit])
             properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
             units[unit] = [properties.get("UnitFileState", ""), properties.get("ActiveState", "")]
-        include = Path("/var/lib/praho/sftp/allow-users.conf")
-        content = _root_file(include, limit=LIMIT * 64) if include.exists() else b""
-        table = subprocess.run(  # noqa: S603 -- the fixed helper path, a read-only mode
-            [SFTP_ALLOW, "check", "--table"], capture_output=True, timeout=20, check=False
-        )
-        summary = {
-            "files": {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES},
-            "units": units,
-            "table_reviewed": table.returncode == 0,
-            "include": {"lines": content.count(b"\n"), "sha256": hashlib.sha256(content).hexdigest()},
-            "drift": Path("/var/lib/praho/sftp/drift").exists(),
-            "helper_keys": _sftp_helper_records(),
-            "listener": _sftp_static_projection(),
-        }
-        return ["PRAHO_SFTP_V1 " + json.dumps(summary, sort_keys=True, separators=(",", ":"))]
-    except (OSError, ValueError, KeyError, UnicodeError, subprocess.SubprocessError):
+        rows = [
+            _network_row(
+                "PRAHO_SFTP_FILES", {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES}
+            ),
+            _network_row("PRAHO_SFTP_UNITS", units),
+            _network_row("PRAHO_SFTP_LISTENER", _sftp_static_projection()),
+            _network_row("PRAHO_SFTP_STATE", _sftp_state()),
+            *[_network_row("PRAHO_SFTP_KEY", record) for record in _sftp_root_keys()],
+        ]
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, subprocess.SubprocessError):
         return ['PRAHO_SFTP_ERROR {"status":"unreviewed"}']
+    return ["PRAHO_SFTP_V1", *rows]
 
 
 def inspect_tenant() -> list[str]:

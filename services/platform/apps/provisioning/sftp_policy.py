@@ -26,6 +26,21 @@ INPUT_HOOK = "NFT input chain: inet:praho_sftp:input"
 NFT_TAG = "PRAHO_SFTP_NFT"
 NODE_TAG = "PRAHO_SFTP_V1"
 ERROR_TAG = "PRAHO_SFTP_ERROR"
+FILES_TAG = "PRAHO_SFTP_FILES"
+UNITS_TAG = "PRAHO_SFTP_UNITS"
+LISTENER_TAG = "PRAHO_SFTP_LISTENER"
+STATE_TAG = "PRAHO_SFTP_STATE"
+KEY_TAG = "PRAHO_SFTP_KEY"
+# The include exists in its canonical form and equals the applied state, the live sets equal its union, and
+# nothing is drifted or half-applied.
+REQUIRED_STATE = {
+    "include_present": True,
+    "include_canonical": True,
+    "include_matches": True,
+    "sets_match": True,
+    "drift": False,
+    "pending": False,
+}
 MAX_FAILURE_DETAIL = 300
 
 # Node path -> the shipped file it must be, byte for byte.
@@ -140,61 +155,79 @@ def verify_sftp_network(firewall: list[str], policy_version: str, *, required: b
         _fail("the SFTP allowlist table differs from the reviewed one")
 
 
+def _single(services: list[str], tag: str) -> Any:
+    found = _rows(services, tag)
+    if len(found) != 1 or not isinstance(found[0], dict):
+        _fail(f"the {tag} fact is missing or repeated")
+    return found[0]
+
+
 def verify_sftp_node(
     services: list[str], policy_version: str, *, required: bool, expected_helper_line: str = ""
 ) -> None:
-    """Digests, unit states, the table check, the listener's static settings and the pinned helper key.
+    """Digests, unit states, the include and sets against the applied state, the listener's static settings and the
+    pinned helper key.
 
-    `expected_helper_line` is the reviewed `restrict,from=...,command=... <key>` record; given, exactly one
-    root record may run the helper, and it must be that one.
+    Preflight (`required=False`) accepts a clean absence (no rows); anything reported is judged in full. Final
+    verification also requires the reviewed helper record (`expected_helper_line`) exactly once among root's keys.
     """
-    summaries = _rows(services, NODE_TAG)
-    errors = _rows(services, ERROR_TAG)
+    reported = any(line == NODE_TAG or line.startswith(("PRAHO_SFTP_", ERROR_TAG)) for line in services)
     if not has_customer_sftp(policy_version):
-        if summaries or errors:
+        if reported:
             _fail("customer SFTP artefacts on a profile without customer SFTP")
         return
-    if errors:
+    if _rows(services, ERROR_TAG):
         _fail("the node could not report its customer SFTP state")
-    if not summaries:
+    if not reported:
         if required:
             _fail("the customer SFTP state is missing")
         return
-    if len(summaries) != 1 or not isinstance(summaries[0], dict):
-        _fail("more than one customer SFTP state")
-    summary: dict[str, Any] = summaries[0]
-    _verify_static(summary)
-    _verify_helper_keys(summary.get("helper_keys"), expected_helper_line)
+    if services.count(NODE_TAG) != 1:
+        _fail("the customer SFTP state is incomplete")
+    _verify_static(services)
+    _verify_helper_keys(_rows(services, KEY_TAG), expected_helper_line)
 
 
-def _verify_static(summary: dict[str, Any]) -> None:
-    if summary.get("files") != shipped_digests():
+def _verify_static(services: list[str]) -> None:
+    if _single(services, FILES_TAG) != shipped_digests():
         _fail("an SFTP listener file differs from the shipped one")
-    if summary.get("units") != UNIT_STATES:
-        _fail("the SFTP units are not in their reviewed states: " + json.dumps(summary.get("units"), sort_keys=True))
-    if summary.get("table_reviewed") is not True:
-        _fail("the loaded SFTP allowlist table is not the reviewed one")
-    listener = summary.get("listener")
+    units = _single(services, UNITS_TAG)
+    if units != UNIT_STATES:
+        _fail("the SFTP units are not in their reviewed states: " + json.dumps(units, sort_keys=True))
+    state = _single(services, STATE_TAG)
+    for name, wanted in REQUIRED_STATE.items():
+        if state.get(name) is not wanted:
+            _fail(f"the SFTP allowlist state is not clean ({name})")
+    listener = _single(services, LISTENER_TAG)
     if listener != STATIC_LISTENER:
-        observed = listener if isinstance(listener, dict) else {}
         differing = sorted(
-            key for key in set(observed) | set(STATIC_LISTENER) if observed.get(key) != STATIC_LISTENER.get(key)
+            key for key in set(listener) | set(STATIC_LISTENER) if listener.get(key) != STATIC_LISTENER.get(key)
         )
         _fail(
             "the SFTP listener's static settings differ from the reviewed ones: "
-            + ", ".join(f"{key}={observed.get(key)!r}" for key in differing)
+            + ", ".join(f"{key}={listener.get(key)!r}" for key in differing)
         )
 
 
-def _verify_helper_keys(records: object, expected_helper_line: str) -> None:
-    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-        _fail("the SFTP helper key records are missing")
+def _verify_helper_keys(records: list[Any], expected_helper_line: str) -> None:
+    if not all(isinstance(record, dict) for record in records):
+        _fail("malformed SFTP helper key records")
+    if any(record.get("fingerprint") == "unparsable" for record in records):
+        _fail("a root key record cannot be parsed")
+    helpers = [record for record in records if record.get("helper") is True]
     if expected_helper_line:
         from .sftp_keys import fingerprint  # noqa: PLC0415 -- light module, imported only for v4
 
         options, _, key = expected_helper_line.partition(" ")
-        expected = {"options": options, "fingerprint": fingerprint(key)}
-        if [{name: record.get(name) for name in expected} for record in records] != [expected]:
+        expected = fingerprint(key)
+        # The key appears once, as the one helper record, with the reviewed options byte for byte.
+        same_key = [record for record in records if record.get("fingerprint") == expected]
+        wanted = {
+            "fingerprint": expected,
+            "helper": True,
+            "options_sha256": hashlib.sha256(options.encode()).hexdigest(),
+        }
+        if same_key != [wanted] or helpers != [wanted]:
             _fail("the SFTP helper key is not pinned exactly once with its reviewed options")
-    elif len(records) > 1:
+    elif len(helpers) > 1:
         _fail("more than one root key record runs the SFTP helper")

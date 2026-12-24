@@ -293,6 +293,21 @@ def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(nod
     text = json.dumps(evidence)
     # The node's own address appears in its interface facts; the allowlist entries never do.
     assert f"{node.address}/32" not in text and "203.0.113.0" not in text and "alice" not in text
+    # Only the managed include is projected: an equivalent spelling of it is refused, and no entry leaks.
+    config = run(node, "cat", "/etc/ssh/sshd_config_sftp").stdout
+    run(node, "sh", "-c", "sed -i 's|^Include /var|Include  /var|' /etc/ssh/sshd_config_sftp")
+    respelled = inspect(node)
+    assert "alice" not in json.dumps(respelled) and f"{node.address}/32" not in json.dumps(respelled)
+    with pytest.raises(Exception, match="SFTP"):
+        verify_sftp_node(respelled["services"], LAB_PROFILE, required=True)
+    run(node, "tee", "/etc/ssh/sshd_config_sftp", input_text=config)
+    verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    # A deleted include or drifted sets are refused.
+    run(node, "nft", "flush", "set", "inet", "praho_sftp", "allowed4")
+    with pytest.raises(Exception, match="sets_match"):
+        verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    run(node, "systemctl", "restart", "praho-sftp-firewall.service")
+    verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
     # A changed listener setting or a widened table is refused.
     run(node, "sh", "-c", "echo 'X11Forwarding yes' >> /etc/ssh/sshd_config_sftp")
     with pytest.raises(Exception, match="SFTP"):

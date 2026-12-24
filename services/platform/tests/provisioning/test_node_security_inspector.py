@@ -503,3 +503,44 @@ class SftpInspectorTests(TestCase):
         rows = self.rows(self.module.TENANT_PROFILE)
         self.assertFalse(any(row.startswith("PRAHO_SFTP_NFT") for row in rows))
         self.assertTrue(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+
+    def test_nothing_installed_is_a_clean_absence(self):
+        with patch.object(self.module.Path, "exists", return_value=False):
+            self.assertEqual(self.module.inspect_sftp(), [])
+
+    def test_inspection_runs_only_read_only_tools_never_the_installed_helper(self):
+        config = (
+            Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-sshd-config-sftp"
+        ).read_bytes()
+        calls = []
+
+        def command(argv, timeout=20):
+            calls.append(argv)
+            if argv[0] == "systemctl":
+                return "UnitFileState=disabled\nActiveState=inactive\n"
+            if argv[:2] == ["/usr/sbin/sshd", "-T"] and "-C" in argv:
+                return "authorizedkeysfile .ssh/authorized_keys\n"
+            if argv[:2] == ["/usr/sbin/sshd", "-T"]:
+                return "port 2222\nusepam no\n"
+            return '{"nftables": [{"set": {"elem": []}}]}'
+
+        def root_file(path, limit=0):
+            if str(path) == "/etc/ssh/sshd_config_sftp":
+                return config
+            if str(path).endswith("applied.json"):
+                return b'{"accounts": {}}'
+            return b""
+
+        with (
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module, "_root_file", side_effect=root_file),
+            patch.object(self.module.subprocess, "run", side_effect=AssertionError("no process beyond command()")),
+            patch.object(self.module.Path, "mkdir"),
+            patch.object(self.module.Path, "write_text"),
+        ):
+            rows = self.module.inspect_sftp()
+        self.assertEqual(rows[0], "PRAHO_SFTP_V1")
+        self.assertTrue(calls)
+        self.assertFalse(any("praho-sftp-allow" in " ".join(argv) for argv in calls))
+        self.assertEqual({argv[0] for argv in calls}, {"systemctl", "/usr/sbin/sshd", "nft"})

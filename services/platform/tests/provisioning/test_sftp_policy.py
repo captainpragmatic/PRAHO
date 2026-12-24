@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -31,23 +32,25 @@ def network_rows(entries: list[dict[str, Any]] | None = None) -> list[str]:
     return [sftp_policy.NFT_TAG + " " + json.dumps(entry) for entry in listed] + [sftp_policy.INPUT_HOOK]
 
 
-def summary(**changes: Any) -> dict[str, Any]:
-    options, _, key = LINE.partition(" ")
-    value = {
-        "files": dict(sftp_policy.shipped_digests()),
-        "units": copy.deepcopy(sftp_policy.UNIT_STATES),
-        "table_reviewed": True,
-        "include": {"lines": 0, "sha256": "e" * 64},
-        "drift": False,
-        "helper_keys": [{"file": "/root/.ssh/authorized_keys", "options": options, "fingerprint": sftp_keys.fingerprint(key)}],
-        "listener": copy.deepcopy(sftp_policy.STATIC_LISTENER),
+def pinned_key(line: str = LINE) -> dict[str, Any]:
+    options, _, key = line.partition(" ")
+    return {"fingerprint": sftp_keys.fingerprint(key), "helper": True, "options_sha256": hashlib.sha256(options.encode()).hexdigest()}
+
+
+def node_rows(**changes: Any) -> list[str]:
+    facts = {
+        sftp_policy.FILES_TAG: dict(sftp_policy.shipped_digests()),
+        sftp_policy.UNITS_TAG: copy.deepcopy(sftp_policy.UNIT_STATES),
+        sftp_policy.LISTENER_TAG: copy.deepcopy(sftp_policy.STATIC_LISTENER),
+        sftp_policy.STATE_TAG: dict(sftp_policy.REQUIRED_STATE),
     }
-    value.update(changes)
-    return value
-
-
-def node_rows(value: dict[str, Any] | None = None) -> list[str]:
-    return [sftp_policy.NODE_TAG + " " + json.dumps(value if value is not None else summary())]
+    keys = changes.pop("keys", [pinned_key(), {"fingerprint": sftp_keys.fingerprint(OTHER), "helper": False, "options_sha256": ""}])
+    facts.update(changes)
+    return [
+        sftp_policy.NODE_TAG,
+        *(f"{tag} {json.dumps(value)}" for tag, value in facts.items() if value is not None),
+        *(f"{sftp_policy.KEY_TAG} {json.dumps(record)}" for record in keys),
+    ]
 
 
 class TableContractTests(SimpleTestCase):
@@ -99,27 +102,41 @@ class NodeTests(SimpleTestCase):
         files = dict(sftp_policy.shipped_digests(), **{"/etc/ssh/sshd_config_sftp": "0" * 64})
         units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": ["enabled", "active"]})
         listener = dict(sftp_policy.STATIC_LISTENER, usepam=["yes"])
-        options, _, key = LINE.partition(" ")
-        pinned = {"file": "/root/.ssh/authorized_keys", "options": options, "fingerprint": sftp_keys.fingerprint(key)}
-        for label, value, message in (
-            ("file", summary(files=files), "differs from the shipped one"),
-            ("units", summary(units=units), "reviewed states"),
-            ("table", summary(table_reviewed=False), "not the reviewed one"),
-            ("listener", summary(listener=listener), "usepam=['yes']"),
-            ("no key", summary(helper_keys=[]), "exactly once"),
-            ("two keys", summary(helper_keys=[pinned, pinned]), "exactly once"),
-            ("other egress", summary(helper_keys=[{**pinned, "options": options.replace("198.51.100.7", "198.51.100.8")}]), "exactly once"),
-            ("other key", summary(helper_keys=[{**pinned, "fingerprint": sftp_keys.fingerprint(OTHER)}]), "exactly once"),
-            ("malformed", summary(helper_keys=["x"]), "missing"),
-        ):
+        other = {"fingerprint": sftp_keys.fingerprint(OTHER), "helper": False, "options_sha256": ""}
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("file", {sftp_policy.FILES_TAG: files}, "differs from the shipped one"),
+            ("units", {sftp_policy.UNITS_TAG: units}, "reviewed states"),
+            ("listener", {sftp_policy.LISTENER_TAG: listener}, "usepam=['yes']"),
+            ("projection refused", {sftp_policy.LISTENER_TAG: {"status": "unreviewed"}}, "static settings"),
+            ("listener missing", {sftp_policy.LISTENER_TAG: None}, "missing or repeated"),
+            ("no key", {"keys": [other]}, "exactly once"),
+            ("two helper records", {"keys": [pinned_key(), pinned_key()]}, "exactly once"),
+            ("same key without the helper", {"keys": [pinned_key(), {**pinned_key(), "helper": False, "options_sha256": ""}]}, "exactly once"),
+            ("another helper key", {"keys": [pinned_key(), {**pinned_key(), "fingerprint": sftp_keys.fingerprint(OTHER)}]}, "exactly once"),
+            ("other egress", {"keys": [pinned_key(sftp_keys.helper_key_line(KEY, ["198.51.100.8/32"]))]}, "exactly once"),
+            ("unparsable", {"keys": [pinned_key(), {"fingerprint": "unparsable", "helper": False, "options_sha256": ""}]}, "cannot be parsed"),
+        ]
+        cases += [
+            (name, {sftp_policy.STATE_TAG: {**sftp_policy.REQUIRED_STATE, name: not wanted}}, f"({name})")
+            for name, wanted in sftp_policy.REQUIRED_STATE.items()
+        ]
+        for label, changes, message in cases:
             with self.subTest(label), self.assertRaisesMessage(ValidationError, message):
-                sftp_policy.verify_sftp_node(node_rows(value), V4, required=True, expected_helper_line=LINE)
+                sftp_policy.verify_sftp_node(node_rows(**changes), V4, required=True, expected_helper_line=LINE)
 
-    def test_an_inspection_error_or_a_second_state_is_refused(self) -> None:
+    def test_preflight_judges_whatever_a_node_already_reports(self) -> None:
+        with self.assertRaisesMessage(ValidationError, "(drift)"):
+            sftp_policy.verify_sftp_node(
+                node_rows(**{sftp_policy.STATE_TAG: {**sftp_policy.REQUIRED_STATE, "drift": True}}), V4, required=False
+            )
+        with self.assertRaisesMessage(ValidationError, "more than one root key record"):
+            sftp_policy.verify_sftp_node(node_rows(keys=[pinned_key(), pinned_key()]), V4, required=False)
+
+    def test_an_inspection_error_or_a_partial_state_is_refused(self) -> None:
         with self.assertRaisesMessage(ValidationError, "could not report"):
             sftp_policy.verify_sftp_node([sftp_policy.ERROR_TAG + ' {"status":"unreviewed"}'], V4, required=False)
-        with self.assertRaisesMessage(ValidationError, "more than one"):
-            sftp_policy.verify_sftp_node(node_rows() * 2, V4, required=False)
+        with self.assertRaisesMessage(ValidationError, "incomplete"):
+            sftp_policy.verify_sftp_node(node_rows()[1:], V4, required=False)
 
     def test_a_profile_without_customer_sftp_may_show_no_state(self) -> None:
         with self.assertRaisesMessage(ValidationError, "without customer SFTP"):
