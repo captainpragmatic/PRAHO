@@ -466,7 +466,7 @@ def include_refusal(text: str) -> str | None:
     return None
 
 
-def apply_live(accounts: dict[str, Any], listener: bool, *, may_start: bool = True) -> str:
+def apply_live(accounts: dict[str, Any], listener: bool, *, may_start: bool = True, validate: bool = True) -> str:
     """Write both layers, check the sshd include first, and bring the listener to its intended state.
 
     Without `may_start` (the minute check) a running listener is reloaded but a stopped one stays stopped:
@@ -475,7 +475,7 @@ def apply_live(accounts: dict[str, Any], listener: bool, *, may_start: bool = Tr
     text = include_text(accounts)
     staged = INCLUDE.with_name(INCLUDE.name + ".new")
     write_atomic(staged, text)
-    if SSHD_CONFIG.is_file():
+    if validate and SSHD_CONFIG.is_file():
         config = SSHD_CONFIG.read_text().replace(str(Path("/var/lib/praho/sftp/allow-users.conf")), str(staged))
         candidate = STATE / ".sshd_config_check"
         write_atomic(candidate, config)
@@ -492,8 +492,12 @@ def apply_live(accounts: dict[str, Any], listener: bool, *, may_start: bool = Tr
         return "drift"
     active = run([command("systemctl"), "is-active", "--quiet", UNIT]).returncode == 0
     if not may_start and not active:
+        if not listener_stopped():
+            raise UncertainError("listener_state_unknown")  # not confirmed down: it may need this reload
         return "stopped"
     DRIFT.unlink(missing_ok=True)
+    if not active:
+        run([command("systemctl"), "reset-failed", UNIT])  # an earlier refused start must not hold the start limit
     if run([command("systemctl"), "reload" if active else "start", UNIT]).returncode:
         raise UncertainError("listener_not_started")
     # A reload re-executes sshd, which closes and reopens its socket: give it a few seconds to come back.
@@ -947,7 +951,8 @@ def boot() -> int:
                 for user, entry in current["accounts"].items()
             }
             # The listener has not started yet, so no session can exist: undo the pending transition by loading the applied state.
-            apply_live(accounts, listener=False)
+            # Its configuration is the unit's own start check, not the table's: a drifted one must not block the table.
+            apply_live(accounts, listener=False, validate=False)
             if pending is not None:
                 PENDING.unlink()
             if accounts != current["accounts"]:
@@ -965,8 +970,21 @@ def emit(result: dict[str, Any]) -> None:
 
 
 def table_check() -> int:
-    """The play's own check that the loaded table is the reviewed one; read-only."""
-    if reason := table_refusal():
+    """The play's own check: the loaded table is the reviewed one and holds the applied lists. Read-only."""
+    with locked():
+        reason = table_refusal()
+        if reason is None:
+            now = time.time()
+            current = applied_state()
+            expected = {
+                user: {**entry, "networks": [n for n in entry["networks"] if n["expires_at"] > now]}
+                for user, entry in current["accounts"].items()
+            }
+            try:
+                reason = None if live_union() == union(expected) else "set_members"
+            except UncertainError as error:
+                reason = str(error)
+    if reason:
         print(f"praho-sftp-allow: {reason}", file=sys.stderr)
         return 1
     return 0

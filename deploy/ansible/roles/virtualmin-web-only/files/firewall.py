@@ -457,9 +457,13 @@ def configure_baselines() -> None:
         atomic(defaults, updated.encode(), 0o644)
 
 
+SFTP_ALLOW = "/usr/local/sbin/praho-sftp-allow"
+
+
 def sftp_table_loaded() -> bool:
+    """Only the exact reviewed table, as the SFTP helper judges it; an empty or altered table is not enough."""
     try:
-        run(["nft", "list", "table", "inet", "praho_sftp"])
+        run([SFTP_ALLOW, "check", "--table"])
     except (subprocess.CalledProcessError, OSError):
         return False
     return True

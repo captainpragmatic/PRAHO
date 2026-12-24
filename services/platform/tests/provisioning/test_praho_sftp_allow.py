@@ -884,6 +884,34 @@ class FailClosedListenerTests(HelperTestCase):
         self.node.nft_state(listing=listing)
         self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 1)
 
+    def test_an_unanswered_status_query_during_a_local_revoke_is_uncertain(self) -> None:
+        b = self.node.owner("shopro", 1002, "12")
+        self.push(
+            1, {**self.a, "networks": [network("86.120.14.0/24", NOW + 30)]}, {**b, "networks": [network("86.120.14.0/24")]}
+        )
+        (self.node.root / "bus-fail").touch()
+        with self.later():
+            self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 75)
+        self.assertTrue(self.helper.PENDING.exists())  # not promoted: the next check retries the reload
+
+    def test_the_table_check_also_requires_the_applied_members(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 0)
+        self.node.nft_state(allowed4=[])
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 1)
+        self.node.nft_state(allowed4=["86.120.14.7/32", "198.51.100.0/24"])
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check", "--table"]), 1)
+
+    def test_boot_loads_the_table_even_when_the_listener_configuration_is_broken(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.helper.SSHD_CONFIG.write_text("Include /var/lib/praho/sftp/allow-users.conf\n")
+        (self.node.root / "sshd-fail").touch()
+        self.node.nft_state(table=False, allowed4=[])
+        self.helper.TABLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.helper.TABLE_FILE.write_text("table inet praho_sftp {}\n")
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "boot"]), 0)
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.14.7/32"])
+
 
 class EarlierStateTests(HelperTestCase):
     def test_cleanup_records_with_one_uid_per_user_are_still_read(self) -> None:

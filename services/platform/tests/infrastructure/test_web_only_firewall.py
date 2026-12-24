@@ -604,7 +604,7 @@ class CustomerSftpFirewallTests(TestCase):
 
                 def run(argv: list[str], loaded: bool = loaded, commands: list[list[str]] = commands) -> str:
                     commands.append(argv)
-                    if argv[0] == "nft" and not loaded:
+                    if argv == ["/usr/local/sbin/praho-sftp-allow", "check", "--table"] and not loaded:
                         raise subprocess.CalledProcessError(1, argv)
                     return "Status: active"
 
