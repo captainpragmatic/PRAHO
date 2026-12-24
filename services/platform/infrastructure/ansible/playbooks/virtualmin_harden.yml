@@ -456,6 +456,26 @@
         name: apt-pause
         tasks_from: resume
 
+    # Drift attribution (#777, ADR-0077): a dry run names the /etc commits that touched files since the last
+    # completed hardening run, by subject and file name only. Read-only, so it runs in check mode; it never fails or
+    # changes the play. On a base profile the tenant report was skipped and nothing is passed.
+    - name: Read which /etc commits touched files since the last completed hardening run
+      ansible.builtin.script:
+        cmd: >-
+          files/praho-etckeeper-explain.py explain --journal-playbook virtualmin_harden.yml --format text
+          --tenant-b64={{ tenant_report.stdout | default('') | b64encode }}
+        executable: /usr/bin/python3
+      register: etc_drift_attribution
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      when: ansible_check_mode
+
+    - name: Report the /etc commits behind the drift
+      ansible.builtin.debug:
+        msg: "Drift attribution: {{ etc_drift_attribution.stdout | default('unavailable') | trim }}"
+      when: ansible_check_mode
+
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
     - name: Record this run's configuration changes
       ansible.builtin.command:
