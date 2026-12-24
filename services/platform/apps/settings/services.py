@@ -627,6 +627,14 @@ class SettingsService:
         }
 
     @classmethod
+    def network_pair_refusal(cls, final: dict[str, object]) -> SettingValidationError | None:
+        """The pair as `final` would leave it; a key not in `final` keeps its stored value. Locks both rows."""
+        for key in NETWORK_PAIR_KEYS:
+            if key in final and (refusal := cls._network_pair_guard(key, final[key], final)):
+                return refusal
+        return None
+
+    @classmethod
     def _network_pair_guard(
         cls, key: str, value: object, pending: dict[str, object] | None
     ) -> SettingValidationError | None:
@@ -833,6 +841,8 @@ class SettingsService:
             return Err(ChangeSetError(code="empty"))
 
         errors: list[SettingValidationError] = []
+        # The values the set leaves behind, as stored: a paired setting is judged on these, never on raw input.
+        normalized: dict[str, object] = {}
         for key, value in changes.items():
             if key not in cls.DEFAULT_SETTINGS:
                 errors.append(
@@ -857,7 +867,7 @@ class SettingsService:
                 )
                 continue
             try:
-                cls._coerce_value(key, CATALOG_BY_KEY[key].data_type, value)
+                normalized[key] = cls._coerce_value(key, CATALOG_BY_KEY[key].data_type, value)
             except ValidationError as e:
                 errors.append(cls._validation_error(key, e))
         if errors:
@@ -919,7 +929,7 @@ class SettingsService:
                     reason=reason,
                     change_set_id=change_set_id,
                     require_absent_on_create=key not in locked,
-                    pending=changes,
+                    pending=normalized,
                 )
                 match result:
                     case Ok(setting):

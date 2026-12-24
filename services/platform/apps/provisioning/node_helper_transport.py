@@ -14,6 +14,7 @@ import binascii
 import ipaddress
 import json
 import socket
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -59,56 +60,81 @@ def _endpoint(server: VirtualminServer) -> Result[tuple[str, int, str], str]:
 def _exchange(  # noqa: PLR0913 -- one bounded exchange, every input explicit
     address: str, port: int, host_keys: str, key_path: str, raw: bytes, deadline: float
 ) -> bytes:
+    """One exchange under one absolute deadline.
+
+    Paramiko's shell request and sendall can wait without a timeout, so a watchdog closes the client at the
+    deadline; whatever was waiting then fails, and the failure is reported as the deadline.
+    """
     client = paramiko.SSHClient()
-    try:
-        configure_strict_host_key_checking(client, host_keys=host_keys, hostnames=(address,), port=port)
-        connection = socket.create_connection((address, port), timeout=max(0.01, deadline - time.monotonic()))
-        client.connect(
-            hostname=address,
-            port=port,
-            sock=connection,
-            username="root",
-            key_filename=key_path,
-            allow_agent=False,
-            look_for_keys=False,
-            timeout=max(0.01, deadline - time.monotonic()),
-            auth_timeout=max(0.01, deadline - time.monotonic()),
-            banner_timeout=max(0.01, deadline - time.monotonic()),
-        )
-        transport = client.get_transport()
-        if transport is None:
-            raise paramiko.SSHException("no transport")
-        channel = transport.open_session(timeout=max(0.01, deadline - time.monotonic()))
-        try:
-            channel.settimeout(max(0.01, deadline - time.monotonic()))
-            channel.invoke_shell()  # The pinned command= runs; no exec request, no command line.
-            channel.sendall(raw)
-            channel.shutdown_write()
-            output = bytearray()
-            stderr = 0
-            while time.monotonic() < deadline:
-                if channel.recv_ready():
-                    output.extend(channel.recv(min(CHUNK, MAX_RESPONSE + 1 - len(output))))
-                    if len(output) > MAX_RESPONSE:
-                        raise ValueError("oversize")
-                    continue
-                if channel.recv_stderr_ready():
-                    stderr += len(channel.recv_stderr(CHUNK))
-                    if stderr > MAX_STDERR:
-                        raise ValueError("oversize")
-                    continue
-                if channel.exit_status_ready() and getattr(channel, "eof_received", False):
-                    if channel.recv_exit_status() != 0:
-                        raise ValueError("exit_status")
-                    return bytes(output)
-                if channel.closed:
-                    raise ValueError("closed")
-                time.sleep(0.01)
-            raise TimeoutError("deadline")
-        finally:
-            channel.close()
-    finally:
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
         client.close()
+
+    watchdog = threading.Timer(max(0.01, deadline - time.monotonic()), expire)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        return _converse(client, address, port, host_keys, key_path, raw, deadline)
+    except (OSError, EOFError, ValueError, paramiko.SSHException) as error:
+        if expired.is_set() and not isinstance(error, paramiko.BadHostKeyException | paramiko.AuthenticationException):
+            raise TimeoutError("deadline") from error
+        raise
+    finally:
+        watchdog.cancel()
+        client.close()
+
+
+def _converse(  # noqa: PLR0913 -- the exchange's inputs, unchanged
+    client: paramiko.SSHClient, address: str, port: int, host_keys: str, key_path: str, raw: bytes, deadline: float
+) -> bytes:
+    configure_strict_host_key_checking(client, host_keys=host_keys, hostnames=(address,), port=port)
+    connection = socket.create_connection((address, port), timeout=max(0.01, deadline - time.monotonic()))
+    client.connect(
+        hostname=address,
+        port=port,
+        sock=connection,
+        username="root",
+        key_filename=key_path,
+        allow_agent=False,
+        look_for_keys=False,
+        timeout=max(0.01, deadline - time.monotonic()),
+        auth_timeout=max(0.01, deadline - time.monotonic()),
+        banner_timeout=max(0.01, deadline - time.monotonic()),
+    )
+    transport = client.get_transport()
+    if transport is None:
+        raise paramiko.SSHException("no transport")
+    channel = transport.open_session(timeout=max(0.01, deadline - time.monotonic()))
+    try:
+        channel.settimeout(max(0.01, deadline - time.monotonic()))
+        channel.invoke_shell()  # The pinned command= runs; no exec request, no command line.
+        channel.sendall(raw)
+        channel.shutdown_write()
+        output = bytearray()
+        stderr = 0
+        while time.monotonic() < deadline:
+            if channel.recv_ready():
+                output.extend(channel.recv(min(CHUNK, MAX_RESPONSE + 1 - len(output))))
+                if len(output) > MAX_RESPONSE:
+                    raise ValueError("oversize")
+                continue
+            if channel.recv_stderr_ready():
+                stderr += len(channel.recv_stderr(CHUNK))
+                if stderr > MAX_STDERR:
+                    raise ValueError("oversize")
+                continue
+            if channel.exit_status_ready() and getattr(channel, "eof_received", False):
+                if channel.recv_exit_status() != 0:
+                    raise ValueError("exit_status")
+                return bytes(output)
+            if channel.closed:
+                raise ValueError("closed")
+            time.sleep(0.01)
+        raise TimeoutError("deadline")
+    finally:
+        channel.close()
 
 
 def helper_rpc(  # noqa: PLR0911 -- each refusal and uncertain outcome is named separately

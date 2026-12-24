@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -24,8 +26,11 @@ def _line(result: dict[str, Any], prefix: str = "SFTP_ALLOW_RESULT") -> bytes:
 
 
 class FakeChannel:
-    def __init__(self, output: bytes, *, status: int = 0, stderr: bytes = b"", hang: bool = False) -> None:
-        self.output, self.status, self.stderr, self.hang = output, status, stderr, hang
+    def __init__(
+        self, output: bytes, *, status: int = 0, stderr: bytes = b"", hang: bool = False, stall: str = ""
+    ) -> None:
+        self.output, self.status, self.stderr, self.hang, self.stall = output, status, stderr, hang, stall
+        self.released = threading.Event()  # set when the client is closed, as paramiko wakes its waiters
         self.sent = b""
         self.eof_received = not hang
         self.closed = False
@@ -34,10 +39,18 @@ class FakeChannel:
     def settimeout(self, _: float) -> None:
         return None
 
+    def _wait(self, stage: str) -> None:
+        # paramiko's own wait here has no timeout; only closing the transport releases it.
+        if self.stall == stage:
+            self.released.wait(timeout=5)  # bounded, so a missing watchdog fails instead of hanging
+            raise paramiko.SSHException("Channel closed.")
+
     def invoke_shell(self) -> None:
+        self._wait("shell")
         self.shell = True
 
     def sendall(self, raw: bytes) -> None:
+        self._wait("send")
         self.sent += raw
 
     def shutdown_write(self) -> None:
@@ -83,6 +96,7 @@ class HelperTransportTests(TestCase):
             client.connect.side_effect = channel
         else:
             client.get_transport.return_value.open_session.return_value = channel
+            client.close.side_effect = channel.released.set
         with (
             patch.object(transport.paramiko, "SSHClient", return_value=client),
             patch.object(transport.socket, "create_connection", return_value=MagicMock()),
@@ -114,6 +128,16 @@ class HelperTransportTests(TestCase):
     def test_a_refused_key_is_retriable_because_nothing_ran(self) -> None:
         result, _, _ = self.call(paramiko.AuthenticationException("no"))
         self.assertEqual(result.retriability, Retriability.RETRIABLE)
+
+    def test_a_stalled_shell_request_or_send_ends_at_the_deadline(self) -> None:
+        for stage in ("shell", "send"):
+            with self.subTest(stage=stage):
+                started = time.monotonic()
+                result, client, _ = self.call(FakeChannel(b"", stall=stage), deadline_seconds=0.2)
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual(result.retriability, Retriability.UNKNOWN)
+                self.assertIn("deadline", result.unwrap_err())
+                client.close.assert_called()
 
     def test_a_failure_after_sending_is_unknown(self) -> None:
         for channel, category in (

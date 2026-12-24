@@ -7,6 +7,10 @@ chokepoint, which checks the pair under one lock order, single writes and change
 
 from __future__ import annotations
 
+import io
+import json
+
+from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 
@@ -93,3 +97,36 @@ class PlatformEgressSettingTests(TestCase):
 
         self.assertTrue(outcome.is_err())
         self.assertEqual(SettingsService.get_setting(ADMIN), ["198.51.100.0/24", "2001:db8:10::/48"])
+
+    def test_a_change_set_with_json_encoded_lists_is_judged_on_the_stored_values(self) -> None:
+        SettingsService.update_setting(EGRESS, ["198.51.100.7/32"]).unwrap()
+        for admin, egress in (
+            ('["192.0.2.0/24"]', '["192.0.2.5/32"]'),
+            (["192.0.2.0/25"], '["192.0.2.6/32"]'),
+            ('["192.0.2.0/26"]', ["192.0.2.7/32"]),
+        ):
+            with self.subTest(admin=admin, egress=egress):
+                outcome = SettingsService.apply_change_set(
+                    {ADMIN: admin, EGRESS: egress}, {ADMIN: _baseline(ADMIN), EGRESS: _baseline(EGRESS)}
+                )
+                self.assertTrue(outcome.is_ok(), outcome)
+                self.assertEqual(SettingsService.get_setting(EGRESS), [json.loads(egress)[0] if isinstance(egress, str) else egress[0]])
+
+    def test_a_forced_reset_keeps_the_pair_while_an_sftp_node_needs_its_egress(self) -> None:
+        SettingsService.update_setting(EGRESS, ["198.51.100.7/32"]).unwrap()
+        VirtualminServer.objects.create(
+            hostname="sftp-reset.example.test",
+            api_username="praho-api",
+            last_health_check=timezone.now(),
+            security_policy_version=profiles.SFTP_PROFILE,
+        )
+        output = io.StringIO()
+        call_command("setup_default_settings", category="node-deployment", force=True, stdout=output)
+        self.assertEqual(SettingsService.get_setting(EGRESS), ["198.51.100.7/32"])
+        self.assertEqual(SettingsService.get_setting(ADMIN), ["198.51.100.0/24", "2001:db8:10::/48"])
+        self.assertIn("Kept", output.getvalue())
+
+    def test_a_forced_reset_without_an_sftp_node_resets_both(self) -> None:
+        SettingsService.update_setting(EGRESS, ["198.51.100.7/32"]).unwrap()
+        call_command("setup_default_settings", category="node-deployment", force=True, stdout=io.StringIO())
+        self.assertEqual((SettingsService.get_setting(ADMIN), SettingsService.get_setting(EGRESS)), ([], []))

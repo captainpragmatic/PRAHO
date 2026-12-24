@@ -212,6 +212,22 @@ def park_hardening(token: UUID) -> None:
     execution.save(update_fields=["status", "updated_at"])
 
 
+def _approved_inputs(server: VirtualminServer, proposals: list[str], profile: str) -> list[str]:
+    """The administrative networks, and on a customer SFTP profile its egress and helper key, still as approved."""
+    cidrs = sorted(node_admin_allowed_cidrs())
+    if [line for line in proposals if line.startswith("Administrative networks: ")] != [
+        "Administrative networks: " + ", ".join(cidrs)
+    ]:
+        raise ValidationError(_("Administrative networks differ from the approved preview."))
+    if has_customer_sftp(profile):
+        from .sftp_keys import reviewed_sftp_policy  # noqa: PLC0415 -- light module
+
+        # The egress and helper key the node was given were frozen from this preview; a change since then
+        # means the fresh inspection would judge the node against inputs it was never given.
+        reviewed_sftp_policy(proposals, _deployment_public_key(server))
+    return cidrs
+
+
 def complete_hardening(
     token: UUID,
     evidence: dict[str, object],
@@ -234,17 +250,13 @@ def complete_hardening(
     if server.security_operation != token or execution.status not in {"running", "needs_review"}:
         raise ValidationError(_("Hardening operation ownership changed."))
     proposals = cast("list[str]", execution.decision.review.evidence["proposed_changes"])
-    cidrs = sorted(node_admin_allowed_cidrs())
-    if [line for line in proposals if line.startswith("Administrative networks: ")] != [
-        "Administrative networks: " + ", ".join(cidrs)
-    ]:
-        raise ValidationError(_("Administrative networks differ from the approved preview."))
+    profile = selected_profile(server)
+    cidrs = _approved_inputs(server, proposals, profile)
     fingerprints = [
         line.removeprefix("Approved operator SSH key: ")
         for line in proposals
         if line.startswith("Approved operator SSH key: ")
     ]
-    profile = selected_profile(server)
     verify_evidence(
         evidence,
         server.api_username,
