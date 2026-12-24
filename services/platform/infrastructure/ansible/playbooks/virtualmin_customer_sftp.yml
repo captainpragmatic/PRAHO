@@ -109,7 +109,7 @@
               - "for f in /var/lib/praho/sftp/keys-backup-{{ sftp_keys_token }}/*; do [ -e \"$f\" ] && cp -p -- \"$f\" /root/.ssh/; done"
           changed_when: false
 
-        - name: Remove every stale record of the helper key
+        - name: Remove every stale helper record, a rotated key's included
           ansible.builtin.command:
             argv: "{{ ['/usr/local/libexec/praho-sftp-keys', 'remove-stale', sftp_allow_key_fingerprint, sftp_allow_key_line] + sftp_root_key_files }}"
           register: sftp_keys_removed

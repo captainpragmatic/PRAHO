@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,28 @@ FIELDS = {
 }
 ACCOUNT_FIELDS = {"domain_id", "user", "uid", "home", "networks"}
 NETWORK_FIELDS = {"cidr", "expires_at"}
+
+
+def _port(value: int) -> dict[str, object]:
+    return {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": value}}
+
+
+def _source(protocol: str, name: str) -> dict[str, object]:
+    return {"match": {"op": "==", "left": {"payload": {"protocol": protocol, "field": "saddr"}}, "right": f"@{name}"}}
+
+
+_SCOPE = {"family": "inet", "table": "praho_sftp"}
+# `nft -j -t list table inet praho_sftp` with handles and metainfo dropped: every object, field and rule
+# expression, in order. Anything else (another port, verdict, priority, set type or an added rule) is drift.
+TABLE_CONTRACT: list[dict[str, object]] = [
+    {"table": {"family": "inet", "name": "praho_sftp"}},
+    {"set": {**_SCOPE, "name": "allowed4", "type": "ipv4_addr", "flags": ["interval"]}},
+    {"set": {**_SCOPE, "name": "allowed6", "type": "ipv6_addr", "flags": ["interval"]}},
+    {"chain": {**_SCOPE, "name": "input", "type": "filter", "hook": "input", "prio": -5, "policy": "accept"}},
+    {"rule": {**_SCOPE, "chain": "input", "expr": [_port(2222), _source("ip", "allowed4"), {"return": None}]}},
+    {"rule": {**_SCOPE, "chain": "input", "expr": [_port(2222), _source("ip6", "allowed6"), {"return": None}]}},
+    {"rule": {**_SCOPE, "chain": "input", "expr": [_port(2222), {"reject": {"type": "tcp reset"}}]}},
+]
 
 
 class RefusedError(Exception):
@@ -402,13 +424,24 @@ def live_union() -> dict[int, list[str]]:
         members: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
         for entry in json.loads(result.stdout).get("nftables", []):
             for element in entry.get("set", {}).get("elem", []):
-                if isinstance(element, dict) and "prefix" in element:
-                    prefix = element["prefix"]
-                    members.append(ipaddress.ip_network(f"{prefix['addr']}/{prefix['len']}"))
-                elif isinstance(element, str):
-                    members.append(ipaddress.ip_network(element))
+                members.extend(_element_networks(element))
         found[version] = [str(item) for item in ipaddress.collapse_addresses(members)]
     return found
+
+
+def _element_networks(element: object) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """One set element as networks: an address, a prefix, or a range the kernel merged; anything else is drift."""
+    try:
+        if isinstance(element, str):
+            return [ipaddress.ip_network(element)]
+        if isinstance(element, dict) and set(element) == {"prefix"} and set(element["prefix"]) == {"addr", "len"}:
+            return [ipaddress.ip_network(f"{element['prefix']['addr']}/{element['prefix']['len']}")]
+        if isinstance(element, dict) and set(element) == {"range"} and len(element["range"]) == 2:  # noqa: PLR2004 -- first and last address
+            first, last = (ipaddress.ip_address(item) for item in element["range"])
+            return list(ipaddress.summarize_address_range(first, last))
+    except (TypeError, ValueError) as error:
+        raise UncertainError("set_element_shape") from error
+    raise UncertainError("set_element_shape")
 
 
 def include_refusal(text: str) -> str | None:
@@ -441,6 +474,10 @@ def apply_live(accounts: dict[str, Any], listener: bool) -> str:
     os.replace(staged, INCLUDE)
     if not listener:
         return "disabled"
+    # The allowlist is published either way; the listener runs only while the chroot and the table hold.
+    if reasons := [reason for reason in (home_refusal(accounts), table_refusal()) if reason]:
+        hold_listener(reasons)
+        return "drift"
     active = run([command("systemctl"), "is-active", "--quiet", UNIT]).returncode == 0
     DRIFT.unlink(missing_ok=True)
     if run([command("systemctl"), "reload" if active else "start", UNIT]).returncode:
@@ -449,6 +486,14 @@ def apply_live(accounts: dict[str, Any], listener: bool) -> str:
     if listening.returncode or not listening.stdout.strip():
         raise UncertainError("listener_not_listening")
     return "active"
+
+
+def hold_listener(reasons: list[str]) -> None:
+    """Record the drift and stop the listener; a stop that cannot be confirmed is uncertain."""
+    write_atomic(DRIFT, ",".join(reasons) + "\n")
+    run([command("systemctl"), "stop", UNIT])
+    if run([command("systemctl"), "is-active", "--quiet", UNIT]).returncode == 0:
+        raise UncertainError("listener_not_stopped")
 
 
 def verify_live(accounts: dict[str, Any]) -> None:
@@ -479,28 +524,36 @@ def _processes() -> dict[int, tuple[int, int, str]]:
     return found
 
 
-def _main_pid(processes: dict[int, tuple[int, int, str]]) -> int | None:
-    """The listener's daemon: the one process of its cgroup whose parent is outside it."""
-    roots = [
-        pid
-        for pid, (parent, _, cgroup) in processes.items()
-        if cgroup == CGROUP and processes.get(parent, (0, 0, ""))[2] != CGROUP
-    ]
-    return roots[0] if len(roots) == 1 else None
+def _main_pid(processes: dict[int, tuple[int, int, str]]) -> int:
+    """The listener daemon as systemd knows it (0 when stopped); a pid that is not in its cgroup is uncertain."""
+    shown = run([command("systemctl"), "show", "--property=MainPID", "--value", UNIT])
+    value = shown.stdout.strip()
+    if shown.returncode or not value.isdigit():
+        raise UncertainError("listener_pid_unknown")
+    main = int(value)
+    if main and processes.get(main, (0, 0, ""))[2] != CGROUP:
+        raise UncertainError("listener_pid_mismatch")
+    return main
 
 
 def connections() -> dict[int, set[int]]:
-    """Each connection (a direct child of the listener, in its cgroup) and the uids of its subtree."""
+    """Each connection in the listener's cgroup and the uids of its subtree.
+
+    A connection is a child of the daemon, or any process of the cgroup whose parent is outside it: a
+    session orphaned by a crashed daemon or an interrupted cleanup is still a session.
+    """
     processes = _processes()
     main = _main_pid(processes)
-    if main is None:
-        return {}
     children: dict[int, list[int]] = {}
+    roots: list[int] = []
     for pid, (parent, _, cgroup) in processes.items():
-        if cgroup == CGROUP:
-            children.setdefault(parent, []).append(pid)
+        if cgroup != CGROUP or pid == main:
+            continue
+        children.setdefault(parent, []).append(pid)
+        if parent == main or processes.get(parent, (0, 0, ""))[2] != CGROUP:
+            roots.append(pid)
     result: dict[int, set[int]] = {}
-    for connection in children.get(main, []):
+    for connection in roots:
         uids, stack = set(), [connection]
         while stack:
             pid = stack.pop()
@@ -538,7 +591,7 @@ def surviving(uids: set[int]) -> bool:
 
 def cleanup(state: dict[str, Any], *, preauth: bool) -> None:
     """Finish a recorded cleanup: nothing of the listed accounts may outlive it."""
-    uids = {int(uid) for uid in state.get("cleanup_users", {}).values()}
+    uids = _uids(state)
     if state.get("cleanup") != "pending":
         return
     for _ in range(5):
@@ -551,8 +604,23 @@ def cleanup(state: dict[str, Any], *, preauth: bool) -> None:
     raise UncertainError("session_survived")
 
 
+def _uids(state: dict[str, Any]) -> set[int]:
+    return {int(uid) for uids in state.get("cleanup_users", {}).values() for uid in uids}
+
+
 def grants(accounts: dict[str, Any]) -> dict[str, set[str]]:
     return {user: {network["cidr"] for network in entry["networks"]} for user, entry in accounts.items()}
+
+
+def _identities(user: str, *entries: dict[str, Any] | None) -> list[int]:
+    """Every uid that may hold this username's sessions: the recorded ones and whoever NSS names now.
+
+    AllowUsers matches the name, so a recreated account under the same name could log in on the old grants.
+    """
+    uids = {entry["uid"] for entry in entries if entry is not None}
+    with suppress(KeyError):
+        uids.add(pwd.getpwnam(user).pw_uid)
+    return sorted(uid for uid in uids if uid >= MIN_UID)
 
 
 def recover(listener: bool) -> None:
@@ -561,7 +629,7 @@ def recover(listener: bool) -> None:
     current = applied_state()
     if pending is not None:
         apply_live(current["accounts"], listener)
-        exposed = {int(uid) for uid in pending.get("cleanup_users", {}).values()}
+        exposed = _uids(pending)
         end_connections(uids=exposed, preauth=True)
         if surviving(exposed):
             raise UncertainError("session_survived")
@@ -569,27 +637,42 @@ def recover(listener: bool) -> None:
     cleanup(current, preauth=True)
 
 
-def transition(
-    new_accounts: dict[str, Any], *, generation: int, request_digest: str, listener: bool, reason: str
+def transition(  # noqa: PLR0913 -- one transition record
+    new_accounts: dict[str, Any],
+    *,
+    generation: int,
+    request_digest: str,
+    listener: bool,
+    reason: str,
+    omitted: list[dict[str, str]],
 ) -> dict[str, Any]:
-    """Record, publish, verify, promote, then end the sessions the change takes away."""
+    """Record, publish, verify, promote, then end the sessions the change takes away.
+
+    An account changes when its grants or its uid change; a uid change takes everything from the old
+    identity, so it is cleaned up like a removal.
+    """
     current = applied_state()
-    old, new = grants(current["accounts"]), grants(new_accounts)
-    changed = {user for user in set(old) | set(new) if old.get(user, set()) != new.get(user, set())}
-    shrunk = {user for user in changed if not new.get(user, set()) >= old.get(user, set())}
-    uid_of = {user: entry["uid"] for user, entry in {**current["accounts"], **new_accounts}.items()}
-    write_atomic(
-        PENDING,
-        canonical({"generation": generation, "cleanup_users": {user: uid_of[user] for user in sorted(changed)}}),
-    )
+    before, after = current["accounts"], new_accounts
+    old, new = grants(before), grants(after)
+    changed, shrunk = {}, {}
+    for user in sorted(set(old) | set(new)):
+        replaced = user in before and user in after and before[user]["uid"] != after[user]["uid"]
+        if old.get(user, set()) == new.get(user, set()) and not replaced:
+            continue
+        identities = _identities(user, before.get(user), after.get(user))
+        changed[user] = identities
+        if replaced or not new.get(user, set()) >= old.get(user, set()):
+            shrunk[user] = identities
+    write_atomic(PENDING, canonical({"generation": generation, "cleanup_users": changed}))
     state_listener = apply_live(new_accounts, listener)
     verify_live(new_accounts)
     state = {
         "generation": generation,
         "digest": request_digest,
         "accounts": new_accounts,
+        "omitted": omitted,
         "cleanup": "pending" if shrunk else "done",
-        "cleanup_users": {user: uid_of[user] for user in sorted(shrunk)},
+        "cleanup_users": shrunk,
         "reason": reason,
     }
     write_atomic(APPLIED, canonical(state))
@@ -628,10 +711,16 @@ def apply(request: dict[str, Any]) -> dict[str, Any]:
     if generation == current["generation"]:
         if request_digest != current["digest"]:
             return {"status": "generation_conflict", "applied_generation": current["generation"]}
-        return receipt(current, omitted=[], listener=listener_state(settings["listener"]))
+        # A lost reply is retried with the same payload: it gets the original report back.
+        return receipt(current, omitted=current.get("omitted", []), listener=listener_state(settings["listener"]))
     accounts, omitted = accept(request, allow_private=settings["allow_private"], now=time.time())
     state = transition(
-        accounts, generation=generation, request_digest=request_digest, listener=settings["listener"], reason="push"
+        accounts,
+        generation=generation,
+        request_digest=request_digest,
+        listener=settings["listener"],
+        reason="push",
+        omitted=omitted,
     )
     return receipt(state, omitted=omitted, listener=state["listener"])
 
@@ -668,6 +757,10 @@ def drop_user(request: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "user": user, "dropped": True}
 
 
+def owner_of(path: Path) -> int:
+    return path.lstat().st_uid
+
+
 def home_refusal(accounts: dict[str, Any]) -> str | None:
     """The shared /home chroot holds only because no home is open to other tenants."""
     for entry in HOME.iterdir() if HOME.is_dir() else []:
@@ -677,14 +770,28 @@ def home_refusal(accounts: dict[str, Any]) -> str | None:
         if mode & stat.S_IRWXO:
             return f"home_mode:{entry.name}"
     for user, account in accounts.items():
-        home = HOME / user
         try:
-            owner = home.lstat().st_uid
+            owner = owner_of(HOME / user)
         except OSError:
             return f"home_missing:{user}"
         if owner != account["uid"]:
             return f"home_owner:{user}"
     return None
+
+
+def table_projection(entries: list[object]) -> list[object]:
+    """The listing without what changes on every load: handles and the version banner."""
+    projected: list[object] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or len(entry) != 1:
+            return [entry]
+        ((kind, body),) = entry.items()
+        if kind == "metainfo":
+            continue
+        projected.append(
+            {kind: {key: value for key, value in body.items() if key != "handle"}} if isinstance(body, dict) else entry
+        )
+    return projected
 
 
 def table_refusal() -> str | None:
@@ -695,28 +802,33 @@ def table_refusal() -> str | None:
         entries = json.loads(result.stdout)["nftables"]
     except (ValueError, KeyError, TypeError):
         return "table_unreadable"
-    chains = [entry["chain"] for entry in entries if "chain" in entry]
-    rules = [entry["rule"] for entry in entries if "rule" in entry]
-    sets = sorted(entry["set"]["name"] for entry in entries if "set" in entry)
-    if sets != sorted(SETS.values()) or len(chains) != 1 or chains[0].get("hook") != "input" or len(rules) != 3:  # noqa: PLR2004 -- the two returns and the reject
+    if not isinstance(entries, list) or table_projection(entries) != TABLE_CONTRACT:
         return "table_shape"
     return None
 
 
-def check(*, include_only: bool) -> int:
-    """The minute check: identities, expiry, homes, both layers. Drift stops the listener; it never repairs."""
-    if include_only:
-        if (
-            not INCLUDE.is_file()
-            or stat.S_IMODE(INCLUDE.stat().st_mode) != INCLUDE_MODE
-            or INCLUDE.stat().st_uid != os.geteuid()
-        ):
-            print("praho-sftp-allow: include_missing", file=sys.stderr)
-            return 1
-        if reason := include_refusal(INCLUDE.read_text()):
-            print(f"praho-sftp-allow: {reason}", file=sys.stderr)
-            return 1
-        return 0
+def include_check() -> int:
+    """The listener's start and reload pre-step. Lock-free and read-only: apply runs it while holding the lock,
+    and the include it reads is only ever replaced whole by a rename."""
+    reason = None
+    if DRIFT.exists():
+        reason = "drift_recorded"
+    elif (
+        not INCLUDE.is_file()
+        or stat.S_IMODE(INCLUDE.stat().st_mode) != INCLUDE_MODE
+        or INCLUDE.stat().st_uid != os.geteuid()
+    ):
+        reason = "include_missing"
+    else:
+        reason = include_refusal(INCLUDE.read_text())
+    if reason:
+        print(f"praho-sftp-allow: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _local_review() -> list[str]:
+    """Undo, revoke and compare; the reasons the listener must stop, if any."""
     settings = policy()
     recover(settings["listener"])
     current = applied_state()
@@ -734,6 +846,7 @@ def check(*, include_only: bool) -> int:
             request_digest=current["digest"],
             listener=settings["listener"],
             reason="local_revoke",
+            omitted=current.get("omitted", []),
         )
     reasons = [
         reason
@@ -745,17 +858,26 @@ def check(*, include_only: bool) -> int:
         if reason
     ]
     if not reasons:
-        try:
-            verify_live(kept)
-        except UncertainError as drift:
-            reasons.append(str(drift))
-    if reasons:
-        write_atomic(DRIFT, ",".join(reasons) + "\n")
-        if settings["listener"]:
-            run([command("systemctl"), "stop", UNIT])
-        print("praho-sftp-allow: drift " + ",".join(reasons), file=sys.stderr)
-        return 1
-    return 0
+        verify_live(kept)
+    return reasons
+
+
+def check() -> int:
+    """The minute check: identities, expiry, homes, both layers. It never repairs; anything it cannot
+    finish or confirm stops the listener, whatever the policy file says."""
+    try:
+        reasons = _local_review()
+    except (RefusedError, UncertainError, OSError, subprocess.SubprocessError, ValueError) as error:
+        reasons = [f"check_failed:{error}"]
+    if not reasons:
+        return 0
+    print("praho-sftp-allow: drift " + ",".join(reasons), file=sys.stderr)
+    try:
+        hold_listener(reasons)
+    except (UncertainError, OSError, subprocess.SubprocessError) as error:
+        print(f"praho-sftp-allow: listener stop unconfirmed {error}", file=sys.stderr)
+        return 75
+    return 1
 
 
 def boot() -> int:
@@ -793,9 +915,11 @@ def emit(result: dict[str, Any]) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if argv[1:2] == ["check"] and argv[2:] in ([], ["--include"]):
+    if argv[1:] == ["check", "--include"]:
+        return include_check()
+    if argv[1:] == ["check"]:
         with locked():
-            return check(include_only=argv[2:] == ["--include"])
+            return check()
     if argv[1:] == ["boot"]:
         return boot()
     if len(argv) != 1:
@@ -811,7 +935,7 @@ def main(argv: list[str]) -> int:
             elif request["mode"] == "drop-user":
                 emit(drop_user(request))
             else:
-                emit({"status": "ok" if check(include_only=False) == 0 else "drift"})
+                emit({"status": "ok" if check() == 0 else "drift"})
     except RefusedError as refusal:
         emit({"status": "refused", "reason": str(refusal)})
     except (UncertainError, OSError, subprocess.SubprocessError, ValueError) as error:

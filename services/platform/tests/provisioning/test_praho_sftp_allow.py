@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -32,6 +33,28 @@ NOW = 1_900_000_000
 LATER = NOW + 86_400
 CGROUP = "0::/system.slice/sshd-sftp.service"
 OTHER_CGROUP = "0::/system.slice/php8.5-fpm.service"
+# `nft -j -t list table inet praho_sftp` from nftables 1.0.6 after loading the planned table, verbatim.
+PROBE_TABLE = json.loads(
+    '{"nftables": [{"metainfo": {"version": "1.0.6", "release_name": "Lester Gooch #5", "json_schema_version": 1}},'
+    ' {"table": {"family": "inet", "name": "praho_sftp", "handle": 1}},'
+    ' {"set": {"family": "inet", "name": "allowed4", "table": "praho_sftp", "type": "ipv4_addr", "handle": 2,'
+    ' "flags": ["interval"]}},'
+    ' {"set": {"family": "inet", "name": "allowed6", "table": "praho_sftp", "type": "ipv6_addr", "handle": 3,'
+    ' "flags": ["interval"]}},'
+    ' {"chain": {"family": "inet", "table": "praho_sftp", "name": "input", "handle": 1, "type": "filter",'
+    ' "hook": "input", "prio": -5, "policy": "accept"}},'
+    ' {"rule": {"family": "inet", "table": "praho_sftp", "chain": "input", "handle": 4, "expr": ['
+    '{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 2222}},'
+    ' {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@allowed4"}},'
+    ' {"return": null}]}},'
+    ' {"rule": {"family": "inet", "table": "praho_sftp", "chain": "input", "handle": 5, "expr": ['
+    '{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 2222}},'
+    ' {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": "@allowed6"}},'
+    ' {"return": null}]}},'
+    ' {"rule": {"family": "inet", "table": "praho_sftp", "chain": "input", "handle": 6, "expr": ['
+    '{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 2222}},'
+    ' {"reject": {"type": "tcp reset"}}]}}]}'
+)
 
 FAKE_NFT = r'''
 import json, os, re, sys
@@ -60,18 +83,17 @@ elif args[:4] == ["-j", "list", "set", "inet"]:
     if not state["table"]:
         sys.exit(1)
     elems = []
-    for member in state[args[5]]:
-        address, length = member.split("/")
-        elems.append({"prefix": {"addr": address, "len": int(length)}})
+    for member in state[args[5]] + state.get("raw_" + args[5], []):
+        if isinstance(member, dict):
+            elems.append(member)  # a raw element shape, as a kernel might report it
+        else:
+            address, length = member.split("/")
+            elems.append({"prefix": {"addr": address, "len": int(length)}})
     print(json.dumps({"nftables": [{"set": {"name": args[5], "elem": elems}}]}))
 elif args[:5] == ["-j", "-t", "list", "table", "inet"]:
     if not state["table"]:
         sys.exit(1)
-    rules = [{"rule": {}}] * state.get("rules", 3)
-    print(json.dumps({"nftables": [
-        {"table": {"name": "praho_sftp"}},
-        {"set": {"name": "allowed4"}}, {"set": {"name": "allowed6"}},
-        {"chain": {"name": "input", "hook": "input"}}, *rules]}))
+    print(json.dumps(state.get("listing") or json.load(open(os.path.join(os.environ["FAKE_ROOT"], "probe.json")))))
 else:
     sys.exit(2)
 '''
@@ -88,6 +110,14 @@ open(os.path.join(root, "systemctl.log"), "a").write(" ".join(sys.argv[1:]) + "\
 state = os.path.join(root, "unit-active")
 if sys.argv[1] == "is-active":
     sys.exit(0 if os.path.exists(state) else 3)
+if sys.argv[1] == "show":
+    mainpid = os.path.join(root, "mainpid")
+    if os.path.exists(os.path.join(root, "show-fail")):
+        sys.exit(1)
+    print(open(mainpid).read().strip() if os.path.exists(mainpid) else "0")
+    sys.exit(0)
+if sys.argv[1] == "stop" and os.path.exists(os.path.join(root, "stop-fail")):
+    sys.exit(1)
 if sys.argv[1] in ("start", "reload"):
     open(state, "w").close()
 elif sys.argv[1] == "stop" and os.path.exists(state):
@@ -115,15 +145,22 @@ class FakeNode:
             (self.root / directory).mkdir(parents=True)
         self.users: dict[str, pwd.struct_passwd] = {}
         self.killed: list[int] = []
+        self.pre_steps: list[int] = []
+        self.home_owners: dict[str, int] = {}
         self.policy(listener=False)
+        (self.root / "probe.json").write_text(json.dumps(PROBE_TABLE))
 
     def policy(self, *, listener: bool, allow_private: bool = False) -> None:
         (self.root / "etc/praho-sftp/policy.json").write_text(
             json.dumps({"listener": listener, "allow_private": allow_private})
         )
 
-    def table(self) -> None:
-        (self.root / "nft.json").write_text(json.dumps({"table": True, "allowed4": [], "allowed6": []}))
+    def table(self, **extra: object) -> None:
+        (self.root / "nft.json").write_text(json.dumps({"table": True, "allowed4": [], "allowed6": [], **extra}))
+
+    def nft_state(self, **changes: object) -> None:
+        state = json.loads((self.root / "nft.json").read_text())
+        (self.root / "nft.json").write_text(json.dumps({**state, **changes}))
 
     def owner(self, user: str, uid: int, domain_id: str, **fields: str) -> dict[str, Any]:
         home = f"/home/{user}"
@@ -132,12 +169,17 @@ class FakeNode:
             "".join(f"{key}={value}\n" for key, value in values.items())
         )
         (self.root / "home" / user).mkdir(mode=0o750, exist_ok=True)
+        self.home_owners[user] = uid
         self.users[user] = pwd.struct_passwd((user, "x", uid, uid, "Hosting account", home, "/bin/false"))
         return {"domain_id": domain_id, "user": user, "uid": uid, "home": home}
 
     def reassign(self, user: str, uid: int) -> None:
         """The same username, now another Unix account."""
         self.users[user] = pwd.struct_passwd((user, "x", uid, uid, "Hosting account", f"/home/{user}", "/bin/false"))
+
+    def daemon(self, pid: int) -> None:
+        """The listener's MainPID as systemd reports it."""
+        (self.root / "mainpid").write_text(f"{pid}\n")
 
     def process(self, pid: int, parent: int, uid: int, cgroup: str = CGROUP) -> None:
         entry = self.root / "proc" / str(pid)
@@ -184,14 +226,37 @@ class HelperTestCase(SimpleTestCase):
         assert spec is not None and spec.loader is not None
         self.helper: ModuleType = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.helper)
+        # Relocate explicitly, whatever the euid: the helper ignores the relocation variables as root, and a
+        # root test run must still never touch the real /var/lib/praho, /run/praho or the real binaries.
+        for name in (
+            "STATE", "INCLUDE", "APPLIED", "PENDING", "DRIFT", "POLICY", "SSHD_CONFIG", "TABLE_FILE", "DOMAINS",
+            "HOME", "PROC", "LOCK",
+        ):
+            original = getattr(self.helper, name)
+            relocated = self.node.root / original.relative_to(self.helper.ROOT)
+            patcher = patch.object(self.helper, name, relocated)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        write_atomic = self.helper.write_atomic
+
+        def confined_write(target: Path, content: str, mode: int = 0o600) -> None:
+            assert Path(target).is_relative_to(self.node.root), target
+            write_atomic(target, content, mode)
+
         # The fakes inherit FAKE_ROOT through the helper's own argv; its clean environment drops it.
         def run(argv: list[str], *, stdin: str = "", timeout: int = 30) -> Any:
+            assert Path(argv[0]).parent == self.node.bin, argv
+            if argv[1:] in (["start", self.helper.UNIT], ["reload", self.helper.UNIT]) and not self.pre_step():
+                return subprocess.CompletedProcess(argv, 1, "", "pre-step refused")
             return subprocess.run(  # noqa: S603 -- test fakes only
                 argv, input=stdin, capture_output=True, text=True, timeout=timeout, check=False,
                 env={"FAKE_ROOT": str(self.node.root), "PATH": os.environ.get("PATH", "")},
             )
 
         for target, replacement in (
+            ("command", lambda name: str(self.node.bin / name)),
+            ("owner_of", self._owner_of),
+            ("write_atomic", confined_write),
             ("run", run),
             ("time", type("Clock", (), {"time": staticmethod(lambda: NOW), "sleep": staticmethod(lambda _: None)})),
         ):
@@ -205,6 +270,27 @@ class HelperTestCase(SimpleTestCase):
             patcher = patch(target, side_effect=replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def pre_step(self) -> bool:
+        """The unit's ExecStartPre/ExecReload, `praho-sftp-allow check --include`, run while apply holds the lock.
+
+        It runs on another thread with its own lock file description, as systemd's child would; a pre-step
+        that waited for the lock would time out here instead of hanging the test.
+        """
+        outcome: list[int] = []
+        worker = threading.Thread(
+            target=lambda: outcome.append(self.helper.main(["praho-sftp-allow", "check", "--include"])), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive(), "the listener pre-step waited for the helper's own lock")
+        self.node.pre_steps.append(outcome[0])
+        return outcome[0] == 0
+
+    def _owner_of(self, path: Path) -> int:
+        """Home ownership as the fake node records it; the test process cannot chown."""
+        path.lstat()
+        return self.node.home_owners.get(path.name, os.getuid())
 
     def _getpwnam(self, user: str) -> pwd.struct_passwd:
         if user not in self.node.users:
@@ -381,6 +467,7 @@ class SessionTests(HelperTestCase):
         self.node.table()
         self.a = self.node.owner("ab", 1001, "11")
         self.b = self.node.owner("abc", 1002, "12")
+        self.node.daemon(500)
         self.node.process(500, 1, 0)  # the listener daemon
         self.node.process(501, 500, 0)  # A's connection: the root monitor
         self.node.process(502, 501, 1001)  # A's session
@@ -412,7 +499,7 @@ class SessionTests(HelperTestCase):
     def test_an_interrupted_transition_is_undone_and_its_sessions_ended_before_the_next(self) -> None:
         self.push(1, {**self.a, "networks": []})
         # A transition to generation 2 was recorded and published, then the helper died before promotion.
-        self.helper.write_atomic(self.helper.PENDING, json.dumps({"generation": 2, "cleanup_users": {"ab": 1001}}))
+        self.helper.write_atomic(self.helper.PENDING, json.dumps({"generation": 2, "cleanup_users": {"ab": [1001]}}))
         (self.node.root / "nft.json").write_text(json.dumps({"table": True, "allowed4": ["86.120.14.0/24"], "allowed6": []}))
         self.node.killed.clear()
         _, result = self.request({"mode": "read", "schema": 1})
@@ -505,3 +592,197 @@ class ListenerAndCheckTests(HelperTestCase):
             self.assertEqual(self.helper.main(["praho-sftp-allow", "boot"]), 0)
         self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])
         self.assertEqual(self.node.include(), "AllowUsers examplecom@86.120.15.0/24\n")
+
+
+class HarnessConfinementTests(HelperTestCase):
+    def test_every_path_and_command_is_inside_the_fake_node_and_root_ignores_relocation(self) -> None:
+        for name in ("STATE", "INCLUDE", "APPLIED", "PENDING", "DRIFT", "POLICY", "TABLE_FILE", "HOME", "PROC", "LOCK"):
+            with self.subTest(name=name):
+                self.assertTrue(getattr(self.helper, name).is_relative_to(self.node.root))
+        self.assertEqual(Path(self.helper.command("nft")).parent, self.node.bin)
+        spec = importlib.util.spec_from_file_location("praho_sftp_allow_as_root", HELPER)
+        assert spec is not None and spec.loader is not None
+        as_root = importlib.util.module_from_spec(spec)
+        with patch("os.geteuid", return_value=0):
+            spec.loader.exec_module(as_root)
+        self.assertEqual(as_root.STATE, Path("/var/lib/praho/sftp"))
+        self.assertEqual(as_root.command("nft"), "/usr/sbin/nft")
+
+
+class TableContractTests(HelperTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.node.table()
+
+    def test_the_planned_table_as_nft_lists_it_is_the_contract(self) -> None:
+        self.assertEqual(self.helper.table_projection(PROBE_TABLE["nftables"]), self.helper.TABLE_CONTRACT)
+        self.assertIsNone(self.helper.table_refusal())
+
+    def test_each_essential_field_of_the_table_is_checked(self) -> None:
+        def mutated(change: Any) -> dict[str, Any]:
+            listing = json.loads(json.dumps(PROBE_TABLE))
+            change(listing["nftables"])
+            return listing
+
+        def rule(entries: list[Any], index: int) -> list[Any]:
+            return entries[5 + index]["rule"]["expr"]
+
+        for label, change in (
+            ("port", lambda e: rule(e, 2)[0]["match"].update(right=22)),
+            ("verdict", lambda e: rule(e, 2).__setitem__(1, {"accept": None})),
+            ("set reference", lambda e: rule(e, 0)[1]["match"].update(right="@allowed6")),
+            ("source field", lambda e: rule(e, 1)[1]["match"]["left"]["payload"].update(field="daddr")),
+            ("priority", lambda e: e[4]["chain"].update(prio=10)),
+            ("hook", lambda e: e[4]["chain"].update(hook="forward")),
+            ("policy", lambda e: e[4]["chain"].update(policy="drop")),
+            ("set type", lambda e: e[2]["set"].update(type="ipv6_addr")),
+            ("set flags", lambda e: e[3]["set"].update(flags=["interval", "timeout"])),
+            ("extra rule", lambda e: e.append(e[7])),
+            ("rule order", lambda e: e.__setitem__(slice(5, 8), [e[7], e[5], e[6]])),
+            ("extra chain", lambda e: e.append({"chain": {**e[4]["chain"], "name": "other"}})),
+        ):
+            with self.subTest(change=label):
+                self.node.nft_state(listing=mutated(change))
+                self.assertEqual(self.helper.table_refusal(), "table_shape")
+
+    def test_a_merged_range_is_read_back_and_an_unknown_element_is_uncertain(self) -> None:
+        self.node.nft_state(raw_allowed4=[{"range": ["86.120.14.7", "86.120.14.8"]}])
+        self.assertEqual(self.helper.live_union()[4], ["86.120.14.7/32", "86.120.14.8/32"])
+        self.node.nft_state(raw_allowed4=[{"elem": {"val": "86.120.14.7", "timeout": 30}}])
+        with self.assertRaises(self.helper.UncertainError):
+            self.helper.live_union()
+        code, result = self.request({"mode": "read", "schema": 1})
+        self.assertEqual((code, result), (75, None))
+
+
+class IdentityAndRetryTests(HelperTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.node.table()
+        self.a = self.node.owner("ab", 1001, "11")
+        self.node.daemon(500)
+        self.node.process(500, 1, 0)
+        self.node.process(501, 500, 0)
+        self.node.process(502, 501, 1001)  # a session of the old ab
+
+    def test_a_recreated_account_with_unchanged_grants_ends_the_old_identitys_sessions(self) -> None:
+        grants = [network("86.120.14.0/24")]
+        self.push(1, {**self.a, "networks": grants})
+        self.node.reassign("ab", 1501)
+        self.node.killed.clear()
+        _, result = self.push(2, {**self.a, "uid": 1501, "networks": grants})
+        self.assertEqual((result["status"], result["cleanup"]), ("ok", "done"))
+        self.assertIn(502, self.node.killed)
+        self.assertEqual(json.loads(self.helper.APPLIED.read_text())["cleanup_users"], {"ab": [1001, 1501]})
+
+    def test_a_recreated_account_with_fewer_grants_keeps_both_uids_for_cleanup(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.0/24"), network("86.120.15.0/24")]})
+        self.node.reassign("ab", 1501)
+        with patch.object(self.helper, "cleanup"):
+            self.push(2, {**self.a, "uid": 1501, "networks": [network("86.120.14.0/24")]})
+        state = json.loads(self.helper.APPLIED.read_text())
+        self.assertEqual((state["cleanup"], state["cleanup_users"]), ("pending", {"ab": [1001, 1501]}))
+        self.node.killed.clear()
+        self.request({"mode": "check", "schema": 1})
+        self.assertIn(502, self.node.killed)
+
+    def test_an_identical_retry_returns_the_original_omissions(self) -> None:
+        payload = {**self.a, "networks": [network("10.0.0.0/24")]}
+        _, first = self.push(1, payload)
+        _, retry = self.push(1, payload)
+        self.assertEqual(first["omitted"], [{"user": "ab", "reason": "network_private"}])
+        self.assertEqual(retry["omitted"], first["omitted"])
+
+    def test_an_orphaned_listener_session_is_still_a_session(self) -> None:
+        self.node.process(530, 1, 1001)  # its monitor died; the session was reparented, still in the cgroup
+        self.push(1, {**self.a, "networks": [network("86.120.14.0/24")]})
+        self.node.killed.clear()
+        _, result = self.push(2, {**self.a, "networks": []})
+        self.assertEqual(result["cleanup"], "done")
+        self.assertIn(530, self.node.killed)
+
+    def test_an_unknown_or_foreign_main_pid_keeps_cleanup_pending(self) -> None:
+        self.node.process(600, 1, 1001, OTHER_CGROUP)
+        self.push(1, {**self.a, "networks": [network("86.120.14.0/24")]})
+        (self.node.root / "show-fail").touch()
+        for fault in ("unknown", "foreign"):
+            with self.subTest(fault=fault):
+                code, _ = self.push(2, {**self.a, "networks": []})
+                self.assertEqual(code, 75)
+                self.assertEqual(json.loads(self.helper.APPLIED.read_text())["cleanup"], "pending")
+                self.assertTrue((self.node.root / "proc/502").exists())
+                (self.node.root / "show-fail").unlink(missing_ok=True)
+                self.node.daemon(600)  # a pid outside the listener's cgroup
+        self.node.daemon(500)
+        _, result = self.push(2, {**self.a, "networks": []})
+        self.assertEqual((result["status"], result["cleanup"]), ("ok", "done"))
+        self.assertFalse((self.node.root / "proc/502").exists())
+
+
+class FailClosedListenerTests(HelperTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.node.table()
+        self.node.policy(listener=True)
+        self.a = self.node.owner("examplecom", 1001, "11")
+
+    def later(self) -> Any:
+        return patch.object(
+            self.helper,
+            "time",
+            type("Clock", (), {"time": staticmethod(lambda: NOW + 60), "sleep": staticmethod(lambda _: None)}),
+        )
+
+    def test_the_listener_pre_step_runs_while_apply_holds_the_lock(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.push(2, {**self.a, "networks": [network("86.120.14.8/32")]})
+        self.assertEqual(self.node.pre_steps, [0, 0])
+        self.assertEqual([call.split()[0] for call in self.node.calls() if call.startswith(("start", "reload"))], ["start", "reload"])
+
+    def test_a_revoke_that_cannot_be_applied_stops_the_listener_and_keeps_it_stopped(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32", NOW + 30)]})
+        self.assertTrue((self.node.root / "unit-active").exists())
+        self.node.nft_state(table=False)
+        with self.later():
+            self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertTrue(self.helper.DRIFT.exists())
+        # Someone starts it by hand; the pending transition still cannot be recovered, and the next check stops it.
+        (self.node.root / "unit-active").touch()
+        self.assertTrue(self.helper.PENDING.exists())
+        with self.later():
+            self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertEqual(self.helper.include_check(), 1)
+
+    def test_a_listener_that_will_not_stop_is_uncertain(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.node.nft_state(table=False)
+        (self.node.root / "stop-fail").touch()
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 75)
+
+    def test_a_policy_file_that_cannot_be_read_still_stops_on_drift(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.helper.POLICY.write_text("{")
+        self.node.nft_state(table=False)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+
+    def test_a_push_after_home_drift_publishes_the_list_but_keeps_the_listener_stopped(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        (self.node.root / "home/examplecom").chmod(0o755)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        _, result = self.push(2, {**self.a, "networks": [network("86.120.14.8/32")]})
+        self.assertEqual((result["status"], result["listener"]), ("ok", "drift"))
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.14.8/32"])
+        self.assertIn("home_mode:examplecom", self.helper.DRIFT.read_text())
+        (self.node.root / "home/examplecom").chmod(0o750)
+        _, result = self.push(3, {**self.a, "networks": [network("86.120.14.8/32")]})
+        self.assertEqual(result["listener"], "active")
+
+    def test_a_home_owned_by_someone_else_holds_the_listener(self) -> None:
+        self.node.home_owners["examplecom"] = 1009
+        _, result = self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.assertEqual(result["listener"], "drift")
+        self.assertIn("home_owner:examplecom", self.helper.DRIFT.read_text())

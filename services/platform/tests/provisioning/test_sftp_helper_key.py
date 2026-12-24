@@ -27,6 +27,7 @@ PLAYBOOKS = Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbo
 CHECKER = PLAYBOOKS / "files/praho-sftp-keys.py"
 KEY = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"H" * 32).decode()
 CONTROLLER = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"C" * 32).decode()
+PREVIOUS = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"P" * 32).decode()
 EGRESS = ["198.51.100.7/32"]
 
 
@@ -87,6 +88,24 @@ class KeyCheckerTests(SimpleTestCase):
         self.assertEqual(self.primary.read_text(), CONTROLLER + " ops\n")
         self.assertEqual(self.secondary.read_text(), "")
 
+    def test_a_rotated_key_leaves_no_record_of_the_previous_one(self) -> None:
+        previous = sftp_keys.helper_key_line(PREVIOUS, EGRESS)
+        self.assertNotEqual(self.checker.fingerprint_of(previous), self.fingerprint)
+        self.primary.write_text(CONTROLLER + " ops\n" + previous + "\n")
+        self.secondary.write_text(previous.replace("restrict,", "", 1) + "\n")
+        report = self.run_checker("inspect")
+        self.assertEqual((report["exact"], report["stale"], report["conflict"]), (0, 2, 0))
+        self.assertTrue(self.run_checker("remove-stale")["changed"])
+        self.primary.write_text(self.primary.read_text() + self.expected + "\n")
+        report = self.run_checker("inspect")
+        self.assertEqual((report["exact"], report["stale"], report["conflict"]), (1, 0, 0))
+        self.assertEqual(self.primary.read_text(), CONTROLLER + " ops\n" + self.expected + "\n")
+        self.assertEqual(self.secondary.read_text(), "")
+
+    def test_a_quoted_option_with_spaces_does_not_hide_a_helper_record(self) -> None:
+        self.primary.write_text(f'from="198.51.100.7/32, 203.0.113.9",command="/usr/local/sbin/praho-sftp-allow" {PREVIOUS}\n')
+        self.assertEqual(self.run_checker("inspect")["stale"], 1)
+
     def test_an_unparsable_record_is_reported(self) -> None:
         self.primary.write_text('restrict,command="unterminated ' + KEY + "\n")
         self.assertEqual(self.run_checker("inspect")["unparsable"], 1)
@@ -113,7 +132,7 @@ class HelperKeyPlaybookTests(SimpleTestCase):
             [
                 "Keep a copy of root's key files",
                 "Arm the timed restore of root's key files",
-                "Remove every stale record of the helper key",
+                "Remove every stale helper record, a rotated key's included",
                 "Install the pinned helper record",
                 "Require exactly one exact record of the helper key",
                 "Prove a fresh controller connection after the key change",
