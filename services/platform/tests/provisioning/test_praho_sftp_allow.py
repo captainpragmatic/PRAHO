@@ -108,10 +108,10 @@ import json, os, sys
 root = os.environ["FAKE_ROOT"]
 open(os.path.join(root, "systemctl.log"), "a").write(" ".join(sys.argv[1:]) + "\n")
 state = os.path.join(root, "unit-active")
+if os.path.exists(os.path.join(root, "bus-fail")) and sys.argv[1] in ("show", "stop", "is-active"):
+    sys.exit(1)  # the manager cannot be reached: no answer is an answer, and is-active's 1 is not "inactive"
 if sys.argv[1] == "is-active":
     sys.exit(0 if os.path.exists(state) else 3)
-if os.path.exists(os.path.join(root, "bus-fail")) and sys.argv[1] in ("show", "stop", "is-active"):
-    sys.exit(1)  # the manager cannot be reached: no answer is an answer
 if sys.argv[1] == "show" and "--property=ActiveState" in sys.argv:
     print("active" if os.path.exists(state) else "inactive")
     sys.exit(0)
@@ -834,6 +834,28 @@ class FailClosedListenerTests(HelperTestCase):
         self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
         self.assertFalse((self.node.root / "unit-active").exists())
         self.assertIn("listener_not_enabled", self.helper.DRIFT.read_text())
+
+    def test_a_hung_systemctl_still_records_the_drift_so_no_restart_passes(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.node.nft_state(table=False)
+        run = self.helper.run
+
+        def hung(argv: list[str], **kwargs: Any) -> Any:
+            if argv[1:2] in (["stop"], ["show"]):
+                raise subprocess.TimeoutExpired(argv, 30)
+            return run(argv, **kwargs)
+
+        with patch.object(self.helper, "run", hung):
+            self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 75)
+        self.assertTrue(self.helper.DRIFT.exists())
+        self.assertEqual(self.helper.include_check(), 1)
+
+    def test_a_deeply_nested_policy_is_uncertain_not_a_crash(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.helper.POLICY.write_text("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertEqual(self.push(2)[0], 75)
 
 
 class EarlierStateTests(HelperTestCase):

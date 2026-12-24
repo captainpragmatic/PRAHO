@@ -86,9 +86,12 @@ def _exchange(  # noqa: PLR0913 -- one bounded exchange, every input explicit
 
     try:
         return _converse(client, address, port, host_keys, key_path, raw, remaining)
-    except (OSError, EOFError, ValueError, paramiko.SSHException) as error:
-        # Paramiko reports an authentication cut short by the watchdog as an AuthenticationException.
-        if expired.is_set() and not isinstance(error, paramiko.BadHostKeyException):
+    except paramiko.BadHostKeyException:
+        raise
+    except Exception as error:
+        # The watchdog's close can surface as any error in whatever paramiko was doing (an AuthenticationException
+        # mid-authentication, an AttributeError mid key load); after it fired, every failure is the deadline.
+        if expired.is_set():
             raise TimeoutError("deadline") from error
         raise
     finally:
@@ -126,7 +129,9 @@ def _converse(  # noqa: PLR0913 -- the exchange's inputs, unchanged
     try:
         channel.settimeout(remaining())
         channel.invoke_shell()  # The pinned command= runs; no exec request, no command line.
+        remaining()  # a shell acknowledged after the deadline gets no request
         channel.sendall(raw)
+        remaining()
         channel.shutdown_write()
         output = bytearray()
         stderr = 0

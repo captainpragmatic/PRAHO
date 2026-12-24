@@ -194,7 +194,7 @@ def policy() -> dict[str, bool]:
     """The playbook's policy. One that cannot be read is not a disabled listener: it is uncertain."""
     try:
         raw = json.loads(POLICY.read_text(), object_pairs_hook=_pairs)
-    except (OSError, ValueError, RefusedError) as error:
+    except (OSError, ValueError, RecursionError, RefusedError) as error:
         raise UncertainError("policy_unreadable") from error
     if (
         not isinstance(raw, dict)
@@ -506,8 +506,11 @@ def hold_listener(reasons: list[str]) -> None:
 
     The stop comes first so that a full or read-only state filesystem cannot keep the listener running.
     """
-    run([command("systemctl"), "stop", UNIT])
-    stopped = listener_stopped()
+    try:
+        run([command("systemctl"), "stop", UNIT])
+        stopped = listener_stopped()
+    except (OSError, subprocess.SubprocessError):
+        stopped = False  # a hung or missing systemctl is no stop; the drift is still recorded below
     try:
         write_atomic(DRIFT, ",".join(reasons) + "\n")
     except OSError as error:
