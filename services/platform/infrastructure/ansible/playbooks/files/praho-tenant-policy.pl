@@ -65,6 +65,10 @@ my $verify_lock_seconds = 300;
 # A native operation (a restore, say) can hold an account's vhost while it waits for the domain lock. A repair
 # that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
 my $idle_seconds = 180;
+# Webmin's lock_file on the user database (a restore creating or modifying the owner): shadow's usermod refuses to run
+# while one of these locks names a live process.
+my $user_db_dir = '/etc';
+my @user_db_files = map { "$user_db_dir/$_" } qw(passwd shadow group gshadow);
 # In verify mode every wait (the usage lock, the tenant lock, an idle account) shares one deadline, so Platform's
 # bound (TENANT_VERIFY_TIMEOUT) covers the waits, one converge and the SSH around it with margin.
 my $wait_deadline;
@@ -1581,9 +1585,27 @@ sub tenant_apache_umask {
     return '';
 }
 
-sub tenant_run {
-    my (@argv) = @_;
-    system({$argv[0]} @argv) == 0 or die "Native account change failed: $argv[0]\n";
+sub tenant_user_db_holder { my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @user_db_files; return $busy[0]; }
+
+# usermod, waited out like any native holder: a restore can take Webmin's user-database lock after the idle check, and
+# shadow then refuses at once. Bounded by the same deadline; a lock that outlasts it is a Busy failure, recorded as any
+# other failure. A refusal with no live holder fails as before.
+sub tenant_usermod {
+    my (@args) = @_;
+    my $until = Time::HiRes::time() + $idle_seconds;
+    $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
+    my $usermod = '/usr/sbin/usermod';
+    while (1) {
+        if (defined(my $holder = tenant_user_db_holder())) {
+            die "Busy: a native operation still holds $holder\n" if Time::HiRes::time() >= $until;
+            Time::HiRes::sleep(0.5);
+            next;
+        }
+        return if system({$usermod} $usermod, @args) == 0;
+        # The holder may already be gone by now: one more look after a short pause before calling it a failure.
+        Time::HiRes::sleep(0.2);
+        die "Native account change failed: $usermod\n" unless defined(tenant_user_db_holder());
+    }
 }
 
 # Wait until no other live process holds a Virtualmin lock on the account's domain records, vhosts or httpd.conf.
@@ -1591,7 +1613,8 @@ sub tenant_wait_idle {
     my (@sites) = @_;
     &require_apache();
     my ($httpd) = &apache::find_httpd_conf();
-    my @files = grep { defined && length } ((map { ("$domains_dir/$_->{'id'}", &get_website_file($_)) } @sites), $httpd);
+    my @files = grep { defined && length }
+        ((map { ("$domains_dir/$_->{'id'}", &get_website_file($_)) } @sites), $httpd, @user_db_files);
     my $until = Time::HiRes::time() + $idle_seconds;
     $until = $wait_deadline if defined($wait_deadline) && $wait_deadline < $until;
     while (1) {
@@ -1663,20 +1686,20 @@ sub tenant_converge_domain {
                 $save++;
             }
             unless ($no_login_shells{$user->[8] // ''}) {
-                tenant_run('/usr/sbin/usermod', '-s', $owner_shell, $fresh->{'user'});
+                tenant_usermod('-s', $owner_shell, $fresh->{'user'});
                 $changes++;
             }
         }
         else {
             if ($fresh->{'disabled_shell'}) { delete($fresh->{'disabled_shell'}); $save++; }
             if (($user->[8] // '') ne $owner_shell) {
-                tenant_run('/usr/sbin/usermod', '-s', $owner_shell, $fresh->{'user'});
+                tenant_usermod('-s', $owner_shell, $fresh->{'user'});
                 $changes++;
             }
         }
         if ($save) { &save_domain($fresh); $changes += $save; }
         if (($user->[6] // '') ne $neutral_description) {
-            tenant_run('/usr/sbin/usermod', '-c', $neutral_description, $fresh->{'user'});
+            tenant_usermod('-c', $neutral_description, $fresh->{'user'});
             $changes++;
         }
         1;

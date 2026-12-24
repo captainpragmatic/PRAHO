@@ -205,6 +205,19 @@ USERMOD = r"""#!/usr/bin/perl
 use strict; use warnings;
 my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
 exit(9) if -e "$root/usermod-fails";
+# As shadow does: a user-database lock file naming a live process (Webmin's lock_file) refuses the change at once.
+if (-e "$root/lock-at-usermod") {
+    # The lock is taken just as usermod runs, after any idle check: a short-lived holder, released a second later.
+    unlink("$root/lock-at-usermod");
+    my $pid = fork() // die;
+    if (!$pid) { close(STDOUT); close(STDERR); exec('/bin/sleep', '1'); }
+    open(my $l, '>', "$root/etc/passwd.lock") or die; print $l "$pid\n"; close $l;
+}
+for my $db (qw(passwd shadow group gshadow)) {
+    open(my $l, '<', "$root/etc/$db.lock") or next;
+    my $pid = int(<$l> // 0);
+    if ($pid && kill(0, $pid)) { print STDERR "usermod: cannot lock /etc/$db; try again later.\n"; exit(1); }
+}
 if (-e "$root/event-during-repair") { open(my $m, '>', "$root/tenant/dirty/" . `cat $root/event-during-repair`) or die; close $m; }
 my ($flag, $value, $user) = @ARGV;
 my $field = $flag eq '-s' ? 6 : $flag eq '-c' ? 4 : die "unsupported flag\n";
@@ -318,6 +331,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/var/lib/praho/component-targets": str(self.root / "component-targets"),
             "/var/lib/praho/component-web-fences": str(self.root / "web-fences"),
             "my $idle_seconds = 180;": "my $idle_seconds = 2;",
+            "my $user_db_dir = '/etc';": f"my $user_db_dir = '{self.root}/etc';",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
             "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2] ? 1 : 0;": "1;",
@@ -1594,6 +1608,42 @@ class TenantPolicyProgramTests(SimpleTestCase):
         holder.wait()
         self.assertEqual(self.run_program("converge", "144").returncode, 0)
         self.assertEqual(self.passwd("iotb")[6], "/bin/false")
+
+    def test_a_repair_waits_for_a_native_user_database_lock_before_usermod(self) -> None:
+        # A restore still writing the user database holds Webmin's /etc/passwd lock, which usermod refuses outright.
+        self.account("148", "udbw", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        # A detached holder that lets go a second later; as this test's own child it would linger as a zombie.
+        holder = subprocess.run(
+            ["/bin/sh", "-c", "/bin/sleep 1 >/dev/null 2>&1 & echo $!"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        (self.root / "etc/shadow.lock").write_text(f"{holder}\n")
+        result = self.run_program("converge", "148")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbw")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/148").exists())
+
+    def test_a_user_database_lock_taken_during_usermod_is_waited_out_not_recorded(self) -> None:
+        self.account("149", "udbr", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        (self.root / "lock-at-usermod").write_text("")
+        result = self.run_program("converge", "149")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbr")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/149").exists())
+
+    def test_a_user_database_lock_that_outlasts_the_wait_is_a_recorded_busy_failure(self) -> None:
+        self.account("150", "udbh", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        holder = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(holder.kill)
+        (self.root / "etc/passwd.lock").write_text(f"{holder.pid}\n")
+        busy = self.run_program("converge", "150")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        # Still a durable failure: the account stays unconverged and is reported, never silently skipped.
+        self.assertEqual(self.passwd("udbh")[6], "/bin/bash")
+        self.assertTrue((self.root / "tenant/failed/150").exists())
 
     def test_a_home_outside_the_owner_never_becomes_an_open_basedir(self) -> None:
         self.account("145", "kapb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapb", pool=False)
