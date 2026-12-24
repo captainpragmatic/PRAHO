@@ -65,6 +65,28 @@ reloaded.
 Lock order everywhere: the usage lock, then the tenant lock, then Virtualmin's own locks. A repair waits, bounded, for
 an account no other process holds a Virtualmin lock on: a restore fires `post_command` while it still holds the vhost.
 
+Among Virtualmin's own locks a repair never holds one while it waits for another (no hold-and-wait). No order between
+them is safe, because Virtualmin takes an account's domain lock and the user-database locks (`/etc/passwd`, `shadow`,
+`group`, `gshadow`) in both orders:
+
+- `obtain_lock_unix()` takes the domain lock first: it calls `obtain_lock_anything()`, which calls `lock_domain()`,
+  and only then `lock_user_files` (Virtualmin 8.3.0, `feature-unix.pl:1269-1274`,
+  `virtual-server-lib-funcs.pl:20457-20460`). PRAHO's recovery helper does the same
+  (`praho-recovery-credentials.pl:83,90`).
+- A restore creating the owner holds the user-database locks before it takes the domain lock (observed on a lab node).
+
+So a repair's only blocking wait is the idle wait, taken while it holds nothing. Every native lock after it is a
+try-lock: the holder is looked for first (`test_lock`), and a live holder makes the attempt Contended. A Contended
+attempt releases everything it holds, backs off with jitter, and starts again from a fresh read, so the owner is judged
+again before any change. Every attempt shares one 180-second budget, inside the repair unit's 300-second
+`TimeoutStartSec`. A lock that outlasts it is a Busy failure, recorded like any other failure, which Platform treats
+as transient. The owner's shell and description are changed with `usermod`, which takes shadow's own user-database
+lock; its refusal of a held lock is contention, and any other failure records usermod's decoded status and words.
+Webmin's `lock_file` has no non-blocking form, so a lock taken between the look and `lock_file` still blocks inside
+Webmin, which gives up after five minutes. That window is as narrow as Webmin's own read-then-write lock file. The
+owner is not written through Webmin's user API: holding its user-database locks stops usermod, and on Virtualmin 8.3.0
+`useradmin::modify_user` drops shadow's reserved ninth field.
+
 ### 2. The controls
 
 | Control | What holds it |
