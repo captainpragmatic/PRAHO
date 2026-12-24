@@ -75,7 +75,9 @@ def test_config_only_backup_restores_the_configuration_and_leaves_the_data(
     data = DomainData(lab, account)
     data.seed(secrets.token_hex(6))
     rows_at_backup = data.sql(f"SELECT id, body FROM {data.TABLE} ORDER BY id")  # noqa: S608
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "config at backup"})
+    # The contact address marks the configuration: the description is not durable, because the tenant baseline
+    # (#771) resets every owner description to its neutral value after any Virtualmin change.
+    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "config-at-backup@example.test"})
 
     job = bench.backup(account, BackupConfig(backup_type="config_only"))
     assert job.status == "completed", (job.status, job.status_message)
@@ -83,7 +85,7 @@ def test_config_only_backup_restores_the_configuration_and_leaves_the_data(
     assert manifest["backup_type"] == "config_only"
     assert bench.staged(account) == []
 
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "config after backup"})
+    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "config-after-backup@example.test"})
     data.sql(f"DELETE FROM {data.TABLE} WHERE id = 1")  # noqa: S608
     rows_after_damage = data.sql(f"SELECT id, body FROM {data.TABLE} ORDER BY id")  # noqa: S608
     assert rows_after_damage != rows_at_backup
@@ -91,7 +93,7 @@ def test_config_only_backup_restores_the_configuration_and_leaves_the_data(
     restore = bench.restore(account, job.result["backup_id"], force=True)
     assert restore.status == "completed", (restore.status, restore.status_message)
     # The configuration came back; the database was never in the archive, so it is exactly as damaged.
-    assert lab.domain_values(DOMAIN)["description"] == ["config at backup"]
+    assert lab.domain_values(DOMAIN)["contact_address"] == ["config-at-backup@example.test"]
     assert data.sql(f"SELECT id, body FROM {data.TABLE} ORDER BY id") == rows_after_damage  # noqa: S608
     # The forced restore took the safety backup of the live domain first.
     safety = bench.jobs(account, "backup_domain")[-1]
@@ -106,19 +108,19 @@ def test_full_backup_restores_configuration_and_data_on_the_existing_domain(
     data = DomainData(lab, account)
     data.seed(secrets.token_hex(6))
     before = data.snapshot()
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "full config at backup"})
-    assert lab.domain_values(DOMAIN)["description"] == ["full config at backup"]
+    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "full-config-at-backup@example.test"})
+    assert lab.domain_values(DOMAIN)["contact_address"] == ["full-config-at-backup@example.test"]
     backup = bench.backup(account, BackupConfig())
     assert backup.status == "completed", backup.status_message
     manifest = VirtualminBackupService(account.server).read_manifest(backup.result["backup_id"]).unwrap()
     assert manifest["virtualmin_domain_id"] == lab.domain_values(DOMAIN)["id"][0]
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "full config after backup"})
+    lab.quiet("modify-domain", {"domain": DOMAIN, "email": "full-config-after-backup@example.test"})
     data.write("data/marker.txt", "damaged after backup")
     data.sql(f"DELETE FROM {data.TABLE} WHERE id = 2")  # noqa: S608 -- fixed fixture table
     restored = bench.restore(account, backup.result["backup_id"], force=True)
     assert restored.status == "completed", restored.status_message
     assert data.snapshot() == before
-    assert lab.domain_values(DOMAIN)["description"] == ["full config at backup"]
+    assert lab.domain_values(DOMAIN)["contact_address"] == ["full-config-at-backup@example.test"]
 
 
 def test_restoring_a_backup_that_does_not_exist_fails_and_touches_nothing(

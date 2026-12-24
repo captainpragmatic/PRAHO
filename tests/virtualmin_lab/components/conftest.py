@@ -21,7 +21,7 @@ from apps.provisioning.management.commands._virtualmin_lab import (  # noqa: E40
 )
 from apps.provisioning.virtualmin_gateway import VirtualminConfig, listing_attribute  # noqa: E402
 from apps.provisioning.virtualmin_models import VirtualminServer  # noqa: E402
-from apps.provisioning.virtualmin_service import create_domain_params  # noqa: E402
+from apps.provisioning.virtualmin_service import create_domain_params, declares_seed_field  # noqa: E402
 from tests.virtualmin_lab.components.site_observation import observe_target_site  # noqa: E402
 from tests.virtualmin_lab.components.target_frontend import ensure_target_frontend, ensure_target_usage  # noqa: E402
 from tests.virtualmin_lab.contract.harness import (  # noqa: E402
@@ -79,6 +79,8 @@ def mixed_source() -> Iterator[MixedSource]:
             recovery_seed="component-contract-fixture",
             disk_quota_mb=1024,
             bandwidth_quota_mb=10240,
+            # A real import runs no tenant program, so it never declared the seed field; send what production does.
+            seed_field=declares_seed_field(server),
         )
         parameters.update({"mail": "", "dns": ""})
         assert_accepted(lab.quiet("create-domain", parameters, timeout_seconds=180))
