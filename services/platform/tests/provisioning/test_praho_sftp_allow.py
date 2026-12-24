@@ -110,6 +110,11 @@ open(os.path.join(root, "systemctl.log"), "a").write(" ".join(sys.argv[1:]) + "\
 state = os.path.join(root, "unit-active")
 if sys.argv[1] == "is-active":
     sys.exit(0 if os.path.exists(state) else 3)
+if os.path.exists(os.path.join(root, "bus-fail")) and sys.argv[1] in ("show", "stop", "is-active"):
+    sys.exit(1)  # the manager cannot be reached: no answer is an answer
+if sys.argv[1] == "show" and "--property=ActiveState" in sys.argv:
+    print("active" if os.path.exists(state) else "inactive")
+    sys.exit(0)
 if sys.argv[1] == "show":
     mainpid = os.path.join(root, "mainpid")
     if os.path.exists(os.path.join(root, "show-fail")):
@@ -786,3 +791,60 @@ class FailClosedListenerTests(HelperTestCase):
         _, result = self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
         self.assertEqual(result["listener"], "drift")
         self.assertIn("home_owner:examplecom", self.helper.DRIFT.read_text())
+
+    def test_a_drift_record_that_cannot_be_written_still_stops_the_listener(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.helper.DRIFT.mkdir()  # the marker cannot be replaced: a full or read-only state filesystem
+        self.node.nft_state(table=False)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 75)
+        self.assertFalse((self.node.root / "unit-active").exists())
+
+    def test_an_unreachable_systemd_is_not_a_confirmed_stop(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.node.nft_state(table=False)
+        (self.node.root / "bus-fail").touch()
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 75)
+        code, result = self.request({"mode": "check", "schema": 1})
+        self.assertEqual((code, result), (75, None))
+
+    def test_an_unreadable_or_malformed_policy_stops_a_listener_running_an_old_include(self) -> None:
+        b = self.node.owner("shopro", 1002, "12")
+        for text in ("{", "[]", '{"listener": "yes", "allow_private": false}'):
+            with self.subTest(policy=text):
+                self.helper.APPLIED.unlink(missing_ok=True)
+                self.node.policy(listener=True)
+                self.node.table()
+                self.push(
+                    1,
+                    {**self.a, "networks": [network("86.120.14.0/24", NOW + 30)]},
+                    {**b, "networks": [network("86.120.14.0/24")]},
+                )
+                self.assertTrue((self.node.root / "unit-active").exists())
+                self.helper.POLICY.write_text(text)
+                with self.later():
+                    self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+                self.assertFalse((self.node.root / "unit-active").exists())
+                self.assertIn("check_failed:policy_", self.helper.DRIFT.read_text())
+                self.helper.DRIFT.unlink()
+
+    def test_a_listener_running_while_the_policy_disables_it_is_stopped(self) -> None:
+        self.node.policy(listener=False)
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        (self.node.root / "unit-active").touch()
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertIn("listener_not_enabled", self.helper.DRIFT.read_text())
+
+
+class EarlierStateTests(HelperTestCase):
+    def test_cleanup_records_with_one_uid_per_user_are_still_read(self) -> None:
+        self.node.table()
+        a = self.node.owner("ab", 1001, "11")
+        self.push(1, {**a, "networks": [network("86.120.14.0/24")]})
+        state = json.loads(self.helper.APPLIED.read_text())
+        self.helper.write_atomic(self.helper.APPLIED, json.dumps({**state, "cleanup": "pending", "cleanup_users": {"ab": 1001}}))
+        self.helper.write_atomic(self.helper.PENDING, json.dumps({"generation": 2, "cleanup_users": {"ab": 1001}}))
+        self.node.process(502, 1, 1001)  # an orphaned session of ab
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 0)
+        self.assertIn(502, self.node.killed)
+        self.assertEqual(json.loads(self.helper.APPLIED.read_text())["cleanup"], "done")

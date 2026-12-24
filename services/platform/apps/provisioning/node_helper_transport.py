@@ -16,6 +16,7 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import paramiko
@@ -75,10 +76,19 @@ def _exchange(  # noqa: PLR0913 -- one bounded exchange, every input explicit
     watchdog = threading.Timer(max(0.01, deadline - time.monotonic()), expire)
     watchdog.daemon = True
     watchdog.start()
+
+    def remaining() -> float:
+        """Time left; none left, or the watchdog already fired (perhaps before a transport existed), ends it."""
+        left = deadline - time.monotonic()
+        if expired.is_set() or left <= 0:
+            raise TimeoutError("deadline")
+        return left
+
     try:
-        return _converse(client, address, port, host_keys, key_path, raw, deadline)
+        return _converse(client, address, port, host_keys, key_path, raw, remaining)
     except (OSError, EOFError, ValueError, paramiko.SSHException) as error:
-        if expired.is_set() and not isinstance(error, paramiko.BadHostKeyException | paramiko.AuthenticationException):
+        # Paramiko reports an authentication cut short by the watchdog as an AuthenticationException.
+        if expired.is_set() and not isinstance(error, paramiko.BadHostKeyException):
             raise TimeoutError("deadline") from error
         raise
     finally:
@@ -87,10 +97,16 @@ def _exchange(  # noqa: PLR0913 -- one bounded exchange, every input explicit
 
 
 def _converse(  # noqa: PLR0913 -- the exchange's inputs, unchanged
-    client: paramiko.SSHClient, address: str, port: int, host_keys: str, key_path: str, raw: bytes, deadline: float
+    client: paramiko.SSHClient,
+    address: str,
+    port: int,
+    host_keys: str,
+    key_path: str,
+    raw: bytes,
+    remaining: Callable[[], float],
 ) -> bytes:
     configure_strict_host_key_checking(client, host_keys=host_keys, hostnames=(address,), port=port)
-    connection = socket.create_connection((address, port), timeout=max(0.01, deadline - time.monotonic()))
+    connection = socket.create_connection((address, port), timeout=remaining())
     client.connect(
         hostname=address,
         port=port,
@@ -99,22 +115,23 @@ def _converse(  # noqa: PLR0913 -- the exchange's inputs, unchanged
         key_filename=key_path,
         allow_agent=False,
         look_for_keys=False,
-        timeout=max(0.01, deadline - time.monotonic()),
-        auth_timeout=max(0.01, deadline - time.monotonic()),
-        banner_timeout=max(0.01, deadline - time.monotonic()),
+        timeout=remaining(),
+        auth_timeout=remaining(),
+        banner_timeout=remaining(),
     )
     transport = client.get_transport()
     if transport is None:
         raise paramiko.SSHException("no transport")
-    channel = transport.open_session(timeout=max(0.01, deadline - time.monotonic()))
+    channel = transport.open_session(timeout=remaining())
     try:
-        channel.settimeout(max(0.01, deadline - time.monotonic()))
+        channel.settimeout(remaining())
         channel.invoke_shell()  # The pinned command= runs; no exec request, no command line.
         channel.sendall(raw)
         channel.shutdown_write()
         output = bytearray()
         stderr = 0
-        while time.monotonic() < deadline:
+        while True:
+            remaining()
             if channel.recv_ready():
                 output.extend(channel.recv(min(CHUNK, MAX_RESPONSE + 1 - len(output))))
                 if len(output) > MAX_RESPONSE:
@@ -132,7 +149,6 @@ def _converse(  # noqa: PLR0913 -- the exchange's inputs, unchanged
             if channel.closed:
                 raise ValueError("closed")
             time.sleep(0.01)
-        raise TimeoutError("deadline")
     finally:
         channel.close()
 

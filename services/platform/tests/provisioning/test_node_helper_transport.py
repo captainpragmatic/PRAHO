@@ -90,16 +90,25 @@ class HelperTransportTests(TestCase):
         )
         self.server.refresh_from_db()
 
-    def call(self, channel: FakeChannel | Exception, **kwargs: Any) -> Any:
+    def call(
+        self, channel: FakeChannel | Exception, *, connect: Any = None, socket_delay: float = 0, **kwargs: Any
+    ) -> Any:
         client = MagicMock()
         if isinstance(channel, Exception):
             client.connect.side_effect = channel
         else:
             client.get_transport.return_value.open_session.return_value = channel
             client.close.side_effect = channel.released.set
+            if connect is not None:
+                client.connect.side_effect = lambda **_: connect(channel)
+
+        def create_connection(*_: Any, **__: Any) -> MagicMock:
+            time.sleep(socket_delay)
+            return MagicMock()
+
         with (
             patch.object(transport.paramiko, "SSHClient", return_value=client),
-            patch.object(transport.socket, "create_connection", return_value=MagicMock()),
+            patch.object(transport.socket, "create_connection", side_effect=create_connection),
             patch.object(transport, "configure_strict_host_key_checking") as pin,
         ):
             result = transport.helper_rpc(
@@ -138,6 +147,23 @@ class HelperTransportTests(TestCase):
                 self.assertEqual(result.retriability, Retriability.UNKNOWN)
                 self.assertIn("deadline", result.unwrap_err())
                 client.close.assert_called()
+
+    def test_a_deadline_spent_before_the_connection_issues_no_shell_request(self) -> None:
+        channel = FakeChannel(_line({"status": "ok"}))
+        result, client, _ = self.call(channel, socket_delay=0.3, deadline_seconds=0.1)
+        self.assertIn("deadline", result.unwrap_err())
+        self.assertEqual(result.retriability, Retriability.UNKNOWN)
+        client.connect.assert_not_called()
+        self.assertFalse(channel.shell)
+
+    def test_an_authentication_cut_short_by_the_deadline_is_not_a_refused_key(self) -> None:
+        def stalled_auth(channel: FakeChannel) -> None:
+            channel.released.wait(timeout=5)
+            raise paramiko.AuthenticationException("Authentication timeout.")
+
+        result, _, _ = self.call(FakeChannel(b""), connect=stalled_auth, deadline_seconds=0.2)
+        self.assertEqual(result.retriability, Retriability.UNKNOWN)
+        self.assertIn("deadline", result.unwrap_err())
 
     def test_a_failure_after_sending_is_unknown(self) -> None:
         for channel, category in (

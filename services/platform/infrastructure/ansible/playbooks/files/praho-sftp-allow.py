@@ -191,11 +191,18 @@ def _string(value: object, pattern: re.Pattern[str]) -> str:
 
 
 def policy() -> dict[str, bool]:
+    """The playbook's policy. One that cannot be read is not a disabled listener: it is uncertain."""
     try:
         raw = json.loads(POLICY.read_text(), object_pairs_hook=_pairs)
-    except (OSError, ValueError, RefusedError):
-        return {"allow_private": False, "listener": False}
-    return {key: raw.get(key) is True for key in ("allow_private", "listener")}
+    except (OSError, ValueError, RefusedError) as error:
+        raise UncertainError("policy_unreadable") from error
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"allow_private", "listener"}
+        or any(type(value) is not bool for value in raw.values())
+    ):
+        raise UncertainError("policy_shape")
+    return {"allow_private": raw["allow_private"], "listener": raw["listener"]}
 
 
 def network_refusal(text: object, *, allow_private: bool) -> str | None:  # noqa: PLR0911 -- one named reason per class
@@ -488,11 +495,24 @@ def apply_live(accounts: dict[str, Any], listener: bool) -> str:
     return "active"
 
 
+def listener_stopped() -> bool:
+    """Only systemd's own answer that the unit is down counts; a failed or odd query is not a stop."""
+    shown = run([command("systemctl"), "show", "--property=ActiveState", "--value", UNIT])
+    return shown.returncode == 0 and shown.stdout.strip() in {"inactive", "failed"}
+
+
 def hold_listener(reasons: list[str]) -> None:
-    """Record the drift and stop the listener; a stop that cannot be confirmed is uncertain."""
-    write_atomic(DRIFT, ",".join(reasons) + "\n")
+    """Stop the listener, then record why; a stop that is not confirmed, or a record not kept, is uncertain.
+
+    The stop comes first so that a full or read-only state filesystem cannot keep the listener running.
+    """
     run([command("systemctl"), "stop", UNIT])
-    if run([command("systemctl"), "is-active", "--quiet", UNIT]).returncode == 0:
+    stopped = listener_stopped()
+    try:
+        write_atomic(DRIFT, ",".join(reasons) + "\n")
+    except OSError as error:
+        raise UncertainError("drift_not_recorded") from error
+    if not stopped:
         raise UncertainError("listener_not_stopped")
 
 
@@ -605,7 +625,11 @@ def cleanup(state: dict[str, Any], *, preauth: bool) -> None:
 
 
 def _uids(state: dict[str, Any]) -> set[int]:
-    return {int(uid) for uids in state.get("cleanup_users", {}).values() for uid in uids}
+    """Every uid a recorded cleanup covers; an earlier record kept one uid per user."""
+    found: set[int] = set()
+    for uids in state.get("cleanup_users", {}).values():
+        found.update(uids if isinstance(uids, list) else [uids])
+    return {int(uid) for uid in found}
 
 
 def grants(accounts: dict[str, Any]) -> dict[str, set[str]]:
@@ -854,6 +878,7 @@ def _local_review() -> list[str]:
             table_refusal(),
             include_refusal(INCLUDE.read_text()) if INCLUDE.is_file() else "include_missing",
             home_refusal(kept),
+            None if settings["listener"] or listener_stopped() else "listener_not_enabled",
         )
         if reason
     ]
@@ -887,7 +912,6 @@ def boot() -> int:
         return 1
     try:
         with locked():
-            settings = policy()
             pending = load(PENDING)
             current = applied_state()
             now = time.time()
@@ -906,7 +930,6 @@ def boot() -> int:
     except (RefusedError, UncertainError, OSError) as error:
         print(f"praho-sftp-allow: boot {error}", file=sys.stderr)
         return 1
-    del settings
     return 0
 
 
@@ -935,7 +958,10 @@ def main(argv: list[str]) -> int:
             elif request["mode"] == "drop-user":
                 emit(drop_user(request))
             else:
-                emit({"status": "ok" if check() == 0 else "drift"})
+                outcome = check()
+                if outcome == 75:  # noqa: PLR2004 -- the uncertain exit
+                    raise UncertainError("listener_stop_unconfirmed")
+                emit({"status": "ok" if outcome == 0 else "drift"})
     except RefusedError as refusal:
         emit({"status": "refused", "reason": str(refusal)})
     except (UncertainError, OSError, subprocess.SubprocessError, ValueError) as error:
