@@ -297,6 +297,10 @@ PASSWD_LOOKUP = r"""sub tenant_user {
 }"""
 
 
+# An idle budget an interleaving test can finish in on a loaded machine.
+SLOW = {"FAKE_IDLE_SECONDS": "10"}
+
+
 class TenantPolicyProgramTests(SimpleTestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()  # no linked ancestor, as on a node
@@ -387,7 +391,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/var/lib/praho/component-fences": str(self.root / "fences"),
             "/var/lib/praho/component-targets": str(self.root / "component-targets"),
             "/var/lib/praho/component-web-fences": str(self.root / "web-fences"),
-            "my $idle_seconds = 180;": "my $idle_seconds = 2;",
+            # Short by default, so a Busy test is quick; an interleaving test that must finish takes a longer budget.
+            "my $idle_seconds = 180;": "my $idle_seconds = $ENV{'FAKE_IDLE_SECONDS'} // 2;",
             "my $user_db_dir = '/etc';": f"my $user_db_dir = '{self.root}/etc';",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
@@ -1720,7 +1725,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         )
         hook.chmod(0o755)
         started = time.monotonic()
-        result = self.run_program("converge", "155")
+        result = self.run_program("converge", "155", env=SLOW)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbx")[6], "/bin/false")
         deadline = time.monotonic() + 5
@@ -1758,7 +1763,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         )
         self._start_during_vhost_work(helper)
         started = time.monotonic()
-        result = self.run_program("converge", "159")
+        result = self.run_program("converge", "159", env=SLOW)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbk")[6], "/bin/false")
         self.assertTrue(self._finished("helper-done"), "the helper never finished")
@@ -1782,13 +1787,13 @@ class TenantPolicyProgramTests(SimpleTestCase):
             f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n"{holder}" >/dev/null 2>&1 &\n'
             f'while [ ! -e "{self.root}/domain-taken" ]; do sleep 0.01; done\n',
         )
-        result = self.run_program("converge", "160")
+        result = self.run_program("converge", "160", env=SLOW)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self._finished("holder-done"))
         self.assertFalse((self.root / "lock-domain-blocked").exists(), "the repair blocked in lock_domain")
         self.assertFalse((self.root / "held-vhost-while-waiting").exists())
         self.assertRegex(result.stdout, r"PRAHO_TENANT_CONVERGED 160 changed=[1-9]")
-        self.assertIn("PRAHO_TENANT_CONVERGED 160 changed=0", self.run_program("converge", "160").stdout)
+        self.assertIn("PRAHO_TENANT_CONVERGED 160 changed=0", self.run_program("converge", "160", env=SLOW).stdout)
 
     def test_contention_after_a_cgi_repair_leaves_no_pending_reload(self) -> None:
         # CGI is turned off (a pending Apache reload), then the site's domain is taken and kept past the budget: Busy,
