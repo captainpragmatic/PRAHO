@@ -193,6 +193,8 @@ the security inspector, so Platform never runs a copy left on a node.
   - A host without history answers `absent`.
   - A history it cannot read in full (a missing object, a corrupt index) answers `unreadable`, never "no change".
   - A merge lists what it changed against its first parent, so a resolution-only change is listed under the merge.
+    A boundary-to-head diff also catches a net change the walk misses (a merge that undid a change made after a
+    boundary on its second parent). Such a path is shown as changed since the boundary.
   - "No change" is said only after a complete read. Files left out for their length or characters are counted, and a
     scan past a boundary that stops at its 2,000-commit bound says so.
 - **Where it shows:**
