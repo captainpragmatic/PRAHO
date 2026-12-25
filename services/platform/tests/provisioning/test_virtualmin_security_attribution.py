@@ -239,14 +239,22 @@ class CleanBoundaryTests(TestCase):
         self.observe("2" * 40, **drifted)
         self.assertEqual(clean_boundary(self.server), "")
 
-    def test_a_later_policy_verification_supersedes_an_older_boundary(self) -> None:
+    def test_the_boundary_never_depends_on_the_verification_pointer(self) -> None:
+        # A later hardening run is the node's own business: the explainer measures from the newer completed run.
+        # Platform keeps the observation, whatever happens to the server's verification pointer.
         self.observe("1" * 40)
-        self.assertEqual(clean_boundary(self.server), "1" * 40)
-        # A hardening run and its verification: the run's own commits are not drift, so the journal takes over.
         attest_verified_destination(self.server, self.evidence)
-        self.assertEqual(clean_boundary(self.server), "")
-        self.observe("3" * 40)
-        self.assertEqual(clean_boundary(self.server), "3" * 40)
+        self.assertEqual(clean_boundary(self.server), "1" * 40)
+        VirtualminServer.objects.filter(pk=self.server.pk).update(verified_security_review=None)
+        self.assertEqual(clean_boundary(self.server), "1" * 40)
+
+    def test_a_base_profile_observation_is_never_the_boundary(self) -> None:
+        base = VirtualminServer.objects.create(
+            hostname="base.example.test", api_username="praho-api", security_policy_version="virtualmin-web-only-v2"
+        )
+        evidence = {**node_policy_evidence(tenant=False), "identity": connection_identity(base)}
+        record_inspection(base, evidence, {**VALID})
+        self.assertEqual(clean_boundary(base), "")
 
     def test_without_the_operator_keys_nothing_can_be_proved_clean(self) -> None:
         with patch.object(AnsibleService, "operator_public_keys", side_effect=OSError("missing")):
@@ -477,6 +485,8 @@ class AttributionPageTests(TestCase):
         content = self.client.get(self.url).content.decode()
         self.assertIn("This review is a policy verification, which records no /etc history.", content)
         self.assertNotIn("No /etc history was recorded with this inspection.", content)
+        # An inspection would withdraw the verification: the page never suggests one for the history.
+        self.assertNotIn("Inspect the node to see", content)
 
     def test_omitted_files_are_never_reported_as_no_change(self) -> None:
         content = self.page(changed("files", []) | {"omitted": 2})

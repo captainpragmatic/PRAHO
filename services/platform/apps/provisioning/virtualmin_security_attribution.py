@@ -16,6 +16,7 @@ from typing import cast
 
 from django.core.exceptions import ValidationError
 
+from .node_security_profiles import has_tenant_baseline
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security_models import NodeSecurityReview
 
@@ -187,8 +188,11 @@ def parse_attribution(stdout: str) -> dict[str, object]:
 def policy_clean(server: VirtualminServer, evidence: dict[str, object], policy_version: str) -> bool:
     """Whether this observation would pass the node's full policy verification: no hardening or tenant drift.
 
-    The same check that verifies a hardening run (verify_evidence), against the expectations Platform holds now.
+    The same check that verifies a hardening run (verify_evidence), against the expectations Platform holds now. A
+    profile without the tenant baseline has no tenant report to prove the accounts clean, so it never qualifies.
     """
+    if not has_tenant_baseline(policy_version):
+        return False
     from apps.infrastructure.ansible_service import (  # noqa: PLC0415 -- native transport boundary
         AnsibleService,
         node_admin_allowed_cidrs,
@@ -231,16 +235,13 @@ def clean_head(attribution: dict[str, object], is_clean: Callable[[], bool]) -> 
 def clean_boundary(server: VirtualminServer) -> str:
     """The head read at the start of the node's newest clean observation, or ''.
 
-    A policy verification (after a hardening run, or a generated node's proof) supersedes every older boundary: the
-    run's own commits are not drift, so until the next clean observation the journal's last completed run is used.
+    A hardening run completed after it is handled on the node: the explainer then measures from that run.
     """
-    reviews = NodeSecurityReview.objects.filter(server=server).exclude(etc_clean_head="")
-    verified_at = (
-        VirtualminServer.objects.filter(pk=server.pk)
-        .values_list("verified_security_review__created_at", flat=True)
+    head = (
+        NodeSecurityReview.objects.filter(server=server)
+        .exclude(etc_clean_head="")
+        .order_by("-created_at")
+        .values_list("etc_clean_head", flat=True)
         .first()
     )
-    if verified_at is not None:
-        reviews = reviews.filter(created_at__gt=verified_at)
-    head = reviews.order_by("-created_at").values_list("etc_clean_head", flat=True).first()
     return head if isinstance(head, str) and SHA.fullmatch(head) else ""
