@@ -263,3 +263,49 @@ def test_the_fast_helper_tests_hold_on_ubuntu_with_the_real_tools_installed(ssh_
     )
     assert result.returncode == 0, result.stdout[-6000:]
     assert " failed" not in result.stdout
+
+
+def explain(container: str, *arguments: str) -> dict[str, Any]:
+    """The shipped drift explainer (ADR-0077 §6), run against the real history with the controller's interpreter."""
+    output = sh(container, "/opt/controller/bin/python /work/praho-etckeeper-explain.py explain " + " ".join(arguments))
+    return json.loads(output)
+
+
+def test_the_explainer_names_a_bracketed_runs_commits_and_its_journal_boundary(ssh_target: str) -> None:
+    """A file edited outside a run and put back by the next run is listed under both of that run's commits."""
+    container = ssh_target
+    prepare(container)
+    assert play(container, role(), "r1").returncode == 0
+    explainer = ROOT / "services/platform/infrastructure/ansible/playbooks/files/praho-etckeeper-explain.py"
+    docker("cp", str(explainer), f"{container}:/work/praho-etckeeper-explain.py")
+    helper = "/usr/local/sbin/praho-etckeeper-commit --explicit"
+    probe = "praho-explain-probe.conf"
+    sh(container, f"echo guard > /etc/{probe}")
+    sh(container, f"{helper} before virtualmin_harden.yml run1 && {helper} after virtualmin_harden.yml run1")
+    clean = sh(container, "git -C /etc rev-parse HEAD").strip()
+    # A hand edit, recorded by the next run's before-step, and put back by that run.
+    sh(container, f"echo '# local edit' >> /etc/{probe}")
+    sh(container, f"{helper} before virtualmin_harden.yml run2")
+    sh(container, f"echo guard > /etc/{probe}")
+    sh(container, f"{helper} after virtualmin_harden.yml run2")
+    status = sh(container, "git -C /etc status --porcelain")
+
+    since = explain(container, f"--since-head={clean}", f"--expect-head={sh(container, 'git -C /etc rev-parse HEAD').strip()}")
+    assert since["stable"] is True and since["boundary"]["kind"] == "review", since
+    entry = next(file for file in since["files"] if file["path"] == probe)
+    assert [commit["subject"] for commit in entry["commits"]] == [
+        "praho: virtualmin_harden.yml run2",
+        "praho: before virtualmin_harden.yml run2",
+    ], entry
+    assert ".etckeeper" not in [file["path"] for file in since["files"]]
+
+    # The journal's last completed run is the boundary when no clean observation is known.
+    run2 = sh(container, "git -C /etc rev-parse HEAD").strip()
+    sh(container, f"echo '# after the run' >> /etc/{probe}")
+    journal = explain(container, "--journal-playbook virtualmin_harden.yml")
+    assert journal["boundary"] == {**journal["boundary"], "kind": "journal", "head": run2, "approximate": True}, journal
+    assert [(file["path"], file["uncommitted"], file["commits"]) for file in journal["files"]] == [(probe, True, [])]
+    # Read-only: the explainer changed neither the index nor the working tree's status.
+    sh(container, f"echo guard > /etc/{probe}")
+    assert sh(container, "git -C /etc status --porcelain") == status
+    assert sh(container, "test -e /etc/.git/index.lock && echo held || true").strip() == ""
