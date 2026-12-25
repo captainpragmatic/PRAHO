@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 _TRANSIENT_CHECK = "Tenant check deferred on the target: "
 # The pinned check's drift verdict (tenant_verification.REPAIRABLE_DRIFT), matched without importing the module here.
 _REPAIRABLE_DRIFT = "The pinned account drifts from the tenant baseline"
+_NOT_VERIFIED = "Tenant baseline not verified on the target: "
 _FORWARD_PHASES = frozenset({"activating", "bridging", "repointing"})
 
 
@@ -257,11 +258,16 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         """
         pin = (str(migration.barrier_state.get("target_domain_id") or ""), migration.account.virtualmin_username)
         served = self._target_tenancy_refusal(migration)
+        if served is not None and served.startswith(f"{_NOT_VERIFIED}{_REPAIRABLE_DRIFT}"):
+            # The enable restored what the disable saved (the override, shell or cron): the converge the node would run
+            # on that change anyway, once, pinned and unlocked like the first; its verify is the verdict. Holding the
+            # account here would only repeat the disable, converge and enable cycle on every resume.
+            served = self._target_tenancy_refusal(migration, converge=True)
         late_hold = ""
         with activation_guard(migration, token) as account:
             state = VirtualminMigration.objects.filter(pk=migration.pk).values_list("barrier_state", flat=True).get()
             if served is None and pin != (str(state.get("target_domain_id") or ""), account.virtualmin_username):
-                served = "Tenant baseline not verified on the target: its pinned identity changed during the check"
+                served = f"{_NOT_VERIFIED}its pinned identity changed during the check"
             if account.tenant_hold_reason:
                 late_hold = account.tenant_hold_reason
                 contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
@@ -345,7 +351,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 # Drift on the pinned account, from a bound receipt: what the converge is for. Any other answer
                 # (another account, a malformed or unbound receipt, a transport failure) stops before any write.
                 continue
-            return f"Tenant baseline not verified on the target: {checked.unwrap_err()}"
+            return f"{_NOT_VERIFIED}{checked.unwrap_err()}"
         return None
 
     def _bridge(self, migration: VirtualminMigration, token: UUID) -> None:

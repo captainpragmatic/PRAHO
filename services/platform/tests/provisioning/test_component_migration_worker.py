@@ -408,19 +408,35 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
 
         return patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=answer)
 
-    def test_what_the_enable_restores_is_judged_again_and_a_wide_vhost_is_contained(self):
-        # Virtualmin's enable puts back what its disable saved: here a wide override the node then reports as drift.
+    def test_what_the_enable_restores_is_converged_once_on_the_enabled_target_and_completes(self):
+        # Virtualmin's enable puts back the wide override its disable saved: the node converges the enabled account once,
+        # pinned, and the activation counts only on that verify.
+        self._activating()
+        order, calls = [], []
+        restored = {"verified": False, "drift": ["987654321:htaccess"]}
+        with self._recording(order), self._node_in_turn([{}, {}, restored], calls):
+            self.worker()._activate(self.migration, self.token)
+        # Pinned check, converge, enable, served check (drift), then the pinned check and converge on the enabled target.
+        self.assertEqual(calls, ["check", "converge", "check", "check", "converge"])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True)])
+        self.assertEqual(self.verify_depths, [self.verify_depths[0]] * 5)
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "bridging")
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+
+    def test_what_the_enable_restores_and_a_converge_cannot_repair_is_contained_and_held(self):
         self._activating()
         order, calls = [], []
         restored = {"verified": False, "drift": ["987654321:htaccess"]}
         with (
             self._recording(order),
-            self._node_in_turn([{}, {}, restored], calls),
+            self._node_in_turn([{}, {}, restored, restored, restored], calls),
             self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
         ):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(calls, ["check", "converge", "check"])
-        # Switched on after the verify, judged as it serves, and switched off again.
+        self.assertEqual(calls, ["check", "converge", "check", "check", "converge"])
+        # Switched on after the verify, converged once as it serves, and switched off again when drift remains.
         self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
         self.account.refresh_from_db()
         self.assertEqual(self.account.status, "suspended")
@@ -428,6 +444,19 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertEqual(self.migration.status, "activating")
         self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_a_served_refusal_that_is_not_repairable_drift_is_contained_without_a_converge(self):
+        self._activating()
+        order, calls = [], []
+        broken = {"verified": False, "drift": ["987654321:htaccess"], "error": "Account still drifts: htaccess"}
+        with (
+            self._recording(order),
+            self._node_in_turn([{}, {}, broken], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "converge", "check"])
+        self.assertEqual(order[-1], ("target_policy", False))
 
     def test_the_served_check_runs_with_no_row_locked_and_the_enable_is_committed_before_it(self):
         from django.db import connection  # noqa: PLC0415
