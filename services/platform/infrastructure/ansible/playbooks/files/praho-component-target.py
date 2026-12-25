@@ -612,6 +612,10 @@ class TargetCoordinator:
                 raise ValueError("The held component activation receipt changed")
             hold = self._billing_hold(state, billing_hold)
             state.update(phase="activating", enabled=enabled)
+            if not enabled:
+                # A disabled activation proves only that the owner is locked; the restored credential is proven by
+                # the first enable (Virtualmin's enable_unix restores the staged disabled_oldpass).
+                state["owner_credential_unverified"] = True
             self.journal.write(state)
             self._activate_native(state, private, enabled=enabled, billing_hold=hold)
             receipt = self._active(state, private)
@@ -640,6 +644,22 @@ class TargetCoordinator:
                 "phase": "active",
                 "billing_hold": record,
             }
+
+    def _verify_first_enable(self, state: dict[str, Any]) -> None:
+        """The first enable after a disabled activation must restore the archived owner hash and aging exactly.
+
+        Checked once: a failure is reported for review, and later decisions are not held to the archived credential
+        (the owner may since have a new password).
+        """
+        recovery = self._recovery()
+        metadata = self.journal.directory / (self.operation + ".json")
+        recovery.checked(metadata)
+        payload = json.loads(metadata.read_text())
+        try:
+            self._verify_owner(payload, enabled=True)
+        finally:
+            state.pop("owner_credential_unverified", None)
+            self.journal.write(state)
 
     def _policy_native(self, state: dict[str, Any], *, enabled: bool) -> None:
         result = subprocess.run(  # noqa: S603 -- fixed protected policy callback, exact identity on bounded stdin
@@ -682,6 +702,8 @@ class TargetCoordinator:
                 self._policy_native(state, enabled=enabled)
             if self.manifest["databases"]:
                 self._sql(state, private).reconcile_policy(enabled=enabled)
+            if enabled and state.get("owner_credential_unverified"):
+                self._verify_first_enable(state)
             state["enabled"] = enabled
             receipt = self._active(state, private)
             state["phase"] = "active"

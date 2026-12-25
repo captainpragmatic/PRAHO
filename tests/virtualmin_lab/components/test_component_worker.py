@@ -610,6 +610,11 @@ print('retained_native_services_verified')
                 expect=(str(migration.barrier_state["target_domain_id"]), account.virtualmin_username),
             )
             assert served.is_ok(), served
+            # Activated disabled, the owner's archived credential comes back with the enable (Virtualmin's enable_unix
+            # restores the staged disabled_oldpass): the target's live hash is the retained source's, unlocked.
+            source_hash = source.exec("getent", "shadow", mixed_source.owner).split(":")[1]
+            target_hash = target.exec("getent", "shadow", mixed_source.owner).split(":")[1]
+            assert target_hash == source_hash and not target_hash.startswith(("!", "*"))
             assert json.loads(public)["uid"] == int(target.exec("id", "-u", mixed_source.owner).strip()) > 0
             # Explicitly advance only the disposable fixture retention deadline;
             # fresh real authority/cache observations still gate the actual worker.
