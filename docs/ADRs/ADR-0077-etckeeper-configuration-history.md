@@ -168,15 +168,18 @@ the security inspector, so Platform never runs a copy left on a node.
   - `.etckeeper` is never listed.
   - Subjects are reported as they are: there is no attribution classifier.
 - **The boundary**, in order:
-  1. the head Platform recorded at the start of the node's newest stable observation with a clean tenant baseline,
-     while that commit is still an ancestor of HEAD;
-  2. otherwise the journal's last completed `virtualmin_harden.yml` run, labelled approximate, because a completed run
-     does not prove the node was clean;
+  1. the head Platform recorded at the start of the node's newest clean observation, while that commit is still an
+     ancestor of HEAD. A clean observation is stable and would pass the full policy verification (`verify_evidence`,
+     the check a hardening run must pass), so it has neither hardening nor tenant drift;
+  2. otherwise, or when a hardening run completed after that observation, the journal's last completed
+     `virtualmin_harden.yml` run. It is labelled approximate, because a completed run does not prove the node was
+     clean. Only the newest five completed runs are tried, so a re-initialised history cannot use up the budget;
   3. otherwise the last 20 commits.
 
   A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
   Whether a review can be a boundary is decided when it is recorded (`NodeSecurityReview.etc_clean_head`), so the
-  boundary never depends on how many reviews came after it.
+  boundary never depends on how many reviews came after it. A policy verification (after Apply or Verify, or a
+  generated node's proof) records no history, and the page says so.
 - **Ranking:**
   1. the drifted accounts named in the tenant report: their domain records, their sub-servers through `parent=`, and
      their PHP pools and vhosts;
@@ -191,7 +194,9 @@ the security inspector, so Platform never runs a copy left on a node.
   - It has a 10-second internal budget, and its tasks have their own 10- and 15-second budgets.
   - It cannot fail the play that runs it, even when the connection drops (`ignore_unreachable`).
   - A host without history answers `absent`.
-  - A history it cannot read in full (a missing object, a corrupt index) answers `unreadable`, never "no change".
+  - A history it cannot read in full (a missing object, a corrupt index, a record it cannot parse) answers
+    `unreadable`, never "no change". Records are framed on the NUL that git forbids in commit messages, so no subject
+    can split one.
   - A merge lists what it changed against its first parent, so a resolution-only change is listed under the merge.
     A boundary-to-head diff also catches a net change the walk misses (a merge that undid a change made after a
     boundary on its second parent). Such a path is shown as changed since the boundary.
