@@ -110,7 +110,7 @@ class AttributionParserTests(SimpleTestCase):
 
     def test_a_host_without_history_and_an_unreadable_history_are_kept_as_such(self) -> None:
         self.assertEqual(parse_attribution(marker({"schema": 1, "absent": True})), {"schema": 1, "absent": True})
-        for error in ("timeout", "git unavailable"):
+        for error in ("timeout", "git unavailable", "unreadable"):
             with self.subTest(error=error):
                 value = {"schema": 1, "absent": False, "error": error}
                 self.assertEqual(parse_attribution(marker(value)), value)
@@ -156,11 +156,29 @@ class AttributionParserTests(SimpleTestCase):
             "a negative count": changed("omitted", -1),
             "a count as a boolean": changed("omitted", True),
             "an unknown error": {"schema": 1, "absent": False, "error": "disk on fire"},
+            "a list as an error": {"schema": 1, "absent": False, "error": ["timeout"]},
+            "an object as an error": {"schema": 1, "absent": False, "error": {"timeout": 1}},
+            "a list as a boundary kind": changed("boundary.kind", ["review"]),
+            "an object as a boundary kind": changed("boundary.kind", {"review": 1}),
+            "the metadata file": changed("files.0.path", ".etckeeper"),
+            "an unredacted apt command line": changed(
+                "files.0.commits.0.subject", 'committing changes in /etc made by "apt-get install x"'
+            ),
             "absent with a listing": {**VALID, "absent": True},
         }
         for label, value in cases.items():
             with self.subTest(label):
                 self.assertEqual(parse_attribution(marker(value)), {})
+
+    def test_the_redacted_apt_subject_is_kept(self) -> None:
+        redacted = changed("files.0.commits.0.subject", 'committing changes in /etc made by "..."')
+        self.assertEqual(parse_attribution(marker(redacted)), redacted)
+
+    def test_an_answer_over_the_nodes_8_kib_bound_is_dropped_even_inside_the_marker_bound(self) -> None:
+        padded = json.dumps(VALID) + " " * 8192
+        encoded = base64.b64encode(padded.encode()).decode()
+        self.assertLess(len(encoded), 16384)
+        self.assertEqual(parse_attribution(f"PRAHO_ETC_ATTRIBUTION={encoded}"), {})
 
     def test_a_missing_repeated_or_undecodable_marker_is_dropped(self) -> None:
         for stdout in (
@@ -209,6 +227,12 @@ class CleanBoundaryTests(TestCase):
         # A base profile has no tenant report: nothing proves the tenant scope clean.
         self.observe("5" * 40, services=["apache2"])
         record_inspection(self.server, self.evidence)
+        self.assertEqual(clean_boundary(self.server), "1" * 40)
+
+    def test_the_boundary_survives_any_number_of_later_ineligible_observations(self) -> None:
+        self.observe("1" * 40)
+        for index in range(25):
+            self.observe(f"{index:040x}", services=["apache2", tenant_row(drift=["12:php_pool"])])
         self.assertEqual(clean_boundary(self.server), "1" * 40)
 
     def test_another_nodes_observation_is_never_the_boundary(self) -> None:
@@ -314,11 +338,17 @@ class AttributionCollectionTests(TestCase):
         self.assertEqual(call.kwargs["timeout_seconds"], INSPECTION_TIMEOUT_SECONDS + 30)
 
     def test_a_bad_marker_loses_the_attribution_never_the_inspection(self) -> None:
-        attribution: dict[str, object] = {}
         request = {"security_attribution": True, "security_attribution_since": ""}
-        _call, (evidence, _asked) = self.collect("PRAHO_ETC_ATTRIBUTION=%%%", request, attribution=attribution)
-        self.assertEqual(attribution, {})
-        self.assertEqual(evidence["services"], ["apache2"])
+        for stdout in (
+            "PRAHO_ETC_ATTRIBUTION=%%%",
+            marker({"schema": 1, "absent": False, "error": ["timeout"]}),
+            marker(changed("boundary.kind", {"review": 1})),
+        ):
+            with self.subTest(stdout=stdout[:40]):
+                attribution: dict[str, object] = {}
+                _call, (evidence, _asked) = self.collect(stdout, request, attribution=attribution)
+                self.assertEqual(attribution, {})
+                self.assertEqual(evidence["services"], ["apache2"])
 
     def test_an_imported_node_or_an_unrequested_inspection_runs_exactly_as_before(self) -> None:
         for options, request in (({"attribution": {}}, None), ({}, {"security_attribution": True})):
@@ -400,13 +430,24 @@ class AttributionPageTests(TestCase):
             ),
             "moved during this inspection": changed("stable", False) | {"head_end": "c" * 40},
             "keeps no /etc history": {"schema": 1, "absent": True},
-            "could not be read in time": {"schema": 1, "absent": False, "error": "timeout"},
+            "The /etc history could not be read.": {"schema": 1, "absent": False, "error": "unreadable"},
+            "stopped early, so older changes may be missing": changed("truncated", True),
             "No /etc history was recorded": None,
             "3 more files": changed("omitted", 3),
         }
         for expected, attribution in cases.items():
             with self.subTest(expected=expected):
                 self.assertIn(expected, self.page(attribution))
+
+    def test_omitted_files_are_never_reported_as_no_change(self) -> None:
+        content = self.page(changed("files", []) | {"omitted": 2})
+        self.assertNotIn("No /etc file changed.", content)
+        self.assertIn("No changed file name can be listed.", content)
+        self.assertIn("2 more files are not listed.", content)
+
+    def test_without_a_boundary_a_cut_short_scan_is_expected_and_not_flagged(self) -> None:
+        unbounded = changed("boundary", {"kind": "none", "head": None, "at": None, "approximate": True})
+        self.assertNotIn("stopped early", self.page(unbounded | {"truncated": True}))
 
     def test_the_section_is_translated_into_romanian(self) -> None:
         # A logged-in operator's language comes from the session, as tests/ui/test_romanian_plurals.py sets it.

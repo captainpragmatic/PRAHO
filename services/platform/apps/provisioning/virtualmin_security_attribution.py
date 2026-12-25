@@ -23,18 +23,21 @@ if TYPE_CHECKING:
 
 MARKER = re.compile(r"PRAHO_ETC_ATTRIBUTION=([A-Za-z0-9+/=]*)")
 MAX_MARKER = 16384  # base64 of the node's 8 KiB answer, with room to spare
+MAX_ANSWER_BYTES = 8192  # the node's own bound on its answer, checked again once decoded
 MAX_FILES = 10
 MAX_COMMITS = 3
 MAX_PATH = 160
 MAX_SUBJECT = 100
 MAX_ACCOUNT_DIGITS = 20
-# The clean boundary is looked for among this many of the node's newest reviews.
-BOUNDARY_SCAN = 20
 SCHEMA = 1
 SHA = re.compile(r"[0-9a-f]{40}")
 SHORT_SHA = re.compile(r"[0-9a-f]{7,40}")
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-ERRORS = frozenset({"timeout", "git unavailable"})
+ERRORS = frozenset({"timeout", "git unavailable", "unreadable"})
+METADATA = ".etckeeper"
+# etckeeper's apt subject quotes the operator's command line; the node replaces it with "...".
+APT_SUBJECT = 'committing changes in /etc made by "'
+REDACTED_APT_SUBJECT = APT_SUBJECT + '..."'
 BOUNDARY_KINDS = frozenset({"review", "journal", "none"})
 FULL_KEYS = frozenset(
     {
@@ -93,7 +96,8 @@ def _keys(value: object, expected: frozenset[str]) -> dict[str, object]:
 
 def _boundary(value: object) -> dict[str, object]:
     boundary = _keys(value, frozenset({"kind", "head", "at", "approximate"}))
-    _require(boundary["kind"] in BOUNDARY_KINDS)
+    kind = boundary["kind"]
+    _require(isinstance(kind, str) and kind in BOUNDARY_KINDS)
     at = boundary["at"]
     _require(at is None or (isinstance(at, str) and TIME.fullmatch(at) is not None))
     return {
@@ -110,13 +114,15 @@ def _commit(value: object) -> dict[str, object]:
     _require(isinstance(sha, str) and SHORT_SHA.fullmatch(sha) is not None)
     _require(isinstance(at, str) and TIME.fullmatch(at) is not None)
     # git allows an empty subject; a path is never empty.
-    return {"sha": sha, "at": at, "subject": _printable(commit["subject"], MAX_SUBJECT, minimum=0)}
+    subject = _printable(commit["subject"], MAX_SUBJECT, minimum=0)
+    _require(not subject.startswith(APT_SUBJECT) or subject == REDACTED_APT_SUBJECT)
+    return {"sha": sha, "at": at, "subject": subject}
 
 
 def _file(value: object) -> dict[str, object]:
     entry = _keys(value, frozenset({"path", "account", "uncommitted", "commits"}))
     path = _printable(entry["path"], MAX_PATH)
-    _require(not path.startswith("/"))
+    _require(not path.startswith("/") and path != METADATA)
     account = entry["account"]
     _require(account is None or (isinstance(account, str) and account.isdigit() and len(account) <= MAX_ACCOUNT_DIGITS))
     commits = entry["commits"]
@@ -138,7 +144,8 @@ def _answer(value: object) -> dict[str, object]:
         return {"schema": SCHEMA, "absent": True}
     if "error" in answer:
         _keys(answer, frozenset({"schema", "absent", "error"}))
-        _require(answer["absent"] is False and answer["error"] in ERRORS)
+        error = answer["error"]
+        _require(answer["absent"] is False and isinstance(error, str) and error in ERRORS)
         return {"schema": SCHEMA, "absent": False, "error": answer["error"]}
     answer = _keys(answer, FULL_KEYS)
     _require(answer["absent"] is False)
@@ -168,8 +175,11 @@ def parse_attribution(stdout: str) -> dict[str, object]:
     if len(matches) != 1 or not matches[0] or len(matches[0]) > MAX_MARKER:
         return {}
     try:
-        return _answer(json.loads(base64.b64decode(matches[0], validate=True)))
-    except (_InvalidAnswerError, binascii.Error, ValueError, RecursionError):
+        decoded = base64.b64decode(matches[0], validate=True)
+        _require(len(decoded) <= MAX_ANSWER_BYTES)
+        return _answer(json.loads(decoded))
+    except (_InvalidAnswerError, binascii.Error, ValueError, TypeError, RecursionError):
+        # TypeError: an unhashable JSON value where a name was expected. Nothing malformed may fail an inspection.
         return {}
 
 
@@ -183,15 +193,24 @@ def _tenant_clean(services: object, policy_version: str) -> bool:
         return False
 
 
+def clean_head(attribution: dict[str, object], services: object, policy_version: str) -> str:
+    """The head a later observation may be measured from: a stable one with a clean tenant baseline; '' otherwise.
+
+    Decided once, when the review is recorded, so the boundary never depends on how many reviews came after.
+    """
+    head = attribution.get("head_start")
+    if attribution.get("stable") is not True or not isinstance(head, str) or not SHA.fullmatch(head):
+        return ""
+    return head if _tenant_clean(services, policy_version) else ""
+
+
 def clean_boundary(server: VirtualminServer) -> str:
     """The head read at the start of the node's newest stable observation with a clean tenant baseline, or ''."""
-    reviews = NodeSecurityReview.objects.filter(server=server).order_by("-created_at")[:BOUNDARY_SCAN]
-    for review in reviews:
-        attribution = review.etc_attribution if isinstance(review.etc_attribution, dict) else {}
-        head = attribution.get("head_start")
-        if attribution.get("stable") is not True or not isinstance(head, str) or not SHA.fullmatch(head):
-            continue
-        evidence = review.evidence if isinstance(review.evidence, dict) else {}
-        if _tenant_clean(evidence.get("services"), review.policy_version):
-            return head
-    return ""
+    head = (
+        NodeSecurityReview.objects.filter(server=server)
+        .exclude(etc_clean_head="")
+        .order_by("-created_at")
+        .values_list("etc_clean_head", flat=True)
+        .first()
+    )
+    return head if isinstance(head, str) and SHA.fullmatch(head) else ""

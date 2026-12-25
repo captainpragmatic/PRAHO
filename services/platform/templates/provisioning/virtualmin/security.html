@@ -72,7 +72,7 @@
         {% elif attribution.absent %}
           <p>{% trans "This node keeps no /etc history." %}</p>
         {% elif attribution.error %}
-          <p>{% trans "The /etc history could not be read in time." %}</p>
+          <p>{% trans "The /etc history could not be read." %}</p>
         {% else %}
           <p>
             {% if attribution.boundary.kind == "review" %}
@@ -98,11 +98,18 @@
                 </li>
               {% endfor %}
             </ul>
+          {% elif attribution.omitted %}
+            <p>{% trans "No changed file name can be listed." %}</p>
+          {% elif attribution.truncated and attribution.boundary.kind != "none" %}
+            <p>{% trans "No file was found in the commits read." %}</p>
           {% else %}
             <p>{% trans "No /etc file changed." %}</p>
           {% endif %}
           {% if attribution.omitted %}
             <p>{% blocktrans count counter=attribution.omitted %}{{ counter }} more file is not listed.{% plural %}{{ counter }} more files are not listed.{% endblocktrans %}</p>
+          {% endif %}
+          {% if attribution.truncated and attribution.boundary.kind != "none" %}
+            <p>{% trans "The history scan stopped early, so older changes may be missing." %}</p>
           {% endif %}
         {% endif %}
       {% endwith %}

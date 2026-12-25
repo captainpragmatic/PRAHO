@@ -470,6 +470,7 @@
       changed_when: false
       failed_when: false
       ignore_errors: true
+      ignore_unreachable: true
       no_log: true
       timeout: 15
       when: ansible_check_mode

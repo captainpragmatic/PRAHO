@@ -14,4 +14,9 @@ class Migration(migrations.Migration):
             name="etc_attribution",
             field=models.JSONField(blank=True, default=dict, editable=False),
         ),
+        migrations.AddField(
+            model_name="nodesecurityreview",
+            name="etc_clean_head",
+            field=models.CharField(blank=True, default="", editable=False, max_length=40),
+        ),
     ]

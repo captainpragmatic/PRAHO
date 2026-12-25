@@ -36003,8 +36003,8 @@ msgid "This node keeps no /etc history."
 msgstr "Acest nod nu păstrează istoricul /etc."
 
 #: templates/provisioning/virtualmin/security.html:75
-msgid "The /etc history could not be read in time."
-msgstr "Istoricul /etc nu a putut fi citit la timp."
+msgid "The /etc history could not be read."
+msgstr "Istoricul /etc nu a putut fi citit."
 
 #: templates/provisioning/virtualmin/security.html:79
 #, python-format
@@ -36034,10 +36034,22 @@ msgid "changed, not yet committed"
 msgstr "modificat, încă neînregistrat"
 
 #: templates/provisioning/virtualmin/security.html:102
+msgid "No changed file name can be listed."
+msgstr "Niciun nume de fișier modificat nu poate fi listat."
+
+#: templates/provisioning/virtualmin/security.html:104
+msgid "No file was found in the commits read."
+msgstr "Niciun fișier nu a fost găsit în commiturile citite."
+
+#: templates/provisioning/virtualmin/security.html:106
 msgid "No /etc file changed."
 msgstr "Niciun fișier din /etc nu s-a modificat."
 
-#: templates/provisioning/virtualmin/security.html:105
+#: templates/provisioning/virtualmin/security.html:112
+msgid "The history scan stopped early, so older changes may be missing."
+msgstr "Citirea istoricului s-a oprit devreme, deci pot lipsi modificări mai vechi."
+
+#: templates/provisioning/virtualmin/security.html:109
 #, python-format
 msgid "%(counter)s more file is not listed."
 msgid_plural "%(counter)s more files are not listed."

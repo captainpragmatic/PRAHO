@@ -58,6 +58,7 @@ class HardeningCheckModeAttributionTests(SimpleTestCase):
         self.assertIs(self.read["changed_when"], False)
         self.assertIs(self.read["failed_when"], False)
         self.assertIs(self.read["ignore_errors"], True)
+        self.assertIs(self.read["ignore_unreachable"], True)
         self.assertIs(self.read["no_log"], True)
         # Its own budget, above the explainer's internal 10 seconds: a hung git never holds the dry run.
         self.assertEqual(self.read["timeout"], 15)
@@ -126,6 +127,9 @@ class SecurityInspectionAttributionTests(SimpleTestCase):
         self.assertEqual(text.count("PRAHO_SECURITY_INSPECTION="), 1)
         self.assertEqual(text.count("PRAHO_ETC_ATTRIBUTION="), 1)
         self.assertNotIn("when", self.tasks[0])
+        # The inspector itself still fails the play on any error or lost connection.
+        for key in ("ignore_errors", "ignore_unreachable", "failed_when"):
+            self.assertNotIn(key, self.tasks[0])
 
     def test_both_explainer_runs_are_asked_for_bounded_and_can_never_fail_the_inspection(self) -> None:
         for task, register, budget in ((self.head, "etc_observation_head", 10), (self.explain, "etc_attribution", 15)):
@@ -136,6 +140,8 @@ class SecurityInspectionAttributionTests(SimpleTestCase):
                 self.assertIs(task["changed_when"], False)
                 self.assertIs(task["failed_when"], False)
                 self.assertIs(task["ignore_errors"], True)
+                # A lost connection during an optional read is not a failed inspection.
+                self.assertIs(task["ignore_unreachable"], True)
                 self.assertIs(task["no_log"], True)
                 self.assertEqual(task["ansible.builtin.script"]["executable"], "/usr/bin/python3")
         self.assertEqual(self.head["ansible.builtin.script"]["cmd"], f"{EXPLAINER} head")
