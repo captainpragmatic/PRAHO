@@ -199,10 +199,12 @@ verified enable.
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
 | A component (website) migration's target | a new activation is issued disabled (the policy it was meant to have is recorded beside it). Once `target_activate` has released the ingress fence and its checkpoint is committed, with no row locked: a read-only `check-account` pinned to the target's native domain id and owner (a receipt for any other account is refused before anything is written), then the bounded, etckeeper-bracketed verify converges the account, pinned again. Only a passing verify lets the guarded policy step enable it, after the policy and the hold are read again. Virtualmin's enable restores what its disable saved (the owner's shell and password, the vhost's override, cron), so the configuration that then serves gets the same pinned `check-account` before the activation counts; drift there is contained like any refusal. A hold that arrives after the verify stops the enable and is contained without being rewritten. An activation issued before this rule keeps the decision it recorded | a failed converge or drift left after it: the target is kept off and held, the activation decision and the node's confirmed activation are kept, and the migration goes to review; the operator resolves the account and the resumed activation converges and verifies again without repeating the node step. An answer the node could not give yet defers the activation, with the target kept off |
 
-No check runs while a row is locked: it can take minutes, and billing, lifecycle and admin writers would wait
-behind it. The committed-target reconcile and the component activation commit what they decided, check, then lock
-again and re-read ownership, eligibility, other operations, the lease and the policy. They act only on what is still
-true. A component target's migration lease spans the check.
+No converge or locking verify runs while a row is locked: it can take minutes, and billing, lifecycle and admin
+writers would wait behind it. The committed-target reconcile and the component activation commit what they decided,
+check, then lock again and re-read ownership, eligibility, other operations, the lease and the policy. They act only on
+what is still true. A component target's migration lease spans the check. One exception: a component activation's
+guarded enable (`target_policy`) and the served check after it each make a bounded, lock-free node call
+(`check-account` takes no node lock) while holding the migration and account row locks.
 
 Every disable here counts as done only on the node's explicit success. An ambiguous answer is recorded as not
 contained (`re_disabled: false`) for the operator.
