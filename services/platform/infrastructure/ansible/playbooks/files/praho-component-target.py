@@ -670,7 +670,9 @@ class TargetCoordinator:
             state = self._state()
             if type(enabled) is not bool or state["phase"] not in {"active", "policy_changing"}:
                 raise ValueError("Current policy requires a completed owned component activation")
-            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled:
+            # A half-finished change is finished before another decision, except that a disable always wins over an
+            # interrupted enable: containment must switch off a target that may already serve.
+            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled and enabled:
                 raise ValueError("Reconcile the uncertain native policy before accepting another decision")
             fields = self._domain(state, held=False)
             private = archives.read_component_archive(self.archive, self.checksum, self.operation, self.manifest)

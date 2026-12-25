@@ -246,6 +246,44 @@ class ComponentTargetDatabaseTests(TargetDatabaseFixture):
         self.manager().reconcile_policy(enabled=False)
         self.manager().verify(active=True)
 
+    def test_an_interrupted_unlock_never_stops_the_lock_that_contains_it(self):
+        target = self.manager()
+        target.apply()
+        target.activate()
+        target.reconcile_policy(enabled=False)
+
+        def lost_reply(query):
+            result = self.sql(query)
+            if query == "ALTER USER 'webapp'@'localhost' ACCOUNT UNLOCK":
+                raise TimeoutError("Lost reply after an exact account unlock")
+            return result
+
+        target.execute = lost_reply
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=True)
+        self.assertFalse(self.sql.accounts[("webapp", "localhost")]["locked"])
+        # Containment always wins over a half-finished unlock: every owned login is locked again.
+        self.manager().reconcile_policy(enabled=False)
+        self.assertTrue(all(row["locked"] for row in self.sql.accounts.values()))
+        self.manager().verify(active=True)
+
+    def test_an_interrupted_lock_is_finished_before_any_unlock(self):
+        target = self.manager()
+        target.apply()
+        target.activate()
+
+        def lost_reply(query):
+            result = self.sql(query)
+            if query == "ALTER USER 'webapp'@'localhost' ACCOUNT LOCK":
+                raise TimeoutError("Lost reply after an exact account lock")
+            return result
+
+        target.execute = lost_reply
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=False)
+        with self.assertRaisesRegex(ValueError, "uncertain SQL policy"):
+            self.manager().reconcile_policy(enabled=True)
+
     def test_cleanup_removes_only_receipted_principals_after_native_schema_absence(self):
         target = self.manager()
         target.apply()

@@ -682,6 +682,54 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         policy.assert_called_once()
         self.assertEqual(target.journal.read()["phase"], "active")
 
+    def test_containment_disables_a_target_whose_enable_lost_its_sql_reply(self):
+        # The native enable ran, the SQL step's reply was lost: the journal stays policy_changing toward enabled. The
+        # worker's containment (enabled=False) must still switch the target off, never be refused as a new decision.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        sql.reconcile_policy.side_effect = [TimeoutError("Lost SQL policy reply"), None]
+        policy = self.enterContext(
+            patch.object(
+                target,
+                "_policy_native",
+                side_effect=lambda _state, enabled: self.command("enable-domain" if enabled else "disable-domain", []),
+            )
+        )
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=True)
+        self.assertEqual(self.fields["disabled"], "")
+        receipt = target.reconcile_policy(enabled=False)
+        self.assertEqual(receipt["phase"], "active")
+        self.assertTrue(self.fields["disabled"])
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [True, False])
+        self.assertEqual([call.kwargs["enabled"] for call in sql.reconcile_policy.call_args_list], [True, False])
+        self.assertIs(target.journal.read()["enabled"], False)
+
+    def test_an_interrupted_disable_is_finished_before_any_enable(self):
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=True)
+            target.journal.write(state)
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        sql.reconcile_policy.side_effect = [TimeoutError("Lost SQL policy reply")]
+        self.enterContext(
+            patch.object(
+                target,
+                "_policy_native",
+                side_effect=lambda _state, enabled: self.command("enable-domain" if enabled else "disable-domain", []),
+            )
+        )
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=False)
+        with self.assertRaisesRegex(ValueError, "uncertain native policy"):
+            target.reconcile_policy(enabled=True)
+
     def test_terminal_artifact_retirement_removes_exact_archive_and_secrets_without_native_domain_mutation(self):
         archive = self.directory / ("migration_" + self.operation + ".tar.gz")
         archive.write_bytes(b"owned selected archive")

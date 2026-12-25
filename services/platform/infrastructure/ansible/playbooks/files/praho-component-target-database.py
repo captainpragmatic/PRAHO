@@ -374,7 +374,9 @@ class TargetDatabase:
             state = self._state()
             if type(enabled) is not bool or state["phase"] not in {"active", "policy_changing"}:
                 raise ValueError("Current SQL policy requires a completed, owned target activation")
-            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled:
+            # A lock always wins over an interrupted unlock (it locks every owned login); an interrupted lock is
+            # finished before any unlock.
+            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled and enabled:
                 raise ValueError("Reconcile the uncertain SQL policy before accepting another decision")
             self._verify(state, active=True, check_locks=False)
             state.update(phase="policy_changing", policy_enabled=enabled)
