@@ -222,13 +222,22 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         with activation_guard(migration, token):
             # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
             migration.account.refresh_from_db(fields=["tenant_hold_reason"])
-            if migration.account.tenant_hold_reason:
-                raise ValueError(f"Tenant baseline not verified on the target: {migration.account.tenant_hold_reason}")
-            policy = self._converge_policy(migration, token, check_enabled=False)
-            self._state(migration, token, component_target_activation_complete=True)
-            record_activation(self, migration, token, policy, "bridging")
+            late_hold = migration.account.tenant_hold_reason
+            if late_hold:
+                # Contained like every other refusal, and committed with the guard: the row then records the disabled
+                # target it is, so the ordinary reconcile enables it only through the gated unsuspend. The hold that
+                # arrived keeps its own reason.
+                self._contain_refused_target(migration, token, late_hold, keep_hold=True)
+            else:
+                policy = self._converge_policy(migration, token, check_enabled=False)
+                self._state(migration, token, component_target_activation_complete=True)
+                record_activation(self, migration, token, policy, "bridging")
+        if late_hold:
+            raise ValueError(f"Tenant baseline not verified on the target: {late_hold}")
 
-    def _contain_refused_target(self, migration: VirtualminMigration, token: UUID, refusal: str) -> bool:
+    def _contain_refused_target(
+        self, migration: VirtualminMigration, token: UUID, refusal: str, *, keep_hold: bool = False
+    ) -> bool:
         """Under this worker's lease: switch the refused target off (it may be serving already) and record it held.
 
         Recorded as the suspended native state it then is, so the ordinary reconcile enables it only through the
@@ -237,7 +246,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         from .tenant_verification import set_tenant_hold, tenant_hold_message  # noqa: PLC0415 -- app cycle
 
         transient = refusal.startswith(_TRANSIENT_CHECK)
-        if not transient:
+        # keep_hold: the account is already held (a hold that arrived after a passing verify); it is not rewritten.
+        if not transient and not keep_hold:
             set_tenant_hold(migration.account_id, refusal)
         try:
             self._move(migration, token, migration.status)

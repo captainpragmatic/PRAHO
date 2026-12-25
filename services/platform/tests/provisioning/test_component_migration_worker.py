@@ -476,6 +476,11 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertNotIn(("target_policy", True), order)
         self.account.refresh_from_db()
         self.assertEqual(self.account.tenant_hold_reason, "newer drift")
+        # The row records the disabled target it is, so the ordinary reconcile enables it only through the gated
+        # unsuspend: the same containment as every other refusal.
+        self.assertEqual(self.account.status, "suspended")
+        self.assertIn("newer drift", self.account.status_message)
+        self.assertEqual(order[-1], ("target_policy", False))
         self.migration.refresh_from_db()
         self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
 
