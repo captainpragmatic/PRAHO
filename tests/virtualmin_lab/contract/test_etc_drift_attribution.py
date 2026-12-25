@@ -25,19 +25,48 @@ from tests.virtualmin_lab.contract.test_tenant_baseline import harden_check_mode
 from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
 
 GUARD = "apache2/conf-available/praho-home-symlinks.conf"
+PROBE = "praho-lab-attribution.conf"
 GIT = "git -C /etc -c user.name=lab -c user.email=lab@praho.test"
+REPORT = "Report the /etc commits behind the drift"
+# Only the two probe paths may enter the fixture's history or its status: /etc holds the lab's keys and credentials.
+ALLOWLIST = "".join(
+    f"{rule}\n"
+    for rule in (
+        "/*",
+        "!/apache2/",
+        "/apache2/*",
+        "!/apache2/conf-available/",
+        "/apache2/conf-available/*",
+        f"!/{GUARD}",
+        f"!/{PROBE}",
+    )
+)
 
 
 @contextmanager
 def etc_history(lab: Lab) -> Iterator[None]:
-    """A git history of /etc for the test's duration. An existing one is never touched."""
+    """A root-only git history of the probe paths in /etc, for the test's duration. An existing one is never touched."""
     existing = lab.exec("sh", "-c", "test -e /etc/.git && echo present || true").strip()
     assert existing == "", "the lab node already has an /etc history; this test only runs on one it creates"
-    lab.exec("sh", "-c", f"{GIT} init -q && {GIT} add -A && {GIT} commit -q -m 'Initial commit'")
     try:
+        lab.exec(
+            "sh",
+            "-c",
+            f"{GIT} init -q && chmod 0700 /etc/.git"
+            f" && printf '%s' {shlex.quote(ALLOWLIST)} > /etc/.git/info/exclude",
+        )
+        lab.exec("sh", "-c", f"{GIT} add -A && {GIT} commit -q -m 'Initial commit'")
+        assert lab.exec("git", "-C", "/etc", "ls-files").split() == [GUARD]
         yield
     finally:
         lab.exec("rm", "-rf", "/etc/.git")
+
+
+def debug_message(stdout: str, task: str) -> str:
+    """The named debug task's message, with the YAML result callback's line wrapping undone."""
+    blocks = stdout.split(f"TASK [{task}]")
+    assert len(blocks) == 2, f"{task} ran {len(blocks) - 1} times"
+    return " ".join(blocks[1].split("TASK [", 1)[0].split())
 
 
 @contextmanager
@@ -80,8 +109,8 @@ def test_without_history_the_inspection_and_the_dry_run_say_absent_and_change_no
     assert inspect(lab) == {"schema": 1, "absent": True}
     success, stats, stdout = harden_check_mode(lab)
     assert success and stats.get("changed") == 0, stats
-    line = next(line for line in stdout.splitlines() if "Drift attribution:" in line)
-    assert "no /etc history on this host (absent)" in line, line
+    message = debug_message(stdout, REPORT)
+    assert "Drift attribution: no /etc history on this host (absent)" in message, message
 
 
 def test_the_inspection_names_the_commits_since_the_clean_head_and_a_hand_edit(lab: Lab) -> None:
@@ -91,19 +120,19 @@ def test_the_inspection_names_the_commits_since_the_clean_head_and_a_hand_edit(l
         assert first["stable"] is True and first["boundary"] == {**first["boundary"], "kind": "none"}, first
         clean = first["head_start"]
         assert isinstance(clean, str)
-        # Webmin's transient lock files may come and go; the guard is untouched so far.
-        assert GUARD not in [file["path"] for file in inspect(lab, clean)["files"]]
+        # The allowlist keeps Webmin's own churn out: nothing has changed yet.
+        assert inspect(lab, clean)["files"] == []
         with edited(lab, GUARD):
             lab.exec("sh", "-c", f"{GIT} commit -q -a -m 'manual: lab edit of the home guard'")
-            lab.exec("sh", "-c", "echo '# uncommitted' >> /etc/praho-lab-attribution.conf")
+            lab.exec("sh", "-c", f"echo '# uncommitted' >> /etc/{PROBE}")
             try:
                 later = inspect(lab, clean)
             finally:
-                lab.exec("rm", "-f", "/etc/praho-lab-attribution.conf")
+                lab.exec("rm", "-f", f"/etc/{PROBE}")
         assert later["stable"] is True and later["boundary"] == {**later["boundary"], "kind": "review", "head": clean}
         files = {file["path"]: file for file in later["files"]}
         assert [commit["subject"] for commit in files[GUARD]["commits"]] == ["manual: lab edit of the home guard"]
-        assert files["praho-lab-attribution.conf"]["uncommitted"] is True
+        assert files[PROBE]["uncommitted"] is True
 
 
 def test_the_dry_run_prints_the_files_changed_and_still_changes_nothing(lab: Lab) -> None:
@@ -111,8 +140,8 @@ def test_the_dry_run_prints_the_files_changed_and_still_changes_nothing(lab: Lab
     with etc_history(lab), edited(lab, GUARD):
         success, _stats, stdout = harden_check_mode(lab)
         assert success, stdout[-3000:]
-        line = next(line for line in stdout.splitlines() if "Drift attribution:" in line)
-        assert f"{GUARD} (uncommitted" in line, line
-        assert "no clean boundary" in line, line
+        message = debug_message(stdout, REPORT)
+        assert f"{GUARD} (uncommitted" in message, message
+        assert "no clean boundary" in message, message
         assert "# local edit" in lab.exec("cat", f"/etc/{GUARD}")
     harden_webmin(lab)
