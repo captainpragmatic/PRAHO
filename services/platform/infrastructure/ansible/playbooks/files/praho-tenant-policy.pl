@@ -1661,6 +1661,9 @@ sub tenant_usermod {
     my $pid = open(my $output, '-|') // die "Native account change failed: $usermod could not start\n";
     if (!$pid) {
         open(STDERR, '>&', \*STDOUT) or POSIX::_exit(127);
+        # shadow translates its words to the caller's locale; the refusal below is read in English, so ask for it.
+        $ENV{'LC_ALL'} = 'C';
+        delete $ENV{'LANGUAGE'};
         exec({$usermod} $usermod, @args, $domain->{'user'}) or POSIX::_exit(127);
     }
     my $said = do { local $/; <$output> } // '';

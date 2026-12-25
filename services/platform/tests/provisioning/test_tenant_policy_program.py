@@ -267,14 +267,22 @@ if (-e "$root/usermod-fails") {
     print STDERR "usermod: user udbf is currently used by process 1\n";
     exit(9);
 }
-if (-e "$root/refuse-always") { print STDERR "usermod: cannot lock /etc/passwd; try again later.\n"; exit(1); }
+# As shadow does through gettext: its words follow the caller's locale, unless that locale is C.
+sub refusal {
+    my ($db) = @_;
+    my $locale = $ENV{'LC_ALL'} || $ENV{'LC_MESSAGES'} || $ENV{'LANG'} || 'C';
+    return "usermod: cannot lock /etc/$db; try again later.\n" if $locale =~ /\A(?:C|POSIX)(?:\.|\z)/;
+    return "usermod: nu se poate bloca /etc/$db; incercati din nou mai tarziu.\n" if ($ENV{'LANGUAGE'} || $locale) =~ /\Aro/;
+    return "usermod: cannot lock /etc/$db; try again later.\n";
+}
+if (-e "$root/refuse-always") { print STDERR refusal('passwd'); exit(1); }
 # shadow's refusal with no holder left to see: only its own words say the user database was locked.
-if (-e "$root/refuse-at-usermod") { unlink("$root/refuse-at-usermod"); print STDERR "usermod: cannot lock /etc/passwd; try again later.\n"; exit(1); }
+if (-e "$root/refuse-at-usermod") { unlink("$root/refuse-at-usermod"); print STDERR refusal('passwd'); exit(1); }
 # As shadow does: a user-database lock file naming a live process (Webmin's lock_file) refuses the change at once.
 for my $db (qw(passwd shadow group gshadow)) {
     open(my $l, '<', "$root/etc/$db.lock") or next;
     my $pid = int(<$l> // 0);
-    if ($pid && kill(0, $pid)) { print STDERR "usermod: cannot lock /etc/$db; try again later.\n"; exit(1); }
+    if ($pid && kill(0, $pid)) { print STDERR refusal($db); exit(1); }
 }
 if (-e "$root/event-during-repair") { open(my $m, '>', "$root/tenant/dirty/" . `cat $root/event-during-repair`) or die; close $m; }
 my ($flag, $value, $user) = @ARGV;
@@ -1920,6 +1928,15 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.passwd("udbq")[6], "/bin/false")
         self.assertFalse((self.root / "tenant/failed/161").exists())
+
+    def test_shadows_lock_refusal_is_recognised_whatever_the_callers_locale(self) -> None:
+        self.account("163", "udbl", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "refuse-at-usermod").write_text("")
+        romanian = {"LC_ALL": "ro_RO.UTF-8", "LC_MESSAGES": "ro_RO.UTF-8", "LANG": "ro_RO.UTF-8", "LANGUAGE": "ro"}
+        result = self.run_program("converge", "163", env=romanian)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbl")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/163").exists())
 
     def test_a_usermod_failure_records_its_decoded_status_and_words(self) -> None:
         self.account("162", "udbf", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
