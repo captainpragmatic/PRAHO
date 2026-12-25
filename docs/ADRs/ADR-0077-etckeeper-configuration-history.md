@@ -171,10 +171,15 @@ the security inspector, so Platform never runs a copy left on a node.
   1. the head Platform recorded at the start of the node's newest clean observation, while that commit is still an
      ancestor of HEAD. A clean observation is stable and would pass the full policy verification (`verify_evidence`,
      the check a hardening run must pass), so it has neither hardening nor tenant drift;
-  2. otherwise, or when a hardening run completed after that observation, the journal's last completed
-     `virtualmin_harden.yml` run. It is labelled approximate, because a completed run does not prove the node was
-     clean. Only the newest five completed runs are tried, so a re-initialised history cannot use up the budget;
+  2. otherwise the journal's last completed `virtualmin_harden.yml` run. It is labelled approximate, because a
+     completed run does not prove the node was clean. Only the newest five completed runs are tried, so a
+     re-initialised history cannot use up the budget;
   3. otherwise the last 20 commits.
+
+  When a hardening run completed after the clean observation, only that run's own commits are left out: those after
+  the head its before-step journalled as captured, up to its after head. Its before-commit
+  (`praho: before virtualmin_harden.yml <run>`) stays listed, so a hand edit it captured is still shown, attributed to
+  the moment it was captured. A run whose before-step was not journalled as committed or clean hides nothing.
 
   A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
   Only reviews recorded under the node's current profile count: a profile change retires older boundaries.

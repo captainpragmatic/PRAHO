@@ -196,19 +196,51 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual([commit["sha"] for commit in result["files"][0]["commits"]], [real[:12]])
         self.assertEqual(result["omitted"], 2)
 
-    def test_a_hardening_run_completed_after_the_clean_observation_is_the_boundary(self) -> None:
+    def _hardening_run(self, run: str, managed: str) -> tuple[str, str]:
+        """A hardening run as the recording helper journals it: its before-commit, then its own changes."""
+        before = self.node.commit(f"praho: before virtualmin_harden.yml {run}")
+        self.node.write(managed, f"{run}\n")
+        after = self.node.commit(f"praho: virtualmin_harden.yml {run}")
+        return before, after
+
+    def test_a_later_hardening_runs_own_commits_are_left_out_but_the_edit_it_captured_is_not(self) -> None:
+        self._accounts_123()
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
-        self.node.write("hardened.conf", "1\n")
-        run = self.node.commit("praho: virtualmin_harden.yml run2")
-        self.node.journal_lines(f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run} result=committed")
-        self.node.write("later.conf", "1\n")
+        # A hand edit after the clean observation, captured by the next run's before-step and left alone by the run.
+        self.node.write("php/8.2/fpm/pool.d/123.conf", "[123]\nhand edit\n")
+        before, after = self._hardening_run("run2", "apache2/conf-available/praho-home-symlinks.conf")
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={before} result=committed",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        tenant = json.dumps(_report(["123:php_pool"], ("php_pool",)))
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml", tenant=tenant)
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertEqual(result["boundary"]["head"], clean)
+        self.assertEqual(result["files"][0]["path"], "php/8.2/fpm/pool.d/123.conf")
+        self.assertEqual(_subjects(result, "php/8.2/fpm/pool.d/123.conf"), ["praho: before virtualmin_harden.yml run2"])
+        # The run's own change is not drift.
+        self.assertNotIn("apache2/conf-available/praho-home-symlinks.conf", _paths(result))
+
+    def test_a_run_whose_before_step_is_not_journalled_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        _before, after = self._hardening_run("run2", "managed.conf")
+        self.node.journal_lines(f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed")
         result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
-        # The run's own commits are PRAHO's, not drift: measured from the run, and said to be approximate.
-        self.assertEqual(result["boundary"] | {"at": None}, {"kind": "journal", "head": run, "at": None, "approximate": True})
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertEqual(_subjects(result, "managed.conf"), ["praho: virtualmin_harden.yml run2"])
+
+    def test_a_run_older_than_the_clean_observation_changes_nothing(self) -> None:
+        before, after = self._hardening_run("run0", "managed.conf")
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("later.conf", "1\n")
+        self.node.journal_lines(
+            f"2026-12-20T09:59:00Z before virtualmin_harden.yml run0 head={before} result=committed",
+            f"2026-12-20T10:00:00Z after virtualmin_harden.yml run0 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["head"], clean)
         self.assertEqual(_paths(result), ["later.conf"])
-        # A run older than the clean observation leaves the observation as the boundary.
-        self.node.journal_lines(f"2026-12-20T10:00:00Z after virtualmin_harden.yml run0 head={clean} result=committed")
-        self.assertEqual(self.node.result("--since-head", run, "--journal-playbook", "virtualmin_harden.yml")["boundary"]["kind"], "review")
 
     def test_only_the_last_five_completed_journal_runs_are_tried_as_the_boundary(self) -> None:
         oldest = self.node.commit("praho: virtualmin_harden.yml run0")
@@ -286,6 +318,9 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(result["touched_total"], 14)
 
     # Ranking
+
+    def _accounts_123(self) -> None:
+        self.node.write("webmin/virtual-server/domains/123", "id=123\ndom=drifted.example\n")
 
     def _accounts(self) -> None:
         self.node.write("webmin/virtual-server/domains/12", "id=12\ndom=owner.example\nuser=owner\n")

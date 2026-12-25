@@ -59,7 +59,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 PLAYBOOK = re.compile(r"[a-z0-9_.-]{1,64}")
 # The recording helper writes `date -u +%Y-%m-%dT%H:%M:%SZ`; any other time is not a journal line it wrote.
 JOURNAL_LINE = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (after|closed) (\S+) \S+ head=([0-9a-f]{40}) result=(\S+)"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (before|after|closed) (\S+) (\S+)"
+    r" head=([0-9a-f]{40}) result=(\S+)"
 )
 # Each record is printed as NUL, separator, full commit id. It starts the output or follows the NUL that ends the
 # previous record, so its start is an empty NUL-terminated token: a file name is never empty, and git refuses a NUL
@@ -68,6 +69,8 @@ LOG_RECORD = re.compile(rb"(?:\A|(?<=\x00))\x00\x1e(?=[0-9a-f]{40}\x1f)")
 # After a re-initialised history the journal names commits that no longer exist: try only the newest few.
 MAX_JOURNAL_CANDIDATES = 5
 COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": frozenset({"deferred-closed"})}
+# A before-step that committed (or found nothing to commit) left every earlier change below its head.
+CAPTURED = frozenset({"committed", "clean"})
 DRIFT_ENTRY = re.compile(r"([0-9]{1,20}):([a-z_]{1,32})")
 DOMAIN_ID = re.compile(r"[0-9]{1,20}")
 DOMAIN_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -152,8 +155,8 @@ def path_of(raw: bytes) -> str | None:
     return raw.decode("ascii")
 
 
-def journal_boundary(playbook: str, tip: str) -> tuple[str, str] | None:
-    """The head and time of the playbook's last completed run, from the PRAHO recording journal."""
+def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | None:
+    """The head and time of the playbook's last completed run, and the head its before-step captured, if journalled."""
     if not PLAYBOOK.fullmatch(playbook):
         return None
     try:
@@ -164,36 +167,60 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str] | None:
             lines = stream.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return None
+    parsed = [match.groups() for line in lines if (match := JOURNAL_LINE.match(line))]
     tried = 0
-    for line in reversed(lines):
-        match = JOURNAL_LINE.match(line)
-        if match is None:
-            continue
-        at, mode, name, sha, result = match.groups()
-        if name != playbook or result not in COMPLETED[mode]:
+    for index in range(len(parsed) - 1, -1, -1):
+        at, mode, name, run, sha, result = parsed[index]
+        if name != playbook or mode == "before" or result not in COMPLETED[mode]:
             continue
         if is_ancestor(sha, tip):
-            return sha, at
+            captured = next(
+                (
+                    entry[4]
+                    for entry in reversed(parsed[:index])
+                    if entry[1] == "before" and entry[2] == playbook and entry[3] == run and entry[5] in CAPTURED
+                ),
+                None,
+            )
+            return sha, at, captured
         tried += 1
         if tried >= MAX_JOURNAL_CANDIDATES:
             break
     return None
 
 
-def boundary(since: str | None, playbook: str | None, tip: str | None) -> dict[str, object]:
+def boundary(
+    since: str | None, playbook: str | None, tip: str | None
+) -> tuple[dict[str, object], tuple[str, str] | None]:
+    """The boundary, and the window of a later hardening run's own commits to leave out: (before head, after head).
+
+    A hardening run completed after the clean observation changed /etc itself, so its own commits are not drift. Only
+    those are left out: its before-step's commit, which captured any change made before the run, stays listed. A run
+    whose before-step was not journalled as captured hides nothing.
+    """
     review = since if tip is not None and since and SHA.fullmatch(since) and is_ancestor(since, tip) else None
     found = journal_boundary(playbook, tip) if playbook and tip is not None else None
-    # A hardening run completed after the clean observation changed /etc itself: its commits are not drift, so the
-    # newer run is the boundary, approximate as every journal boundary is.
-    newer_run = found is not None and review is not None and found[0] != review and is_ancestor(review, found[0])
-    if review is not None and not newer_run:
-        return {"kind": "review", "head": review, "at": commit_time(review), "approximate": False}
+    if review is not None:
+        window = None
+        if found is not None and found[2] is not None and found[0] != found[2] and is_ancestor(review, found[2]):
+            window = (found[2], found[0])
+        return {"kind": "review", "head": review, "at": commit_time(review), "approximate": False}, window
     if found is not None:
-        return {"kind": "journal", "head": found[0], "at": found[1], "approximate": True}
-    return {"kind": "none", "head": None, "at": None, "approximate": True}
+        return {"kind": "journal", "head": found[0], "at": found[1], "approximate": True}, None
+    return {"kind": "none", "head": None, "at": None, "approximate": True}, None
 
 
-def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[bytes, list[dict[str, str]]], bool]:
+def run_commits(window: tuple[str, str] | None) -> set[bytes]:
+    """The full ids of a left-out hardening run's own commits: after its before head, up to its after head."""
+    if window is None:
+        return set()
+    output = git("rev-list", f"-n{MAX_LOG_COMMITS}", f"{window[0]}..{window[1]}", required=True)
+    return {line.strip() for line in (output or b"").splitlines() if line.strip()}
+
+
+def touched_by_commits(
+    since: str | None, current: str | None, skipped: frozenset[bytes] = frozenset()
+) -> tuple[dict[bytes, list[dict[str, str]]], bool]:
     """Every path any commit after the boundary touched, with its commits newest first."""
     touched: dict[bytes, list[dict[str, str]]] = {}
     if current is None:
@@ -222,6 +249,8 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
         if len(fields) != LOG_FIELDS or not fields[1].isdigit():
             # A record that cannot be read would silently drop its files: the whole answer is unreadable instead.
             raise HistoryUnavailableError("unreadable")
+        if fields[0] in skipped:
+            continue
         commit = {
             "sha": fields[0].decode("ascii", "replace")[:12],
             "at": iso(int(fields[1])),
@@ -338,11 +367,14 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
     # HEAD reports it as an unstable observation.
     current = head()
     expected = arguments.expect_head if arguments.expect_head and SHA.fullmatch(arguments.expect_head) else None
-    edge = boundary(arguments.since_head, arguments.journal_playbook, current)
+    edge, window = boundary(arguments.since_head, arguments.journal_playbook, current)
     since = edge["head"] if isinstance(edge["head"], str) else None
-    touched, truncated = touched_by_commits(since, current)
+    touched, truncated = touched_by_commits(since, current, frozenset(run_commits(window)))
+    # A path only the left-out run changed is not a net change to report.
+    run_only = net_changes(*window) if window is not None else set()
     for name in net_changes(since, current):
-        touched.setdefault(name, [])
+        if name in touched or name not in run_only:
+            touched.setdefault(name, [])
     pending = uncommitted()
     identities, user = drifted(tenant_report(arguments.tenant_b64))
     patterns = account_paths(identities)

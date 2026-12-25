@@ -298,6 +298,11 @@ def test_the_explainer_names_a_bracketed_runs_commits_and_its_journal_boundary(s
         "praho: before virtualmin_harden.yml run2",
     ], entry
     assert ".etckeeper" not in [file["path"] for file in since["files"]]
+    # With the journal, run2's own commit is left out: only the before-step that captured the hand edit remains.
+    measured = explain(container, f"--since-head={clean}", "--journal-playbook virtualmin_harden.yml")
+    assert measured["boundary"]["kind"] == "review", measured
+    entry = next(file for file in measured["files"] if file["path"] == probe)
+    assert [commit["subject"] for commit in entry["commits"]] == ["praho: before virtualmin_harden.yml run2"], entry
 
     # The journal's last completed run is the boundary when no clean observation is known.
     run2 = sh(container, "git -C /etc rev-parse HEAD").strip()
