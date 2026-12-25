@@ -175,6 +175,29 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(_subjects(result, "split.conf"), ["before?after"])
         self.assertEqual(sorted(_paths(result)), ["next.conf", "split.conf"])
 
+    def test_a_subject_carrying_a_whole_record_header_keeps_its_commit_and_files(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("split.conf", "1\n")
+        crafted = self.node.commit("before\x1e" + "0" * 40 + "\x1f1700000000\x1fforged")
+        result = self.node.result("--since-head", clean)
+        (entry,) = result["files"]
+        self.assertEqual(entry["path"], "split.conf")
+        self.assertEqual([commit["sha"] for commit in entry["commits"]], [crafted[:12]])
+
+    def test_a_hardening_run_completed_after_the_clean_observation_is_the_boundary(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("hardened.conf", "1\n")
+        run = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.journal_lines(f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run} result=committed")
+        self.node.write("later.conf", "1\n")
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        # The run's own commits are PRAHO's, not drift: measured from the run, and said to be approximate.
+        self.assertEqual(result["boundary"] | {"at": None}, {"kind": "journal", "head": run, "at": None, "approximate": True})
+        self.assertEqual(_paths(result), ["later.conf"])
+        # A run older than the clean observation leaves the observation as the boundary.
+        self.node.journal_lines(f"2026-12-20T10:00:00Z after virtualmin_harden.yml run0 head={clean} result=committed")
+        self.assertEqual(self.node.result("--since-head", run, "--journal-playbook", "virtualmin_harden.yml")["boundary"]["kind"], "review")
+
     def test_only_the_last_five_completed_journal_runs_are_tried_as_the_boundary(self) -> None:
         oldest = self.node.commit("praho: virtualmin_harden.yml run0")
         self.node.write("a.conf", "1\n")
