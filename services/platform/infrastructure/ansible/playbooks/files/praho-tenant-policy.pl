@@ -604,13 +604,23 @@ sub tenant_converge_vhosts {
         # Native call: it stops and removes the account's fcgiwrap service and its handlers. Its locks are taken
         # first, bounded, so its own lock calls find them held and never wait inside Webmin.
         tenant_bounded_lock("the web locks of $domain->{'dom'}", sub { &obtain_lock_web($domain) });
-        tenant_private_write($reload_pending, time()."\n");
-        my $error = eval { &save_domain_cgi_mode($domain, '') } // "$@";
+        # Everything after the locks are taken runs under this eval, so they are always given back.
+        my $ok = eval {
+            # Judged again under the locks: the owner may have changed while they were taken.
+            my $fresh = tenant_site_of($site->{'id'}, $top);
+            if (&get_domain_cgi_mode($fresh)) {
+                tenant_private_write($reload_pending, time()."\n");
+                my $error = &save_domain_cgi_mode($fresh, '');
+                die "CGI could not be turned off: $error\n" if $error;
+                # Counted for the whole repair at once: a later lock in this site may still end the attempt Contended.
+                $tenant_changes++;
+            }
+            1;
+        };
+        my $failure = $@;
         &unlock_domain($domain);
         &release_lock_web($domain);
-        die "CGI could not be turned off: $error\n" if $error;
-        # Counted for the whole repair at once: a later lock in this site may still end the attempt Contended.
-        $tenant_changes++;
+        die $failure unless $ok;
     }
     tenant_try_lock_free(tenant_web_lock_files($domain));
     tenant_bounded_lock("the web locks of $domain->{'dom'}", sub { &obtain_lock_web($domain) });

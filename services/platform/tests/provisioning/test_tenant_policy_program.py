@@ -1907,9 +1907,10 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIn("owner identity does not match", refused.stderr)
         self.assertEqual(vhost.read_text(), before)
 
-    def test_an_owner_refused_after_a_cgi_repair_leaves_no_pending_reload(self) -> None:
+    def test_an_owner_changed_while_the_cgi_locks_are_taken_leaves_cgi_untouched(self) -> None:
         self.account("167", "udbc", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbc", fake_cgi="fcgiwrap")
         self.vhost("167", dirs=[], scriptalias=[])
+        # Runs inside the web lock step the CGI change takes first: the owner's UID changes under its name.
         self._script(
             "while-waiting",
             f'sed "s/^udbc:x:1001:/udbc:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new" && mv "{self.root}/passwd.new" "{self.root}/passwd"\n',
@@ -1917,8 +1918,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
         refused = self.run_program("converge", "167")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("owner identity does not match", refused.stderr)
+        # Judged again under the locks, before anything changes: CGI stays as it was and no reload is left pending.
+        self.assertEqual(self.domain("167")["fake_cgi"], "fcgiwrap")
         self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
-        self.assertIn("reload", (self.root / "reloads").read_text())
 
     def test_an_account_record_whose_uid_changed_leaves_the_site_untouched(self) -> None:
         # The account's own record changes identity while passwd still holds the old one: refused before any edit.
