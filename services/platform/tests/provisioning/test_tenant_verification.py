@@ -139,6 +139,19 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
         self.assertIs(result.retriability, Retriability.RETRIABLE)
 
+    def test_a_pinned_verify_defers_a_busy_answer_whose_owner_could_not_be_read(self) -> None:
+        # The node names the account by id, but its record could not be re-read after the busy attempt: no owner.
+        busy = {"owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.RETRIABLE, result.unwrap_err())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        # The same busy answer for another account id is still another account.
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", domain_id="2002", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.NOT_RETRIABLE)
+
     def test_a_pass_never_releases_a_refusal_recorded_while_it_ran(self) -> None:
         from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
 

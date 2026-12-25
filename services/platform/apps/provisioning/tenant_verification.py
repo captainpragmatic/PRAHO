@@ -251,11 +251,14 @@ _TRANSIENT_ERRORS = (
 def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
     """A receipt that names an account (any verified one does) must name the pinned one.
 
-    A busy or unknown-account answer names none (empty id); it is judged by the ordinary refusal rules instead.
+    A busy or unknown-account answer names none (empty id); it is judged by the ordinary refusal rules instead. A busy
+    answer whose record could not be re-read names the account by id alone, with no owner: only that id is compared.
     """
     if not isinstance(receipt, dict) or not _well_formed(receipt):
         return False
     named = receipt["verified"] is True or receipt["domain_id"] != ""
+    if named and receipt["owner"] == "" and is_transient_receipt(receipt):
+        return receipt["domain_id"] != expect[0]
     return named and (receipt["domain_id"], receipt["owner"]) != expect
 
 
