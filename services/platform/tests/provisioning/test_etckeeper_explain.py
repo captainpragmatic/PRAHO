@@ -222,6 +222,41 @@ class ExplainerTests(SimpleTestCase):
         # The run's own change is not drift.
         self.assertNotIn("apache2/conf-available/praho-home-symlinks.conf", _paths(result))
 
+    def test_a_retried_run_whose_last_before_step_was_deferred_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        # The first attempt's before-step found nothing to commit, and the attempt stopped there.
+        self.node.write("hand.conf", "edited\n")
+        captured = self.node.commit("daily autocommit")
+        # The retry, with the same run id, deferred its before-step to a busy writer, then completed.
+        self.node.write("managed.conf", "run2\n")
+        after = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.journal_lines(
+            f"2026-12-25T09:00:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={captured} result=deferred",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(_subjects(result, "hand.conf"), ["daily autocommit"])
+        self.assertIn("managed.conf", _paths(result))
+
+    def test_a_merge_after_a_later_run_still_shows_the_file_it_removed(self) -> None:
+        base = self.node.commit("praho: virtualmin_harden.yml run0")
+        self.node.git("checkout", "-q", "-b", "side")
+        self.node.write("added.conf", "1\n")
+        clean = self.node.commit("added on the side")
+        before, after = self._hardening_run("run2", "added.conf")
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={before} result=committed",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        self.node.git("checkout", "-q", "-")
+        self.node.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        self.node.git("rm", "-q", "-f", "added.conf")
+        self.node.git("commit", "-q", "-m", "merge side without it")
+        self.assertEqual(self.node.git("diff", "--name-only", base, "HEAD"), "")
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertIn("added.conf", _paths(result))
+
     def test_a_run_whose_before_step_is_not_journalled_hides_nothing(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         _before, after = self._hardening_run("run2", "managed.conf")

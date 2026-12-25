@@ -174,15 +174,13 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | N
         if name != playbook or mode == "before" or result not in COMPLETED[mode]:
             continue
         if is_ancestor(sha, tip):
-            captured = next(
-                (
-                    entry[4]
-                    for entry in reversed(parsed[:index])
-                    if entry[1] == "before" and entry[2] == playbook and entry[3] == run and entry[5] in CAPTURED
-                ),
+            # The run's nearest before-step only: a retry with the same id may have deferred, and an earlier
+            # attempt's captured head would then leave out changes made in between.
+            nearest = next(
+                (entry for entry in reversed(parsed[:index]) if entry[1:4] == ("before", playbook, run)),
                 None,
             )
-            return sha, at, captured
+            return sha, at, nearest[4] if nearest is not None and nearest[5] in CAPTURED else None
         tried += 1
         if tried >= MAX_JOURNAL_CANDIDATES:
             break
@@ -370,11 +368,14 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
     edge, window = boundary(arguments.since_head, arguments.journal_playbook, current)
     since = edge["head"] if isinstance(edge["head"], str) else None
     touched, truncated = touched_by_commits(since, current, frozenset(run_commits(window)))
-    # A path only the left-out run changed is not a net change to report.
-    run_only = net_changes(*window) if window is not None else set()
-    for name in net_changes(since, current):
-        if name in touched or name not in run_only:
-            touched.setdefault(name, [])
+    # Net changes over the spans that are not the left-out run's: up to its before head, and from its after head.
+    nets = (
+        net_changes(since, window[0]) | net_changes(window[1], current)
+        if window is not None
+        else net_changes(since, current)
+    )
+    for name in nets:
+        touched.setdefault(name, [])
     pending = uncommitted()
     identities, user = drifted(tenant_report(arguments.tenant_b64))
     patterns = account_paths(identities)
