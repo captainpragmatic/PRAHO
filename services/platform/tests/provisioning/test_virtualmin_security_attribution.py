@@ -154,6 +154,8 @@ class AttributionParserTests(SimpleTestCase):
             "a control character in a subject": changed("files.0.commits.0.subject", "bell\a"),
             "a commit id that is not hex": changed("files.0.commits.0.sha", "zzzzzzzzzzzz"),
             "a negative count": changed("omitted", -1),
+            "more touched files than listed and omitted": changed("touched_total", 5),
+            "fewer touched files than listed": changed("touched_total", 1),
             "a count as a boolean": changed("omitted", True),
             "an unknown error": {"schema": 1, "absent": False, "error": "disk on fire"},
             "a list as an error": {"schema": 1, "absent": False, "error": ["timeout"]},
@@ -438,6 +440,12 @@ class AttributionPageTests(TestCase):
         for expected, attribution in cases.items():
             with self.subTest(expected=expected):
                 self.assertIn(expected, self.page(attribution))
+
+    def test_a_file_no_single_commit_shows_is_said_to_have_changed_since_the_boundary(self) -> None:
+        merged = changed("files", [{"path": "added.conf", "account": None, "uncommitted": False, "commits": []}])
+        content = self.page(merged | {"touched_total": 1})
+        self.assertIn("added.conf", content)
+        self.assertIn("changed since the boundary", content)
 
     def test_omitted_files_are_never_reported_as_no_change(self) -> None:
         content = self.page(changed("files", []) | {"omitted": 2})

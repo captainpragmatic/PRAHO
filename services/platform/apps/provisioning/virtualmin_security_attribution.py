@@ -155,6 +155,9 @@ def _answer(value: object) -> dict[str, object]:
     _require(not stable or (head_start is not None and head_start == head_end))
     files = answer["files"]
     _require(isinstance(files, list) and len(cast("list[object]", files)) <= MAX_FILES)
+    omitted, touched = _count(answer["omitted"]), _count(answer["touched_total"])
+    # Every touched path is either listed or counted as omitted: otherwise "no change" could be shown wrongly.
+    _require(touched == len(cast("list[object]", files)) + omitted)
     return {
         "schema": SCHEMA,
         "absent": False,
@@ -163,8 +166,8 @@ def _answer(value: object) -> dict[str, object]:
         "stable": stable,
         "boundary": _boundary(answer["boundary"]),
         "files": [_file(entry) for entry in cast("list[object]", files)],
-        "omitted": _count(answer["omitted"]),
-        "touched_total": _count(answer["touched_total"]),
+        "omitted": omitted,
+        "touched_total": touched,
         "truncated": _flag(answer["truncated"]),
     }
 
