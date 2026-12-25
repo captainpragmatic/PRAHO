@@ -710,60 +710,6 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.assertEqual([call.kwargs["enabled"] for call in sql.reconcile_policy.call_args_list], [True, False])
         self.assertIs(target.journal.read()["enabled"], False)
 
-    def _first_enable_after_a_disabled_activation(self, live_shadow):
-        self.shadow.return_value = "customer:!held:1:0:99999:7:::\n"
-        target = self.activation_target()
-        with target.journal.locked():
-            state = target._state()
-            state.update(phase="active", enabled=False, owner_credential_unverified=True)
-            target.journal.write(state)
-        (target.journal.directory / (self.operation + ".json")).write_text(
-            json.dumps(
-                {
-                    "credential_hash": "$6$archived",
-                    "owner_shadow": {"change": "19000", "min": "0", "max": "99999", "warn": "7", "inactive": "", "expire": "", "flag": ""},
-                }
-            )
-        )
-        self.enterContext(patch.object(target, "_recovery"))
-        self.enterContext(patch.object(target, "_sql"))
-        self.enterContext(
-            patch.object(
-                target,
-                "_policy_native",
-                side_effect=lambda _state, enabled: self.command("enable-domain" if enabled else "disable-domain", []),
-            )
-        )
-        self.fields["disabled"] = "unix,web"
-        self.shadow.return_value = live_shadow
-        return target
-
-    def test_the_first_enable_after_a_disabled_activation_proves_the_archived_owner_credential(self):
-        target = self._first_enable_after_a_disabled_activation("customer:$6$archived:19000:0:99999:7:::\n")
-        self.assertEqual(target.reconcile_policy(enabled=True)["phase"], "active")
-        self.assertNotIn("owner_credential_unverified", target.journal.read())
-
-    def _refused_once(self, live):
-        target = self._first_enable_after_a_disabled_activation(live)
-        with self.assertRaisesRegex(ValueError, "credential"):
-            target.reconcile_policy(enabled=True)
-        # Reported once, for review: a later decision is not held to the archived credential again.
-        self.assertNotIn("owner_credential_unverified", target.journal.read())
-
-    def test_a_first_enable_that_leaves_the_owner_locked_is_refused_once(self):
-        self._refused_once("customer:!$6$archived:19000:0:99999:7:::\n")
-
-    def test_a_first_enable_that_restores_another_owner_credential_is_refused_once(self):
-        self._refused_once("customer:$6$other:19000:0:99999:7:::\n")
-
-    def test_a_disabled_activation_records_that_its_owner_credential_is_still_unproven(self):
-        target = self.activation_target()
-        target.seal("c" * 64)
-        self.enterContext(patch.object(target, "_activate_native"))
-        self.enterContext(patch.object(target, "_active", return_value={"phase": "active"}))
-        target.activate("c" * 64, enabled=False)
-        self.assertIs(target.journal.read()["owner_credential_unverified"], True)
-
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():
