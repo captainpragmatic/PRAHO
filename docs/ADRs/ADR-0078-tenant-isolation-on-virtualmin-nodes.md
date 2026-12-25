@@ -65,6 +65,38 @@ reloaded.
 Lock order everywhere: the usage lock, then the tenant lock, then Virtualmin's own locks. A repair waits, bounded, for
 an account no other process holds a Virtualmin lock on: a restore fires `post_command` while it still holds the vhost.
 
+Among Virtualmin's own locks a repair never holds one while it waits for another (no hold-and-wait). No order between
+them is safe, because Virtualmin takes an account's domain lock and the user-database locks (`/etc/passwd`, `shadow`,
+`group`, `gshadow`) in both orders:
+
+- `obtain_lock_unix()` takes the domain lock first: it calls `obtain_lock_anything()`, which calls `lock_domain()`,
+  and only then `lock_user_files` (Virtualmin 8.3.0, `feature-unix.pl:1269-1274`,
+  `virtual-server-lib-funcs.pl:20457-20460`). PRAHO's recovery helper does the same
+  (`praho-recovery-credentials.pl:83,90`).
+- A restore creating the owner holds the user-database locks before it takes the domain lock (observed on a lab node).
+
+So a repair's only blocking wait is the idle wait, taken while it holds nothing. Every native lock after it is a
+try-lock: the holder is looked for first (`test_lock`), and a live holder makes the attempt Contended. A Contended
+attempt releases everything it holds, backs off with jitter, and starts again from a fresh read, so the owner is judged
+again before any change. Every attempt on an account shares one 180-second budget. A whole repair run shares one 240-second deadline,
+60 seconds inside the repair unit's 300-second `TimeoutStartSec`: no account's cooperative wait runs past it, and an
+account that cannot start with 10 seconds left goes back to the queue untouched, for the next run the path unit starts.
+The 60 seconds are a margin for the last account's site checks, writes and reload, not a hard bound on them (Webmin's
+`lock_file` can still block, as below); a run the unit stops anyway is redone from its claims by the next run. A lock that outlasts its budget is a Busy failure, recorded like any other failure, which Platform treats
+as transient. The owner's shell and description are changed with `usermod`, which takes shadow's own user-database
+lock; its refusal of a held lock is contention, and any other failure records usermod's decoded status and words.
+Webmin's `lock_file` has no non-blocking form and waits up to five minutes, so a lock taken between the look and the
+call would block inside Webmin. That is a circular wait, not only a stall: Virtualmin's `obtain_lock_web` takes the
+domain, then the vhost file, then `httpd.conf`, and an operation on another domain of the same account (a parent's
+change reaching its sub-servers) can hold `httpd.conf` while it asks for the domain. So each native lock call after the
+look (`lock_domain`, `obtain_lock_web`, and the locks `save_domain_cgi_mode` takes, which the repair takes for it first)
+is bounded to three seconds by an alarm. Past it the attempt is Contended and gives back whatever the call had already
+taken, with Virtualmin's web-lock counts restored. An alarm that lands between Webmin writing this process's PID and
+recording it leaves a lock file naming a live process; this process takes it again on its next attempt, and others see
+it free once the run ends. The
+owner is not written through Webmin's user API: holding its user-database locks stops usermod, and on Virtualmin 8.3.0
+`useradmin::modify_user` drops shadow's reserved ninth field.
+
 ### 2. The controls
 
 | Control | What holds it |
@@ -175,12 +207,14 @@ verified enable.
 | Restore, active or suspended, archive or pair | inside restore verification | the restored domain is disabled and the account held (recorded `suspended` when the disable is confirmed), and the restore is uncertain and needs review |
 | Migration import and cutover, and recovery | after native limits, before target activation | the migration goes to review, and the target is never activated |
 | A committed target enabled again by policy (a hold released or payment arrived while the migration finishes) | before the enable | the target is disabled again if it was enabled, and the reconcile reports the refusal |
-| A component (website) migration's target | a read-only `check-account` (its own playbook, `virtualmin_tenant_check.yml`, with no etckeeper bracket) once `target_activate` has released the ingress fence, before activation is recorded | the activation decision and the node's confirmed activation are kept, the migration goes to review; the operator converges the now-unfenced account and the resumed activation checks again without repeating the node step |
+| A component (website) migration's target | a new activation is issued disabled (the policy it was meant to have is recorded beside it). Once `target_activate` has released the ingress fence and its checkpoint is committed, with no row locked: a read-only `check-account` pinned to the target's native domain id and owner (a receipt for any other account is refused before anything is written), then the bounded, etckeeper-bracketed verify converges the account and its receipt is checked against the pin again. The node itself does not enforce the pin: it converges whatever account holds the name, and a receipt for another account is refused after the fact and held. Restored `.htaccess` content that asks for more than the baseline (`htaccess_content`) is never converged. Only a passing verify lets the guarded policy step enable it, after the policy and the hold are read again. Virtualmin's enable restores what its disable saved (the owner's shell and password, the vhost's override, cron), so the configuration that then serves gets the same pinned `check-account`, with no row locked, after the enable is committed. The guard is then taken again and the lease, the committed account, the pin, the hold and its generation and the policy are read again before the activation counts; bound drift there on the pinned account gets one more pinned check and converge on the enabled target, unlocked, and its verify is the verdict; drift left after it, any other refusal, or a hold that arrived meanwhile is contained like any refusal. A hold that arrives after the verify stops the enable and is contained without being rewritten. An activation issued before this rule keeps the decision it recorded | a failed converge or drift left after it: the target is kept off and held, the activation decision and the node's confirmed activation are kept, and the migration goes to review; the operator resolves the account and the resumed activation converges and verifies again without repeating the node step. An answer the node could not give yet defers the activation, with the target kept off |
 
-No check runs while a row is locked: it can take minutes, and billing, lifecycle and admin writers would wait
-behind it. The committed-target reconcile and the component activation commit what they decided, check, then lock
-again and re-read ownership, eligibility, other operations, the lease and the policy. They act only on what is still
-true. A component target's migration lease spans the check.
+No converge or locking verify runs while a row is locked: it can take minutes, and billing, lifecycle and admin
+writers would wait behind it. The committed-target reconcile and the component activation commit what they decided,
+check, then lock again and re-read ownership, eligibility, other operations, the lease and the policy. They act only on
+what is still true. A component target's migration lease spans the check. One exception: a component activation's
+guarded policy step (`target_policy`, the enable or a containing disable) is a bounded node call made while holding the
+migration and account row locks.
 
 Every disable here counts as done only on the node's explicit success. An ambiguous answer is recorded as not
 contained (`re_disabled: false`) for the operator.
@@ -190,9 +224,10 @@ read after the node answers. If the intent is restored later, the account must v
 
 Not gated:
 
-- **A converge on a component (website) migration's target.** Its vhost bytes are sealed for the ingress fence at
-  restoration, and a converge could rewrite them and strand the forward-only move. It gets the read-only check
-  above instead: no converge, no lock, nothing recorded, so it can neither disturb the seal nor wait behind it.
+- **A converge on a component (website) migration's target before its ingress fence is released.** Its vhost bytes
+  are sealed for the fence from restoration to `target_activate`, and a converge then could rewrite them and strand
+  the forward-only move. The node defers its own repairs of a sealed target (section 1), and Platform converges it
+  only after the release (the row above). The bridge, repoint and committed-target checks stay read-only.
 - **Rollback re-enables.** A failed suspend's rollback and a migration rollback's source re-enable restore a state the
   account held, verified, before the failed step.
 - **An account hostname's sub-server.** It follows its parent account, whose converge covers every web domain it
@@ -257,10 +292,13 @@ A tenant node is never moved back to a base profile.
 - The first hardening run on an existing node:
   - restarts Apache and PHP-FPM;
   - sets every owner to `/bin/false`;
-  - narrows every `.htaccess` override, so sites that asked for `ExecCGI` or `Includes` answer 500 until
-    the file is changed;
+  - narrows `.htaccess` overrides; a site whose `.htaccess` asks for more (`ExecCGI`, `Includes`) keeps its old
+    override and its account is refused, with the evidence, until the file is changed;
   - rewrites every pool.
 - WordPress plugins that shell out (ImageMagick through `exec`) stop working.
+- A website moved from an imported, never-hardened source is converged on the target as part of its activation: CGI
+  is turned off and its PHP pool is restricted there, so a site that depended on either stops working after the move.
+  Only a converge that fails or leaves drift sends the move to staff review.
 - Hardening refuses a node whose apt blacklist holds anything beyond the three panel packages, or whose upgrade timer
   is disabled.
 

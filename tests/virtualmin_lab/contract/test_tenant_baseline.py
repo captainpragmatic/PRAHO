@@ -457,6 +457,21 @@ def apt_timer_state(lab: Lab) -> tuple[str, str, str]:
     return timers, resume, paused
 
 
+def start_armed_resume(lab: Lab) -> None:
+    """Start the one armed apt resume now (instead of waiting hours) and wait for it to finish.
+
+    systemd-run's transient resume is Type=simple: `systemctl start` returns once the process launches, not when the
+    resume has brought the timers back, so its state is judged only once the service is no longer active.
+    """
+    armed = "systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume-*' | awk '{ print $1 }'"
+    (unit,) = lab.exec("sh", "-c", armed).split()
+    service = shlex.quote(unit.removesuffix(".timer") + ".service")
+    lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
+    lab.exec(
+        "sh", "-c", f"i=0; while systemctl is-active --quiet {service}; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 1; done"
+    )
+
+
 def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: Lab) -> None:
     harden_webmin(lab)
     # A healthy node has no findings under the lab profile, so the refusal below is the broken state's alone.
@@ -488,11 +503,7 @@ def test_a_hardening_run_pauses_the_apt_timers_and_always_gets_them_back(lab: La
         lab.exec("/usr/local/libexec/praho-apt-pause", "resume", "1")
         assert apt_timer_state(lab) == ("inactive inactive", "active", "apt-daily.timer apt-daily-upgrade.timer")
         # The armed resume (here started early instead of waiting hours) brings back exactly what was paused.
-        lab.exec(
-            "sh", "-c",
-            "unit=$(systemctl list-units --state=active --plain --no-legend --type=timer 'praho-apt-resume*' | awk '{ print $1 }');"
-            ' systemctl start "${unit%.timer}.service"',
-        )
+        start_armed_resume(lab)
         assert apt_timer_state(lab)[0::2] == ("active active", "")
     finally:
         lab.exec("sh", "-c", f"[ -d {blocker} ] || {{ rm -f {blocker} && mkdir -m 0700 {blocker}; }}")
@@ -768,14 +779,7 @@ def test_a_resume_that_cannot_restore_keeps_its_record_and_armed_resume_and_mark
         assert report(lab)["controls"]["update_safety"] == "fail"
         # Once the record is restorable, the armed resume brings the timers back and clears the marker.
         lab.exec("sed", "-i", "/bogus.timer/d", record)
-        (unit,) = lab.exec("sh", "-c", armed).split()
-        service = shlex.quote(unit.removesuffix(".timer") + ".service")
-        lab.exec("systemctl", "start", unit.removesuffix(".timer") + ".service")
-        # systemd-run's transient resume is Type=simple: start returns once the process launches, not when the
-        # resume finishes, so wait for it to stop before judging what it left behind.
-        lab.exec(
-            "sh", "-c", f"i=0; while systemctl is-active --quiet {service}; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 1; done"
-        )
+        start_armed_resume(lab)
         assert lab.exec("sh", "-c", f"test -e {marker} || echo cleared").strip() == "cleared"
         assert lab.exec("systemctl", "is-active", "apt-daily-upgrade.timer").strip() == "active"
         assert report(lab)["controls"]["update_safety"] == "pass"

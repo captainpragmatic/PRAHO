@@ -40,7 +40,7 @@ from apps.provisioning.virtualmin_gateway import VirtualminConfig
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
 from apps.settings.services import SettingsService
-from tests.virtualmin_lab.contract.harness import Lab, Recorder, RecordingGateway
+from tests.virtualmin_lab.contract.harness import Lab, Recorder, RecordingGateway, assert_accepted
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +335,15 @@ def build_bench(state: LabState) -> Bench:
         node.key: VirtualminServer.objects.get(hostname=node.server_hostname).current_domains for node in state.nodes
     }
     return Bench(state=state, labs=labs, initial_domain_counts=counts)
+
+
+def mark_configuration(lab: Lab, domain: str, email: str) -> None:
+    """Mark the domain's configuration with its contact address and prove the node now holds that mark.
+
+    The description cannot carry a mark: the tenant baseline (#771) resets every owner description after any change.
+    """
+    assert_accepted(lab.quiet("modify-domain", {"domain": domain, "email": email}))
+    assert lab.domain_values(domain)["contact_address"] == [email]
 
 
 class DomainData:

@@ -142,13 +142,27 @@ RECEIPT_KEYS = frozenset(
 )
 
 
-def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, transient, refusal and verified
-    server: VirtualminServer, domain: str, operation: str, *, converge: bool = True
+# A receipt naming another native account than the caller pinned: never this account's verdict.
+IDENTITY_MISMATCH = "The tenant receipt names another native account"
+# A pinned read-only check that bound to the pinned account and found only drift: what a converge is for.
+REPAIRABLE_DRIFT = "The pinned account drifts from the tenant baseline"
+
+
+def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pin, transient, refusal and verified
+    server: VirtualminServer,
+    domain: str,
+    operation: str,
+    *,
+    converge: bool = True,
+    expect: tuple[str, str] | None = None,
 ) -> Result[dict[str, Any], str]:
     """Converge and verify one account on its node; Ok only for a receipt bound to this node, domain and operation.
 
     The node row is read afresh, so a profile or credential changed since the caller loaded it is the one judged, and
     its identity is read again after the call: a credential or endpoint that changed meanwhile voids the receipt.
+
+    expect: the native (domain id, owner) the caller pinned. A receipt that names any other account is refused, so a
+    read-only check before a converge proves which account the converge will change.
     """
     from .hosting_node_transport import run_tenant_verification  # noqa: PLC0415 -- transport boundary
     from .virtualmin_models import VirtualminServer as ServerRow  # noqa: PLC0415 -- app cycle
@@ -183,7 +197,28 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, tr
             _("The tenant verification receipt belongs to another node or credential."),
             retriability=Retriability.UNKNOWN,
         )
+    if expect is not None and _names_another_account(receipt, expect):
+        return Err(
+            _("%(prefix)s: the node answered for %(found)s, not %(expected)s.")
+            % {
+                "prefix": IDENTITY_MISMATCH,
+                "found": f"{receipt.get('domain_id')!s}/{receipt.get('owner')!s}",
+                "expected": f"{expect[0]}/{expect[1]}",
+            },
+            retriability=Retriability.NOT_RETRIABLE,
+        )
     if refusal := receipt_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        if (
+            expect is not None
+            and not converge
+            and _repairable_drift(receipt, expect, identity, domain, operation, profile)
+        ):
+            # Bound, well formed, the pinned account, the node's baseline whole, and drift with no error: the one
+            # read-only answer that lets a caller converge. Every other refusal keeps its own class.
+            # Not translated: a caller matches this verdict, and a translation must never change what it decides.
+            return Err(
+                f"{REPAIRABLE_DRIFT}: {', '.join(receipt['drift'])[:200]}", retriability=Retriability.NOT_RETRIABLE
+            )
         # Only an answer that binds, with the node's baseline whole and no drift, can be "not judged yet": a busy
         # account never hides a broken baseline, another node's receipt or drift the node did see.
         binds = not _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile)
@@ -211,6 +246,45 @@ _TRANSIENT_ERRORS = (
     "Busy: a native operation",
     "Held by a component move: a component fence is being changed",
 )
+
+
+def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
+    """A receipt that names an account (any verified one does) must name the pinned one.
+
+    A busy or unknown-account answer names none (empty id); it is judged by the ordinary refusal rules instead. A busy
+    answer whose record could not be re-read names the account by id alone, with no owner: only that id is compared.
+    """
+    if not isinstance(receipt, dict) or not _well_formed(receipt):
+        return False
+    named = receipt["verified"] is True or receipt["domain_id"] != ""
+    if named and receipt["owner"] == "" and is_transient_receipt(receipt):
+        return bool(receipt["domain_id"] != expect[0])
+    return named and (receipt["domain_id"], receipt["owner"]) != expect
+
+
+_UNREPAIRABLE_DRIFT = frozenset({"htaccess_content"})
+
+
+def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must bind to
+    receipt: dict[str, Any], expect: tuple[str, str], identity: str, domain: str, operation: str, profile: str
+) -> bool:
+    if _binding_refusal(receipt, identity=identity, domain=domain, operation=operation, profile=profile):
+        return False
+    return bool(
+        receipt["verified"] is False
+        and receipt["drift"]
+        # Each drift entry names a control, as the node writes them ("shell", "php_pool"; a site may prefix its id).
+        and all(re.fullmatch(r"(?:[0-9]{1,20}:)?[a-z_]{1,40}", entry) for entry in receipt["drift"])
+        # Restored .htaccess content that asks for more than the baseline: every converge refuses it, after other writes.
+        and not any(entry.rpartition(":")[2] in _UNREPAIRABLE_DRIFT for entry in receipt["drift"])
+        and receipt["home"].startswith("/")
+        and receipt["error"] == ""
+        and (receipt["domain_id"], receipt["owner"]) == expect
+        and re.fullmatch(r"[0-9]{1,20}", receipt["domain_id"])
+        and receipt["domain_id"] in receipt["sites"]
+        and receipt["uid"] > 0
+        and receipt["gid"] > 0
+    )
 
 
 def is_transient_receipt(receipt: dict[str, Any]) -> bool:

@@ -94,6 +94,67 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1")
         self.assertIs(result.retriability, Retriability.RETRIABLE)
 
+    def test_a_pinned_verify_refuses_a_receipt_for_another_native_account(self) -> None:
+        from apps.provisioning.tenant_verification import IDENTITY_MISMATCH, set_tenant_hold  # noqa: PLC0415
+
+        set_tenant_hold(self.account.pk, "drift")
+        for answer in ({"domain_id": "2002", "sites": ["2002"]}, {"owner": "someone-else"}):
+            with self.subTest(answer=answer), tenant_node(**answer):
+                result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+            self.assertTrue(result.is_err())
+            self.assertTrue(result.unwrap_err().startswith(IDENTITY_MISMATCH), result.unwrap_err())
+            self.assertIs(result.retriability, Retriability.NOT_RETRIABLE)
+        # A refused pin never releases the hold the pinned account carries.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "drift")
+        with tenant_node():
+            self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant")).is_ok())
+
+    def test_only_a_bound_drift_receipt_for_the_pinned_account_is_repairable(self) -> None:
+        from apps.provisioning.tenant_verification import REPAIRABLE_DRIFT  # noqa: PLC0415
+
+        drift = {"verified": False, "drift": ["1001:htaccess"]}
+        with tenant_node(**drift):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", converge=False, expect=("1001", "tenant"))
+        self.assertTrue(result.unwrap_err().startswith(REPAIRABLE_DRIFT), result.unwrap_err())
+        for name, answer in (
+            ("baseline broken", {**drift, "node": {**dict.fromkeys(TENANT_CONTROLS, "pass"), "dispatcher": "fail"}}),
+            ("an error too", {**drift, "error": "Account still drifts: shell"}),
+            ("another operation", {**drift, "operation": "op-2"}),
+            # Restored .htaccess content a converge cannot repair: refused before any write.
+            ("htaccess content", {**drift, "drift": ["htaccess_content"]}),
+            ("htaccess content beside", {**drift, "drift": ["1001:php_pool", "htaccess_content"]}),
+        ):
+            with self.subTest(name=name), tenant_node(**answer):
+                result = verify_account_tenancy(
+                    self.server, self.account.domain, "op-1", converge=False, expect=("1001", "tenant")
+                )
+            self.assertFalse(result.unwrap_err().startswith(REPAIRABLE_DRIFT), result.unwrap_err())
+        # A converge never reports drift as repairable: its own drift is the refusal.
+        with tenant_node(**drift):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertFalse(result.unwrap_err().startswith(REPAIRABLE_DRIFT))
+
+    def test_a_pinned_verify_judges_a_busy_answer_as_busy_not_as_another_account(self) -> None:
+        # A busy receipt names no account (empty id): it is retried, never read as a different one.
+        busy = {"domain_id": "", "owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.RETRIABLE)
+
+    def test_a_pinned_verify_defers_a_busy_answer_whose_owner_could_not_be_read(self) -> None:
+        # The node names the account by id, but its record could not be re-read after the busy attempt: no owner.
+        busy = {"owner": "", "uid": -1, "gid": -1, "home": "", "sites": []}
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.RETRIABLE, result.unwrap_err())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        # The same busy answer for another account id is still another account.
+        with tenant_node(verified=False, error="Busy: a native operation still holds x", domain_id="2002", **busy):
+            result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
+        self.assertIs(result.retriability, Retriability.NOT_RETRIABLE)
+
     def test_a_pass_never_releases_a_refusal_recorded_while_it_ran(self) -> None:
         from apps.provisioning.tenant_verification import set_tenant_hold  # noqa: PLC0415
 
