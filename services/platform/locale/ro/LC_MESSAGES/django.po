@@ -35931,6 +35931,11 @@ msgstr "Confirmarea de verificare a izolării aparține altui cont."
 msgid "The tenant verification receipt belongs to another operation."
 msgstr "Confirmarea de verificare a izolării aparține altei operațiuni."
 
+#: apps/provisioning/tenant_verification.py:202
+#, python-format
+msgid "%(prefix)s: the node answered for %(found)s, not %(expected)s."
+msgstr "%(prefix)s: nodul a răspuns pentru %(found)s, nu pentru %(expected)s."
+
 #: apps/provisioning/tenant_verification.py:99
 #, python-format
 msgid "The account did not converge to the tenant baseline: %(detail)s"
