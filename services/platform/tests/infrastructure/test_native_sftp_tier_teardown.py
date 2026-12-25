@@ -8,7 +8,7 @@ import signal
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 from django.conf import settings
@@ -61,20 +61,24 @@ class SftpTierTeardownTests(SimpleTestCase):
         finally:
             os.close(descriptor)
 
+    def patches(self, tier, teardown):
+        return (
+            patch.object(self.vm, "sftp_tier", side_effect=tier),
+            patch.object(self.vm, "teardown", side_effect=teardown),
+            patch.object(self.vm, "start_watchdog", return_value=self.manifest["run"]),
+            patch.dict("sys.modules", {"apps.infrastructure.native_lab": Mock()}),
+        )
+
     def run_tier(self, tier, *, keep: str | None = None):
         observed = []
 
-        def teardown(path):
-            observed.append(self.lock_is_free())
+        def teardown(path, run):
+            observed.append((self.lock_is_free(), run))
             return True
 
         environment = {} if keep is None else {"SFTP_TIER_KEEP": keep}
-        with (
-            patch.dict(os.environ, environment),
-            patch.object(self.vm, "sftp_tier", side_effect=tier),
-            patch.object(self.vm, "teardown", side_effect=teardown),
-            patch.dict("sys.modules", {"apps.infrastructure.native_lab": Mock()}),
-        ):
+        first, second, third, fourth = self.patches(tier, teardown)
+        with patch.dict(os.environ, environment), first, second, third, fourth:
             self.vm.sftp_tier_with_teardown(self.path)
         return observed
 
@@ -84,48 +88,83 @@ class SftpTierTeardownTests(SimpleTestCase):
             raise AssertionError("listener refused a correct password")
 
         observed = []
-
-        def teardown(path):
-            observed.append(self.lock_is_free())
-            return True
-
+        first, second, third, fourth = self.patches(
+            fail, lambda _path, run: observed.append((self.lock_is_free(), run)) or True
+        )
         with (
-            patch.object(self.vm, "sftp_tier", side_effect=fail),
-            patch.object(self.vm, "teardown", side_effect=teardown),
-            patch.dict("sys.modules", {"apps.infrastructure.native_lab": Mock()}),
+            first,
+            second,
+            third,
+            fourth,
             patch.dict(os.environ, {"SFTP_TIER_KEEP": "1"}),
-            self.assertRaises(AssertionError),
+            self.assertRaisesMessage(AssertionError, "listener refused"),
         ):
             self.vm.sftp_tier_with_teardown(self.path)
-        # KEEP never keeps a failed VM, and teardown could take the run's lock itself.
-        self.assertEqual(observed, [True])
+        # KEEP never keeps a failed VM; teardown can take the run's lock and is bound to this run.
+        self.assertEqual(observed, [(True, self.manifest["run"])])
 
     def test_an_interrupted_tier_is_torn_down(self):
         def interrupted(_path):
             raise KeyboardInterrupt
 
         observed = []
-        with (
-            patch.object(self.vm, "sftp_tier", side_effect=interrupted),
-            patch.object(self.vm, "teardown", side_effect=lambda _path: observed.append(1) or True),
-            patch.dict("sys.modules", {"apps.infrastructure.native_lab": Mock()}),
-            self.assertRaises(KeyboardInterrupt),
-        ):
+        first, second, third, fourth = self.patches(interrupted, lambda *_args: observed.append(1) or True)
+        with first, second, third, fourth, self.assertRaises(KeyboardInterrupt):
             self.vm.sftp_tier_with_teardown(self.path)
         self.assertEqual(observed, [1])
 
     def test_sigterm_becomes_an_exit_that_still_tears_down_and_handlers_are_restored(self):
-        before = signal.getsignal(signal.SIGTERM)
+        before = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
 
         def terminated(_path):
             os.kill(os.getpid(), signal.SIGTERM)
 
         with self.assertRaises(SystemExit):
             self.run_tier(terminated)
-        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual({signum: signal.getsignal(signum) for signum in before}, before)
+
+    def test_signals_are_ignored_while_the_teardown_runs(self):
+        seen = []
+
+        def teardown(_path, _run):
+            seen.append((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)))
+            return True
+
+        first, second, third, fourth = self.patches(lambda _path: None, teardown)
+        with first, second, third, fourth:
+            self.vm.sftp_tier_with_teardown(self.path)
+        self.assertEqual(seen, [(signal.SIG_IGN, signal.SIG_IGN)])
+
+    def test_a_failing_teardown_never_replaces_the_tiers_own_failure(self):
+        def fail(_path):
+            raise AssertionError("the matrix failed")
+
+        def broken(_path, _run):
+            raise self.vm.subprocess.TimeoutExpired("make", 1800)
+
+        first, second, third, fourth = self.patches(fail, broken)
+        with first, second, third, fourth, self.assertRaisesMessage(AssertionError, "the matrix failed"):
+            self.vm.sftp_tier_with_teardown(self.path)
+
+    def test_without_a_watchdog_the_teardown_is_retried_now_and_reported(self):
+        attempts = []
+
+        def refuse(_path):
+            raise ValueError("Less than an hour remains")
+
+        with (
+            patch.object(self.vm, "start_watchdog", side_effect=refuse),
+            patch.object(self.vm, "teardown", side_effect=lambda *_args: attempts.append(1) and False),
+            patch.object(self.vm.Event, "wait"),
+            patch.object(self.vm.sys, "stderr") as stderr,
+            self.assertRaisesMessage(ValueError, "Less than an hour"),
+        ):
+            self.vm.sftp_tier_with_teardown(self.path)
+        self.assertEqual(len(attempts), 3)
+        self.assertIn("no watchdog is armed", "".join(call.args[0] for call in stderr.write.call_args_list))
 
     def test_success_is_torn_down_unless_kept(self):
-        self.assertEqual(self.run_tier(lambda _path: None), [True])
+        self.assertEqual(self.run_tier(lambda _path: None), [(True, self.manifest["run"])])
         self.assertEqual(self.run_tier(lambda _path: None, keep="1"), [])
 
     def test_teardown_uses_the_runs_own_public_target(self):
@@ -138,66 +177,99 @@ class SftpTierTeardownTests(SimpleTestCase):
             self.write({**self.manifest, "phase": "destroyed"})
 
         with patch.object(self.vm.subprocess, "run", side_effect=make):
-            self.assertTrue(self.vm.teardown(self.path))
-            self.assertTrue(self.vm.teardown(self.path))  # already destroyed: no second make
+            self.assertTrue(self.vm.teardown(self.path, self.manifest["run"]))
+            self.assertTrue(self.vm.teardown(self.path, self.manifest["run"]))  # already destroyed: no second make
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0][-1], "native-vm-destroy")
         self.assertEqual(calls[0][1], str(self.path))
 
+    def test_teardown_never_destroys_a_later_run_at_the_same_path(self):
+        self.write({**self.manifest, "run": str(uuid4())})
+        with patch.object(self.vm.subprocess, "run") as make, self.assertRaises(self.vm.RunChangedError):
+            self.vm.teardown(self.path, self.manifest["run"])
+        make.assert_not_called()
+        with patch.object(self.vm.subprocess, "run") as make, patch.object(self.vm.Event, "wait"):
+            self.vm.expiry_watchdog(self.path, 0, self.manifest["run"])
+        make.assert_not_called()
+
     def test_a_teardown_that_leaves_the_run_standing_reports_it(self):
         with patch.object(self.vm.subprocess, "run"):
-            self.assertFalse(self.vm.teardown(self.path))
+            self.assertFalse(self.vm.teardown(self.path, self.manifest["run"]))
 
     def test_the_watchdog_retries_until_the_run_is_destroyed(self):
         answers = iter([ValueError("Another controller owns this exact native VM workflow"), False, True])
 
-        def teardown(_path):
+        def teardown(_path, run):
+            self.assertEqual(run, self.manifest["run"])
             answer = next(answers)
             if isinstance(answer, BaseException):
                 raise answer
             return answer
 
         with patch.object(self.vm, "teardown", side_effect=teardown), patch.object(self.vm.Event, "wait") as wait:
-            self.vm.expiry_watchdog(self.path, datetime.now(UTC).timestamp() + 60)
+            self.vm.expiry_watchdog(self.path, datetime.now(UTC).timestamp() + 60, self.manifest["run"])
         self.assertEqual(next(answers, "drained"), "drained")
         self.assertGreater(wait.call_args_list[0].args[0], 50)
 
-    def test_arming_refuses_a_run_with_less_than_an_hour_left(self):
-        short = {**self.manifest, "expires_at": (datetime.now(UTC) + timedelta(minutes=30)).isoformat()}
-        with (
-            patch.object(self.vm, "owned_server", return_value=(short, Mock())),
-            patch.object(self.vm, "remote") as remote,
-            self.assertRaises(ValueError),
-        ):
-            self.vm.arm_expiry(self.path)
-        remote.assert_not_called()
+    def test_the_watchdog_refuses_a_run_with_less_than_an_hour_left(self):
+        self.write({**self.manifest, "expires_at": (datetime.now(UTC) + timedelta(minutes=30)).isoformat()})
+        with patch.object(self.vm.subprocess, "Popen") as popen, self.assertRaises(ValueError):
+            self.vm.start_watchdog(self.path)
+        popen.assert_not_called()
 
-    def test_arming_sets_a_vm_poweroff_and_a_detached_watchdog_at_expiry(self):
+    def test_the_watchdog_is_detached_and_bound_to_the_run_and_its_expiry(self):
         expires = datetime.fromisoformat(self.manifest["expires_at"])
-        with (
-            patch.object(self.vm, "owned_server", return_value=(self.manifest, Mock())),
-            patch.object(self.vm, "remote") as remote,
-            patch.object(self.vm.subprocess, "Popen") as popen,
-        ):
-            self.vm.arm_expiry(self.path)
-        command = remote.call_args.args[1]
-        self.assertIn("systemctl poweroff", command)
-        self.assertIn(expires.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"), command)
+        with patch.object(self.vm.subprocess, "Popen") as popen:
+            self.assertEqual(self.vm.start_watchdog(self.path), self.manifest["run"])
         argv, options = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual(argv[2:5], ["expiry-watchdog", "--manifest", str(self.path)])
-        self.assertEqual(float(argv[-1]), expires.timestamp())
+        self.assertEqual(float(argv[argv.index("--at") + 1]), expires.timestamp())
+        self.assertEqual(argv[argv.index("--run") + 1], self.manifest["run"])
         self.assertTrue(options["start_new_session"])
 
-    def test_the_tier_arms_expiry_before_it_touches_the_vm(self):
-        order = []
+    def test_the_vm_poweroff_timer_is_persistent_and_enabled(self):
+        expires = datetime.fromisoformat(self.manifest["expires_at"])
+        units = self.vm.expiry_units(expires)
+        timer = units["/etc/systemd/system/praho-native-expiry.timer"]
+        self.assertIn("OnCalendar=" + expires.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"), timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertIn("WantedBy=timers.target", timer)
+        self.assertIn("poweroff", units["/etc/systemd/system/praho-native-expiry.service"])
+        commands = []
+
+        def remote(_path, command, **_kwargs):
+            commands.append(command)
+            return "ActiveState=active\nUnitFileState=enabled" if command.startswith("systemctl show") else ""
+
         with (
             patch.object(self.vm, "owned_server", return_value=(self.manifest, Mock())),
-            patch.object(self.vm, "arm_expiry", side_effect=lambda _path: order.append("arm")),
-            patch.object(self.vm, "ssh", side_effect=lambda _path: order.append("ssh") or (_ for _ in ()).throw(OSError())),
-            self.assertRaises(OSError),
+            patch.object(self.vm, "remote", side_effect=remote),
         ):
+            self.vm.arm_vm_expiry(self.path)
+        self.assertTrue(any("enable --now praho-native-expiry.timer" in command for command in commands))
+        with (
+            patch.object(self.vm, "owned_server", return_value=(self.manifest, Mock())),
+            patch.object(self.vm, "remote", return_value="ActiveState=inactive\nUnitFileState=enabled"),
+            self.assertRaises(AssertionError),
+        ):
+            self.vm.arm_vm_expiry(self.path)
+
+    def test_the_tier_rechecks_the_vm_timer_after_its_reboot(self):
+        initial = {"boot_id": "old"}
+        checks = iter([True, False])
+        with (
+            patch.object(self.vm, "owned_server", return_value=(self.manifest, Mock())),
+            patch.object(self.vm, "arm_vm_expiry"),
+            patch.object(self.vm, "ssh", return_value=MagicMock()),
+            patch.object(self.vm, "remote", return_value=json.dumps(initial)),
+            patch.object(self.vm, "read_manifest", side_effect=lambda _path: dict(self.manifest)),
+            patch.object(self.vm, "write_manifest"),
+            patch.object(self.vm, "reboot_and_wait"),
+            patch.object(self.vm, "vm_expiry_armed", side_effect=lambda _path: next(checks)),
+            self.assertRaisesMessage(AssertionError, "did not survive the reboot"),
+        ):
+            next(checks)
             self.vm.sftp_tier(self.path)
-        self.assertEqual(order, ["arm", "ssh"])
 
 
 class SftpTierAcceptanceShapeTests(SimpleTestCase):
@@ -205,3 +277,23 @@ class SftpTierAcceptanceShapeTests(SimpleTestCase):
         acceptance = load("sftp_tier_acceptance", "sftp_tier_acceptance.py")
         for phase in ("initial", "reboot", "crowdsec"):
             self.assertTrue(callable(getattr(acceptance, phase)))
+
+    def test_crowdsec_evidence_that_cannot_be_read_is_a_failure_not_an_empty_list(self):
+        acceptance = load("sftp_tier_acceptance_cscli", "sftp_tier_acceptance.py")
+
+        def completed(code, out):
+            return acceptance.subprocess.CompletedProcess([], code, out, "api unavailable")
+
+        for answer, expected in ((completed(0, "null"), []), (completed(0, '[{"id": 7}]'), [{"id": 7}])):
+            with patch.object(acceptance.subprocess, "run", return_value=answer):
+                self.assertEqual(acceptance.cscli("alerts", "list"), expected)
+        for answer in (completed(1, ""), completed(0, '{"alerts": []}'), completed(0, "[1]")):
+            with patch.object(acceptance.subprocess, "run", return_value=answer), self.assertRaises(AssertionError):
+                acceptance.cscli("alerts", "list")
+
+    def test_only_a_password_refusal_counts_as_refused(self):
+        acceptance = load("sftp_tier_acceptance_refused", "sftp_tier_acceptance.py")
+        result = acceptance.subprocess.CompletedProcess
+        self.assertTrue(acceptance.refused(result([], 255, "", "u@h: Permission denied (password).")))
+        self.assertFalse(acceptance.refused(result([], 255, "", "Connection reset by peer")))
+        self.assertFalse(acceptance.refused(result([], 0, "", "Permission denied")))
