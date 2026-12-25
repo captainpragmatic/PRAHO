@@ -215,11 +215,10 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             with activation_guard(migration, token):
                 contained = self._contain_refused_target(migration, token, refusal)
             raise self._refused(refusal, contained=contained)
-        served: str | None = None
         with activation_guard(migration, token):
             # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
-            migration.account.refresh_from_db(fields=["tenant_hold_reason"])
             late_hold = migration.account.tenant_hold_reason
+            generation = migration.account.tenant_hold_generation
             if late_hold:
                 # Contained like every other refusal, and committed with the guard: the row then records the disabled
                 # target it is, so the ordinary reconcile enables it only through the gated unsuspend. The hold that
@@ -227,21 +226,60 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
             else:
                 policy = self._converge_policy(migration, token, check_enabled=False)
-                # Virtualmin's enable restores what its disable saved (the shell, the vhost's override, cron), so the
-                # configuration that now serves is judged again, read-only and pinned, before the activation counts.
-                served = self._target_tenancy_refusal(migration) if policy.enabled else None
-                if served is not None:
-                    contained = self._contain_refused_target(migration, token, served)
-                else:
-                    self._state(migration, token, component_target_activation_complete=True)
-                    record_activation(self, migration, token, policy, "bridging")
+                if not policy.enabled:
+                    self._complete_activation(migration, token, policy)
+        if late_hold:
+            raise self._late_hold(late_hold, contained=contained)
+        if policy.enabled:
+            # The enable is committed; what now serves is judged with no row locked (ADR-0078 section 5).
+            self._judge_served(migration, token, policy, generation)
+
+    def _complete_activation(self, migration: VirtualminMigration, token: UUID, policy: EnabledPolicy) -> None:
+        self._state(migration, token, component_target_activation_complete=True)
+        record_activation(self, migration, token, policy, "bridging")
+
+    @staticmethod
+    def _late_hold(hold: str, *, contained: bool) -> ValueError:
+        # Not a failed verify: the verify passed, and the hold stops the activation. A target that could not be
+        # switched off stays as it is, logged, for the operator's review like any uncontained refusal.
+        unswitched = "" if contained else " (the target could not be switched off)"
+        return ValueError(f"A tenant hold arrived before the target was enabled: {hold}{unswitched}")
+
+    def _judge_served(
+        self, migration: VirtualminMigration, token: UUID, policy: EnabledPolicy, generation: int
+    ) -> None:
+        """Judge what serves after the enable, unlocked, then count the activation only if nothing changed meanwhile.
+
+        Virtualmin's enable restores what its disable saved (the shell and password, the vhost's override, cron), so
+        the configuration that now serves gets the same pinned read-only check. It runs outside any guard (it is
+        bounded by the verify timeout, not by seconds); the guard after it re-validates the lease and the committed,
+        unrestored account, and this re-reads the pin, the hold, its generation and the policy before anything counts.
+        """
+        pin = (str(migration.barrier_state.get("target_domain_id") or ""), migration.account.virtualmin_username)
+        served = self._target_tenancy_refusal(migration)
+        late_hold = ""
+        with activation_guard(migration, token) as account:
+            state = VirtualminMigration.objects.filter(pk=migration.pk).values_list("barrier_state", flat=True).get()
+            if served is None and pin != (str(state.get("target_domain_id") or ""), account.virtualmin_username):
+                served = "Tenant baseline not verified on the target: its pinned identity changed during the check"
+            if account.tenant_hold_reason:
+                late_hold = account.tenant_hold_reason
+                contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
+            elif served is None and account.tenant_hold_generation != generation:
+                # Something judged the account while it was checked: that verdict is newer than this one.
+                served = f"{_TRANSIENT_CHECK}the account's tenant hold changed during the check"
+            if served is not None and not late_hold:
+                contained = self._contain_refused_target(migration, token, served)
+            elif served is None and not late_hold:
+                if current_policy(account) != policy:
+                    # A suspension that arrived meanwhile is applied now, never the stale enable. An enable stays
+                    # the enable just judged: the policy step changes nothing native for it.
+                    policy = self._converge_policy(migration, token, check_enabled=False)
+                self._complete_activation(migration, token, policy)
+        if late_hold:
+            raise self._late_hold(late_hold, contained=contained)
         if served is not None:
             raise self._refused(served, contained=contained)
-        if late_hold:
-            # Not a failed verify: the verify passed, and the hold stops the enable. A target that could not be
-            # switched off stays as it is, logged, for the operator's review like any uncontained refusal.
-            unswitched = "" if contained else " (the target could not be switched off)"
-            raise ValueError(f"A tenant hold arrived before the target was enabled: {late_hold}{unswitched}")
 
     @staticmethod
     def _refused(refusal: str, *, contained: bool) -> Exception:

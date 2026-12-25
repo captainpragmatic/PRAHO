@@ -391,9 +391,13 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
 
         pending = list(answers)
+        self.verify_depths = []
 
         def answer(_server, request, **options):
+            from django.db import connection  # noqa: PLC0415
+
             calls.append("converge" if options.get("converge", True) else "check")
+            self.verify_depths.append(len(connection.atomic_blocks))
             receipt = {
                 "schema": 1, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
@@ -424,6 +428,156 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertEqual(self.migration.status, "activating")
         self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_the_served_check_runs_with_no_row_locked_and_the_enable_is_committed_before_it(self):
+        from django.db import connection  # noqa: PLC0415
+
+        self._activating()
+        baseline = len(connection.atomic_blocks)
+        order, calls = [], []
+
+        def enabled_before_the_served_check(_migration, _token, action, *, enabled=None):
+            order.append((action, enabled))
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch(
+                "apps.provisioning.component_migration_worker.run_target_operation",
+                side_effect=enabled_before_the_served_check,
+            ),
+            self._node_in_turn([], calls),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "converge", "check"])
+        # The pinned check, the converge and the served check: none runs inside a transaction.
+        self.assertEqual(self.verify_depths, [baseline, baseline, baseline])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True)])
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "bridging")
+        self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
+
+    def _changed_during_the_served_check(self, change):
+        """Wrap the worker's tenant check so `change` runs right after the served (read-only, post-enable) check."""
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        original = ComponentMigrationWorker._target_tenancy_refusal
+        seen = []
+
+        def then_changed(migration, **options):
+            refusal = original(migration, **options)
+            seen.append(options.get("converge", False))
+            if seen == [True, False]:
+                change()
+            return refusal
+
+        return patch.object(ComponentMigrationWorker, "_target_tenancy_refusal", staticmethod(then_changed))
+
+    def test_a_hold_that_arrives_during_the_served_check_is_caught_and_contained(self):
+        self._activating()
+        order, calls = [], []
+
+        def held():
+            type(self.account).objects.filter(pk=self.account.pk).update(
+                tenant_hold_reason="newer drift", tenant_hold_generation=5
+            )
+
+        with (
+            self._recording(order),
+            self._node_in_turn([], calls),
+            self._changed_during_the_served_check(held),
+            self.assertRaisesMessage(ValueError, "newer drift"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual((self.account.tenant_hold_reason, self.account.tenant_hold_generation), ("newer drift", 5))
+        self.assertEqual(self.account.status, "suspended")
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_a_hold_raised_and_released_during_the_served_check_is_judged_again(self):
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        self._activating()
+        order, calls = [], []
+
+        def held_and_released():
+            type(self.account).objects.filter(pk=self.account.pk).update(tenant_hold_generation=9)
+
+        with (
+            self._recording(order),
+            self._node_in_turn([], calls),
+            self._changed_during_the_served_check(held_and_released),
+            self.assertRaises(MigrationDeferredError),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        # The served verdict predates whatever judged the account meanwhile: switched off and checked again.
+        self.assertEqual(order[-1], ("target_policy", False))
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_a_pin_that_changes_during_the_served_check_voids_its_verdict(self):
+        self._activating()
+        order, calls = [], []
+
+        def repinned():
+            migration = type(self.migration).objects.get(pk=self.migration.pk)
+            type(self.migration).objects.filter(pk=self.migration.pk).update(
+                barrier_state={**migration.barrier_state, "target_domain_id": "111"}
+            )
+
+        with (
+            self._recording(order),
+            self._node_in_turn([], calls),
+            self._changed_during_the_served_check(repinned),
+            self.assertRaisesMessage(ValueError, "pinned identity changed"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order[-1], ("target_policy", False))
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
+
+    def test_a_restore_that_starts_during_the_served_check_stops_the_activation(self):
+        self._activating()
+        order, calls = [], []
+
+        def restore():
+            type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
+
+        with (
+            self._recording(order),
+            self._node_in_turn([], calls),
+            self._changed_during_the_served_check(restore),
+            self.assertRaisesMessage(ValueError, "no longer owns"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_a_policy_change_during_the_served_check_is_applied_before_the_activation_counts(self):
+        from apps.provisioning.migration_enabled_state import EnabledPolicy  # noqa: PLC0415
+
+        self._activating()
+        order, calls = [], []
+        suspended = []
+        real = __import__("apps.provisioning.component_migration_worker", fromlist=["current_policy"]).current_policy
+
+        def policy(account):
+            if suspended:
+                return EnabledPolicy(enabled=False, service_status="suspended", domain_hold=None)
+            return real(account)
+
+        with (
+            self._recording(order),
+            self._node_in_turn([], calls),
+            patch("apps.provisioning.component_migration_worker.current_policy", side_effect=policy),
+            self._changed_during_the_served_check(lambda: suspended.append(True)),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
+        self.migration.refresh_from_db()
+        self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 
     def test_an_enabled_target_the_node_could_not_judge_yet_is_switched_off_and_deferred(self):
         from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
