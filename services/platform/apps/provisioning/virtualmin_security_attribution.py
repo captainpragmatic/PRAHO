@@ -1,0 +1,197 @@
+"""Which /etc commits touched files since the last clean observation of a node (#777, ADR-0077).
+
+The inspection play returns the node explainer's answer as one PRAHO_ETC_ATTRIBUTION marker. Platform re-checks every
+bound the node promised and drops the answer whole on any deviation: it is a display aid stored beside a review,
+outside the evidence and its digest, and never decides anything. Only file names and commit subjects are kept.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import re
+from typing import TYPE_CHECKING, cast
+
+from django.core.exceptions import ValidationError
+
+from .tenant_baseline_policy import tenant_findings
+from .virtualmin_security_models import NodeSecurityReview
+
+if TYPE_CHECKING:
+    from .virtualmin_models import VirtualminServer
+
+MARKER = re.compile(r"PRAHO_ETC_ATTRIBUTION=([A-Za-z0-9+/=]*)")
+MAX_MARKER = 16384  # base64 of the node's 8 KiB answer, with room to spare
+MAX_FILES = 10
+MAX_COMMITS = 3
+MAX_PATH = 160
+MAX_SUBJECT = 100
+MAX_ACCOUNT_DIGITS = 20
+# The clean boundary is looked for among this many of the node's newest reviews.
+BOUNDARY_SCAN = 20
+SCHEMA = 1
+SHA = re.compile(r"[0-9a-f]{40}")
+SHORT_SHA = re.compile(r"[0-9a-f]{7,40}")
+TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+ERRORS = frozenset({"timeout", "git unavailable"})
+BOUNDARY_KINDS = frozenset({"review", "journal", "none"})
+FULL_KEYS = frozenset(
+    {
+        "schema",
+        "absent",
+        "head_start",
+        "head_end",
+        "stable",
+        "boundary",
+        "files",
+        "omitted",
+        "touched_total",
+        "truncated",
+    }
+)
+
+
+class _InvalidAnswerError(Exception):
+    """The answer broke one of the node's promised bounds."""
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise _InvalidAnswerError
+
+
+def _printable(value: object, limit: int, *, minimum: int = 1) -> str:
+    _require(isinstance(value, str) and minimum <= len(value) <= limit)
+    text = cast("str", value)
+    _require(all(" " <= character <= "~" for character in text))
+    return text
+
+
+def _sha_or_none(value: object) -> str | None:
+    _require(value is None or (isinstance(value, str) and SHA.fullmatch(value) is not None))
+    return cast("str | None", value)
+
+
+def _count(value: object) -> int:
+    # A bool is an int to isinstance; the exact type keeps True out.
+    if type(value) is not int or value < 0:
+        raise _InvalidAnswerError
+    return value
+
+
+def _flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _InvalidAnswerError
+    return value
+
+
+def _keys(value: object, expected: frozenset[str]) -> dict[str, object]:
+    _require(isinstance(value, dict) and set(cast("dict[str, object]", value)) == expected)
+    return cast("dict[str, object]", value)
+
+
+def _boundary(value: object) -> dict[str, object]:
+    boundary = _keys(value, frozenset({"kind", "head", "at", "approximate"}))
+    _require(boundary["kind"] in BOUNDARY_KINDS)
+    at = boundary["at"]
+    _require(at is None or (isinstance(at, str) and TIME.fullmatch(at) is not None))
+    return {
+        "kind": boundary["kind"],
+        "head": _sha_or_none(boundary["head"]),
+        "at": at,
+        "approximate": _flag(boundary["approximate"]),
+    }
+
+
+def _commit(value: object) -> dict[str, object]:
+    commit = _keys(value, frozenset({"sha", "at", "subject"}))
+    sha, at = commit["sha"], commit["at"]
+    _require(isinstance(sha, str) and SHORT_SHA.fullmatch(sha) is not None)
+    _require(isinstance(at, str) and TIME.fullmatch(at) is not None)
+    # git allows an empty subject; a path is never empty.
+    return {"sha": sha, "at": at, "subject": _printable(commit["subject"], MAX_SUBJECT, minimum=0)}
+
+
+def _file(value: object) -> dict[str, object]:
+    entry = _keys(value, frozenset({"path", "account", "uncommitted", "commits"}))
+    path = _printable(entry["path"], MAX_PATH)
+    _require(not path.startswith("/"))
+    account = entry["account"]
+    _require(account is None or (isinstance(account, str) and account.isdigit() and len(account) <= MAX_ACCOUNT_DIGITS))
+    commits = entry["commits"]
+    _require(isinstance(commits, list) and len(cast("list[object]", commits)) <= MAX_COMMITS)
+    return {
+        "path": path,
+        "account": account,
+        "uncommitted": _flag(entry["uncommitted"]),
+        "commits": [_commit(commit) for commit in cast("list[object]", commits)],
+    }
+
+
+def _answer(value: object) -> dict[str, object]:
+    _require(isinstance(value, dict))
+    answer = cast("dict[str, object]", value)
+    _require(type(answer.get("schema")) is int and answer["schema"] == SCHEMA)
+    if answer.get("absent") is True:
+        _keys(answer, frozenset({"schema", "absent"}))
+        return {"schema": SCHEMA, "absent": True}
+    if "error" in answer:
+        _keys(answer, frozenset({"schema", "absent", "error"}))
+        _require(answer["absent"] is False and answer["error"] in ERRORS)
+        return {"schema": SCHEMA, "absent": False, "error": answer["error"]}
+    answer = _keys(answer, FULL_KEYS)
+    _require(answer["absent"] is False)
+    head_start, head_end = _sha_or_none(answer["head_start"]), _sha_or_none(answer["head_end"])
+    stable = _flag(answer["stable"])
+    # The node says stable only when the observation's head held to its last read.
+    _require(not stable or (head_start is not None and head_start == head_end))
+    files = answer["files"]
+    _require(isinstance(files, list) and len(cast("list[object]", files)) <= MAX_FILES)
+    return {
+        "schema": SCHEMA,
+        "absent": False,
+        "head_start": head_start,
+        "head_end": head_end,
+        "stable": stable,
+        "boundary": _boundary(answer["boundary"]),
+        "files": [_file(entry) for entry in cast("list[object]", files)],
+        "omitted": _count(answer["omitted"]),
+        "touched_total": _count(answer["touched_total"]),
+        "truncated": _flag(answer["truncated"]),
+    }
+
+
+def parse_attribution(stdout: str) -> dict[str, object]:
+    """The one marker in the play's output, re-validated; {} for anything else. Never raises."""
+    matches = MARKER.findall(stdout)
+    if len(matches) != 1 or not matches[0] or len(matches[0]) > MAX_MARKER:
+        return {}
+    try:
+        return _answer(json.loads(base64.b64decode(matches[0], validate=True)))
+    except (_InvalidAnswerError, binascii.Error, ValueError, RecursionError):
+        return {}
+
+
+def _tenant_clean(services: object, policy_version: str) -> bool:
+    if not isinstance(services, list) or not all(isinstance(row, str) for row in services):
+        return False
+    try:
+        return not tenant_findings(cast("list[str]", services), policy_version)
+    except (ValidationError, ValueError, TypeError, KeyError):
+        # No tenant report (a base profile) or a malformed one: nothing proves the tenant scope clean.
+        return False
+
+
+def clean_boundary(server: VirtualminServer) -> str:
+    """The head read at the start of the node's newest stable observation with a clean tenant baseline, or ''."""
+    reviews = NodeSecurityReview.objects.filter(server=server).order_by("-created_at")[:BOUNDARY_SCAN]
+    for review in reviews:
+        attribution = review.etc_attribution if isinstance(review.etc_attribution, dict) else {}
+        head = attribution.get("head_start")
+        if attribution.get("stable") is not True or not isinstance(head, str) or not SHA.fullmatch(head):
+            continue
+        evidence = review.evidence if isinstance(review.evidence, dict) else {}
+        if _tenant_clean(evidence.get("services"), review.policy_version):
+            return head
+    return ""

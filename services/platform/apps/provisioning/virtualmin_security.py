@@ -299,8 +299,13 @@ def _evidence_digest(evidence: dict[str, object], *, policy_version: str = POLIC
 
 
 @transaction.atomic
-def record_inspection(server: VirtualminServer, evidence: dict[str, object]) -> NodeSecurityReview:
-    """Supersede the prior preview while preserving node health and services."""
+def record_inspection(
+    server: VirtualminServer, evidence: dict[str, object], attribution: dict[str, object] | None = None
+) -> NodeSecurityReview:
+    """Supersede the prior preview while preserving node health and services.
+
+    The /etc attribution (#777) is stored beside the evidence and never enters its digest.
+    """
     locked = VirtualminServer.objects.select_for_update().get(pk=server.pk)
     profile = selected_profile(locked)
     digest = _evidence_digest(evidence, policy_version=profile)
@@ -318,6 +323,7 @@ def record_inspection(server: VirtualminServer, evidence: dict[str, object]) -> 
         identity=identity,
         digest=digest,
         evidence=evidence,
+        etc_attribution=attribution or {},
     )
     locked.current_security_review = review
     locked.security_state = "unreviewed"

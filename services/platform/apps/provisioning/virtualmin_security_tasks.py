@@ -24,6 +24,7 @@ from .virtualmin_security import (
     selected_profile,
 )
 from .virtualmin_security_apply import apply_hardening, dedicated_username
+from .virtualmin_security_attribution import SHA, clean_boundary, parse_attribution
 from .virtualmin_security_execution import (
     claim_hardening,
     complete_hardening,
@@ -34,6 +35,9 @@ from .virtualmin_security_models import NodeSecurityExecution, NodeSecurityRevie
 from .virtualmin_security_policy import selected_network_preparation
 
 INSPECTION_TIMEOUT_SECONDS = 120
+# The two explainer tasks' own budgets (10 + 15 seconds) and some slack, added only when attribution is asked for, so
+# it never spends the inspection's time. Still inside the inspect task's 180-second queue timeout.
+ATTRIBUTION_TIMEOUT_SECONDS = 30
 TENANT_POLICY_PROGRAM = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files/praho-tenant-policy.pl"
 
 
@@ -42,19 +46,37 @@ def tenant_policy_sha256() -> str:
     return hashlib.sha256(TENANT_POLICY_PROGRAM.read_bytes()).hexdigest()
 
 
-def collect_inspection(server: VirtualminServer) -> dict[str, object]:
+def attribution_request(server: VirtualminServer) -> dict[str, object] | None:
+    """The play variables asking a managed node for its /etc drift attribution (#777); None for an imported node.
+
+    A PRAHO-installed node keeps /etc history with PRAHO's commits (ADR-0077). An imported node's history, if any, is
+    the operator's own.
+    """
+    if getattr(server, "node_deployment", None) is None:
+        return None
+    since = clean_boundary(server)
+    # The boundary reaches the node's command line: only a full commit id goes there.
+    return {"security_attribution": True, "security_attribution_since": since if SHA.fullmatch(since) else ""}
+
+
+def collect_inspection(server: VirtualminServer, *, attribution: dict[str, object] | None = None) -> dict[str, object]:
+    """Inspect the node again. Given a dictionary, a managed node also reports its /etc drift attribution into it."""
     identity = connection_identity(server)
+    variables: dict[str, object] = {
+        "security_identity": identity,
+        "security_policy_version": selected_profile(server),
+        "security_crowdsec_helper_sha256": EXPECTED_HELPER_SHA256,
+        "security_crowdsec_lock_sha256": EXPECTED_ARTIFACT_LOCK_SHA256,
+        "security_tenant_policy_sha256": tenant_policy_sha256(),
+    }
+    request = attribution_request(server) if attribution is not None else None
+    if request is not None:
+        variables.update(request)
     result = AnsibleService().run_server_playbook(
         server,
         "virtualmin_security_read.yml",
-        {
-            "security_identity": identity,
-            "security_policy_version": selected_profile(server),
-            "security_crowdsec_helper_sha256": EXPECTED_HELPER_SHA256,
-            "security_crowdsec_lock_sha256": EXPECTED_ARTIFACT_LOCK_SHA256,
-            "security_tenant_policy_sha256": tenant_policy_sha256(),
-        },
-        timeout_seconds=INSPECTION_TIMEOUT_SECONDS,
+        variables,
+        timeout_seconds=INSPECTION_TIMEOUT_SECONDS + (ATTRIBUTION_TIMEOUT_SECONDS if request is not None else 0),
     )
     if result.is_err() or not result.unwrap().success:
         raise ValidationError(
@@ -69,6 +91,9 @@ def collect_inspection(server: VirtualminServer) -> dict[str, object]:
         raise ValidationError(_("Node returned an invalid inspection.")) from error
     if not isinstance(evidence, dict) or evidence.get("identity") != identity:
         raise ValidationError(_("Inspection does not match the requested node identity."))
+    if request is not None and attribution is not None:
+        # A missing or malformed marker loses only the attribution, never the inspection.
+        attribution.update(parse_attribution(result.unwrap().stdout))
     proposals = evidence.get("proposed_changes")
     if not isinstance(proposals, list) or any(not isinstance(item, str) for item in proposals):
         raise ValidationError(_("Inspection lacks proposed changes."))
@@ -108,8 +133,10 @@ def review_node_security(
         raise PermissionDenied(_("Deployment permission is required."))
     server = VirtualminServer.objects.get(pk=server_id)
     execution = None
+    attribution: dict[str, object] = {}
     try:
-        current = collect_inspection(server)
+        # Only an inspection records /etc drift attribution; decisions re-read the node as before.
+        current = collect_inspection(server, attribution=attribution if action == "inspect" else None)
         if action == "verify":
             if server.security_operation is None:
                 raise ValidationError(_("There is no held hardening attempt to reconcile."))
@@ -121,7 +148,7 @@ def review_node_security(
             verified = complete_hardening(held.pk, current, actor=actor, reason=reason)
             return {"outcome": "verified_web", "review_id": str(verified.pk)}
         if action == "inspect":
-            review = record_inspection(server, current)
+            review = record_inspection(server, current, attribution)
             return {"outcome": "inspected", "review_id": str(review.pk)}
         review = NodeSecurityReview.objects.get(pk=review_id, server=server)
         if action == "apply":

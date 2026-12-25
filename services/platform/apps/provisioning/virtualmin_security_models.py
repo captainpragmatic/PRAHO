@@ -58,6 +58,9 @@ class NodeSecurityReview(SecurityEvidence):
     identity = models.CharField(max_length=64)
     digest = models.CharField(max_length=64)
     evidence = models.JSONField()
+    # Drift attribution (#777, ADR-0077): file names and commit subjects behind the node's /etc changes since its last
+    # clean observation. Stored beside the evidence and never digested: a display aid with no decision authority.
+    etc_attribution = models.JSONField(default=dict, blank=True, editable=False)
 
     class Meta:
         db_table = "provisioning_node_security_review"
