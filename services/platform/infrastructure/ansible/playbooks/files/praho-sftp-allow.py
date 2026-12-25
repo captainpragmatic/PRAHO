@@ -54,24 +54,22 @@ SETS = {4: "allowed4", 6: "allowed6"}
 UNIT = "sshd-sftp.service"
 CGROUP = "0::/system.slice/sshd-sftp.service"
 CGROUP_UNIT = "/system.slice/sshd-sftp.service"
-TOP_LEVEL_UNITS = ("system.slice", "user.slice", "init.scope")
 
 
 def listener_cgroup() -> str:
-    """The listener unit's exact cgroup under this systemd: `CGROUP` on a host; below the container's own root when a
-    container shares the host's cgroup namespace (the lab). Derived from this process's cgroup, which sits under the
-    same systemd, so another container's identically named unit never matches."""
+    """The listener unit's exact cgroup under this node's systemd: `CGROUP` on a host; below the container's own root
+    when a container shares the host's cgroup namespace (the lab), whatever cgroup driver made that root.
+
+    The root comes from PID 1, systemd itself, which keeps itself in `<root>/init.scope`; another container's
+    identically named unit sits under another root and never matches.
+    """
     try:
-        own = (PROC / "self" / "cgroup").read_text().strip().splitlines()[0]
+        own = (PROC / "1" / "cgroup").read_text().strip().splitlines()[0]
     except (OSError, IndexError):
         return CGROUP
     if not own.startswith("0::/"):
         return CGROUP
-    parts = [part for part in own[3:].split("/") if part]
-    # Everything above systemd's own top-level units is the root; a process at the root itself (docker exec)
-    # has no such unit in its path, and its whole path is the root.
-    cut = next((index for index, part in enumerate(parts) if part in TOP_LEVEL_UNITS), len(parts))
-    root = "".join("/" + part for part in parts[:cut])
+    root = own[3:].rstrip("/").removesuffix("/init.scope")
     return "0::" + root + CGROUP_UNIT
 
 
