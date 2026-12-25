@@ -179,7 +179,10 @@ the security inspector, so Platform never runs a copy left on a node.
   When a hardening run completed after the clean observation, only that run's own commits are left out: those after
   the head its before-step journalled as captured, up to its after head. Its before-commit
   (`praho: before virtualmin_harden.yml <run>`) stays listed, so a hand edit it captured is still shown, attributed to
-  the moment it was captured. A run whose before-step was not journalled as committed or clean hides nothing.
+  the moment it was captured. Only the run's nearest opening line in the journal counts. The run hides nothing when
+  that line is not a before-step journalled as committed or clean at a readable head (a retry may have deferred, read
+  no HEAD, or been opened by the role's bootstrap), or when that head does not lead to the run's after head (a
+  rollback in between).
 
   A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
   Only reviews recorded under the node's current profile count: a profile change retires older boundaries.

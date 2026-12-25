@@ -239,6 +239,66 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(_subjects(result, "hand.conf"), ["daily autocommit"])
         self.assertIn("managed.conf", _paths(result))
 
+    def test_a_retried_run_whose_last_before_step_journalled_no_head_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("hand.conf", "edited\n")
+        self.node.commit("daily autocommit")
+        self.node.write("managed.conf", "run2\n")
+        after = self.node.commit("praho: virtualmin_harden.yml run2")
+        # The helper journals head=none when it cannot read HEAD: that step captured nothing anyone can name.
+        self.node.journal_lines(
+            f"2026-12-25T09:00:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            "2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head=none result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertIn("hand.conf", _paths(result))
+        self.assertEqual(_subjects(result, "hand.conf"), ["daily autocommit"])
+        self.assertIn("managed.conf", _paths(result))
+
+    def test_a_run_the_roles_bootstrap_opened_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("hand.conf", "edited\n")
+        self.node.commit("daily autocommit")
+        self.node.write("managed.conf", "run2\n")
+        bootstrap = self.node.commit("praho: virtualmin_harden.yml run2 (before etckeeper existed)")
+        self.node.write("later.conf", "run2\n")
+        after = self.node.commit("praho: virtualmin_harden.yml run2")
+        # A first attempt journalled a captured before-step; the retry was opened by the role's bootstrap instead.
+        # Its commit holds whatever /etc held when etckeeper arrived, so it is no before-step's capture either.
+        self.node.journal_lines(
+            f"2026-12-25T09:00:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T09:59:00Z bootstrap virtualmin_harden.yml run2 head={bootstrap} result=committed",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertIn("hand.conf", _paths(result))
+        self.assertEqual(_subjects(result, "hand.conf"), ["daily autocommit"])
+        self.assertIn("later.conf", _paths(result))
+        self.assertEqual(_subjects(result, "later.conf"), ["praho: virtualmin_harden.yml run2"])
+
+    def test_a_run_closed_after_its_before_commit_was_rolled_back_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("early.conf", "1\n")
+        before = self.node.commit("praho: before virtualmin_harden.yml run2")
+        # The run deferred its after-step, then /etc was rolled back past its before-commit. A hand edit made after
+        # that is captured by another run's before-step, whose commit closes the deferred run.
+        self.node.git("reset", "-q", "--hard", clean)
+        self.node.write("hand.conf", "edited\n")
+        closer = self.node.commit("praho: before virtualmin.yml run3")
+        self.node.journal_lines(
+            f"2026-12-25T09:00:00Z before virtualmin_harden.yml run2 head={before} result=committed",
+            f"2026-12-25T09:01:00Z after virtualmin_harden.yml run2 head={before} result=deferred",
+            f"2026-12-25T10:00:00Z closed virtualmin_harden.yml run2 head={closer} result=deferred-closed",
+            f"2026-12-25T10:00:00Z before virtualmin.yml run3 head={closer} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["head"], clean)
+        self.assertIn("hand.conf", _paths(result))
+        self.assertEqual(_subjects(result, "hand.conf"), ["praho: before virtualmin.yml run3"])
+        # The rolled-back before-commit is no longer in /etc's history.
+        self.assertNotIn("early.conf", _paths(result))
+
     def test_a_merge_after_a_later_run_still_shows_the_file_it_removed(self) -> None:
         base = self.node.commit("praho: virtualmin_harden.yml run0")
         self.node.git("checkout", "-q", "-b", "side")

@@ -57,10 +57,11 @@ STATUS_PREFIX = 3  # porcelain "XY " before the path
 TENANT_ROW = "PRAHO_TENANT_V1 "
 SHA = re.compile(r"[0-9a-f]{40}")
 PLAYBOOK = re.compile(r"[a-z0-9_.-]{1,64}")
-# The recording helper writes `date -u +%Y-%m-%dT%H:%M:%SZ`; any other time is not a journal line it wrote.
+# The recording helper writes `date -u +%Y-%m-%dT%H:%M:%SZ`; any other time is not a journal line it wrote. It writes
+# head=none when it cannot read HEAD: such a line is still read, so it can stand as a run's nearest opening line.
 JOURNAL_LINE = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (before|after|closed) (\S+) (\S+)"
-    r" head=([0-9a-f]{40}) result=(\S+)"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (before|bootstrap|after|closed) (\S+) (\S+)"
+    r" head=([0-9a-f]{40}|none) result=(\S+)"
 )
 # Each record is printed as NUL, separator, full commit id. It starts the output or follows the NUL that ends the
 # previous record, so its start is an empty NUL-terminated token: a file name is never empty, and git refuses a NUL
@@ -71,6 +72,8 @@ MAX_JOURNAL_CANDIDATES = 5
 COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": frozenset({"deferred-closed"})}
 # A before-step that committed (or found nothing to commit) left every earlier change below its head.
 CAPTURED = frozenset({"committed", "clean"})
+# The lines that open a run's record. Only a before-step can have captured the changes made before the run.
+OPENING = frozenset({"before", "bootstrap"})
 DRIFT_ENTRY = re.compile(r"([0-9]{1,20}):([a-z_]{1,32})")
 DOMAIN_ID = re.compile(r"[0-9]{1,20}")
 DOMAIN_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -171,16 +174,26 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | N
     tried = 0
     for index in range(len(parsed) - 1, -1, -1):
         at, mode, name, run, sha, result = parsed[index]
-        if name != playbook or mode == "before" or result not in COMPLETED[mode]:
+        if name != playbook or result not in COMPLETED.get(mode, frozenset()) or not SHA.fullmatch(sha):
             continue
         if is_ancestor(sha, tip):
-            # The run's nearest before-step only: a retry with the same id may have deferred, and an earlier
-            # attempt's captured head would then leave out changes made in between.
+            # The run's nearest opening line only: a retry with the same id may have deferred, read no HEAD or been
+            # opened by the role's bootstrap, and an earlier attempt's captured head would then leave out changes
+            # made in between. Its head must also lead to the run's end: after a rollback it may not.
             nearest = next(
-                (entry for entry in reversed(parsed[:index]) if entry[1:4] == ("before", playbook, run)),
+                (entry for entry in reversed(parsed[:index]) if entry[1] in OPENING and entry[2:4] == (playbook, run)),
                 None,
             )
-            return sha, at, nearest[4] if nearest is not None and nearest[5] in CAPTURED else None
+            captured = (
+                nearest[4]
+                if nearest is not None
+                and nearest[1] == "before"
+                and SHA.fullmatch(nearest[4])
+                and nearest[5] in CAPTURED
+                and is_ancestor(nearest[4], sha)
+                else None
+            )
+            return sha, at, captured
         tried += 1
         if tried >= MAX_JOURNAL_CANDIDATES:
             break
@@ -194,7 +207,8 @@ def boundary(
 
     A hardening run completed after the clean observation changed /etc itself, so its own commits are not drift. Only
     those are left out: its before-step's commit, which captured any change made before the run, stays listed. A run
-    whose before-step was not journalled as captured hides nothing.
+    whose nearest opening line is not a captured before-step, or whose before head does not lead to its end, hides
+    nothing.
     """
     review = since if tip is not None and since and SHA.fullmatch(since) and is_ancestor(since, tip) else None
     found = journal_boundary(playbook, tip) if playbook and tip is not None else None
