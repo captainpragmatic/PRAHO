@@ -165,6 +165,31 @@ class ExplainerTests(SimpleTestCase):
         line = self.node.explain("--journal-playbook", "virtualmin_harden.yml", "--format", "text").stdout.strip()
         self.assertLessEqual(len(line), 1024)
 
+    def test_a_subject_carrying_the_record_separator_keeps_its_commits_files(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("split.conf", "1\n")
+        self.node.commit("before\x1eafter")
+        self.node.write("next.conf", "1\n")
+        self.node.commit("daily autocommit")
+        result = self.node.result("--since-head", clean)
+        self.assertEqual(_subjects(result, "split.conf"), ["before?after"])
+        self.assertEqual(sorted(_paths(result)), ["next.conf", "split.conf"])
+
+    def test_only_the_last_five_completed_journal_runs_are_tried_as_the_boundary(self) -> None:
+        oldest = self.node.commit("praho: virtualmin_harden.yml run0")
+        self.node.write("a.conf", "1\n")
+        self.node.commit("daily autocommit")
+        # A re-initialised history leaves the journal naming commits that are no longer there.
+        stale = [f"2026-12-2{index}T10:00:00Z after virtualmin_harden.yml run{index + 1} head={index:040x} result=committed"
+                 for index in range(5)]
+        self.node.journal_lines(
+            f"2026-12-19T10:00:00Z after virtualmin_harden.yml run0 head={oldest} result=committed", *stale
+        )
+        result = self.node.result("--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["kind"], "none")
+        self.node.journal_lines(*stale[:4], f"2026-12-25T10:00:00Z after virtualmin_harden.yml run9 head={oldest} result=committed")
+        self.assertEqual(self.node.result("--journal-playbook", "virtualmin_harden.yml")["boundary"]["head"], oldest)
+
     def test_without_any_boundary_the_last_twenty_commits_are_read(self) -> None:
         for index in range(25):
             self.node.write(f"f{index:02d}.conf", "1\n")

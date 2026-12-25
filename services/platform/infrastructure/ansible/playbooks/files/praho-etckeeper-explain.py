@@ -61,6 +61,10 @@ PLAYBOOK = re.compile(r"[a-z0-9_.-]{1,64}")
 JOURNAL_LINE = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (after|closed) (\S+) \S+ head=([0-9a-f]{40}) result=(\S+)"
 )
+# A record starts at a separator followed by a full commit id, so a subject carrying the separator stays in its record.
+LOG_RECORD = re.compile(rb"\x1e(?=[0-9a-f]{40}\x1f)")
+# After a re-initialised history the journal names commits that no longer exist: try only the newest few.
+MAX_JOURNAL_CANDIDATES = 5
 COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": frozenset({"deferred-closed"})}
 DRIFT_ENTRY = re.compile(r"([0-9]{1,20}):([a-z_]{1,32})")
 DOMAIN_ID = re.compile(r"[0-9]{1,20}")
@@ -158,13 +162,19 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str] | None:
             lines = stream.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return None
+    tried = 0
     for line in reversed(lines):
         match = JOURNAL_LINE.match(line)
         if match is None:
             continue
         at, mode, name, sha, result = match.groups()
-        if name == playbook and result in COMPLETED[mode] and is_ancestor(sha, tip):
+        if name != playbook or result not in COMPLETED[mode]:
+            continue
+        if is_ancestor(sha, tip):
             return sha, at
+        tried += 1
+        if tried >= MAX_JOURNAL_CANDIDATES:
+            break
     return None
 
 
@@ -196,13 +206,16 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
         revision,
         required=True,
     )
-    records = (output or b"").split(b"\x1e")[1:]
+    leading, *records = LOG_RECORD.split(output or b"")
+    if leading:
+        raise HistoryUnavailableError("unreadable")
     truncated = len(records) > limit
     for record in records[:limit]:
         header, _, names = record.partition(b"\0")
         fields = header.split(b"\x1f", 2)
         if len(fields) != LOG_FIELDS or not fields[1].isdigit():
-            continue
+            # A record that cannot be read would silently drop its files: the whole answer is unreadable instead.
+            raise HistoryUnavailableError("unreadable")
         commit = {
             "sha": fields[0].decode("ascii", "replace")[:12],
             "at": iso(int(fields[1])),
