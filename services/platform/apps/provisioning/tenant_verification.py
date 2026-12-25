@@ -258,7 +258,7 @@ def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
         return False
     named = receipt["verified"] is True or receipt["domain_id"] != ""
     if named and receipt["owner"] == "" and is_transient_receipt(receipt):
-        return receipt["domain_id"] != expect[0]
+        return bool(receipt["domain_id"] != expect[0])
     return named and (receipt["domain_id"], receipt["owner"]) != expect
 
 
