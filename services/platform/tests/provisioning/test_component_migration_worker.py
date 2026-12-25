@@ -470,7 +470,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             self._recording(order),
             self._node({}, calls),
             patch.object(ComponentMigrationWorker, "_target_tenancy_refusal", staticmethod(then_held)),
-            self.assertRaisesMessage(ValueError, "newer drift"),
+            self.assertRaisesMessage(ValueError, "A tenant hold arrived before the target was enabled: newer drift"),
         ):
             self.worker()._activate(self.migration, self.token)
         self.assertNotIn(("target_policy", True), order)
@@ -483,6 +483,44 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertEqual(order[-1], ("target_policy", False))
         self.migration.refresh_from_db()
         self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_a_late_hold_whose_target_cannot_be_switched_off_says_so_and_keeps_the_hold(self):
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        # Any hold, including one a deferred check recorded because its target could not be switched off.
+        for reason in ("newer drift", "Tenant check deferred on the target: Lock busy"):
+            with self.subTest(reason=reason):
+                self._activating()
+                order, calls = [], []
+                original = ComponentMigrationWorker._target_tenancy_refusal
+
+                def then_held(migration, _reason=reason, _original=original, **options):
+                    refusal = _original(migration, **options)
+                    type(self.account).objects.filter(pk=self.account.pk).update(
+                        tenant_hold_reason=_reason, tenant_hold_generation=7, status="active"
+                    )
+                    return refusal
+
+                def native(_migration, _token, action, *, enabled=None, _order=order):
+                    _order.append((action, enabled))
+                    if action == "target_policy":
+                        raise RuntimeError("no answer")
+                    return {"target_domain_id": "987654321", "phase": "active"}
+
+                with (
+                    patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=native),
+                    self._node({}, calls),
+                    patch.object(ComponentMigrationWorker, "_target_tenancy_refusal", staticmethod(then_held)),
+                    self.assertRaisesMessage(ValueError, f"{reason} (the target could not be switched off)"),
+                ):
+                    self.worker()._activate(self.migration, self.token)
+                self.assertEqual(order[-1], ("target_policy", False))
+                self.account.refresh_from_db()
+                # The hold that arrived is left exactly as it was set, and the row is not recorded as contained.
+                self.assertEqual((self.account.tenant_hold_reason, self.account.tenant_hold_generation), (reason, 7))
+                self.assertNotEqual(self.account.status, "suspended")
+                self.migration.refresh_from_db()
+                self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
 
     def test_a_resumed_activation_replays_its_checkpoint_without_the_node_step(self):
         # A worker stopped after the node activated: the resumed one converges and enables, never activating again.

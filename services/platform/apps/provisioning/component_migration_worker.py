@@ -227,13 +227,16 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 # Contained like every other refusal, and committed with the guard: the row then records the disabled
                 # target it is, so the ordinary reconcile enables it only through the gated unsuspend. The hold that
                 # arrived keeps its own reason.
-                self._contain_refused_target(migration, token, late_hold, keep_hold=True)
+                contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
             else:
                 policy = self._converge_policy(migration, token, check_enabled=False)
                 self._state(migration, token, component_target_activation_complete=True)
                 record_activation(self, migration, token, policy, "bridging")
         if late_hold:
-            raise ValueError(f"Tenant baseline not verified on the target: {late_hold}")
+            # Not a failed verify: the verify passed, and the hold stops the enable. A target that could not be
+            # switched off stays as it is, logged, for the operator's review like any uncontained refusal.
+            unswitched = "" if contained else " (the target could not be switched off)"
+            raise ValueError(f"A tenant hold arrived before the target was enabled: {late_hold}{unswitched}")
 
     def _contain_refused_target(
         self, migration: VirtualminMigration, token: UUID, refusal: str, *, keep_hold: bool = False
@@ -254,7 +257,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             run_target_operation(migration, token, "target_policy", enabled=False)
         except (ValueError, RuntimeError, MigrationDeferredError):
             logger.error("🔥 [ComponentMigration] Refused target %s could not be disabled", migration.account.domain)
-            if transient:
+            if transient and not keep_hold:
                 # Not judged and possibly serving: held, so every later enable verifies first.
                 set_tenant_hold(migration.account_id, refusal)
             return False
