@@ -330,7 +330,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
 
         converge=True only at activation, after target_activate released the ingress fence: the restored vhost is
         sealed for the fence until then, so an earlier converge could strand the forward-only move. A read-only check
-        runs first, and the converge runs only when it found bound drift on the pinned account. The node does not
+        runs first; the converge follows when that check passed or found bound drift on the pinned account, and any
+        other answer stops before a write. The node does not
         enforce the pin: its converge repairs whatever account holds the domain name then, and a receipt for another
         account is refused after the fact and held. Bridge, repoint and committed-target checks stay read-only. A failed converge or remaining drift is a refusal (contained and held for review); an
         answer the node could not give yet is transient.

@@ -66,8 +66,9 @@ my $verify_lock_seconds = 300;
 # that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
 my $idle_seconds = 180;
 # One budget for a whole converge-pending run, below the repair unit's TimeoutStartSec (300 s) by a margin for the
-# writes, test and reload of the account a wait ends in: every account's waits share it, an account that cannot start
-# with $pending_floor seconds left goes back to the queue, and the unit is never stopped in the middle of an account.
+# writes, test and reload of the account a wait ends in: every account's waits share it, and an account that cannot
+# start with $pending_floor seconds left goes back to the queue. The margin is not a hard bound on native work; a run
+# the unit stops anyway is redone from its claims by the next run.
 my $pending_seconds = 240;
 my $pending_floor = 10;
 # Webmin's user-database locks (useradmin's lock_user_files), which a restore holds while it creates or modifies the
