@@ -11,6 +11,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -442,8 +443,13 @@ class IncompleteHistoryTests(SimpleTestCase):
         result = {"boundary": boundary, "files": files, "omitted": 7, "touched_total": 17, "truncated": True}
         line = module.text(result, None)
         self.assertLessEqual(len(line), 1024)
-        self.assertIn("+7 more", line)
         self.assertTrue(line.endswith("history scan stopped early, after 2000 commits"), line[-80:])
+        # Only whole entries are shown, and every file left out, by the listing or the text bound, is counted.
+        visible = sum(1 for index in range(10) if f"{'p' * 150}{index} (" in line)
+        remainder = int(re.search(r"; \+(\d+) more", line).group(1))
+        self.assertGreater(visible, 0)
+        self.assertEqual(visible + remainder, 17)
+        self.assertNotIn("...", line)
 
     def test_the_text_never_says_no_change_when_files_were_only_omitted_or_the_scan_was_cut_short(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")

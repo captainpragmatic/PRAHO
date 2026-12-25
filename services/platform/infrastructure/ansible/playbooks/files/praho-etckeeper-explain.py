@@ -394,21 +394,29 @@ def text(result: dict[str, object], playbook: str | None) -> str:
     parts = [f"{entry['path']} ({', '.join(_details(entry))})" for entry in files]
     # "No change" only for a complete read; a cut-short scan past a boundary may miss older changes.
     cut_short = bool(result.get("truncated")) and edge["kind"] != "none"
-    if parts:
-        body = "; ".join(parts)
-    elif result["omitted"]:
+    omitted = int(str(result["omitted"]))
+    warning = f"; history scan stopped early, after {MAX_LOG_COMMITS} commits" if cut_short else ""
+
+    def suffix(hidden: int) -> str:
+        return (f"; +{hidden} more" if hidden else "") + warning
+
+    # Whole entries only, as many as fit; every entry left out is added to the count, so the line never
+    # understates what it does not show. The count and the warning always fit.
+    shown: list[str] = []
+    for part in parts:
+        hidden = omitted + len(parts) - len(shown) - 1
+        if len(f"{lead}: {'; '.join([*shown, part])}{suffix(hidden)}") > MAX_TEXT:
+            break
+        shown.append(part)
+    if shown:
+        body = "; ".join(shown)
+    elif parts or omitted:
         body = "no listable file names"
     elif cut_short:
         body = "no file in the commits read"
     else:
         body = "no /etc changes"
-    suffix = f"; +{result['omitted']} more" if result["omitted"] else ""
-    if cut_short:
-        suffix += f"; history scan stopped early, after {MAX_LOG_COMMITS} commits"
-    # The count and the warning always fit: only the file descriptions are shortened.
-    line = f"{lead}: {body}"
-    room = MAX_TEXT - len(suffix)
-    return (line if len(line) <= room else line[: room - 3] + "...") + suffix
+    return f"{lead}: {body}{suffix(omitted + len(parts) - len(shown))}"
 
 
 def main() -> int:
