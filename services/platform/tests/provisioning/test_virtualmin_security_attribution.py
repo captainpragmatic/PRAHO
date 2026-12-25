@@ -26,6 +26,7 @@ from apps.provisioning.attestation_fixtures import attest_verified_destination
 from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.provisioning.virtualmin_security import connection_identity, record_inspection
 from apps.provisioning.virtualmin_security_attribution import clean_boundary, parse_attribution
+from apps.provisioning.virtualmin_security_models import NodeSecurityReview
 from apps.provisioning.virtualmin_security_tasks import (
     INSPECTION_TIMEOUT_SECONDS,
     attribution_request,
@@ -247,6 +248,24 @@ class CleanBoundaryTests(TestCase):
         self.assertEqual(clean_boundary(self.server), "1" * 40)
         VirtualminServer.objects.filter(pk=self.server.pk).update(verified_security_review=None)
         self.assertEqual(clean_boundary(self.server), "1" * 40)
+
+    def test_only_a_boundary_recorded_under_the_current_tenant_profile_counts(self) -> None:
+        self.observe("1" * 40)
+        # A row recorded under another profile, however it got its head, never counts.
+        NodeSecurityReview.objects.create(
+            server=self.server,
+            server_uuid=self.server.pk,
+            policy_version="virtualmin-web-only-v2",
+            identity=connection_identity(self.server),
+            digest="d" * 64,
+            evidence=self.evidence,
+            etc_clean_head="9" * 40,
+        )
+        self.assertEqual(clean_boundary(self.server), "1" * 40)
+        # Moving the node to another profile retires what was proved under the old one.
+        VirtualminServer.objects.filter(pk=self.server.pk).update(security_policy_version="virtualmin-web-only-v2")
+        self.server.refresh_from_db()
+        self.assertEqual(clean_boundary(self.server), "")
 
     def test_a_base_profile_observation_is_never_the_boundary(self) -> None:
         base = VirtualminServer.objects.create(

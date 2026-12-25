@@ -233,12 +233,17 @@ def clean_head(attribution: dict[str, object], is_clean: Callable[[], bool]) -> 
 
 
 def clean_boundary(server: VirtualminServer) -> str:
-    """The head read at the start of the node's newest clean observation, or ''.
+    """The head read at the start of the node's newest clean observation under its current profile, or ''.
 
-    A hardening run completed after it is handled on the node: the explainer then measures from that run.
+    An observation proved clean under another profile proves nothing about this one, and a profile without the
+    tenant baseline has no boundary at all. A hardening run completed after the observation is handled on the node:
+    the explainer then measures from that run.
     """
+    profile = server.security_policy_version
+    if not has_tenant_baseline(profile):
+        return ""
     head = (
-        NodeSecurityReview.objects.filter(server=server)
+        NodeSecurityReview.objects.filter(server=server, policy_version=profile)
         .exclude(etc_clean_head="")
         .order_by("-created_at")
         .values_list("etc_clean_head", flat=True)
