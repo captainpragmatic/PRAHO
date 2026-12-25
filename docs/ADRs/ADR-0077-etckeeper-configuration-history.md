@@ -2,8 +2,8 @@
 
 ## Status
 
-**Accepted** — 2026-12-18 (#777, the buildable half). The Virtualmin post-change commit, the Node status card reading
-the history and the drift annotation stay open in #777 (see "Not yet built").
+**Accepted** — 2026-12-18 (#777, the buildable half). Drift attribution added 2026-12-25 (§6). The Virtualmin
+post-change commit and the Node status card reading the history stay open in #777 (see "Not yet built").
 
 ## Date
 
@@ -153,6 +153,51 @@ are recorded truthfully as playbook changes:
 - `virtualmin_backup.yml` deletes and recreates its schedule;
 - `blesta.yml` generates a new database password.
 
+### 6. Drift attribution names the commits behind a change
+
+A drift finding says what differs. The history says when it changed, and under which label.
+`praho-etckeeper-explain.py` (Python 3.10+, standard library) lists the files touched since the last clean
+observation, and for each one up to three commits that touched it, newest first. It is shipped with each run, like
+the security inspector, so Platform never runs a copy left on a node.
+
+- **What leaves the node:** file names and commit subjects only, never a diff or a file's contents.
+  - The bounds: at most 10 files (then a count of the rest) and 3 commits each.
+  - Paths and subjects are printable ASCII, at most 160 and 100 characters. The whole answer is at most 8 KiB.
+  - etckeeper's apt subject quotes the operator's command line (`committing changes in /etc made by "…"`). That
+    part becomes `"..."`.
+  - `.etckeeper` is never listed.
+  - Subjects are reported as they are: there is no attribution classifier.
+- **The boundary**, in order:
+  1. the head Platform recorded at the start of the node's newest stable observation with a clean tenant baseline,
+     while that commit is still an ancestor of HEAD;
+  2. otherwise the journal's last completed `virtualmin_harden.yml` run, labelled approximate, because a completed run
+     does not prove the node was clean;
+  3. otherwise the last 20 commits.
+
+  A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
+- **Ranking:**
+  1. the drifted accounts named in the tenant report: their domain records, their sub-servers through `parent=`, and
+     their PHP pools and vhosts;
+  2. `passwd`, `shadow` and `group`, when a shell or description drifted;
+  3. the rest, most recent first.
+- **Stability:**
+  - The inspection reads HEAD before the inspector starts.
+  - The explainer resolves HEAD once, reads only up to that commit, and reads HEAD again after its last read.
+  - Only when all three agree is the observation stable, and only a stable observation can become a clean boundary.
+- **Read-only:**
+  - `GIT_OPTIONAL_LOCKS=0`. It never takes the PRAHO recording lock or git's index lock.
+  - It has a 10-second internal budget, and its tasks have their own 10- and 15-second budgets.
+  - It cannot fail the play that runs it.
+  - A host without history answers `absent`.
+- **Where it shows:**
+  - A dry run of `virtualmin_harden.yml` prints `Drift attribution: …` just before its after-step.
+  - An Inspect on a managed node's Security page stores the answer beside the review
+    (`NodeSecurityReview.etc_attribution`), outside the evidence and its digest. The page shows it under
+    "Configuration changes since the last clean observation". Platform re-checks every bound and drops a malformed
+    answer whole; the inspection itself is unaffected.
+  - Decisions (acknowledge, apply, verify) never ask for it.
+  - An imported node is never asked: its history, if any, is the operator's own.
+
 ### Known gaps
 
 - The ssh-hardening rollback timer rewrites `sshd_config` after the play. That change shows as a change outside the
@@ -170,7 +215,6 @@ are recorded truthfully as playbook changes:
   redesigned with #772.
 - **The #775 Node status card reading the history over SSH.** Until it exists, the configuration history is read on
   the host and is unavailable without SSH, which keeps "API monitoring works without SSH" (ADR-0064).
-- **The #771 drift annotation**: commits that touched a drifted file since the last clean run.
 
 ## Consequences
 
