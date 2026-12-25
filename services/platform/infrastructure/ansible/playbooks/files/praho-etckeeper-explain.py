@@ -212,6 +212,20 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
     return touched, truncated
 
 
+def net_changes(since: str | None, current: str | None) -> set[bytes]:
+    """Every path that differs between the boundary and the resolved head.
+
+    The commit walk can miss one: a merge diffed against its first parent shows nothing when the boundary sits on its
+    second parent and the merge undid a change made after it.
+    """
+    if since is None or current is None:
+        return set()
+    output = git("diff", "--name-only", "-z", "--no-renames", since, current, required=True)
+    names = {name for name in (output or b"").split(b"\0") if name}
+    names.discard(METADATA.encode())
+    return names
+
+
 def uncommitted() -> set[bytes]:
     output = git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", required=True)
     paths = {entry[STATUS_PREFIX:] for entry in (output or b"").split(b"\0") if len(entry) > STATUS_PREFIX}
@@ -305,6 +319,8 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
     edge = boundary(arguments.since_head, arguments.journal_playbook, current)
     since = edge["head"] if isinstance(edge["head"], str) else None
     touched, truncated = touched_by_commits(since, current)
+    for name in net_changes(since, current):
+        touched.setdefault(name, [])
     pending = uncommitted()
     identities, user = drifted(tenant_report(arguments.tenant_b64))
     patterns = account_paths(identities)
@@ -354,9 +370,10 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
 def _details(entry: dict[str, object]) -> list[str]:
     commits = entry["commits"]
     assert isinstance(commits, list)
-    return (["uncommitted"] if entry["uncommitted"] else []) + [
+    details = (["uncommitted"] if entry["uncommitted"] else []) + [
         f"{commit['at'][:16]} {commit['subject']}" for commit in commits
     ]
+    return details or ["changed since the boundary"]
 
 
 def text(result: dict[str, object], playbook: str | None) -> str:
@@ -385,12 +402,13 @@ def text(result: dict[str, object], playbook: str | None) -> str:
         body = "no file in the commits read"
     else:
         body = "no /etc changes"
-    line = f"{lead}: {body}"
-    if result["omitted"]:
-        line += f"; +{result['omitted']} more"
+    suffix = f"; +{result['omitted']} more" if result["omitted"] else ""
     if cut_short:
-        line += f"; history scan stopped early, after {MAX_LOG_COMMITS} commits"
-    return line if len(line) <= MAX_TEXT else line[: MAX_TEXT - 3] + "..."
+        suffix += f"; history scan stopped early, after {MAX_LOG_COMMITS} commits"
+    # The count and the warning always fit: only the file descriptions are shortened.
+    line = f"{lead}: {body}"
+    room = MAX_TEXT - len(suffix)
+    return (line if len(line) <= room else line[: room - 3] + "...") + suffix
 
 
 def main() -> int:

@@ -414,6 +414,37 @@ class IncompleteHistoryTests(SimpleTestCase):
         self.assertEqual(_subjects(result, "resolution.conf"), ["merge side"])
         self.assertEqual(_subjects(result, "side.conf"), ["merge side", "side change"])
 
+    def test_a_file_a_merge_removes_since_a_boundary_on_its_second_parent_is_still_listed(self) -> None:
+        base = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.git("checkout", "-q", "-b", "side")
+        self.node.write("added.conf", "1\n")
+        clean = self.node.commit("added on the side")
+        self.node.git("checkout", "-q", "-")
+        # A true merge (base, clean), never a fast-forward, whose tree is the first parent's again.
+        self.node.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        self.node.git("rm", "-q", "-f", "added.conf")
+        self.node.git("commit", "-q", "-m", "merge side without it")
+        self.assertEqual(self.node.git("log", "-1", "--format=%P").split(), [base, clean])
+        self.assertEqual(self.node.git("diff", "--name-only", base, "HEAD"), "")
+        result = self.node.result("--since-head", clean)
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertIn("added.conf", _paths(result))
+        self.assertEqual(result["touched_total"], len(result["files"]) + result["omitted"])
+
+    def test_the_cut_short_warning_and_the_omitted_count_survive_the_text_bound(self) -> None:
+        spec = importlib.util.spec_from_file_location("praho_etckeeper_explain_bound", PROGRAM)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        commits = [{"sha": "a" * 12, "at": "2026-12-20T10:00:00Z", "subject": "s" * 100}] * 3
+        files = [{"path": f"{'p' * 150}{index}", "uncommitted": False, "commits": commits} for index in range(10)]
+        boundary = {"kind": "review", "head": "a" * 40, "at": "2026-12-20T10:00:00Z"}
+        result = {"boundary": boundary, "files": files, "omitted": 7, "touched_total": 17, "truncated": True}
+        line = module.text(result, None)
+        self.assertLessEqual(len(line), 1024)
+        self.assertIn("+7 more", line)
+        self.assertTrue(line.endswith("history scan stopped early, after 2000 commits"), line[-80:])
+
     def test_the_text_never_says_no_change_when_files_were_only_omitted_or_the_scan_was_cut_short(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         self.node.write("caf\u00e9.conf", "1\n")
