@@ -36,6 +36,26 @@ class SilentlyFailingMove(LocalNode):
         return "" if argv[0] == "mv" else super().exec(*argv)
 
 
+class SilentlyFailingRemove(LocalNode):
+    """A removal that fails without raising."""
+
+    def exec(self, *argv: str) -> str:
+        return "" if argv[0] == "rm" else super().exec(*argv)
+
+
+class SilentlyFailingFirstProbe(LocalNode):
+    """The first look at /etc fails without raising and prints nothing; every later command works."""
+
+    def __init__(self) -> None:
+        self.probed = False
+
+    def exec(self, *argv: str) -> str:
+        if argv[0] == "sh" and "test -e" in argv[-1] and not self.probed:
+            self.probed = True
+            return ""
+        return super().exec(*argv)
+
+
 @pytest.fixture(autouse=True)
 def isolated_git(monkeypatch: pytest.MonkeyPatch) -> None:
     # Synthetic commits never use this machine's signing, hooks or identity settings.
@@ -149,6 +169,26 @@ def test_a_move_that_did_not_happen_removes_nothing(etc: Path) -> None:
     ):
         pass
     assert _git(etc, "rev-parse", "HEAD") == original
+
+
+def test_a_look_at_etc_that_printed_nothing_moves_and_removes_nothing(etc: Path) -> None:
+    original = node_history(etc)
+    with pytest.raises(etc_history.HistoryAsideError, match="could not read"), etc_history.without_etc_history(
+        SilentlyFailingFirstProbe(), etc=str(etc)
+    ):
+        pass
+    assert _git(etc, "rev-parse", "HEAD") == original
+
+
+def test_a_test_history_that_was_not_removed_never_swallows_the_nodes_history(etc: Path) -> None:
+    original = node_history(etc)
+    with pytest.raises(etc_history.HistoryAsideError, match="still at"), etc_history.owned_etc_history(
+        SilentlyFailingRemove(), ALLOWLIST, etc=str(etc)
+    ):
+        pass
+    # The node's history stays where the message says, never inside the test's history.
+    assert _head_of(etc / ".git.praho-lab-saved") == original
+    assert not (etc / ".git" / ".git.praho-lab-saved").exists()
 
 
 def test_a_node_without_any_history_is_left_without_one(etc: Path) -> None:

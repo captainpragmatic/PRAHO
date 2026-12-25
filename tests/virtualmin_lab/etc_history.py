@@ -27,9 +27,13 @@ class HistoryAsideError(RuntimeError):
 
 
 def _state(node: Node, etc: str) -> set[str]:
+    """Which of the history and its saved copy exist. An answer without its closing word is no answer."""
     history = shlex.quote(f"{etc}/.git")
     saved = shlex.quote(f"{etc}/{SAVED}")
-    return set(node.exec("sh", "-c", f"test -e {saved} && echo saved; test -e {history} && echo present; true").split())
+    words = node.exec("sh", "-c", f"test -e {saved} && echo saved; test -e {history} && echo present; echo read").split()
+    if not words or words[-1] != "read":
+        raise HistoryAsideError(f"could not read whether {etc}/.git and {etc}/{SAVED} exist; nothing was removed")
+    return set(words[:-1])
 
 
 @contextmanager
@@ -62,6 +66,12 @@ def without_etc_history(node: Node, *, etc: str = "/etc") -> Iterator[None]:
                 raise HistoryAsideError(f"{etc}/{SAVED} disappeared during the test; nothing was removed")
             # The node's history is the saved one, so whatever is at .git now is the test's own.
             node.exec("rm", "-rf", f"{etc}/.git")
+            # A .git left in place would take the saved history inside it.
+            if _state(node, etc) != {"saved"}:
+                raise HistoryAsideError(
+                    f"removing the test's history at {etc}/.git did not complete; the node's history is still at"
+                    f" {etc}/{SAVED}"
+                )
             node.exec("mv", f"{etc}/{SAVED}", f"{etc}/.git")
             if _state(node, etc) != {"present"}:
                 raise HistoryAsideError(
