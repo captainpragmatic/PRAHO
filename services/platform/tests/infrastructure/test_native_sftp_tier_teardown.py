@@ -192,6 +192,37 @@ class SftpTierTeardownTests(SimpleTestCase):
             self.vm.expiry_watchdog(self.path, 0, self.manifest["run"])
         make.assert_not_called()
 
+    def test_the_locked_destroy_refuses_a_manifest_replaced_after_the_teardown_checked_it(self):
+        # The window between teardown's own check and the make child's locked action.
+        self.write({**self.manifest, "run": str(uuid4())})
+        with (
+            patch.dict(os.environ, {"PRAHO_NATIVE_EXPECT_RUN": self.manifest["run"]}),
+            patch.object(self.vm, "client") as cloud,
+            self.assertRaisesMessage(ValueError, "another run"),
+        ):
+            self.vm.destroy(self.path)
+        cloud.assert_not_called()
+
+    def test_teardown_hands_its_run_to_the_make_child(self):
+        seen = []
+        with patch.object(self.vm.subprocess, "run", side_effect=lambda _argv, **kw: seen.append(kw["env"])):
+            self.vm.teardown(self.path, self.manifest["run"])
+        self.assertEqual(seen[0]["PRAHO_NATIVE_EXPECT_RUN"], self.manifest["run"])
+
+    def test_the_fresh_teardown_refuses_a_manifest_naming_another_run(self):
+        from apps.infrastructure import native_workflow  # noqa: PLC0415
+
+        authority = Mock(manifest={"run": str(uuid4())})
+        with (
+            patch.dict(os.environ, {"PRAHO_NATIVE_EXPECT_RUN": self.manifest["run"], "PRAHO_NATIVE_CLEANUP_ONLY": "1"}),
+            patch.object(native_workflow, "native_authority", return_value=authority),
+            patch.object(native_workflow, "native_run_lock"),
+            patch("apps.infrastructure.native_fresh_workflow.destroy_fresh_vm") as destroy,
+            self.assertRaisesMessage(ValueError, "another run"),
+        ):
+            native_workflow.run_workflow(self.path, "fresh-destroy")
+        destroy.assert_not_called()
+
     def test_a_teardown_that_leaves_the_run_standing_reports_it(self):
         with patch.object(self.vm.subprocess, "run"):
             self.assertFalse(self.vm.teardown(self.path, self.manifest["run"]))
@@ -287,7 +318,13 @@ class SftpTierAcceptanceShapeTests(SimpleTestCase):
         for answer, expected in ((completed(0, "null"), []), (completed(0, '[{"id": 7}]'), [{"id": 7}])):
             with patch.object(acceptance.subprocess, "run", return_value=answer):
                 self.assertEqual(acceptance.cscli("alerts", "list"), expected)
-        for answer in (completed(1, ""), completed(0, '{"alerts": []}'), completed(0, "[1]")):
+        for answer in (
+            completed(1, ""),
+            completed(0, ""),
+            completed(0, "  \n"),
+            completed(0, '{"alerts": []}'),
+            completed(0, "[1]"),
+        ):
             with patch.object(acceptance.subprocess, "run", return_value=answer), self.assertRaises(AssertionError):
                 acceptance.cscli("alerts", "list")
 
@@ -295,5 +332,7 @@ class SftpTierAcceptanceShapeTests(SimpleTestCase):
         acceptance = load("sftp_tier_acceptance_refused", "sftp_tier_acceptance.py")
         result = acceptance.subprocess.CompletedProcess
         self.assertTrue(acceptance.refused(result([], 255, "", "u@h: Permission denied (password).")))
+        self.assertTrue(acceptance.refused(result([], 255, "", "u@2001:db8::1: Permission denied (publickey,password).")))
         self.assertFalse(acceptance.refused(result([], 255, "", "Connection reset by peer")))
+        self.assertFalse(acceptance.refused(result([], 255, "", "ssh: connect to host 192.0.2.1 port 2222: Permission denied")))
         self.assertFalse(acceptance.refused(result([], 0, "", "Permission denied")))

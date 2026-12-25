@@ -472,8 +472,15 @@ def provision(  # noqa: PLR0913 -- Exact persisted deployment/credential binding
         write_manifest(path, manifest)
 
 
+EXPECT_RUN = "PRAHO_NATIVE_EXPECT_RUN"
+
+
 def destroy(path: Path) -> None:
     manifest = read_manifest(path)
+    expected = os.environ.get(EXPECT_RUN)
+    if expected and manifest["run"] != expected:
+        # A watchdog or tier teardown names the run it owns; a manifest now naming another run is left alone.
+        raise ValueError("The manifest names another run than the teardown expected; nothing was destroyed")
     if manifest.get("origin") == "platform_fresh":
         raise ValueError("Fresh Platform deployments require public teardown; use make native-vm-fresh-destroy")
     cloud = client()
@@ -638,7 +645,8 @@ def teardown(path: Path, run: str) -> bool:
         raise RunChangedError(run)
     if manifest.get("phase") == "destroyed":
         return True
-    environment = {**os.environ, "NATIVE_VM_MANIFEST": str(path)}
+    # The expected run travels into the locked destroy, which refuses a manifest replaced in the meantime.
+    environment = {**os.environ, "NATIVE_VM_MANIFEST": str(path), EXPECT_RUN: run}
     subprocess.run(  # noqa: S603 -- the repository's own public teardown target, fixed argv
         [shutil.which("make") or "/usr/bin/make", "-C", str(ROOT), "--no-print-directory", teardown_target(manifest)],
         env=environment,
@@ -867,7 +875,8 @@ def sftp_tier_with_teardown(path: Path) -> None:
     previous = {signum: signal.getsignal(signum) for signum in (*signals, signal.SIGINT)}
     for signum in signals:
         signal.signal(signum, _terminate)
-    run = str(read_manifest(path)["run"])
+    initial = read_manifest(path)
+    run, target = str(initial["run"]), teardown_target(initial)
     watchdog = False
     succeeded = False
     try:
@@ -880,13 +889,13 @@ def sftp_tier_with_teardown(path: Path) -> None:
             signal.signal(signum, signal.SIG_IGN)  # a second signal must not cut the teardown short
         try:
             if not succeeded or os.environ.get("SFTP_TIER_KEEP") != "1":
-                finish_teardown(path, run, watchdog=watchdog, succeeded=succeeded)
+                finish_teardown(path, run, target, watchdog=watchdog, succeeded=succeeded)
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
 
 
-def finish_teardown(path: Path, run: str, *, watchdog: bool, succeeded: bool) -> None:
+def finish_teardown(path: Path, run: str, target: str, *, watchdog: bool, succeeded: bool) -> None:
     """Destroy the run now. A failure here is reported beside the tier's own failure, never in place of it."""
     attempts = 1 if watchdog else 3
     for attempt in range(attempts):
@@ -903,9 +912,8 @@ def finish_teardown(path: Path, run: str, *, watchdog: bool, succeeded: bool) ->
         print("Teardown did not complete now; the expiry watchdog retries it at expires_at", file=sys.stderr)
     else:
         print(
-            "Teardown did not complete and no watchdog is armed: run make "
-            + teardown_target(read_manifest(path))
-            + " with NATIVE_VM_MANIFEST set to this manifest now",
+            f"Teardown did not complete and no watchdog is armed: run make {target}"
+            " with NATIVE_VM_MANIFEST set to this manifest now",
             file=sys.stderr,
         )
     if succeeded:

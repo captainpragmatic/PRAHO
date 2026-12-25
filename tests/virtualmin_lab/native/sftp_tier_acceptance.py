@@ -29,6 +29,7 @@ import ipaddress
 import json
 import os
 import pwd
+import re
 import secrets
 import socket
 import subprocess
@@ -45,6 +46,9 @@ INCLUDE = Path("/var/lib/praho/sftp/allow-users.conf")
 PERSISTED = Path("/root/praho-sftp-tier.json")
 PORT = 2222
 FAILED_LOGINS = 12
+# OpenSSH's own password-failure line, `user@host: Permission denied (password).`, not a transport error.
+PASSWORD_REFUSAL = re.compile(r"@\S+: Permission denied \((?:[a-z-]+,)*password(?:,[a-z-]+)*\)\.")
+CLEANUP_ERRORS = (AssertionError, OSError, ValueError, subprocess.SubprocessError)
 
 
 def run(*argv: str, stdin: str = "", check: bool = True, timeout: int = 120, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -110,7 +114,8 @@ def grant(*cidrs: str, expires_at: int | None = None) -> list[dict[str, object]]
 
 
 def domain_gone(domain: str) -> bool:
-    return not run("virtualmin", "list-domains", "--domain", domain, "--name-only", check=False).stdout.strip()
+    """Absent from a complete, successful inventory; a failed lookup raises and is never read as absence."""
+    return domain not in run("virtualmin", "list-domains", "--name-only").stdout.split()
 
 
 def delete_domain(domain: str) -> bool:
@@ -151,12 +156,18 @@ class Account:
 
 def restore(domains: list[str], *, strict: bool) -> None:
     """Every test domain gone and an empty allowlist applied, each attempted on its own."""
-    problems = [f"domain {domain} remains" for domain in domains if not delete_domain(domain)]
+    problems = []
+    for domain in domains:
+        try:
+            if not delete_domain(domain):
+                problems.append(f"domain {domain} remains")
+        except CLEANUP_ERRORS as error:
+            problems.append(f"domain {domain} uncertain: {type(error).__name__}")
     try:
         if apply(generation())["users"]:
             problems.append("grants remain")
-    except AssertionError as error:
-        problems.append(f"empty allowlist not applied: {error}")
+    except CLEANUP_ERRORS as error:
+        problems.append(f"empty allowlist not applied: {type(error).__name__}: {error}")
     if problems:
         message = "restore incomplete: " + "; ".join(problems)
         if strict:
@@ -178,17 +189,19 @@ def owned_domains(*, keep_on_success: bool = False) -> Iterator[list[str]]:
         restore(domains, strict=True)
 
 
-def askpass(password: str, delay: float = 0) -> str:
-    """An askpass that marks when sshd asked for the password (`<path>.asked`), then answers after `delay`."""
+def askpass(password: str, *, held: bool = False) -> str:
+    """An askpass that marks when sshd asked for the password (`<path>.asked`); a held one answers only once
+    `<path>.release` exists (at most 120 s)."""
     path = Path(f"/root/praho-sftp-askpass-{secrets.token_hex(4)}")
-    path.write_text(f"#!/bin/sh\ntouch '{path}.asked'\nsleep {delay}\necho '{password}'\n")
+    wait = f"i=0; while [ ! -e '{path}.release' ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i+1)); done\n" if held else ""
+    path.write_text(f"#!/bin/sh\ntouch '{path}.asked'\n{wait}echo '{password}'\n")
     path.chmod(0o700)
     return str(path)
 
 
 def refused(result: subprocess.CompletedProcess[str]) -> bool:
     """Refused at password authentication, not lost to a reset or a timeout."""
-    return result.returncode != 0 and "Permission denied" in result.stderr
+    return result.returncode != 0 and bool(PASSWORD_REFUSAL.search(result.stderr))
 
 
 def sftp_argv(user: str, host: str, *, bind: str | None = None) -> list[str]:
@@ -213,10 +226,10 @@ def login(user: str, password: str, host: str, *, bind: str | None = None, comma
 
 
 @contextmanager
-def session(user: str, password: str, host: str, *, delay: float = 0) -> Iterator[tuple[subprocess.Popen[str], Path]]:
-    """An SFTP session kept open (stdin held), with the askpass's `asked` marker; with `delay`, the password
-    arrives only that long after sshd asked for it."""
-    secret = askpass(password, delay)
+def session(user: str, password: str, host: str, *, held: bool = False) -> Iterator[tuple[subprocess.Popen[str], Path]]:
+    """An SFTP session kept open (stdin held), with the askpass's `asked` marker; a held one sends the password
+    only after `<marker without .asked>.release` is created."""
+    secret = askpass(password, held=held)
     env = {"PATH": os.environ["PATH"], "SSH_ASKPASS": secret, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": "none"}
     process = subprocess.Popen(  # noqa: S603 -- fixed argv on the disposable VM
         sftp_argv(user, host), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
@@ -227,8 +240,8 @@ def session(user: str, password: str, host: str, *, delay: float = 0) -> Iterato
         with suppress(OSError):
             process.kill()
         process.wait(timeout=30)
-        Path(secret).unlink(missing_ok=True)
-        Path(secret + ".asked").unlink(missing_ok=True)
+        for leftover in (secret, secret + ".asked", secret + ".release"):
+            Path(leftover).unlink(missing_ok=True)
 
 
 def wait_for(predicate: Any, what: str, timeout: float = 30) -> None:
@@ -387,34 +400,39 @@ def unlisted_reset() -> float:
     raise AssertionError("an unlisted source reached 2222")
 
 
-def delayed_login(account: Account, host: str, change: Any = None) -> tuple[bool, subprocess.Popen[str]]:
-    """A login whose password is held 8 s after sshd asks for it; `change` runs while it is pending."""
-    with session(account.user, account.password, host, delay=8) as (pending, asked):
+def delayed_login(account: Account, host: str, change: Any = None) -> tuple[bool, str]:
+    """A login held at sshd's password prompt; `change` runs, to completion, before the password is released."""
+    with session(account.user, account.password, host, held=True) as (pending, asked):
         wait_for(asked.exists, "sshd to ask for the password")
         if pending.poll() is not None:
-            raise AssertionError("the delayed login ended before its password was sent")
+            raise AssertionError("the held login ended before its password was sent")
         if change is not None:
             change()
+        Path(str(asked).removesuffix(".asked") + ".release").touch()
         pending.stdin.write("pwd\n")
         pending.stdin.flush()
         pending.stdin.close()
         pending.wait(timeout=60)
-        logged_in = pending.returncode == 0 and f"/{account.user}" in (pending.stdout.read() if pending.stdout else "")
-    return logged_in, pending
+        output = pending.stdout.read() if pending.stdout else ""
+        error = pending.stderr.read() if pending.stderr else ""
+    return pending.returncode == 0 and f"/{account.user}" in output, error.strip()[-300:]
 
 
 def preauth_drain(a: Account, b: Account, v4: str) -> dict[str, bool]:
     """A's password arrives after A loses the range B keeps: the drain ends that pending connection."""
     control, _ = delayed_login(a, v4)
     if not control:
-        raise AssertionError("a delayed login failed with no change at all: the drain check would prove nothing")
-    drained, _ = delayed_login(a, v4, lambda: apply(generation(), a.account(), b.account(*grant(f"{v4}/32"))))
+        raise AssertionError("a held login failed with no change at all: the drain check would prove nothing")
+    drained, error = delayed_login(a, v4, lambda: apply(generation(), a.account(), b.account(*grant(f"{v4}/32"))))
     if drained:
         raise AssertionError("a pre-authentication connection survived a restrictive change")
+    if PASSWORD_REFUSAL.search(error):
+        # The connection was forked with the old AllowUsers: only the drain, not sshd, can have ended it.
+        raise AssertionError(f"the held login reached password checking instead of being drained: {error}")
     if login(b.user, b.password, v4).returncode != 0:
         raise AssertionError("the other account lost the shared range")
     apply(generation(), a.account(*grant(f"{v4}/32")), b.account(*grant(f"{v4}/32")))
-    return {"control_logged_in": control, "drained": not drained}
+    return {"control_logged_in": control, "drained": not drained, "drained_client_error": error}
 
 
 def drop_user_session(b: Account, v4: str) -> list[str]:
@@ -452,7 +470,9 @@ def ipv6_grant(a: Account, b: Account, v4: str, v6: str | None) -> object:
 def ssh_restarts(b: Account, v4: str) -> dict[str, bool]:
     """Restarting the admin sshd keeps the listener and the shared /run/sshd, and the reverse."""
     before = monotonic_property("ssh.service", "ActiveEnterTimestampMonotonic")
-    run("systemctl", "restart", "ssh.service")
+    # As the hardening transaction does it: socket and service together when socket-activated.
+    socket_mode = unit("ssh.socket")[1] == "active"
+    run("systemctl", "restart", *(("ssh.socket", "ssh.service") if socket_mode else ("ssh.service",)))
     admin = monotonic_property("ssh.service", "ActiveEnterTimestampMonotonic")
     admin_restart = (
         admin > before
@@ -469,8 +489,10 @@ def ssh_restarts(b: Account, v4: str) -> dict[str, bool]:
         and listening()
         and login(b.user, b.password, v4).returncode == 0
     )
-    result = {"admin_restart": admin_restart, "listener_restart": listener_restart}
-    if not all(result.values()):
+    if socket_mode:
+        admin_restart = admin_restart and unit("ssh.socket")[1] == "active"
+    result = {"socket_activated": socket_mode, "admin_restart": admin_restart, "listener_restart": listener_restart}
+    if not (admin_restart and listener_restart):
         raise AssertionError(f"ssh restarts broke a listener: {result}")
     return result
 
@@ -576,13 +598,26 @@ def reboot() -> dict[str, object]:
 def cscli(*argv: str) -> list[dict[str, Any]]:
     """A list, or a failure: an unreachable API or an unexpected shape is never read as `nothing found`."""
     completed = run("cscli", "-o", "json", *argv)
-    listed = completed.stdout.strip()
-    value = json.loads(listed) if listed else None
+    try:
+        value = json.loads(completed.stdout)
+    except ValueError as error:
+        raise AssertionError(f"cscli {' '.join(argv)}: no JSON answer") from error
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(item, dict) and "id" in item for item in value):
         raise AssertionError(f"cscli {' '.join(argv)}: unexpected output")
     return value
+
+
+def decisions_for(address: str) -> list[dict[str, Any]]:
+    """Each decision on this source, with the alert that carried it."""
+    found = []
+    for alert in cscli("decisions", "list", "--ip", address):
+        for decision in alert.get("decisions") or []:
+            if not isinstance(decision, dict):
+                raise AssertionError("cscli decisions list: unexpected decision shape")
+            found.append({**decision, "alert_id": alert["id"], "alert_scenario": alert.get("scenario")})
+    return found
 
 
 def alerts_for(address: str) -> list[dict[str, Any]]:
@@ -616,14 +651,38 @@ def probing_control(v4: str, simulation: bool) -> tuple[dict[str, object], set[o
         raise AssertionError(f"the control alert's simulation state is not the node's: {alert.get('simulated')}")
     control: dict[str, object] = {"scenario": alert.get("scenario"), "simulated": alert.get("simulated")}
     if not simulation:
-        control["decision"] = bool(cscli("decisions", "list", "--ip", v4))
-        if not control["decision"]:
-            raise AssertionError("an enforcing node raised the control alert but banned nothing")
+        bans = [
+            decision
+            for decision in decisions_for(v4)
+            if decision["alert_id"] == alert["id"]
+            and decision.get("type") == "ban"
+            and decision.get("value") == v4
+            and decision.get("simulated") is False
+        ]
+        control["ban"] = bool(bans)
+        if not bans:
+            raise AssertionError("an enforcing node raised the control alert but did not ban its source")
     # Its ban would hide the next step behind a drop, so it goes first.
     run("cscli", "decisions", "delete", "--ip", v4)
-    if cscli("decisions", "list", "--ip", v4):
+    if decisions_for(v4):
         raise AssertionError("the control decision could not be removed")
     return control, watermark | {item["id"] for item in alerts_for(v4)}
+
+
+def failure_burst(a: Account, v4: str) -> dict[str, int]:
+    """FAILED_LOGINS real password refusals from one source. OpenSSH's own per-source penalty may turn
+    connections away before authentication on the way; those are waited out and never counted."""
+    refusals = penalised = 0
+    deadline = time.monotonic() + 1200
+    while refusals < FAILED_LOGINS:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"only {refusals} password refusals in 20 minutes ({penalised} turned away)")
+        if refused(login(a.user, "wrong-" + secrets.token_hex(4), v4)):
+            refusals += 1
+        else:
+            penalised += 1
+            time.sleep(15)
+    return {"password_refusals": refusals, "turned_away_before_auth": penalised}
 
 
 def crowdsec() -> dict[str, object]:
@@ -641,14 +700,12 @@ def crowdsec() -> dict[str, object]:
             apply(generation(), a.account(*grant(f"{v4}/32")))
             if login(a.user, a.password, v4).returncode != 0:
                 raise AssertionError("the listener refused a correct password before the failure burst")
-            burst = [refused(login(a.user, "wrong-" + secrets.token_hex(4), v4)) for _ in range(FAILED_LOGINS)]
-            if not all(burst):
-                raise AssertionError(f"not every burst attempt was refused at authentication: {burst}")
+            evidence["burst"] = failure_burst(a, v4)
             time.sleep(90)
             new = [alert for alert in alerts_for(v4) if alert["id"] not in seen]
             evidence["sftp_failures"] = FAILED_LOGINS
             evidence["alerts_after_sftp_failures"] = sorted({str(alert.get("scenario")) for alert in new})
-            evidence["decisions_after_sftp_failures"] = cscli("decisions", "list", "--ip", v4)
+            evidence["decisions_after_sftp_failures"] = decisions_for(v4)
             if new or evidence["decisions_after_sftp_failures"]:
                 raise AssertionError(f"failed 2222 logins produced CrowdSec alerts or decisions: {evidence}")
             # And the account still logs in: nothing blocked the address.
