@@ -712,17 +712,40 @@ class IdentityAndRetryTests(HelperTestCase):
         self.assertIn(530, self.node.killed)
 
     def test_a_listener_below_a_shared_container_cgroup_is_still_the_listener(self) -> None:
+        own = self.node.root / "proc/self"
+        own.mkdir()
+        (own / "cgroup").write_text("0::/docker/0123abcd/user.slice/user-0.slice/session-4.scope\n")
         nested = "0::/docker/0123abcd/system.slice/sshd-sftp.service"
-        self.assertTrue(self.helper.in_listener(nested))
-        for other in ("0::/system.slice/sshd-sftp.service.d", "0::/system.slice/ssh.service", "1:name=systemd:/system.slice/sshd-sftp.service"):
+        self.assertEqual(self.helper.listener_cgroup(), nested)
+        for other in (
+            "0::/system.slice/sshd-sftp.service",  # the host's, or another systemd's
+            "0::/docker/9999ffff/system.slice/sshd-sftp.service",  # another container's same-named unit
+            "0::/docker/0123abcd/system.slice/ssh.service",
+        ):
             with self.subTest(other=other):
                 self.assertFalse(self.helper.in_listener(other))
         for pid in (500, 501, 502):
             (self.node.root / "proc" / str(pid) / "cgroup").write_text(nested + "\n")
+        self.node.process(600, 1, 0, "0::/docker/9999ffff/system.slice/sshd-sftp.service")  # another container's daemon
         self.push(1, {**self.a, "networks": [network("86.120.14.0/24")]})
         _, result = self.push(2, {**self.a, "networks": []})
         self.assertEqual(result["cleanup"], "done")
         self.assertIn(502, self.node.killed)
+        self.assertNotIn(600, self.node.killed)
+
+    def test_on_a_host_the_listener_cgroup_is_the_exact_unit_path(self) -> None:
+        own = self.node.root / "proc/self"
+        own.mkdir()
+        (own / "cgroup").write_text("0::/user.slice/user-0.slice/session-4.scope\n")
+        self.assertEqual(self.helper.listener_cgroup(), "0::/system.slice/sshd-sftp.service")
+        for own_cgroup, expected in (
+            ("0::/\n", "0::/system.slice/sshd-sftp.service"),  # run at the root, as docker exec does
+            ("0::/docker/0123abcd\n", "0::/docker/0123abcd/system.slice/sshd-sftp.service"),
+            ("0::/system.slice/praho-sftp-check.service\n", "0::/system.slice/sshd-sftp.service"),  # the timer
+        ):
+            with self.subTest(own=own_cgroup):
+                (own / "cgroup").write_text(own_cgroup)
+                self.assertEqual(self.helper.listener_cgroup(), expected)
 
     def test_an_unknown_or_foreign_main_pid_keeps_cleanup_pending(self) -> None:
         self.node.process(600, 1, 1001, OTHER_CGROUP)

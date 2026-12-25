@@ -54,6 +54,15 @@ def unit_state(lab: Lab, unit: str) -> tuple[str, str]:
     return properties.get("UnitFileState", ""), properties.get("ActiveState", "")
 
 
+def sftp_table_loaded(lab: Lab) -> bool:
+    """From a successful listing only: an unreadable ruleset fails the test rather than reading as absent."""
+    listed = json.loads(lab.exec("nft", "-j", "list", "tables"))
+    return any(
+        entry.get("table", {}).get("family") == "inet" and entry["table"].get("name") == "praho_sftp"
+        for entry in listed["nftables"]
+    )
+
+
 def listening_on_2222(lab: Lab) -> bool:
     return bool(lab.exec("ss", "-Htln", "sport", "=", ":2222").strip())
 
@@ -73,15 +82,17 @@ def v4_for_this_module(lab: Lab) -> Iterator[None]:
     finally:
         VirtualminServer.objects.filter(pk=lab.server.pk).update(security_policy_version=original)
         lab.server.refresh_from_db()
-        for unit in UNITS:
-            lab.exec("sh", "-c", f"systemctl disable --now {unit} 2>/dev/null || true")
-        lab.exec("sh", "-c", "nft delete table inet praho_sftp 2>/dev/null || true")
+        # The listener first; the rejecting table stays until a v3 hardening has closed 2222 in the host firewall.
+        lab.exec("sh", "-c", "systemctl disable --now sshd-sftp.service praho-sftp-check.timer 2>/dev/null || true")
+        assert not listening_on_2222(lab)
+        harden_webmin(lab)
+        assert "2222" not in lab.exec("ufw", "status")
+        lab.exec("sh", "-c", "systemctl disable --now praho-sftp-firewall.service 2>/dev/null || true")
+        if sftp_table_loaded(lab):
+            lab.exec("nft", "delete", "table", "inet", "praho_sftp")
         lab.exec("rm", "-rf", *ARTEFACTS)
         lab.exec("systemctl", "daemon-reload")
-        harden_webmin(lab)
-        assert not listening_on_2222(lab)
-        assert "2222" not in lab.exec("ufw", "status")
-        assert lab.exec("sh", "-c", "nft list table inet praho_sftp >/dev/null 2>&1; echo $?").strip() != "0"
+        assert not sftp_table_loaded(lab)
         for unit in UNITS:
             assert unit_state(lab, unit)[1] in {"inactive", ""}, unit
 
@@ -220,9 +231,14 @@ def test_an_owner_logs_in_only_from_its_own_network_and_a_deleted_owner_loses_ac
         allowed = login(lab, (a["user"], lab.password), node, commands="pwd\nls /\n")
         assert allowed.returncode == 0, allowed.stderr
         assert f"Remote working directory: /{a['user']}" in allowed.stdout
-        # B has the right password and the firewall admits this source (A listed it), but B listed another network.
+        # B has the right password and the firewall admits this source (A listed it), but B listed another network:
+        # sshd itself refuses B at authentication.
         refused = login(lab, (b["user"], lab.password), node)
-        assert refused.returncode != 0 and "Connection refused" not in refused.stderr, refused.stderr
+        assert refused.returncode != 0 and "Permission denied" in refused.stderr, refused.stderr
+        # Positive control: with this source on B's own list, the same credentials log in.
+        apply(lab, 11, {**a, "networks": networks(f"{client}/32")}, {**b, "networks": networks(f"{client}/32")})
+        assert login(lab, (b["user"], lab.password), node).returncode == 0
+        apply(lab, 12, {**a, "networks": networks(f"{client}/32")}, {**b, "networks": networks("198.51.100.0/24")})
         # A source nobody listed is reset by the table before sshd sees it.
         unlisted = login(lab, (a["user"], lab.password), "127.0.0.1", client=lab.node.container)
         assert unlisted.returncode != 0 and "Connection refused" in unlisted.stderr, unlisted.stderr

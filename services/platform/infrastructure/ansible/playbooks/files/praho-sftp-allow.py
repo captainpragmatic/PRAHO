@@ -53,13 +53,30 @@ TABLE = "praho_sftp"
 SETS = {4: "allowed4", 6: "allowed6"}
 UNIT = "sshd-sftp.service"
 CGROUP = "0::/system.slice/sshd-sftp.service"
-CGROUP_SUFFIX = "/system.slice/sshd-sftp.service"
+CGROUP_UNIT = "/system.slice/sshd-sftp.service"
+TOP_LEVEL_UNITS = ("system.slice", "user.slice", "init.scope")
+
+
+def listener_cgroup() -> str:
+    """The listener unit's exact cgroup under this systemd: `CGROUP` on a host; below the container's own root when a
+    container shares the host's cgroup namespace (the lab). Derived from this process's cgroup, which sits under the
+    same systemd, so another container's identically named unit never matches."""
+    try:
+        own = (PROC / "self" / "cgroup").read_text().strip().splitlines()[0]
+    except (OSError, IndexError):
+        return CGROUP
+    if not own.startswith("0::/"):
+        return CGROUP
+    parts = [part for part in own[3:].split("/") if part]
+    # Everything above systemd's own top-level units is the root; a process at the root itself (docker exec)
+    # has no such unit in its path, and its whole path is the root.
+    cut = next((index for index, part in enumerate(parts) if part in TOP_LEVEL_UNITS), len(parts))
+    root = "".join("/" + part for part in parts[:cut])
+    return "0::" + root + CGROUP_UNIT
 
 
 def in_listener(cgroup: str) -> bool:
-    """The listener unit's own cgroup (v2): exact on a host; under a container that shares the host's cgroup
-    namespace (the lab) the same unit path sits below the container's own."""
-    return cgroup == CGROUP or (cgroup.startswith("0::/") and cgroup.endswith(CGROUP_SUFFIX))
+    return cgroup == listener_cgroup()
 
 
 PORT = "2222"
