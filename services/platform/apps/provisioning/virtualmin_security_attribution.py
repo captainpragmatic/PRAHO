@@ -10,15 +10,19 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import re
 from collections.abc import Callable
 from typing import cast
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 
 from .node_security_profiles import has_tenant_baseline
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security_models import NodeSecurityReview
+
+logger = logging.getLogger(__name__)
 
 MARKER = re.compile(r"PRAHO_ETC_ATTRIBUTION=([A-Za-z0-9+/=]*)")
 MAX_MARKER = 16384  # base64 of the node's 8 KiB answer, with room to spare
@@ -190,6 +194,7 @@ def policy_clean(server: VirtualminServer, evidence: dict[str, object], policy_v
 
     The same check that verifies a hardening run (verify_evidence), against the expectations Platform holds now. A
     profile without the tenant baseline has no tenant report to prove the accounts clean, so it never qualifies.
+    Never raises: it runs while the inspection is being recorded.
     """
     if not has_tenant_baseline(policy_version):
         return False
@@ -203,20 +208,30 @@ def policy_clean(server: VirtualminServer, evidence: dict[str, object], policy_v
     from .virtualmin_security_policy import verify_evidence  # noqa: PLC0415 -- import cycle
 
     try:
-        fingerprints = [
-            line.removeprefix("Approved operator SSH key: ")
-            for line in operator_key_fingerprints(AnsibleService.operator_public_keys())
-        ]
-        verify_evidence(
-            evidence,
-            server.api_username,
-            sorted(node_admin_allowed_cidrs()),
-            expected_operator_fingerprints=fingerprints,
-            policy_version=policy_version,
-            expected_configuration_digest=server.security_configuration_digest,
-        )
+        # A savepoint: the check runs inside record_inspection's transaction and reads settings, so a database error
+        # here must roll back only to this point, never the review being recorded.
+        with transaction.atomic():
+            fingerprints = [
+                line.removeprefix("Approved operator SSH key: ")
+                for line in operator_key_fingerprints(AnsibleService.operator_public_keys())
+            ]
+            verify_evidence(
+                evidence,
+                server.api_username,
+                sorted(node_admin_allowed_cidrs()),
+                expected_operator_fingerprints=fingerprints,
+                policy_version=policy_version,
+                expected_configuration_digest=server.security_configuration_digest,
+            )
     except (ValidationError, OSError, ValueError, KeyError, TypeError):
         # Any drift, or expectations Platform cannot read: nothing proves the observation clean.
+        return False
+    except Exception:
+        # The boundary is display-only: an unexpected failure loses it, never the inspection.
+        logger.exception(
+            "🔥 [Security] Could not judge whether the inspection of %s is clean; it is not a drift boundary",
+            server.hostname,
+        )
         return False
     return True
 

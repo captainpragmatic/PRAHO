@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
@@ -279,6 +280,32 @@ class CleanBoundaryTests(TestCase):
         with patch.object(AnsibleService, "operator_public_keys", side_effect=OSError("missing")):
             self.observe("1" * 40)
         self.assertEqual(clean_boundary(self.server), "")
+
+    def test_an_unexpected_error_judging_an_observation_still_stores_the_review_without_a_boundary(self) -> None:
+        with (
+            patch("apps.provisioning.virtualmin_security_policy.verify_evidence", side_effect=RecursionError("deep")),
+            self.assertLogs("apps.provisioning.virtualmin_security_attribution", "ERROR") as logged,
+        ):
+            self.observe("1" * 40)
+        review = NodeSecurityReview.objects.get(server=self.server)
+        self.assertEqual(review.etc_attribution["head_start"], "1" * 40)
+        self.assertEqual(review.etc_clean_head, "")
+        self.assertIn("🔥", logged.output[0])
+
+    def test_a_database_error_judging_an_observation_still_stores_the_review_without_a_boundary(self) -> None:
+        def unreadable_keys() -> tuple[str, ...]:
+            # Only the clean check reads the operator keys: the failing query runs inside it.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 FROM praho_attribution_missing_table")
+            return ()
+
+        with (
+            patch.object(AnsibleService, "operator_public_keys", side_effect=unreadable_keys),
+            self.assertLogs("apps.provisioning.virtualmin_security_attribution", "ERROR"),
+        ):
+            self.observe("1" * 40)
+        review = NodeSecurityReview.objects.get(server=self.server)
+        self.assertEqual(review.etc_clean_head, "")
 
     def test_the_boundary_survives_any_number_of_later_ineligible_observations(self) -> None:
         self.observe("1" * 40)
