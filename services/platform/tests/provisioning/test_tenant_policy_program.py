@@ -65,7 +65,10 @@ sub write_file {
 sub save_module_config { write_file("$module_config_directory/config", $_[0]); %config = %{$_[0]}; }
 sub read_file_contents { open(my $f, '<', $_[0]) or return undef; local $/; return <$f>; }
 sub lock_file { open(my $l, '>>', "$root/locks") or die; print $l "lock $_[0]\n"; close $l; }
-sub unlock_file { open(my $l, '>>', "$root/locks") or die; print $l "unlock $_[0]\n"; close $l; }
+sub unlock_file {
+    open(my $l, '>>', "$root/locks") or die; print $l "unlock $_[0]\n"; close $l;
+    main::fake_drop_lock($_[0]) if -e "$root/real-locks";
+}
 sub list_custom_fields {
     my @rv;
     open(my $f, '<', $custom_fields_file) or return ();
@@ -101,6 +104,8 @@ sub main::fake_take_lock {
         select(undef, undef, undef, 0.05);
     }
     open(my $l, '>', "$file.lock") or die; print $l "$$\n"; close $l;
+    # As Webmin records what this process holds.
+    $main::locked_file_list{$file} = 0;
 }
 sub main::fake_drop_lock {
     my ($file) = @_;
@@ -108,6 +113,7 @@ sub main::fake_drop_lock {
     my $pid = int(<$l> // 0);
     close $l;
     unlink("$file.lock") if $pid == $$;
+    delete $main::locked_file_list{$file};
 }
 sub lock_domain {
     my $id = ref($_[0]) ? $_[0]->{'id'} : $_[0];
@@ -115,6 +121,11 @@ sub lock_domain {
     POSIX::_exit(137) if -e "$root/killed-at-$id";
     if (-e "$root/real-locks") {
         # Recorded when the repair would block here behind a live holder instead of backing off.
+        # A native operation can take the domain between the repair's look and this call.
+        if (-x "$root/before-lock-domain" && !-e "$root/before-lock-domain-ran") {
+            open(my $r, '>', "$root/before-lock-domain-ran") or die; close $r;
+            system('/bin/sh', "$root/before-lock-domain");
+        }
         if (open(my $l, '<', "$domains_dir/$id.lock")) {
             my $pid = int(<$l> // 0);
             close $l;
@@ -403,6 +414,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "my $idle_seconds = 180;": "my $idle_seconds = $ENV{'FAKE_IDLE_SECONDS'} // 2;",
             "my $pending_seconds = 240;": "my $pending_seconds = $ENV{'FAKE_PENDING_SECONDS'} // 240;",
             "my $pending_floor = 10;": "my $pending_floor = $ENV{'FAKE_PENDING_FLOOR'} // 10;",
+            "my $lock_try_seconds = 3;": "my $lock_try_seconds = $ENV{'FAKE_LOCK_TRY'} // 3;",
             "my $user_db_dir = '/etc';": f"my $user_db_dir = '{self.root}/etc';",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
@@ -1813,8 +1825,11 @@ class TenantPolicyProgramTests(SimpleTestCase):
         (self.root / "real-locks").write_text("")
         lock = self.native / "domains/163.lock"
         holder = self._script("domain-holder", f'take "{self.native}/domains/163"\nexec sleep 30\n')
+        # The CGI change runs under the site's web locks; the native operation takes the domain the moment they are
+        # given back.
         self._script(
-            "after-cgi-change",
+            "after-web-release",
+            f'[ -e "{self.root}/released" ] && exit 0\ntouch "{self.root}/released"\n'
             f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{lock}" ]; do sleep 0.01; done\n',
         )
 
@@ -1830,6 +1845,54 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
         self.assertIn("reload", (self.root / "reloads").read_text())
         self.assertTrue((self.root / "tenant/failed/163").exists())
+    def _kill_holder(self, lock: Path) -> None:
+        def stop() -> None:
+            if lock.exists() and lock.read_text().strip().isdigit():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(lock.read_text().strip()), signal.SIGKILL)
+
+        self.addCleanup(stop)
+
+    def test_a_vhost_lock_taken_after_the_look_ends_the_attempt_and_gives_back_the_domain(self) -> None:
+        # A native operation takes the site's vhost in the instant between the repair's look and Virtualmin's
+        # obtain_lock_web, which then holds the domain while it waits for the vhost: a circular wait with an
+        # operation that holds the vhost (or httpd.conf) and wants the domain. The bounded acquire ends the attempt
+        # as Contended and gives the domain back, so the repair never waits inside Webmin.
+        self.account("165", "udbv", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbv")
+        self.vhost("165", dirs=["/home/udbv/cgi-bin"], scriptalias=[])
+        (self.root / "real-locks").write_text("")
+        vhost_lock = self.root / "vhosts/165-80.json.lock"
+        holder = self._script("vhost-holder", f'take "{self.root}/vhosts/165-80.json"\nexec sleep 30\n')
+        self._script(
+            "while-waiting",
+            f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n'
+            f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{vhost_lock}" ]; do sleep 0.01; done\n',
+        )
+        self._kill_holder(vhost_lock)
+        started = time.monotonic()
+        busy = self.run_program("converge", "165", env={"FAKE_LOCK_TRY": "0.5", "FAKE_IDLE_SECONDS": "2"})
+        self.assertLess(time.monotonic() - started, 6, busy.stderr)
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertNotIn("still waiting", busy.stderr)
+        # The domain the timed-out acquire had already taken was given back.
+        self.assertIn(f"unlock {self.native}/domains/165", (self.root / "locks").read_text())
+
+    def test_a_domain_lock_taken_after_the_look_ends_the_attempt_instead_of_blocking(self) -> None:
+        self.account("166", "udbw", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "real-locks").write_text("")
+        domain_lock = self.native / "domains/166.lock"
+        holder = self._script("domain-holder", f'take "{self.native}/domains/166"\nexec sleep 30\n')
+        self._script("before-lock-domain", f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{domain_lock}" ]; do sleep 0.01; done\n')
+        self._kill_holder(domain_lock)
+        started = time.monotonic()
+        busy = self.run_program("converge", "166", env={"FAKE_LOCK_TRY": "0.5", "FAKE_IDLE_SECONDS": "2"})
+        self.assertLess(time.monotonic() - started, 6, busy.stderr)
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertNotIn("still waiting", busy.stderr)
+        self.assertEqual(self.passwd("udbw")[6], "/bin/bash")
+
     def test_an_owner_changed_under_the_web_lock_leaves_the_site_untouched(self) -> None:
         self.account("164", "udbu", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbu")
         vhost = self.vhost("164", dirs=["/home/udbu/cgi-bin"], scriptalias=[])

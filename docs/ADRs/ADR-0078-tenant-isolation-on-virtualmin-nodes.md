@@ -85,8 +85,15 @@ The 60 seconds are a margin for the last account's site checks, writes and reloa
 `lock_file` can still block, as below); a run the unit stops anyway is redone from its claims by the next run. A lock that outlasts its budget is a Busy failure, recorded like any other failure, which Platform treats
 as transient. The owner's shell and description are changed with `usermod`, which takes shadow's own user-database
 lock; its refusal of a held lock is contention, and any other failure records usermod's decoded status and words.
-Webmin's `lock_file` has no non-blocking form, so a lock taken between the look and `lock_file` still blocks inside
-Webmin, which gives up after five minutes. That window is as narrow as Webmin's own read-then-write lock file. The
+Webmin's `lock_file` has no non-blocking form and waits up to five minutes, so a lock taken between the look and the
+call would block inside Webmin. That is a circular wait, not only a stall: Virtualmin's `obtain_lock_web` takes the
+domain, then the vhost file, then `httpd.conf`, and an operation on another domain of the same account (a parent's
+change reaching its sub-servers) can hold `httpd.conf` while it asks for the domain. So each native lock call after the
+look (`lock_domain`, `obtain_lock_web`, and the locks `save_domain_cgi_mode` takes, which the repair takes for it first)
+is bounded to three seconds by an alarm. Past it the attempt is Contended and gives back whatever the call had already
+taken, with Virtualmin's web-lock counts restored. An alarm that lands between Webmin writing this process's PID and
+recording it leaves a lock file naming a live process; this process takes it again on its next attempt, and others see
+it free once the run ends. The
 owner is not written through Webmin's user API: holding its user-database locks stops usermod, and on Virtualmin 8.3.0
 `useradmin::modify_user` drops shadow's reserved ninth field.
 

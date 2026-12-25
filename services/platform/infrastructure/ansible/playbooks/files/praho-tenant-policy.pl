@@ -71,6 +71,9 @@ my $idle_seconds = 180;
 # the unit stops anyway is redone from its claims by the next run.
 my $pending_seconds = 240;
 my $pending_floor = 10;
+# Webmin's lock_file has no non-blocking form and waits up to five minutes. Each native lock the repair takes after
+# its look is bounded by this many seconds; past it the attempt is Contended and gives back what it took.
+my $lock_try_seconds = 3;
 # Webmin's user-database locks (useradmin's lock_user_files), which a restore holds while it creates or modifies the
 # owner. shadow's usermod refuses to run while one of them names a live process, this program's own included.
 my $user_db_dir = '/etc';
@@ -598,15 +601,19 @@ sub tenant_converge_vhosts {
     # Native web changes take the site's domain, vhost and httpd.conf locks: free now, or Contended.
     tenant_try_lock_free(tenant_web_lock_files($domain));
     if (&get_domain_cgi_mode($domain)) {
+        # Native call: it stops and removes the account's fcgiwrap service and its handlers. Its locks are taken
+        # first, bounded, so its own lock calls find them held and never wait inside Webmin.
+        tenant_bounded_lock("the web locks of $domain->{'dom'}", sub { &obtain_lock_web($domain) });
         tenant_private_write($reload_pending, time()."\n");
-        # Native call: it stops and removes the account's fcgiwrap service and its handlers, under its own locks.
-        my $error = &save_domain_cgi_mode($domain, '');
+        my $error = eval { &save_domain_cgi_mode($domain, '') } // "$@";
+        &unlock_domain($domain);
+        &release_lock_web($domain);
         die "CGI could not be turned off: $error\n" if $error;
         # Counted for the whole repair at once: a later lock in this site may still end the attempt Contended.
         $tenant_changes++;
     }
     tenant_try_lock_free(tenant_web_lock_files($domain));
-    &obtain_lock_web($domain);
+    tenant_bounded_lock("the web locks of $domain->{'dom'}", sub { &obtain_lock_web($domain) });
     my %snapshots;
     my $ok = eval {
         # Judged again under the web lock: ownership may have moved, and the site's .htaccess may have changed since
@@ -1633,6 +1640,36 @@ sub tenant_holder { my @busy = grep { defined && length && do { my $pid = &test_
 
 sub tenant_try_lock_free { my $holder = tenant_holder(@_); die "Contended: $holder\n" if defined($holder); }
 
+# Run a native lock call (lock_domain, obtain_lock_web) for at most $lock_try_seconds. The look before it leaves a
+# window in which a native operation can take one of its locks; obtain_lock_web then holds the domain while it waits
+# for the vhost and httpd.conf, a circular wait with an operation that holds those and wants the domain. Past the bound
+# the attempt is Contended, and whatever the call had already taken is given back, with Virtualmin's own web-lock
+# counts as they were, so nothing this attempt holds outlives it.
+sub tenant_bounded_lock {
+    my ($what, $code) = @_;
+    my %held = %main::locked_file_list;
+    my %web_file = %main::got_lock_web_file;
+    my %web_path = %main::got_lock_web_path;
+    my $web_conf = $main::got_lock_web_conf;
+    my $ok = eval {
+        local $SIG{'ALRM'} = sub { die "Contended: $what\n" };
+        Time::HiRes::alarm($lock_try_seconds);
+        $code->();
+        Time::HiRes::alarm(0);
+        1;
+    };
+    Time::HiRes::alarm(0);
+    return if $ok;
+    my $error = $@;
+    if ($error =~ /\AContended: /) {
+        &unlock_file($_) for grep { !exists($held{$_}) } keys %main::locked_file_list;
+        %main::got_lock_web_file = %web_file;
+        %main::got_lock_web_path = %web_path;
+        $main::got_lock_web_conf = $web_conf;
+    }
+    die $error;
+}
+
 sub tenant_web_lock_files {
     my ($domain) = @_;
     &require_apache();
@@ -1741,7 +1778,7 @@ sub tenant_converge_attempt {
         push @deferred, "$site->{'dom'}: $error";
     }
     tenant_try_lock_free("$domains_dir/$domain->{'id'}");
-    &lock_domain($domain);
+    tenant_bounded_lock("$domains_dir/$domain->{'id'}", sub { &lock_domain($domain) });
     my $ok = eval {
         my $fresh = &get_domain($domain->{'id'}, undef, 1) or die "Account disappeared\n";
         # Re-read under the lock: the account may have changed while this waited.
