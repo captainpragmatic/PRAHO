@@ -674,9 +674,11 @@ def expiry_watchdog(path: Path, at: float, run: str) -> None:
     print("Expiry teardown did not complete; inspect the retained private manifest", file=sys.stderr)
 
 
-def start_watchdog(path: Path) -> str:
+def start_watchdog(path: Path, run: str) -> None:
     """The local trigger at `expires_at`, bound to this run; it needs no SSH, so it is armed before anything else."""
     manifest = read_manifest(path)
+    if manifest["run"] != run:
+        raise RunChangedError(run)
     expires = datetime.fromisoformat(manifest["expires_at"])
     if expires - datetime.now(UTC) < SFTP_TIER_MIN_REMAINING:
         raise ValueError("Less than an hour remains before this run expires; destroy it and start a fresh one")
@@ -693,7 +695,7 @@ def start_watchdog(path: Path) -> str:
                 "--at",
                 str(expires.timestamp()),
                 "--run",
-                manifest["run"],
+                run,
             ],
             stdin=subprocess.DEVNULL,
             stdout=descriptor,
@@ -703,7 +705,6 @@ def start_watchdog(path: Path) -> str:
     finally:
         os.close(descriptor)
     print(f"Local teardown watchdog armed for {expires.isoformat()} ({log})")
-    return str(manifest["run"])
 
 
 def expiry_units(expires: datetime) -> dict[str, str]:
@@ -737,13 +738,15 @@ def arm_vm_expiry(path: Path) -> None:
         raise AssertionError("The VM's expiry poweroff timer is not enabled and active")
 
 
-def sftp_tier(path: Path) -> None:
+def sftp_tier(path: Path, run: str | None = None) -> None:
     """Customer SFTP acceptance (#787) on the owned VM, already hardened with a v4 profile through the reviewed flow.
 
     SFTP_TIER_PHASE=base (default) runs the initial checks, a real reboot and the reboot checks;
     SFTP_TIER_PHASE=crowdsec runs the no-ban proof on a v4+crowdsec-v1 node. Results go into the manifest.
     """
     manifest, _server = owned_server(path)
+    if run is not None and manifest["run"] != run:
+        raise RunChangedError(run)
     if manifest["phase"] not in {"prepared", "verifying", "verified"}:
         raise ValueError("Prepare and harden the exact owned Ubuntu VM with a v4 profile before SFTP acceptance")
     phase = os.environ.get("SFTP_TIER_PHASE", "base")
@@ -880,9 +883,10 @@ def sftp_tier_with_teardown(path: Path) -> None:
     watchdog = False
     succeeded = False
     try:
-        run = start_watchdog(path)
+        # The first run read stays the run: a manifest naming another one later is refused, never adopted.
+        start_watchdog(path, run)
         watchdog = True
-        locked_action(path, sftp_tier, authority=True)
+        locked_action(path, lambda locked: sftp_tier(locked, run), authority=True)
         succeeded = True
     finally:
         for signum in previous:

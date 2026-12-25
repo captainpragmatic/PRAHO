@@ -49,6 +49,10 @@ FAILED_LOGINS = 12
 # OpenSSH's own password-failure line, `user@host: Permission denied (password).`, not a transport error.
 PASSWORD_REFUSAL = re.compile(r"@\S+: Permission denied \((?:[a-z-]+,)*password(?:,[a-z-]+)*\)\.")
 CLEANUP_ERRORS = (AssertionError, OSError, ValueError, subprocess.SubprocessError)
+# The listener's LoginGraceTime is 30 s; a held login must be released well inside it.
+LOGIN_GRACE_MARGIN = 20
+# sshd turning a penalised source away before authentication (OpenSSH PerSourcePenalties).
+TURNED_AWAY = re.compile(r"Connection closed by|Connection reset by|kex_exchange_identification")
 
 
 def run(*argv: str, stdin: str = "", check: bool = True, timeout: int = 120, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -193,7 +197,12 @@ def askpass(password: str, *, held: bool = False) -> str:
     """An askpass that marks when sshd asked for the password (`<path>.asked`); a held one answers only once
     `<path>.release` exists (at most 120 s)."""
     path = Path(f"/root/praho-sftp-askpass-{secrets.token_hex(4)}")
-    wait = f"i=0; while [ ! -e '{path}.release' ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i+1)); done\n" if held else ""
+    wait = (
+        f"i=0; while [ ! -e '{path}.release' ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i+1)); done\n"
+        f"[ -e '{path}.release' ] || exit 1\n"  # never answer for a release that did not come
+        if held
+        else ""
+    )
     path.write_text(f"#!/bin/sh\ntouch '{path}.asked'\n{wait}echo '{password}'\n")
     path.chmod(0o700)
     return str(path)
@@ -407,7 +416,10 @@ def delayed_login(account: Account, host: str, change: Any = None) -> tuple[bool
         if pending.poll() is not None:
             raise AssertionError("the held login ended before its password was sent")
         if change is not None:
+            started = time.monotonic()
             change()
+            if time.monotonic() - started > LOGIN_GRACE_MARGIN:
+                raise AssertionError("the change outlasted the listener's LoginGraceTime: the drain check is inconclusive")
         Path(str(asked).removesuffix(".asked") + ".release").touch()
         pending.stdin.write("pwd\n")
         pending.stdin.flush()
@@ -613,8 +625,11 @@ def decisions_for(address: str) -> list[dict[str, Any]]:
     """Each decision on this source, with the alert that carried it."""
     found = []
     for alert in cscli("decisions", "list", "--ip", address):
-        for decision in alert.get("decisions") or []:
-            if not isinstance(decision, dict):
+        decisions = alert.get("decisions")
+        if not isinstance(decisions, list):
+            raise AssertionError("cscli decisions list: an alert without its decisions list")
+        for decision in decisions:
+            if not isinstance(decision, dict) or not {"type", "value", "simulated"} <= set(decision):
                 raise AssertionError("cscli decisions list: unexpected decision shape")
             found.append({**decision, "alert_id": alert["id"], "alert_scenario": alert.get("scenario")})
     return found
@@ -677,11 +692,16 @@ def failure_burst(a: Account, v4: str) -> dict[str, int]:
     while refusals < FAILED_LOGINS:
         if time.monotonic() >= deadline:
             raise AssertionError(f"only {refusals} password refusals in 20 minutes ({penalised} turned away)")
-        if refused(login(a.user, "wrong-" + secrets.token_hex(4), v4)):
+        attempt = login(a.user, "wrong-" + secrets.token_hex(4), v4)
+        if attempt.returncode == 0:
+            raise AssertionError("a wrong password logged in")
+        if refused(attempt):
             refusals += 1
-        else:
+        elif TURNED_AWAY.search(attempt.stderr):
             penalised += 1
             time.sleep(15)
+        else:
+            raise AssertionError(f"a burst attempt failed for another reason: {attempt.stderr.strip()[-300:]}")
     return {"password_refusals": refusals, "turned_away_before_auth": penalised}
 
 
