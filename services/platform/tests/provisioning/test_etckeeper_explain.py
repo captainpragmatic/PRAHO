@@ -222,6 +222,55 @@ class ExplainerTests(SimpleTestCase):
         # The run's own change is not drift.
         self.assertNotIn("apache2/conf-available/praho-home-symlinks.conf", _paths(result))
 
+    def test_a_commit_inside_a_later_runs_span_that_is_not_the_runs_own_stays_listed(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        # While the run worked, the daily autocommit captured a hand edit.
+        self.node.write("hand.conf", "edited\n")
+        self.node.commit("daily autocommit")
+        self.node.write("managed.conf", "run2\n")
+        after = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertIn("hand.conf", _paths(result))
+        self.assertEqual(_subjects(result, "hand.conf"), ["daily autocommit"])
+        # Only the run's own commit is left out.
+        self.assertNotIn("managed.conf", _paths(result))
+
+    def test_a_run_whose_after_step_raced_hides_nothing(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        # Another writer committed the run's change, and a hand edit, before the run's after-step could.
+        self.node.write("managed.conf", "run2\n")
+        self.node.write("hand.conf", "edited\n")
+        raced = self.node.commit('committing changes in /etc made by "apt-get install curl"')
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={raced} result=raced",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertIn("hand.conf", _paths(result))
+        self.assertEqual(_subjects(result, "hand.conf"), ['committing changes in /etc made by "..."'])
+        self.assertIn("managed.conf", _paths(result))
+
+    def test_a_run_committed_after_its_before_commit_was_rolled_back_lists_no_rolled_back_file(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("early.conf", "1\n")
+        before = self.node.commit("praho: before virtualmin_harden.yml run2")
+        # /etc was rolled back past the run's before-commit while it worked; then the run committed its own change.
+        self.node.git("reset", "-q", "--hard", clean)
+        self.node.write("managed.conf", "run2\n")
+        after = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.journal_lines(
+            f"2026-12-25T09:00:00Z before virtualmin_harden.yml run2 head={before} result=committed",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={after} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertNotIn("early.conf", _paths(result))
+        # No window: nothing is left out, the run's own commit included.
+        self.assertEqual(_subjects(result, "managed.conf"), ["praho: virtualmin_harden.yml run2"])
+
     def test_a_retried_run_whose_last_before_step_was_deferred_hides_nothing(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         # The first attempt's before-step found nothing to commit, and the attempt stopped there.

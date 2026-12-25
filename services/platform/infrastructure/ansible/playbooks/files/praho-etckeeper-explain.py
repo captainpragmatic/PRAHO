@@ -74,6 +74,9 @@ COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": froz
 CAPTURED = frozenset({"committed", "clean"})
 # The lines that open a run's record. Only a before-step can have captured the changes made before the run.
 OPENING = frozenset({"before", "bootstrap"})
+# Only an after-step that made the run's own commit leaves anything out. A raced or deferred run's changes went into
+# another writer's commit, which stays listed.
+OWN_COMMIT = "committed"
 DRIFT_ENTRY = re.compile(r"([0-9]{1,20}):([a-z_]{1,32})")
 DOMAIN_ID = re.compile(r"[0-9]{1,20}")
 DOMAIN_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -158,8 +161,11 @@ def path_of(raw: bytes) -> str | None:
     return raw.decode("ascii")
 
 
-def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | None:
-    """The head and time of the playbook's last completed run, and the head its before-step captured, if journalled."""
+def journal_boundary(playbook: str, tip: str) -> tuple[str, str, tuple[str, str, str] | None] | None:
+    """The head and time of the playbook's last completed run, and the span of its own commit, if it has one.
+
+    The span is (the head its before-step captured, its after head, its own commit's subject).
+    """
     if not PLAYBOOK.fullmatch(playbook):
         return None
     try:
@@ -184,16 +190,18 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | N
                 (entry for entry in reversed(parsed[:index]) if entry[1] in OPENING and entry[2:4] == (playbook, run)),
                 None,
             )
-            captured = (
-                nearest[4]
-                if nearest is not None
+            span = (
+                (nearest[4], sha, f"praho: {playbook} {run}")
+                if mode == "after"
+                and result == OWN_COMMIT
+                and nearest is not None
                 and nearest[1] == "before"
                 and SHA.fullmatch(nearest[4])
                 and nearest[5] in CAPTURED
                 and is_ancestor(nearest[4], sha)
                 else None
             )
-            return sha, at, captured
+            return sha, at, span
         tried += 1
         if tried >= MAX_JOURNAL_CANDIDATES:
             break
@@ -202,32 +210,41 @@ def journal_boundary(playbook: str, tip: str) -> tuple[str, str, str | None] | N
 
 def boundary(
     since: str | None, playbook: str | None, tip: str | None
-) -> tuple[dict[str, object], tuple[str, str] | None]:
-    """The boundary, and the window of a later hardening run's own commits to leave out: (before head, after head).
+) -> tuple[dict[str, object], tuple[str, str, str] | None]:
+    """The boundary, and the span of a later hardening run's own commit to leave out: (before head, after head, subject).
 
-    A hardening run completed after the clean observation changed /etc itself, so its own commits are not drift. Only
-    those are left out: its before-step's commit, which captured any change made before the run, stays listed. A run
-    whose nearest opening line is not a captured before-step, or whose before head does not lead to its end, hides
-    nothing.
+    A hardening run completed after the clean observation changed /etc itself, so its own commit is not drift. Only
+    that commit is left out: its before-step's commit, which captured any change made before the run, and any other
+    writer's commit inside the run's span (a daily autocommit, a hand commit) stay listed. A run whose nearest opening
+    line is not a captured before-step, whose before head does not lead to its end, or whose after-step made no commit
+    of its own (raced, deferred) hides nothing.
     """
     review = since if tip is not None and since and SHA.fullmatch(since) and is_ancestor(since, tip) else None
     found = journal_boundary(playbook, tip) if playbook and tip is not None else None
     if review is not None:
         window = None
-        if found is not None and found[2] is not None and found[0] != found[2] and is_ancestor(review, found[2]):
-            window = (found[2], found[0])
+        span = found[2] if found is not None else None
+        if span is not None and span[0] != span[1] and is_ancestor(review, span[0]):
+            window = span
         return {"kind": "review", "head": review, "at": commit_time(review), "approximate": False}, window
     if found is not None:
         return {"kind": "journal", "head": found[0], "at": found[1], "approximate": True}, None
     return {"kind": "none", "head": None, "at": None, "approximate": True}, None
 
 
-def run_commits(window: tuple[str, str] | None) -> set[bytes]:
-    """The full ids of a left-out hardening run's own commits: after its before head, up to its after head."""
+def run_commits(window: tuple[str, str, str] | None) -> set[bytes]:
+    """The full ids of a left-out hardening run's own commits: inside its span, under the subject it commits with."""
     if window is None:
         return set()
-    output = git("rev-list", f"-n{MAX_LOG_COMMITS}", f"{window[0]}..{window[1]}", required=True)
-    return {line.strip() for line in (output or b"").splitlines() if line.strip()}
+    before, after, subject = window
+    output = git("log", f"-n{MAX_LOG_COMMITS}", "--format=%H %s", f"{before}..{after}", required=True)
+    own = b" " + subject.encode()
+    # One line per commit: its full id, one space, its subject (never a newline).
+    return {
+        line[:40]
+        for line in (output or b"").split(b"\n")
+        if SHA.fullmatch(line[:40].decode("ascii", "replace")) and line[40:] == own
+    }
 
 
 def touched_by_commits(
@@ -382,7 +399,8 @@ def explain(arguments: argparse.Namespace) -> dict[str, object]:
     edge, window = boundary(arguments.since_head, arguments.journal_playbook, current)
     since = edge["head"] if isinstance(edge["head"], str) else None
     touched, truncated = touched_by_commits(since, current, frozenset(run_commits(window)))
-    # Net changes over the spans that are not the left-out run's: up to its before head, and from its after head.
+    # Net changes outside the left-out run's span: up to its before head, and from its after head. Inside it, the
+    # commit walk lists every commit but the run's own.
     nets = (
         net_changes(since, window[0]) | net_changes(window[1], current)
         if window is not None
