@@ -2,7 +2,8 @@
 
 Every Virtualmin node already has one: virtualmin-core depends on etckeeper, whose package commits /etc as
 "Initial commit". A test that needs no history, or one of its own, moves the node's history aside and always puts it
-back. Nothing here deletes the node's history.
+back. Nothing here deletes the node's history: every step that could is checked first, with explicit exceptions that
+hold under `python -O` too, and the harness's own exec check is never relied on.
 """
 
 from __future__ import annotations
@@ -21,25 +22,53 @@ class Node(Protocol):
     def exec(self, *argv: str) -> str: ...
 
 
+class HistoryAsideError(RuntimeError):
+    """The node's /etc history is not where the fixture expects it; nothing was removed."""
+
+
+def _state(node: Node, etc: str) -> set[str]:
+    history = shlex.quote(f"{etc}/.git")
+    saved = shlex.quote(f"{etc}/{SAVED}")
+    return set(node.exec("sh", "-c", f"test -e {saved} && echo saved; test -e {history} && echo present; true").split())
+
+
 @contextmanager
 def without_etc_history(node: Node, *, etc: str = "/etc") -> Iterator[None]:
     """/etc with no git history for the test's duration. The node's own history is moved aside and put back."""
-    history = shlex.quote(f"{etc}/.git")
-    saved = shlex.quote(f"{etc}/{SAVED}")
-    state = node.exec("sh", "-c", f"test -e {saved} && echo saved; test -e {history} && echo present; true").split()
-    assert "saved" not in state, (
-        f"{etc}/{SAVED} holds the node's /etc history, left aside by an interrupted run: move it back to"
-        f" {etc}/.git by hand (after removing any test history there) before running this test"
-    )
-    if "present" in state:
+    before = _state(node, etc)
+    if "saved" in before and "present" in before:
+        raise HistoryAsideError(
+            f"{etc}/.git and {etc}/{SAVED} both exist, left by an interrupted run. One may be the node's own history"
+            " and the other a test's history or a partial copy. Keep both and check which is which before removing"
+            " either."
+        )
+    if "saved" in before:
+        raise HistoryAsideError(
+            f"{etc}/{SAVED} holds the node's /etc history, left aside by an interrupted run: move it back to"
+            f" {etc}/.git before running this test"
+        )
+    moved = "present" in before
+    if moved:
         node.exec("mv", f"{etc}/.git", f"{etc}/{SAVED}")
+        if _state(node, etc) != {"saved"}:
+            raise HistoryAsideError(
+                f"moving {etc}/.git aside did not complete; nothing was removed. Check {etc}/.git and {etc}/{SAVED}"
+            )
     try:
         yield
     finally:
-        # Whatever is at .git now is the test's own: the node's history is the saved one.
-        node.exec("rm", "-rf", f"{etc}/.git")
-        if "present" in state:
+        if moved:
+            if "saved" not in _state(node, etc):
+                raise HistoryAsideError(f"{etc}/{SAVED} disappeared during the test; nothing was removed")
+            # The node's history is the saved one, so whatever is at .git now is the test's own.
+            node.exec("rm", "-rf", f"{etc}/.git")
             node.exec("mv", f"{etc}/{SAVED}", f"{etc}/.git")
+            if _state(node, etc) != {"present"}:
+                raise HistoryAsideError(
+                    f"putting the node's history back did not complete. Check {etc}/{SAVED} and {etc}/.git"
+                )
+        else:
+            node.exec("rm", "-rf", f"{etc}/.git")
 
 
 @contextmanager
