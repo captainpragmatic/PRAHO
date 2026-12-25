@@ -23,6 +23,7 @@ from apps.ui.widgets import PRAHOCheckboxWidget, PRAHOTextAreaWidget
 from .virtualmin_models import VirtualminServer
 from .virtualmin_node_capability import destination_refusal
 from .virtualmin_security_policy import selected_network_preparation
+from .virtualmin_security_tasks import REVIEW_TASK_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from apps.users.models import User
@@ -154,7 +155,7 @@ def node_security(request: HttpRequest, server_id: UUID) -> HttpResponse:
                 str(decision_form.cleaned_data["review_id"]) if action in {"apply", "acknowledge"} else "",
                 decision_form.cleaned_data["reason"] if action != "inspect" else "",
                 task_name=task_name,
-                timeout=4200 if action == "apply" else 180,
+                timeout=4200 if action == "apply" else REVIEW_TASK_TIMEOUT_SECONDS,
             )
             messages.info(request, _("Node security action queued. Refresh this page for the result."))
             path = reverse("provisioning:node_security", args=[server.pk])

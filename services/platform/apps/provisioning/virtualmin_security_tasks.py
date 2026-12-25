@@ -36,8 +36,11 @@ from .virtualmin_security_policy import selected_network_preparation
 
 INSPECTION_TIMEOUT_SECONDS = 120
 # The two explainer tasks' own budgets (10 + 15 seconds) and some slack, added only when attribution is asked for, so
-# it never spends the inspection's time. Still inside the inspect task's 180-second queue timeout.
+# it never spends the inspection's time.
 ATTRIBUTION_TIMEOUT_SECONDS = 30
+# The queue timeout of a review task that runs one inspection (Inspect, Acknowledge, Verify): the play's budget with
+# attribution, and a minute for the SSH wait (up to 10 seconds) and the work around the play.
+REVIEW_TASK_TIMEOUT_SECONDS = INSPECTION_TIMEOUT_SECONDS + ATTRIBUTION_TIMEOUT_SECONDS + 60
 TENANT_POLICY_PROGRAM = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files/praho-tenant-policy.pl"
 
 
