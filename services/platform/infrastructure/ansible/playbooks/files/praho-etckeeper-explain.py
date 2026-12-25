@@ -75,8 +75,12 @@ class HistoryUnavailableError(Exception):
     """The history could not be read within the budget."""
 
 
-def git(*arguments: str) -> bytes | None:
-    """Run one read-only git command in /etc; None when git says no (a missing object, a non-ancestor)."""
+def git(*arguments: str, required: bool = False) -> bytes | None:
+    """Run one read-only git command in /etc; None when git says no (a non-ancestor, an unborn HEAD).
+
+    A required read that fails (a missing object, a corrupt index) makes the whole answer unreadable: a partial read
+    must never look like no change.
+    """
     remaining = _deadline - time.monotonic()
     if remaining <= 0:
         raise HistoryUnavailableError("timeout")
@@ -94,7 +98,11 @@ def git(*arguments: str) -> bytes | None:
         raise HistoryUnavailableError("timeout") from None
     except OSError:
         raise HistoryUnavailableError("git unavailable") from None
-    return completed.stdout if completed.returncode == 0 else None
+    if completed.returncode == 0:
+        return completed.stdout
+    if required:
+        raise HistoryUnavailableError("unreadable")
+    return None
 
 
 def head() -> str | None:
@@ -176,12 +184,14 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
     output = git(
         "log",
         "--no-renames",
-        "--no-merges",
+        # A merge lists what it changed against its first parent, so a resolution-only change is never missed.
+        "--diff-merges=first-parent",
         f"-n{limit + 1}",
         "--format=%x1e%H%x1f%ct%x1f%s",
         "--name-only",
         "-z",
         revision,
+        required=True,
     )
     records = (output or b"").split(b"\x1e")[1:]
     truncated = len(records) > limit
@@ -203,7 +213,7 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
 
 
 def uncommitted() -> set[bytes]:
-    output = git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    output = git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", required=True)
     paths = {entry[STATUS_PREFIX:] for entry in (output or b"").split(b"\0") if len(entry) > STATUS_PREFIX}
     paths.discard(METADATA.encode())
     return paths
@@ -365,9 +375,21 @@ def text(result: dict[str, object], playbook: str | None) -> str:
     files = result["files"]
     assert isinstance(files, list)
     parts = [f"{entry['path']} ({', '.join(_details(entry))})" for entry in files]
-    line = f"{lead}: " + ("; ".join(parts) if parts else "no /etc changes")
+    # "No change" only for a complete read; a cut-short scan past a boundary may miss older changes.
+    cut_short = bool(result.get("truncated")) and edge["kind"] != "none"
+    if parts:
+        body = "; ".join(parts)
+    elif result["omitted"]:
+        body = "no listable file names"
+    elif cut_short:
+        body = "no file in the commits read"
+    else:
+        body = "no /etc changes"
+    line = f"{lead}: {body}"
     if result["omitted"]:
         line += f"; +{result['omitted']} more"
+    if cut_short:
+        line += f"; history scan stopped early, after {MAX_LOG_COMMITS} commits"
     return line if len(line) <= MAX_TEXT else line[: MAX_TEXT - 3] + "..."
 
 

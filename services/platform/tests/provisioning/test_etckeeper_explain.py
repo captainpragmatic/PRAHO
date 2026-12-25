@@ -371,6 +371,67 @@ class ExplainerTests(SimpleTestCase):
         self.assertTrue(line.startswith("since the last clean observation"))
 
 
+class IncompleteHistoryTests(SimpleTestCase):
+    """A history that cannot be read in full is reported as unreadable, never as no change; merges are read too."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.node = Node(self.root)
+
+    def test_a_missing_commit_after_the_boundary_is_unreadable_not_empty(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("lost.conf", "1\n")
+        lost = self.node.commit("daily autocommit")
+        self.node.write("kept.conf", "1\n")
+        self.node.commit("daily autocommit")
+        (self.node.etc / ".git/objects" / lost[:2] / lost[2:]).unlink()
+        self.assertEqual(
+            self.node.result("--since-head", clean), {"schema": 1, "absent": False, "error": "unreadable"}
+        )
+
+    def test_a_corrupt_index_is_unreadable_not_empty(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("changed.conf", "1\n")
+        (self.node.etc / ".git/index").write_bytes(b"garbage")
+        self.assertEqual(
+            self.node.result("--since-head", clean), {"schema": 1, "absent": False, "error": "unreadable"}
+        )
+        completed = self.node.explain("--since-head", clean, "--format", "text")
+        self.assertEqual(completed.stdout.strip(), "/etc history unavailable (unreadable)")
+
+    def test_a_file_changed_only_by_a_merge_resolution_is_listed_under_the_merge(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.git("checkout", "-q", "-b", "side")
+        self.node.write("side.conf", "1\n")
+        self.node.commit("side change")
+        self.node.git("checkout", "-q", "-")
+        self.node.write("main.conf", "1\n")
+        self.node.commit("main change")
+        self.node.git("merge", "-q", "--no-commit", "side")
+        self.node.write("resolution.conf", "1\n")
+        self.node.commit("merge side")
+        result = self.node.result("--since-head", clean)
+        self.assertEqual(_subjects(result, "resolution.conf"), ["merge side"])
+        self.assertEqual(_subjects(result, "side.conf"), ["merge side", "side change"])
+
+    def test_the_text_never_says_no_change_when_files_were_only_omitted_or_the_scan_was_cut_short(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("caf\u00e9.conf", "1\n")
+        self.node.commit("daily autocommit")
+        line = self.node.explain("--since-head", clean, "--format", "text").stdout.strip()
+        self.assertNotIn("no /etc changes", line)
+        self.assertIn("no listable file names; +1 more", line)
+        spec = importlib.util.spec_from_file_location("praho_etckeeper_explain_text", PROGRAM)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        boundary = {"kind": "review", "head": "a" * 40, "at": "2026-12-20T10:00:00Z"}
+        empty = {"boundary": boundary, "files": [], "omitted": 0, "touched_total": 0, "truncated": False}
+        self.assertIn("no /etc changes", module.text(empty, None))
+        self.assertIn("history scan stopped early", module.text({**empty, "truncated": True}, None))
+        self.assertNotIn("no /etc changes", module.text({**empty, "truncated": True}, None))
+
+
 class ObservationStabilityTests(SimpleTestCase):
     """P1-10: one head for the whole explanation, and "stable" judged after the explainer's last read."""
 
