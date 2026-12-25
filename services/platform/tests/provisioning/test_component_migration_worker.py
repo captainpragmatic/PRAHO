@@ -386,6 +386,63 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
 
         return patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=answer)
 
+    def _node_in_turn(self, answers, calls):
+        """A node whose tenant verify gives each answer in turn (a pass once they run out), recording each mode."""
+        from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
+
+        pending = list(answers)
+
+        def answer(_server, request, **options):
+            calls.append("converge" if options.get("converge", True) else "check")
+            receipt = {
+                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
+                "verified": True, "drift": [], "node": dict.fromkeys(TENANT_CONTROLS, "pass"), **self.pinned,
+            }
+            receipt.update(pending.pop(0) if pending else {})
+            return receipt
+
+        return patch("apps.provisioning.hosting_node_transport.run_tenant_verification", side_effect=answer)
+
+    def test_what_the_enable_restores_is_judged_again_and_a_wide_vhost_is_contained(self):
+        # Virtualmin's enable puts back what its disable saved: here a wide override the node then reports as drift.
+        self._activating()
+        order, calls = [], []
+        restored = {"verified": False, "drift": ["987654321:htaccess"]}
+        with (
+            self._recording(order),
+            self._node_in_turn([{}, {}, restored], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "converge", "check"])
+        # Switched on after the verify, judged as it serves, and switched off again.
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "activating")
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_an_enabled_target_the_node_could_not_judge_yet_is_switched_off_and_deferred(self):
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        self._activating()
+        order, calls = [], []
+        busy = {"verified": False, "error": "Busy: a native operation still holds x", "drift": []}
+        with (
+            self._recording(order),
+            self._node_in_turn([{}, {}, busy], calls),
+            self.assertRaises(MigrationDeferredError),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
     def _recording(self, order):
         def native(_migration, _token, action, *, enabled=None):
             order.append((action, enabled))
@@ -398,9 +455,10 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self._activating()
         order, calls = [], []
         drift = {"verified": False, "drift": ["987654321:htaccess"]}
-        with self._recording(order), self._node({"check": drift}, calls):
+        with self._recording(order), self._node_in_turn([drift], calls):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(calls, ["check", "converge"])
+        # The pinned check, the converge, and the read-only check of what serves after the enable.
+        self.assertEqual(calls, ["check", "converge", "check"])
         self.assertEqual(order, [("target_activate", False), ("target_policy", True)])
         self.migration.refresh_from_db()
         self.assertEqual(self.migration.status, "bridging")
@@ -538,7 +596,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         order, calls = [], []
         with self._recording(order), self._node({}, calls):
             self.worker()._activate(self.migration, self.token)
-        self.assertEqual(calls, ["check", "converge"])
+        self.assertEqual(calls, ["check", "converge", "check"])
         self.assertEqual(order, [("target_policy", True)])
         self.migration.refresh_from_db()
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])

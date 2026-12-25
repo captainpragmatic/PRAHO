@@ -214,11 +214,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             # owns a committed, unrestored account: the guard re-validates that first.
             with activation_guard(migration, token):
                 contained = self._contain_refused_target(migration, token, refusal)
-            if refusal.startswith(_TRANSIENT_CHECK) and contained:
-                # Not judged yet: the checkpoint stands, and the resumed activation checks again, then converges the
-                # policy it decided (as the bridge and repoint steps defer).
-                raise MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
-            raise ValueError(refusal)
+            raise self._refused(refusal, contained=contained)
+        served: str | None = None
         with activation_guard(migration, token):
             # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
             migration.account.refresh_from_db(fields=["tenant_hold_reason"])
@@ -230,13 +227,30 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
             else:
                 policy = self._converge_policy(migration, token, check_enabled=False)
-                self._state(migration, token, component_target_activation_complete=True)
-                record_activation(self, migration, token, policy, "bridging")
+                # Virtualmin's enable restores what its disable saved (the shell, the vhost's override, cron), so the
+                # configuration that now serves is judged again, read-only and pinned, before the activation counts.
+                served = self._target_tenancy_refusal(migration) if policy.enabled else None
+                if served is not None:
+                    contained = self._contain_refused_target(migration, token, served)
+                else:
+                    self._state(migration, token, component_target_activation_complete=True)
+                    record_activation(self, migration, token, policy, "bridging")
+        if served is not None:
+            raise self._refused(served, contained=contained)
         if late_hold:
             # Not a failed verify: the verify passed, and the hold stops the enable. A target that could not be
             # switched off stays as it is, logged, for the operator's review like any uncontained refusal.
             unswitched = "" if contained else " (the target could not be switched off)"
             raise ValueError(f"A tenant hold arrived before the target was enabled: {late_hold}{unswitched}")
+
+    @staticmethod
+    def _refused(refusal: str, *, contained: bool) -> Exception:
+        """What a contained activation refusal raises once its guard has committed."""
+        if refusal.startswith(_TRANSIENT_CHECK) and contained:
+            # Not judged yet: the checkpoint stands, and the resumed activation checks again, converges and enables
+            # the policy it decided (as the bridge and repoint steps defer).
+            return MigrationDeferredError(timezone.now() + timedelta(seconds=60), refusal)
+        return ValueError(refusal)
 
     def _contain_refused_target(
         self, migration: VirtualminMigration, token: UUID, refusal: str, *, keep_hold: bool = False
