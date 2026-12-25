@@ -94,7 +94,7 @@
                   <ul class="pl-6">
                     {% if file.uncommitted %}<li>{% trans "changed, not yet committed" %}</li>{% endif %}
                     {% for commit in file.commits %}<li>{{ commit.at }} {{ commit.subject }}</li>{% endfor %}
-                    {% if not file.uncommitted and not file.commits %}<li>{% trans "changed since the boundary; no single commit shows it" %}</li>{% endif %}
+                    {% if not file.uncommitted and not file.commits %}<li>{% trans "changed since the boundary" %}</li>{% endif %}
                   </ul>
                 </li>
               {% endfor %}

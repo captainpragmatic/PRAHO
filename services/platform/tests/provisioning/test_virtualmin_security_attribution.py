@@ -446,6 +446,8 @@ class AttributionPageTests(TestCase):
         content = self.page(merged | {"touched_total": 1})
         self.assertIn("added.conf", content)
         self.assertIn("changed since the boundary", content)
+        # A cut-short scan may not have read the commit that made it: never claim that no commit shows it.
+        self.assertNotIn("no single commit", content)
 
     def test_omitted_files_are_never_reported_as_no_change(self) -> None:
         content = self.page(changed("files", []) | {"omitted": 2})
