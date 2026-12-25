@@ -553,6 +553,16 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(_paths(result), ["plain.conf"])
         self.assertEqual(result["omitted"], 1)
 
+    def test_a_file_name_starting_with_a_newline_is_counted_once_and_never_listed_as_another_name(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        # git separates a commit's subject from its file list with one newline; the name keeps its own.
+        self.node.write("\npasswd", "1\n")
+        self.node.write("plain.conf", "1\n")
+        self.node.commit("daily autocommit")
+        result = self.node.result("--since-head", clean)
+        self.assertEqual(_paths(result), ["plain.conf"])
+        self.assertEqual(result["omitted"], 1)
+
     def test_the_output_never_exceeds_its_bound(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         for index in range(40):

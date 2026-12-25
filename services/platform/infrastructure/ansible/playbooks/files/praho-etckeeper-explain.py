@@ -286,7 +286,9 @@ def touched_by_commits(
             "subject": subject_of(fields[2]),
             "_time": fields[1].decode("ascii"),
         }
-        for name in names.lstrip(b"\n").split(b"\0"):
+        # git ends the subject with NUL, then writes exactly one newline before a commit's file list (none for an
+        # empty commit). A name may itself start with a newline, so only that one separator is removed.
+        for name in names.removeprefix(b"\n").split(b"\0"):
             if name and name != METADATA.encode():
                 touched.setdefault(name, []).append(commit)
     return touched, truncated
