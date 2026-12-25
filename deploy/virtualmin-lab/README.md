@@ -110,6 +110,7 @@ Everything a node needs at runtime is already in the image. `python3` and `cron`
 
 - **Settings.**
   - `config.settings.lab` is the development settings with their own database, `services/platform/db-virtualmin-lab.sqlite3`. Your dev database is never touched.
+  - `lab.sh down` (and so `make virtualmin-lab-down`) removes that database and its e2e copy with the containers, so the next `up` starts with no servers from an earlier lab.
   - Its keys come from `.state/django.env`, which `lab.sh up` generates once.
   - All lab state lives in `deploy/virtualmin-lab/.state/`, which is git-ignored.
 - **`virtualmin_lab_bootstrap`.** It refuses to run unless the settings module is `config.settings.lab` and DEBUG is on. For each node it creates or refreshes:

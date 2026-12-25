@@ -648,7 +648,9 @@ class VirtualminMigrationService:
     def _rollback(self, migration: VirtualminMigration, token: UUID, *, target_delete_allowed: bool) -> None:
         """Resume the undo workflow; target cleanup is derived from durable restore-issued evidence."""
         del target_delete_allowed  # Kept for callers from older worker checkpoints.
-        logger.warning("⚠️ [VirtualminMigration] Rollback: migration=%s", migration.pk)
+        # The reason is logged too: a lab or CI run then names its own cause without the database.
+        reason = " ".join((migration.error_detail or "").split())[:300]
+        logger.warning("⚠️ [VirtualminMigration] Rollback: migration=%s reason=%s", migration.pk, reason)
         try:
             if migration.status != "compensating":
                 self._move(migration, token, "compensating")

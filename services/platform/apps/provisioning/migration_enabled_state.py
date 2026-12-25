@@ -158,6 +158,10 @@ def _check_target_tenancy(migration: VirtualminMigration, account: VirtualminAcc
         account.domain,
         f"{migration.pk}-policy-check" if component else f"{migration.pk}-policy",
         converge=not component,
+        # A component target's receipt must answer for its committed native account (ADR-0078 section 5).
+        expect=(str(migration.barrier_state.get("target_domain_id") or ""), account.virtualmin_username)
+        if component
+        else None,
     )
 
 
