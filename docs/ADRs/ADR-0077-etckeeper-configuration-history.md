@@ -175,6 +175,8 @@ the security inspector, so Platform never runs a copy left on a node.
   3. otherwise the last 20 commits.
 
   A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
+  Whether a review can be a boundary is decided when it is recorded (`NodeSecurityReview.etc_clean_head`), so the
+  boundary never depends on how many reviews came after it.
 - **Ranking:**
   1. the drifted accounts named in the tenant report: their domain records, their sub-servers through `parent=`, and
      their PHP pools and vhosts;
@@ -187,8 +189,12 @@ the security inspector, so Platform never runs a copy left on a node.
 - **Read-only:**
   - `GIT_OPTIONAL_LOCKS=0`. It never takes the PRAHO recording lock or git's index lock.
   - It has a 10-second internal budget, and its tasks have their own 10- and 15-second budgets.
-  - It cannot fail the play that runs it.
+  - It cannot fail the play that runs it, even when the connection drops (`ignore_unreachable`).
   - A host without history answers `absent`.
+  - A history it cannot read in full (a missing object, a corrupt index) answers `unreadable`, never "no change".
+  - A merge lists what it changed against its first parent, so a resolution-only change is listed under the merge.
+  - "No change" is said only after a complete read. Files left out for their length or characters are counted, and a
+    scan past a boundary that stops at its 2,000-commit bound says so.
 - **Where it shows:**
   - A dry run of `virtualmin_harden.yml` prints `Drift attribution: …` just before its after-step.
   - An Inspect on a managed node's Security page stores the answer beside the review
