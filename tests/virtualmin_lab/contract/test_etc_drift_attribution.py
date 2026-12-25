@@ -1,8 +1,10 @@
 """/etc drift attribution end to end on a lab node: the real playbooks, the shipped explainer, Platform's parser (#777).
 
-Lab nodes never run common_base.yml, so they keep no etckeeper history. The fixture gives the node a plain git history
-of /etc for the test, and removes only what it created: the explainer reads any git history the same way. The real
-etckeeper package and the PRAHO run brackets are covered by tests/deploy/test_etckeeper_role_docker.py.
+Every lab node already keeps an /etc history: virtualmin-core depends on etckeeper, whose package commits /etc as
+"Initial commit", and its apt hooks and daily commit keep adding to it. The tests move that history aside, give /etc
+none or a plain git history of their own, and always put the node's history back (tests/virtualmin_lab/etc_history.py):
+the explainer reads any git history the same way. The PRAHO run brackets on top of etckeeper are covered by
+tests/deploy/test_etckeeper_role_docker.py.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from apps.provisioning.virtualmin_security_tasks import (
 from tests.virtualmin_lab.contract.harness import Lab
 from tests.virtualmin_lab.contract.test_tenant_baseline import harden_check_mode
 from tests.virtualmin_lab.contract.test_web_only_security import harden_webmin
+from tests.virtualmin_lab.etc_history import owned_etc_history, without_etc_history
 
 GUARD = "apache2/conf-available/praho-home-symlinks.conf"
 PROBE = "praho-lab-attribution.conf"
@@ -45,21 +48,10 @@ ALLOWLIST = "".join(
 
 @contextmanager
 def etc_history(lab: Lab) -> Iterator[None]:
-    """A root-only git history of the probe paths in /etc, for the test's duration. An existing one is never touched."""
-    existing = lab.exec("sh", "-c", "test -e /etc/.git && echo present || true").strip()
-    assert existing == "", "the lab node already has an /etc history; this test only runs on one it creates"
-    try:
-        lab.exec(
-            "sh",
-            "-c",
-            f"{GIT} init -q && chmod 0700 /etc/.git"
-            f" && printf '%s' {shlex.quote(ALLOWLIST)} > /etc/.git/info/exclude",
-        )
-        lab.exec("sh", "-c", f"{GIT} add -A && {GIT} commit -q -m 'Initial commit'")
+    """A root-only git history of the probe paths in /etc, in place of the node's own for the test's duration."""
+    with owned_etc_history(lab, ALLOWLIST):
         assert lab.exec("git", "-C", "/etc", "ls-files").split() == [GUARD]
         yield
-    finally:
-        lab.exec("rm", "-rf", "/etc/.git")
 
 
 def debug_message(stdout: str, task: str) -> str:
@@ -106,8 +98,9 @@ def test_a_lab_node_is_managed_and_is_asked_for_attribution(lab: Lab) -> None:
 
 def test_without_history_the_inspection_and_the_dry_run_say_absent_and_change_nothing(lab: Lab) -> None:
     harden_webmin(lab)
-    assert inspect(lab) == {"schema": 1, "absent": True}
-    success, stats, stdout = harden_check_mode(lab)
+    with without_etc_history(lab):
+        assert inspect(lab) == {"schema": 1, "absent": True}
+        success, stats, stdout = harden_check_mode(lab)
     assert success and stats.get("changed") == 0, stats
     message = debug_message(stdout, REPORT)
     assert "Drift attribution: no /etc history on this host (absent)" in message, message
