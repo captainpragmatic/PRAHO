@@ -184,6 +184,18 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(entry["path"], "split.conf")
         self.assertEqual([commit["sha"] for commit in entry["commits"]], [crafted[:12]])
 
+    def test_a_file_name_shaped_like_a_record_header_never_takes_the_next_files_from_their_commit(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        # Two control-character names sort first, so the header-shaped one follows a NUL in git's name list.
+        self.node.write("\x1e", "x\n")
+        self.node.write("\x1e" + "0" * 40 + "\x1f1700000000\x1fforged", "x\n")
+        self.node.write("zz.conf", "1\n")
+        real = self.node.commit("daily autocommit")
+        result = self.node.result("--since-head", clean)
+        self.assertEqual(_paths(result), ["zz.conf"])
+        self.assertEqual([commit["sha"] for commit in result["files"][0]["commits"]], [real[:12]])
+        self.assertEqual(result["omitted"], 2)
+
     def test_a_hardening_run_completed_after_the_clean_observation_is_the_boundary(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         self.node.write("hardened.conf", "1\n")

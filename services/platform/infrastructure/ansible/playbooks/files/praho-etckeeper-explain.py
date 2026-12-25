@@ -61,9 +61,10 @@ PLAYBOOK = re.compile(r"[a-z0-9_.-]{1,64}")
 JOURNAL_LINE = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (after|closed) (\S+) \S+ head=([0-9a-f]{40}) result=(\S+)"
 )
-# A record starts the output or follows the NUL that ends the previous one, then a separator and a full commit id.
-# git refuses a NUL in a commit message, so nothing inside a subject can look like the start of a record.
-LOG_RECORD = re.compile(rb"(?:\A|(?<=\x00))\x1e(?=[0-9a-f]{40}\x1f)")
+# Each record is printed as NUL, separator, full commit id. It starts the output or follows the NUL that ends the
+# previous record, so its start is an empty NUL-terminated token: a file name is never empty, and git refuses a NUL
+# in a commit message, so neither a subject nor a file name can look like the start of a record.
+LOG_RECORD = re.compile(rb"(?:\A|(?<=\x00))\x00\x1e(?=[0-9a-f]{40}\x1f)")
 # After a re-initialised history the journal names commits that no longer exist: try only the newest few.
 MAX_JOURNAL_CANDIDATES = 5
 COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": frozenset({"deferred-closed"})}
@@ -205,7 +206,7 @@ def touched_by_commits(since: str | None, current: str | None) -> tuple[dict[byt
         # A merge lists what it changed against its first parent, so a resolution-only change is never missed.
         "--diff-merges=first-parent",
         f"-n{limit + 1}",
-        "--format=%x1e%H%x1f%ct%x1f%s",
+        "--format=%x00%x1e%H%x1f%ct%x1f%s",
         "--name-only",
         "-z",
         revision,
