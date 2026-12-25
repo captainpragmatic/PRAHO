@@ -57,7 +57,10 @@ STATUS_PREFIX = 3  # porcelain "XY " before the path
 TENANT_ROW = "PRAHO_TENANT_V1 "
 SHA = re.compile(r"[0-9a-f]{40}")
 PLAYBOOK = re.compile(r"[a-z0-9_.-]{1,64}")
-JOURNAL_LINE = re.compile(r"(\S+) (after|closed) (\S+) \S+ head=([0-9a-f]{40}) result=(\S+)")
+# The recording helper writes `date -u +%Y-%m-%dT%H:%M:%SZ`; any other time is not a journal line it wrote.
+JOURNAL_LINE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) (after|closed) (\S+) \S+ head=([0-9a-f]{40}) result=(\S+)"
+)
 COMPLETED = {"after": frozenset({"committed", "clean", "raced"}), "closed": frozenset({"deferred-closed"})}
 DRIFT_ENTRY = re.compile(r"([0-9]{1,20}):([a-z_]{1,32})")
 DOMAIN_ID = re.compile(r"[0-9]{1,20}")
@@ -416,7 +419,8 @@ def text(result: dict[str, object], playbook: str | None) -> str:
         body = "no file in the commits read"
     else:
         body = "no /etc changes"
-    return f"{lead}: {body}{suffix(omitted + len(parts) - len(shown))}"
+    line = f"{lead}: {body}{suffix(omitted + len(parts) - len(shown))}"
+    return line if len(line) <= MAX_TEXT else line[: MAX_TEXT - 3] + "..."
 
 
 def main() -> int:

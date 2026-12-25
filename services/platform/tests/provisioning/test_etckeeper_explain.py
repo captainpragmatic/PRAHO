@@ -157,6 +157,14 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(result["boundary"]["head"], closed)
         self.assertEqual(_paths(result), ["b.conf"])
 
+    def test_a_journal_line_whose_time_is_not_the_helpers_format_is_never_a_boundary(self) -> None:
+        harden = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.journal_lines(f"{'9' * 1024} after virtualmin_harden.yml run1 head={harden} result=committed")
+        result = self.node.result("--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["kind"], "none")
+        line = self.node.explain("--journal-playbook", "virtualmin_harden.yml", "--format", "text").stdout.strip()
+        self.assertLessEqual(len(line), 1024)
+
     def test_without_any_boundary_the_last_twenty_commits_are_read(self) -> None:
         for index in range(25):
             self.node.write(f"f{index:02d}.conf", "1\n")
