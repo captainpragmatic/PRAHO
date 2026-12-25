@@ -177,6 +177,7 @@ the security inspector, so Platform never runs a copy left on a node.
   3. otherwise the last 20 commits.
 
   A base-profile node has no tenant report. It never has a review boundary, and always falls back to the journal.
+  Only reviews recorded under the node's current profile count: a profile change retires older boundaries.
   Whether a review can be a boundary is decided when it is recorded (`NodeSecurityReview.etc_clean_head`), so the
   boundary never depends on how many reviews came after it. A policy verification (after Apply or Verify, or a
   generated node's proof) records no history, and the page says so.
@@ -195,8 +196,8 @@ the security inspector, so Platform never runs a copy left on a node.
   - It cannot fail the play that runs it, even when the connection drops (`ignore_unreachable`).
   - A host without history answers `absent`.
   - A history it cannot read in full (a missing object, a corrupt index, a record it cannot parse) answers
-    `unreadable`, never "no change". Records are framed on the NUL that git forbids in commit messages, so no subject
-    can split one.
+    `unreadable`, never "no change". Each record starts with an empty NUL-terminated token, which neither a subject (git
+    forbids NUL in commit messages) nor a file name (never empty) can produce.
   - A merge lists what it changed against its first parent, so a resolution-only change is listed under the merge.
     A boundary-to-head diff also catches a net change the walk misses (a merge that undid a change made after a
     boundary on its second parent). Such a path is shown as changed since the boundary.
