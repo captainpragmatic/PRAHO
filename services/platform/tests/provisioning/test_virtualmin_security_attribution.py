@@ -20,8 +20,9 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from apps.common.types import Ok
-from apps.infrastructure.ansible_service import AnsibleResult
+from apps.infrastructure.ansible_service import AnsibleResult, AnsibleService
 from apps.infrastructure.models import CloudProvider, NodeDeployment, NodeRegion, NodeSize, PanelType
+from apps.provisioning.attestation_fixtures import attest_verified_destination
 from apps.provisioning.virtualmin_models import VirtualminServer
 from apps.provisioning.virtualmin_security import connection_identity, record_inspection
 from apps.provisioning.virtualmin_security_attribution import clean_boundary, parse_attribution
@@ -33,6 +34,7 @@ from apps.provisioning.virtualmin_security_tasks import (
 )
 from apps.users.models import User
 from tests.provisioning.test_etckeeper_explain import PROGRAM, Node, _run
+from tests.provisioning.test_node_security_policy import ADMIN_NETWORKS, OPERATOR_KEY, node_policy_evidence
 
 START = "b" * 40
 CLEAN = "a" * 40
@@ -197,48 +199,68 @@ class AttributionParserTests(SimpleTestCase):
 
 @override_settings(DISABLE_AUDIT_SIGNALS=True)
 class CleanBoundaryTests(TestCase):
-    def setUp(self) -> None:
-        self.server = VirtualminServer.objects.create(hostname="attribution.example.test", api_username="root")
-        self.evidence = {
-            "schema": 1,
-            "identity": connection_identity(self.server),
-            "versions": {"webmin": "2.680", "virtualmin": "8.3.0"},
-            "listeners": ["tcp 0.0.0.0:443"],
-            "principals": [{"name": "root", "access": "all"}],
-            "services": ["apache2", tenant_row()],
-            "firewall": ["allow tcp 443"],
-            "proposed_changes": ["Keep the tenant baseline"],
-        }
+    """A review is a clean boundary only if its observation is stable and would pass the full policy verification."""
 
-    def observe(self, head: str, *, stable: bool = True, services: list[str] | None = None) -> None:
-        evidence = {**self.evidence, "services": services if services is not None else self.evidence["services"]}
+    def setUp(self) -> None:
+        self.server = VirtualminServer.objects.create(hostname="attribution.example.test", api_username="praho-api")
+        self.enterContext(
+            patch("apps.infrastructure.ansible_service.node_admin_allowed_cidrs", return_value=ADMIN_NETWORKS)
+        )
+        self.enterContext(patch.object(AnsibleService, "operator_public_keys", return_value=(OPERATOR_KEY,)))
+        self.evidence = {**node_policy_evidence(), "identity": connection_identity(self.server)}
+
+    def observe(self, head: str, *, stable: bool = True, **changes: object) -> None:
+        evidence = {**self.evidence, **changes}
         attribution = {**VALID, "head_start": head, "head_end": head if stable else "f" * 40, "stable": stable}
         record_inspection(self.server, evidence, attribution)
 
-    def test_the_newest_stable_observation_with_a_clean_tenant_baseline_is_the_boundary(self) -> None:
+    def services_with(self, row: str) -> list[str]:
+        return [*(line for line in self.evidence["services"] if not line.startswith("PRAHO_TENANT_V1 ")), row]
+
+    def test_the_newest_stable_observation_that_would_verify_is_the_boundary(self) -> None:
         self.assertEqual(clean_boundary(self.server), "")
         self.observe("1" * 40)
         self.observe("2" * 40)
         self.assertEqual(clean_boundary(self.server), "2" * 40)
 
-    def test_an_unstable_drifted_unreported_or_unattributed_observation_is_never_the_boundary(self) -> None:
+    def test_hardening_drift_tenant_drift_instability_or_no_attribution_never_make_a_boundary(self) -> None:
         self.observe("1" * 40)
         self.observe("2" * 40, stable=False)
-        self.observe("3" * 40, services=["apache2", tenant_row(drift=["12:php_pool"])])
-        self.observe("4" * 40, services=["apache2", tenant_row(failing=("cgi",))])
-        # A base profile has no tenant report: nothing proves the tenant scope clean.
-        self.observe("5" * 40, services=["apache2"])
+        # Hardening drift with a clean tenant baseline: a public listener the policy does not allow.
+        self.observe("3" * 40, listeners=[*self.evidence["listeners"], "tcp LISTEN 0 128 0.0.0.0:25 0.0.0.0:*"])
+        self.observe("4" * 40, services=self.services_with(tenant_row(drift=["12:php_pool"])))
+        self.observe("5" * 40, services=self.services_with(tenant_row(failing=("cgi",))))
         record_inspection(self.server, self.evidence)
         self.assertEqual(clean_boundary(self.server), "1" * 40)
+
+    def test_a_drifted_inspection_never_hides_its_own_drift_from_the_next_one(self) -> None:
+        drifted = {"listeners": [*self.evidence["listeners"], "tcp LISTEN 0 128 0.0.0.0:25 0.0.0.0:*"]}
+        self.observe("1" * 40, **drifted)
+        self.observe("2" * 40, **drifted)
+        self.assertEqual(clean_boundary(self.server), "")
+
+    def test_a_later_policy_verification_supersedes_an_older_boundary(self) -> None:
+        self.observe("1" * 40)
+        self.assertEqual(clean_boundary(self.server), "1" * 40)
+        # A hardening run and its verification: the run's own commits are not drift, so the journal takes over.
+        attest_verified_destination(self.server, self.evidence)
+        self.assertEqual(clean_boundary(self.server), "")
+        self.observe("3" * 40)
+        self.assertEqual(clean_boundary(self.server), "3" * 40)
+
+    def test_without_the_operator_keys_nothing_can_be_proved_clean(self) -> None:
+        with patch.object(AnsibleService, "operator_public_keys", side_effect=OSError("missing")):
+            self.observe("1" * 40)
+        self.assertEqual(clean_boundary(self.server), "")
 
     def test_the_boundary_survives_any_number_of_later_ineligible_observations(self) -> None:
         self.observe("1" * 40)
         for index in range(25):
-            self.observe(f"{index:040x}", services=["apache2", tenant_row(drift=["12:php_pool"])])
+            self.observe(f"{index:040x}", services=self.services_with(tenant_row(drift=["12:php_pool"])))
         self.assertEqual(clean_boundary(self.server), "1" * 40)
 
     def test_another_nodes_observation_is_never_the_boundary(self) -> None:
-        other = VirtualminServer.objects.create(hostname="other.example.test", api_username="root")
+        other = VirtualminServer.objects.create(hostname="other.example.test", api_username="praho-api")
         record_inspection(other, {**self.evidence, "identity": connection_identity(other)}, {**VALID})
         self.assertEqual(clean_boundary(self.server), "")
 
@@ -448,6 +470,13 @@ class AttributionPageTests(TestCase):
         self.assertIn("changed since the boundary", content)
         # A cut-short scan may not have read the commit that made it: never claim that no commit shows it.
         self.assertNotIn("no single commit", content)
+
+    def test_a_policy_verification_says_it_records_no_history(self) -> None:
+        record_inspection(self.server, self.evidence, VALID)
+        attest_verified_destination(self.server, self.evidence)
+        content = self.client.get(self.url).content.decode()
+        self.assertIn("This review is a policy verification, which records no /etc history.", content)
+        self.assertNotIn("No /etc history was recorded with this inspection.", content)
 
     def test_omitted_files_are_never_reported_as_no_change(self) -> None:
         content = self.page(changed("files", []) | {"omitted": 2})

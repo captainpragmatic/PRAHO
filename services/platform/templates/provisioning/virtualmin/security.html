@@ -67,7 +67,9 @@
     {# Drift attribution (#777): file names and commit subjects only, re-validated by Platform; never decision input. #}
     <details><summary>{% trans "Configuration changes since the last clean observation" %}</summary>
       {% with attribution=review.etc_attribution %}
-        {% if not attribution %}
+        {% if not attribution and review.pk == server.verified_security_review_id %}
+          <p>{% trans "This review is a policy verification, which records no /etc history. Inspect the node to see the configuration changes since then." %}</p>
+        {% elif not attribution %}
           <p>{% trans "No /etc history was recorded with this inspection." %}</p>
         {% elif attribution.absent %}
           <p>{% trans "This node keeps no /etc history." %}</p>

@@ -11,15 +11,13 @@ import base64
 import binascii
 import json
 import re
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable
+from typing import cast
 
 from django.core.exceptions import ValidationError
 
-from .tenant_baseline_policy import tenant_findings
+from .virtualmin_models import VirtualminServer
 from .virtualmin_security_models import NodeSecurityReview
-
-if TYPE_CHECKING:
-    from .virtualmin_models import VirtualminServer
 
 MARKER = re.compile(r"PRAHO_ETC_ATTRIBUTION=([A-Za-z0-9+/=]*)")
 MAX_MARKER = 16384  # base64 of the node's 8 KiB answer, with room to spare
@@ -186,34 +184,63 @@ def parse_attribution(stdout: str) -> dict[str, object]:
         return {}
 
 
-def _tenant_clean(services: object, policy_version: str) -> bool:
-    if not isinstance(services, list) or not all(isinstance(row, str) for row in services):
-        return False
+def policy_clean(server: VirtualminServer, evidence: dict[str, object], policy_version: str) -> bool:
+    """Whether this observation would pass the node's full policy verification: no hardening or tenant drift.
+
+    The same check that verifies a hardening run (verify_evidence), against the expectations Platform holds now.
+    """
+    from apps.infrastructure.ansible_service import (  # noqa: PLC0415 -- native transport boundary
+        AnsibleService,
+        node_admin_allowed_cidrs,
+    )
+
+    # Both import virtualmin_security, which imports this module.
+    from .virtualmin_security_execution import operator_key_fingerprints  # noqa: PLC0415 -- import cycle
+    from .virtualmin_security_policy import verify_evidence  # noqa: PLC0415 -- import cycle
+
     try:
-        return not tenant_findings(cast("list[str]", services), policy_version)
-    except (ValidationError, ValueError, TypeError, KeyError):
-        # No tenant report (a base profile) or a malformed one: nothing proves the tenant scope clean.
+        fingerprints = [
+            line.removeprefix("Approved operator SSH key: ")
+            for line in operator_key_fingerprints(AnsibleService.operator_public_keys())
+        ]
+        verify_evidence(
+            evidence,
+            server.api_username,
+            sorted(node_admin_allowed_cidrs()),
+            expected_operator_fingerprints=fingerprints,
+            policy_version=policy_version,
+            expected_configuration_digest=server.security_configuration_digest,
+        )
+    except (ValidationError, OSError, ValueError, KeyError, TypeError):
+        # Any drift, or expectations Platform cannot read: nothing proves the observation clean.
         return False
+    return True
 
 
-def clean_head(attribution: dict[str, object], services: object, policy_version: str) -> str:
-    """The head a later observation may be measured from: a stable one with a clean tenant baseline; '' otherwise.
+def clean_head(attribution: dict[str, object], is_clean: Callable[[], bool]) -> str:
+    """The head a later observation may be measured from: a stable observation that would verify; '' otherwise.
 
     Decided once, when the review is recorded, so the boundary never depends on how many reviews came after.
     """
     head = attribution.get("head_start")
     if attribution.get("stable") is not True or not isinstance(head, str) or not SHA.fullmatch(head):
         return ""
-    return head if _tenant_clean(services, policy_version) else ""
+    return head if is_clean() else ""
 
 
 def clean_boundary(server: VirtualminServer) -> str:
-    """The head read at the start of the node's newest stable observation with a clean tenant baseline, or ''."""
-    head = (
-        NodeSecurityReview.objects.filter(server=server)
-        .exclude(etc_clean_head="")
-        .order_by("-created_at")
-        .values_list("etc_clean_head", flat=True)
+    """The head read at the start of the node's newest clean observation, or ''.
+
+    A policy verification (after a hardening run, or a generated node's proof) supersedes every older boundary: the
+    run's own commits are not drift, so until the next clean observation the journal's last completed run is used.
+    """
+    reviews = NodeSecurityReview.objects.filter(server=server).exclude(etc_clean_head="")
+    verified_at = (
+        VirtualminServer.objects.filter(pk=server.pk)
+        .values_list("verified_security_review__created_at", flat=True)
         .first()
     )
+    if verified_at is not None:
+        reviews = reviews.filter(created_at__gt=verified_at)
+    head = reviews.order_by("-created_at").values_list("etc_clean_head", flat=True).first()
     return head if isinstance(head, str) and SHA.fullmatch(head) else ""

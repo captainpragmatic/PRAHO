@@ -35998,6 +35998,10 @@ msgstr "Modificări de configurare de la ultima observație fără derivă"
 msgid "No /etc history was recorded with this inspection."
 msgstr "Nu s-a înregistrat istoricul /etc la această inspecție."
 
+#: templates/provisioning/virtualmin/security.html:71
+msgid "This review is a policy verification, which records no /etc history. Inspect the node to see the configuration changes since then."
+msgstr "Această revizuire este o verificare a politicii, care nu înregistrează istoricul /etc. Inspectați nodul pentru a vedea modificările de configurare de atunci."
+
 #: templates/provisioning/virtualmin/security.html:73
 msgid "This node keeps no /etc history."
 msgstr "Acest nod nu păstrează istoricul /etc."

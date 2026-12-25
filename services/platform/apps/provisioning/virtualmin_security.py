@@ -29,7 +29,7 @@ from .node_security_profiles import (
     lab_qualification_enabled,
 )
 from .virtualmin_models import VirtualminServer
-from .virtualmin_security_attribution import clean_head
+from .virtualmin_security_attribution import clean_head, policy_clean
 from .virtualmin_security_models import NodeSecurityDecision, NodeSecurityReview
 
 if TYPE_CHECKING:
@@ -325,7 +325,7 @@ def record_inspection(
         digest=digest,
         evidence=evidence,
         etc_attribution=attribution or {},
-        etc_clean_head=clean_head(attribution or {}, evidence.get("services"), profile),
+        etc_clean_head=clean_head(attribution or {}, lambda: policy_clean(locked, evidence, profile)),
     )
     locked.current_security_review = review
     locked.security_state = "unreviewed"
