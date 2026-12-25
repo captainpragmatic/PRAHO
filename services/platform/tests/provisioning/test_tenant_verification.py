@@ -121,6 +121,9 @@ class TenantReceiptTests(VirtualminTaskTestBase):
             ("baseline broken", {**drift, "node": {**dict.fromkeys(TENANT_CONTROLS, "pass"), "dispatcher": "fail"}}),
             ("an error too", {**drift, "error": "Account still drifts: shell"}),
             ("another operation", {**drift, "operation": "op-2"}),
+            # Restored .htaccess content a converge cannot repair: refused before any write.
+            ("htaccess content", {**drift, "drift": ["htaccess_content"]}),
+            ("htaccess content beside", {**drift, "drift": ["1001:php_pool", "htaccess_content"]}),
         ):
             with self.subTest(name=name), tenant_node(**answer):
                 result = verify_account_tenancy(

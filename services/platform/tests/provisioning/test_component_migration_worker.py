@@ -682,6 +682,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             ("baseline broken", {"verified": False, "drift": ["987654321:htaccess"], "node": {}}),
             ("no home", {"verified": False, "drift": ["987654321:htaccess"], "home": ""}),
             ("blank drift", {"verified": False, "drift": ["   "]}),
+            ("restored htaccess content", {"verified": False, "drift": ["htaccess_content"]}),
         ):
             with self.subTest(name=name):
                 self._activating()

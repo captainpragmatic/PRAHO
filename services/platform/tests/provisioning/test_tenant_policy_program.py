@@ -2795,7 +2795,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         result = self.run_program("check-account", self.domain("189")["dom"], "op-c", self.NODE)
         evidence = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         self.assertIs(evidence["verified"], False)
-        self.assertIn("htaccess", evidence["drift"])
+        # Named apart from a wide vhost override: no converge can repair restored content, so Platform never tries one.
+        self.assertEqual(evidence["drift"], ["htaccess_content"])
         self.assertFalse((self.root / "tenant/failed/189").exists())
 
     def test_check_account_reports_a_pending_reload_and_leaves_it_for_a_repair(self) -> None:

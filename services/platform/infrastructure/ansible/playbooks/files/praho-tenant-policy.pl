@@ -2110,7 +2110,9 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
         # must refuse it too, and so must a walk it could not finish.
         for my $site (tenant_web_domains($domain)) {
             my @refused = eval { tenant_htaccess_refusals($site, $owner) };
-            if ($@ || @refused) { push @drift, 'htaccess' unless grep { $_ eq 'htaccess' } @drift; }
+            # Named apart from a wide vhost override ('htaccess'): a converge narrows that, but restored content that
+            # asks for more is refused by every converge, so Platform must not start one for it.
+            if ($@ || @refused) { push @drift, 'htaccess_content' unless grep { $_ eq 'htaccess_content' } @drift; }
         }
     }
     # The account must still be the top-level domain PRAHO named: a rename during the converge voids the receipt.

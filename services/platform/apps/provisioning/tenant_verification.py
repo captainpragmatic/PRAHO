@@ -262,6 +262,9 @@ def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
     return named and (receipt["domain_id"], receipt["owner"]) != expect
 
 
+_UNREPAIRABLE_DRIFT = frozenset({"htaccess_content"})
+
+
 def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must bind to
     receipt: dict[str, Any], expect: tuple[str, str], identity: str, domain: str, operation: str, profile: str
 ) -> bool:
@@ -272,6 +275,8 @@ def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must b
         and receipt["drift"]
         # Each drift entry names a control, as the node writes them ("shell", "php_pool"; a site may prefix its id).
         and all(re.fullmatch(r"(?:[0-9]{1,20}:)?[a-z_]{1,40}", entry) for entry in receipt["drift"])
+        # Restored .htaccess content that asks for more than the baseline: every converge refuses it, after other writes.
+        and not any(entry.rpartition(":")[2] in _UNREPAIRABLE_DRIFT for entry in receipt["drift"])
         and receipt["home"].startswith("/")
         and receipt["error"] == ""
         and (receipt["domain_id"], receipt["owner"]) == expect
