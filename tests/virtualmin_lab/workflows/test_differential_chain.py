@@ -17,7 +17,7 @@ from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
 from apps.provisioning.virtualmin_gateway import listing_enabled
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.provisioning.virtualmin_service import VirtualminBackupManagementService
-from tests.virtualmin_lab.workflows.harness import Bench, DomainData
+from tests.virtualmin_lab.workflows.harness import Bench, DomainData, mark_configuration
 
 DOMAIN = "wfchain.example.com"
 
@@ -42,7 +42,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     data.write("keep.txt", "keep")
     data.write("change.txt", "v0")
     data.write("delete-me.txt", "gone soon")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "base config at backup"})
+    mark_configuration(lab, DOMAIN, "base-config-at-backup@example.test")
     bench.clear_queue()
     admitted = management.take_base_backup(account, initiated_by="workflow")
     assert admitted.is_ok(), admitted
@@ -61,7 +61,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     data.write("change.txt", "v1")
     data.write("added.txt", "added")
     data.remove("delete-me.txt")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "differential config at backup"})
+    mark_configuration(lab, DOMAIN, "differential-config-at-backup@example.test")
     bench.clear_queue()
     admitted = management.take_differential_backup(account, initiated_by="workflow")
     assert admitted.is_ok(), admitted
@@ -86,7 +86,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     # Damage, then restore the pair. It takes the domain offline behind a write barrier (proved in check 4d).
     data.write("change.txt", "damaged")
     data.remove("added.txt")
-    lab.quiet("modify-domain", {"domain": DOMAIN, "desc": "config after both backups"})
+    mark_configuration(lab, DOMAIN, "config-after-both-backups@example.test")
     bench.clear_queue()
     admitted = management.create_pair_restore_job(
         extended, base.result["backup_id"], diff.result["backup_id"], force_restore=True, initiated_by="workflow"
@@ -108,7 +108,7 @@ def test_base_differential_and_pair_restore(bench: Bench, account: VirtualminAcc
     assert data.read("added.txt") == "added"
     assert data.read("keep.txt") == "keep"
     assert data.read("delete-me.txt") == "gone soon"
-    assert lab.domain_values(DOMAIN)["description"] == ["differential config at backup"]
+    assert lab.domain_values(DOMAIN)["contact_address"] == ["differential-config-at-backup@example.test"]
     # The reconcile queued when the pair ended is the only writer of the enabled state (ADR-0051).
     assert "reconcile_virtualmin_service_state" in [run.name for run in runs]
     assert listing_enabled(lab.domain_values(DOMAIN)) is True

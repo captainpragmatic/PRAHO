@@ -79,6 +79,9 @@ def mixed_source() -> Iterator[MixedSource]:
             recovery_seed="component-contract-fixture",
             disk_quota_mb=1024,
             bandwidth_quota_mb=10240,
+            # A real import was never hardened, so it never declared the seed field. Its selected profile is only the
+            # model default and says nothing about the node, so the field is left out here.
+            seed_field=False,
         )
         parameters.update({"mail": "", "dns": ""})
         assert_accepted(lab.quiet("create-domain", parameters, timeout_seconds=180))

@@ -224,6 +224,24 @@ class CompensationTests(MigrationTtlCase):
         self.assertIsNone(hostname.previous_ttl)
         self.assertEqual(self._provider_ttls(hostname), {"A": ORIGINAL_TTL, "AAAA": ORIGINAL_TTL})
 
+    def test_a_rollback_logs_the_reason_it_rolled_back(self) -> None:
+        # A scheduled lab run that rolls back must name its own cause in the log, not only in the database.
+        migration, token = self._held("backing_up")
+
+        with (
+            patch.object(
+                VirtualminMigrationService,
+                "_command",
+                side_effect=DefiniteMigrationFailureError("restore-domain rejected: Custom field x does not exist"),
+            ),
+            self.assertLogs("apps.provisioning.virtualmin_migration_service", "WARNING") as logs,
+        ):
+            VirtualminMigrationService().execute(migration, token)
+
+        rollback = [line for line in logs.output if "Rollback: migration" in line]
+        self.assertEqual(len(rollback), 1, logs.output)
+        self.assertIn("restore-domain rejected: Custom field x does not exist", rollback[0])
+
     def test_a_legacy_rollback_never_touches_dns(self) -> None:
         migration, token = self._held("backing_up")
 

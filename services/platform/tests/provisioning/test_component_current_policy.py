@@ -37,6 +37,8 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
                 },
             },
         )
+        # The committed target's tenant receipt answers for its own native account.
+        self.pinned = {"domain_id": "987654321", "owner": self.account.virtualmin_username, "sites": ["987654321"]}
         self.account.server = self.target
         self.account.save(update_fields=["server"])
         type(self.service).objects.filter(pk=self.service.pk).update(status="suspended")
@@ -113,7 +115,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
 
         with (
             patch.object(migration_enabled_state, "current_policy", side_effect=release_after_first_read),
-            tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node,
+            tenant_node(**self.pinned, verified=False, drift=["987654321:htaccess"], error="") as node,
             patch("apps.provisioning.virtualmin_migration_service._reconcile_after_migration", side_effect=follow_up),
         ):
             result = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
@@ -205,7 +207,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
             return checked
 
         with (
-            tenant_node(domain_id="987654321", sites=["987654321"]),
+            tenant_node(**self.pinned),
             patch.object(migration_enabled_state, "_check_target_tenancy", side_effect=refusal_lands_after_the_pass),
             patch("apps.provisioning.virtualmin_tasks.schedule") as recheck,
         ):
@@ -274,7 +276,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
     def test_a_target_the_node_could_not_judge_yet_is_left_as_it_is_and_checked_again(self):
         type(self.service).objects.filter(pk=self.service.pk).update(status="active")
         with (
-            tenant_node(verified=False, error="Busy: a native operation still holds x"),
+            tenant_node(**self.pinned, verified=False, error="Busy: a native operation still holds x"),
             patch("apps.provisioning.virtualmin_tasks.schedule") as scheduled,
             self.captureOnCommitCallbacks(execute=True),
         ):
@@ -290,6 +292,16 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.account.refresh_from_db()
         self.assertNotEqual(self.account.status, "suspended")
 
+    def test_a_receipt_for_another_native_account_never_enables_the_committed_target(self):
+        reconcile_committed_target(str(self.service.pk), task_budget_seconds=600)
+        self.assertFalse(self.remote["enabled"])
+        type(self.service).objects.filter(pk=self.service.pk).update(status="active")
+        with tenant_node():  # a valid, verified receipt, for native account 1001
+            refused = reconcile_committed_target(str(self.service.pk), task_budget_seconds=600 + TENANT_VERIFY_TIMEOUT)
+        self.assertFalse(refused["success"])
+        self.assertIn("names another native account", refused["error"])
+        self.assertFalse(self.remote["enabled"])
+
     def test_a_released_hold_never_enables_a_target_that_drifted_meanwhile(self):
         # The service was held (target disabled); the hold is released after the target drifted. Every enable is
         # judged read-only first, as at activation, and a refusal keeps it off and releases the lease.
@@ -297,16 +309,16 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         self.assertFalse(self.remote["enabled"])
         type(self.service).objects.filter(pk=self.service.pk).update(status="active")
         budget = 600 + TENANT_VERIFY_TIMEOUT
-        with tenant_node(verified=False, drift=["987654321:htaccess"], error="") as node:
+        with tenant_node(**self.pinned, verified=False, drift=["987654321:htaccess"], error="") as node:
             refused = reconcile_committed_target(str(self.service.pk), task_budget_seconds=budget)
         self.assertFalse(refused["success"])
-        self.assertIn("did not converge", refused["error"])
+        self.assertIn("drifts from the tenant baseline", refused["error"])
         self.assertEqual(node.call_args.kwargs, {"converge": False})
         self.assertFalse(self.remote["enabled"])
         self.migration.refresh_from_db()
         self.assertIsNone(self.migration.lease_token)
         # Once the node verifies, the same reconcile enables it.
-        with tenant_node():
+        with tenant_node(**self.pinned):
             enabled = reconcile_committed_target(str(self.service.pk), task_budget_seconds=budget)
         self.assertEqual(enabled, {"success": True, "action": "migration_policy", "enabled": True})
         self.assertTrue(self.remote["enabled"])

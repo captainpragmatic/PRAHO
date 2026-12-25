@@ -6,9 +6,12 @@ account and dispatcher logic run unmodified.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -62,7 +65,10 @@ sub write_file {
 sub save_module_config { write_file("$module_config_directory/config", $_[0]); %config = %{$_[0]}; }
 sub read_file_contents { open(my $f, '<', $_[0]) or return undef; local $/; return <$f>; }
 sub lock_file { open(my $l, '>>', "$root/locks") or die; print $l "lock $_[0]\n"; close $l; }
-sub unlock_file { open(my $l, '>>', "$root/locks") or die; print $l "unlock $_[0]\n"; close $l; }
+sub unlock_file {
+    open(my $l, '>>', "$root/locks") or die; print $l "unlock $_[0]\n"; close $l;
+    main::fake_drop_lock($_[0]) if -e "$root/real-locks";
+}
 sub list_custom_fields {
     my @rv;
     open(my $f, '<', $custom_fields_file) or return ();
@@ -86,19 +92,73 @@ sub list_domains {
     opendir(my $dir, $domains_dir) or return ();
     return map { get_domain($_) } sort grep { /^\d+$/ } readdir($dir);
 }
+# Webmin's lock_file, for a test that needs real contention: wait while a live process holds the file, then hold it.
+sub main::fake_take_lock {
+    my ($file) = @_;
+    my $until = time() + 10;
+    while (open(my $l, '<', "$file.lock")) {
+        my $pid = int(<$l> // 0);
+        close $l;
+        last unless $pid && $pid != $$ && kill(0, $pid);
+        die "fixture: still waiting for $file after 10 s\n" if time() >= $until;
+        select(undef, undef, undef, 0.05);
+    }
+    open(my $l, '>', "$file.lock") or die; print $l "$$\n"; close $l;
+    # As Webmin records what this process holds.
+    $main::locked_file_list{$file} = 0;
+}
+sub main::fake_drop_lock {
+    my ($file) = @_;
+    open(my $l, '<', "$file.lock") or return;
+    my $pid = int(<$l> // 0);
+    close $l;
+    unlink("$file.lock") if $pid == $$;
+    delete $main::locked_file_list{$file};
+}
 sub lock_domain {
     my $id = ref($_[0]) ? $_[0]->{'id'} : $_[0];
     # A repair unit's timeout, killing the run in the middle of this account.
     POSIX::_exit(137) if -e "$root/killed-at-$id";
+    if (-e "$root/real-locks") {
+        # Recorded when the repair would block here behind a live holder instead of backing off.
+        # A native operation can take the domain between the repair's look and this call.
+        if (-x "$root/before-lock-domain" && !-e "$root/before-lock-domain-ran") {
+            open(my $r, '>', "$root/before-lock-domain-ran") or die; close $r;
+            system('/bin/sh', "$root/before-lock-domain");
+        }
+        if (open(my $l, '<', "$domains_dir/$id.lock")) {
+            my $pid = int(<$l> // 0);
+            close $l;
+            if ($pid && $pid != $$ && kill(0, $pid)) { open(my $b, '>', "$root/lock-domain-blocked") or die; close $b; }
+        }
+        main::fake_take_lock("$domains_dir/$id");
+    }
     lock_file("$domains_dir/$id");
 }
-sub unlock_domain { unlock_file("$domains_dir/" . (ref($_[0]) ? $_[0]->{'id'} : $_[0])); }
+sub unlock_domain {
+    my $id = ref($_[0]) ? $_[0]->{'id'} : $_[0];
+    main::fake_drop_lock("$domains_dir/$id") if -e "$root/real-locks";
+    unlock_file("$domains_dir/$id");
+}
+
 sub save_domain { write_file("$domains_dir/$_[0]->{'id'}", $_[0]); }
 sub write_file_contents { open(my $f, '>', $_[0]) or die; print $f $_[1]; close $f or die; }
 sub require_apache {}
 # A test can change the tree while the repair waits for the web lock.
-sub obtain_lock_web { system('/bin/sh', "$root/while-waiting") if -x "$root/while-waiting"; }
-sub release_lock_web {}
+sub obtain_lock_web {
+    system('/bin/sh', "$root/while-waiting") if -x "$root/while-waiting";
+    return unless -e "$root/real-locks";
+    main::fake_take_lock("$domains_dir/$_[0]->{'id'}");
+    main::fake_take_lock(get_website_file($_[0]));
+}
+sub release_lock_web {
+    if (-e "$root/real-locks") {
+        main::fake_drop_lock(get_website_file($_[0]));
+        main::fake_drop_lock("$domains_dir/$_[0]->{'id'}");
+    }
+    # A test can start a native operation the moment the repair lets go of its web locks.
+    system('/bin/sh', "$root/after-web-release") if -x "$root/after-web-release";
+}
 sub register_post_action { open(my $l, '>>', "$root/post-actions") or die; print $l "registered\n"; close $l; }
 sub run_post_actions {}
 sub restart_apache {
@@ -156,7 +216,11 @@ sub restart_php_fpm_server {
     return !-e "$root/fpm-fails";
 }
 sub get_domain_cgi_mode { return $_[0]->{'fake_cgi'} || undef; }
-sub save_domain_cgi_mode { my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d); return undef; }
+sub save_domain_cgi_mode {
+    my ($d, $mode) = @_; $d->{'fake_cgi'} = $mode; save_domain($d);
+    system('/bin/sh', "$root/after-cgi-change") if -x "$root/after-cgi-change";
+    return undef;
+}
 sub get_apache_virtual {
     my ($name, $port) = @_;
     my ($d) = grep { $_->{'dom'} eq $name } list_domains();
@@ -204,7 +268,33 @@ read_file("$module_config_directory/config", \%config);
 USERMOD = r"""#!/usr/bin/perl
 use strict; use warnings;
 my $root = $ENV{'PRAHO_NATIVE_FIXTURE'};
-exit(9) if -e "$root/usermod-fails";
+if (-e "$root/usermod-fails") {
+    if (-e "$root/holder-at-failure") {
+        # Another process takes the user database just as this fails, for a reason of its own.
+        my $pid = fork() // die;
+        if (!$pid) { close(STDOUT); close(STDERR); exec('/bin/sleep', '3'); }
+        open(my $l, '>', "$root/etc/passwd.lock") or die; print $l "$pid\n"; close $l;
+    }
+    print STDERR "usermod: user udbf is currently used by process 1\n";
+    exit(9);
+}
+# As shadow does through gettext: its words follow the caller's locale, unless that locale is C.
+sub refusal {
+    my ($db) = @_;
+    my $locale = $ENV{'LC_ALL'} || $ENV{'LC_MESSAGES'} || $ENV{'LANG'} || 'C';
+    return "usermod: cannot lock /etc/$db; try again later.\n" if $locale =~ /\A(?:C|POSIX)(?:\.|\z)/;
+    return "usermod: nu se poate bloca /etc/$db; incercati din nou mai tarziu.\n" if ($ENV{'LANGUAGE'} || $locale) =~ /\Aro/;
+    return "usermod: cannot lock /etc/$db; try again later.\n";
+}
+if (-e "$root/refuse-always") { print STDERR refusal('passwd'); exit(1); }
+# shadow's refusal with no holder left to see: only its own words say the user database was locked.
+if (-e "$root/refuse-at-usermod") { unlink("$root/refuse-at-usermod"); print STDERR refusal('passwd'); exit(1); }
+# As shadow does: a user-database lock file naming a live process (Webmin's lock_file) refuses the change at once.
+for my $db (qw(passwd shadow group gshadow)) {
+    open(my $l, '<', "$root/etc/$db.lock") or next;
+    my $pid = int(<$l> // 0);
+    if ($pid && kill(0, $pid)) { print STDERR refusal($db); exit(1); }
+}
 if (-e "$root/event-during-repair") { open(my $m, '>', "$root/tenant/dirty/" . `cat $root/event-during-repair`) or die; close $m; }
 my ($flag, $value, $user) = @ARGV;
 my $field = $flag eq '-s' ? 6 : $flag eq '-c' ? 4 : die "unsupported flag\n";
@@ -224,6 +314,10 @@ PASSWD_LOOKUP = r"""sub tenant_user {
     }
     return [];
 }"""
+
+
+# An idle budget an interleaving test can finish in on a loaded machine.
+SLOW = {"FAKE_IDLE_SECONDS": "10"}
 
 
 class TenantPolicyProgramTests(SimpleTestCase):
@@ -311,13 +405,17 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/var/lib/praho/tenant": str(self.root / "tenant"),
             "/var/lib/praho/usage/lock": str(self.root / "usage/lock"),
             "/usr/local/libexec/praho-usage-hook": str(self.hook),
-            "/usr/sbin/usermod": str(usermod),
             "/usr/bin/systemctl": str(systemctl),
             "/usr/sbin/apache2ctl": str(apachectl),
             "/var/lib/praho/component-fences": str(self.root / "fences"),
             "/var/lib/praho/component-targets": str(self.root / "component-targets"),
             "/var/lib/praho/component-web-fences": str(self.root / "web-fences"),
-            "my $idle_seconds = 180;": "my $idle_seconds = 2;",
+            # Short by default, so a Busy test is quick; an interleaving test that must finish takes a longer budget.
+            "my $idle_seconds = 180;": "my $idle_seconds = $ENV{'FAKE_IDLE_SECONDS'} // 2;",
+            "my $pending_seconds = 240;": "my $pending_seconds = $ENV{'FAKE_PENDING_SECONDS'} // 240;",
+            "my $pending_floor = 10;": "my $pending_floor = $ENV{'FAKE_PENDING_FLOOR'} // 10;",
+            "my $lock_try_seconds = 3;": "my $lock_try_seconds = $ENV{'FAKE_LOCK_TRY'} // 3;",
+            "my $user_db_dir = '/etc';": f"my $user_db_dir = '{self.root}/etc';",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
             "@info && Fcntl::S_ISDIR($info[2]) && $info[4] == $owner->[2] ? 1 : 0;": "1;",
@@ -388,8 +486,9 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "chown(0, tenant_log_gid": "chown($<, tenant_log_gid",
             "sub tenant_user { my ($domain) = @_; return [getpwnam($domain->{'user'})]; }": PASSWD_LOOKUP,
         }
-        for original, replacement in replacements.items():
-            self.assertIn(original, source)
+        # Earlier versions of the program ran usermod; its substitute (not asserted) lets these tests judge them too.
+        for original, replacement in [*replacements.items(), ("/usr/sbin/usermod", str(usermod))]:
+            self.assertTrue(original in source or original == "/usr/sbin/usermod", original)
             source = source.replace(original, replacement)
         (self.native / "virtual-server-lib.pl").write_text(NATIVE)
         self.program = self.root / "tenant.pl"
@@ -1595,6 +1694,386 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.run_program("converge", "144").returncode, 0)
         self.assertEqual(self.passwd("iotb")[6], "/bin/false")
 
+    def test_a_repair_waits_for_a_native_user_database_lock(self) -> None:
+        # A restore still writing the user database holds Webmin's /etc/passwd lock; the repair waits for it.
+        self.account("148", "udbw", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        # A detached holder that lets go a second later; as this test's own child it would linger as a zombie.
+        holder = subprocess.run(
+            ["/bin/sh", "-c", "/bin/sleep 1 >/dev/null 2>&1 & echo $!"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        (self.root / "etc/shadow.lock").write_text(f"{holder}\n")
+        result = self.run_program("converge", "148")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbw")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/148").exists())
+
+    def test_every_busy_the_program_reports_is_retried_by_platform(self) -> None:
+        # A Busy receipt is transient; a wording the classifier does not know would refuse the account for good.
+        from apps.provisioning.tenant_verification import is_transient_receipt  # noqa: PLC0415 -- test-only import
+
+        messages = re.findall(r'die "(Busy: [^"$\\]*)', SOURCE.read_text())
+        self.assertGreaterEqual(len(messages), 2)
+        for message in messages:
+            self.assertTrue(is_transient_receipt({"verified": False, "error": message}), message)
+
+    def test_a_restore_holding_the_user_database_and_waiting_for_the_domain_finishes(self) -> None:
+        # A restore creating the owner takes the user database, then the domain lock: the other order from the helper
+        # above. It starts after the repair's idle check, while the repair works on the vhost. Both must finish.
+        self.account("155", "udbx", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbx")
+        self.vhost("155", dirs=[], scriptalias=[])
+        (self.root / "etc").mkdir()
+        (self.root / "real-locks").write_text("")
+        restore = self.root / "fake-restore"
+        take = (
+            'while [ -s "$1.lock" ] && p=$(cat "$1.lock") && [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; do sleep 0.05; done;'
+            ' echo $$ > "$1.lock"'
+        )
+        restore.write_text(
+            f"#!/bin/sh\ntake() {{ {take}; }}\n"
+            f'take "{self.root}/etc/passwd"\n'
+            "sleep 0.3\n"
+            f'take "{self.native}/domains/155"\n'
+            f'rm -f "{self.native}/domains/155.lock" "{self.root}/etc/passwd.lock"\n'
+            f'touch "{self.root}/restore-done"\n'
+        )
+        restore.chmod(0o755)
+        hook = self.root / "while-waiting"
+        hook.write_text(
+            f'#!/bin/sh\n[ -e "{self.root}/restore-started" ] && exit 0\ntouch "{self.root}/restore-started"\n'
+            f'"{restore}" >/dev/null 2>&1 &\n'
+            # Long enough for the restore to take the user-database lock when it is free.
+            "sleep 0.2\n"
+        )
+        hook.chmod(0o755)
+        started = time.monotonic()
+        result = self.run_program("converge", "155", env=SLOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbx")[6], "/bin/false")
+        deadline = time.monotonic() + 12
+        while not (self.root / "restore-done").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.root / "restore-done").exists(), "the restore never finished")
+        self.assertLess(time.monotonic() - started, 15)
+
+    def _script(self, name: str, body: str) -> Path:
+        path = self.root / name
+        path.write_text("#!/bin/sh\ntake() { while [ -s \"$1.lock\" ] && p=$(cat \"$1.lock\") && [ \"$p\" != $$ ] && kill -0 \"$p\" 2>/dev/null; do sleep 0.05; done; echo $$ > \"$1.lock\"; }\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def _start_during_vhost_work(self, script: Path) -> None:
+        # Starts once, from inside the repair's web lock step: after its idle check, while it works on the vhost.
+        self._script("while-waiting", f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n"{script}" >/dev/null 2>&1 &\nsleep 0.2\n')
+
+    def _finished(self, marker: str, seconds: float = 8) -> bool:
+        deadline = time.monotonic() + seconds
+        while not (self.root / marker).exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return (self.root / marker).exists()
+
+    def test_a_helper_holding_the_domain_and_waiting_for_the_user_database_finishes(self) -> None:
+        # PRAHO's recovery helper, like Virtualmin's obtain_lock_unix, takes the domain lock, then the user database.
+        self.account("159", "udbk", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbk")
+        self.vhost("159", dirs=[], scriptalias=[])
+        (self.root / "etc").mkdir()
+        (self.root / "real-locks").write_text("")
+        helper = self._script(
+            "fake-helper",
+            f'take "{self.native}/domains/159"\nsleep 0.3\ntake "{self.root}/etc/passwd"\n'
+            f'rm -f "{self.root}/etc/passwd.lock" "{self.native}/domains/159.lock"\ntouch "{self.root}/helper-done"\n',
+        )
+        self._start_during_vhost_work(helper)
+        started = time.monotonic()
+        result = self.run_program("converge", "159", env=SLOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbk")[6], "/bin/false")
+        self.assertTrue(self._finished("helper-done"), "the helper never finished")
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_repair_that_finds_the_domain_held_after_its_vhost_work_waits_holding_nothing(self) -> None:
+        # The owner is already converged; only the vhost drifts. The domain is taken the moment the repair lets go of
+        # its web locks, so the owner step finds it held: the repair backs off holding nothing, never blocks in
+        # lock_domain, and still reports the vhost repair it made before the back-off.
+        self.account("160", "udbn", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbn")
+        vhost = self.vhost("160", dirs=["/home/udbn/cgi-bin"], scriptalias=[])
+        (self.root / "real-locks").write_text("")
+        holder = self._script(
+            "domain-holder",
+            f'take "{self.native}/domains/160"\ntouch "{self.root}/domain-taken"\n'
+            f'i=0; while [ $i -lt 8 ]; do [ -e "{vhost}.lock" ] && touch "{self.root}/held-vhost-while-waiting"; sleep 0.05; i=$((i+1)); done\n'
+            f'rm -f "{self.native}/domains/160.lock"\ntouch "{self.root}/holder-done"\n',
+        )
+        self._script(
+            "after-web-release",
+            f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n"{holder}" >/dev/null 2>&1 &\n'
+            f'while [ ! -e "{self.root}/domain-taken" ]; do sleep 0.01; done\n',
+        )
+        result = self.run_program("converge", "160", env=SLOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self._finished("holder-done"))
+        self.assertFalse((self.root / "lock-domain-blocked").exists(), "the repair blocked in lock_domain")
+        self.assertFalse((self.root / "held-vhost-while-waiting").exists())
+        self.assertRegex(result.stdout, r"PRAHO_TENANT_CONVERGED 160 changed=[1-9]")
+        self.assertIn("PRAHO_TENANT_CONVERGED 160 changed=0", self.run_program("converge", "160", env=SLOW).stdout)
+
+    def test_contention_after_a_cgi_repair_leaves_no_pending_reload(self) -> None:
+        # CGI is turned off (a pending Apache reload), then the site's domain is taken and kept past the budget: Busy,
+        # with the reload already applied, so the node's report never reads the busy account as a broken control.
+        self.account("163", "udbp", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbp", fake_cgi="fcgiwrap")
+        self.vhost("163", dirs=[], scriptalias=[])
+        (self.root / "real-locks").write_text("")
+        lock = self.native / "domains/163.lock"
+        holder = self._script("domain-holder", f'take "{self.native}/domains/163"\nexec sleep 30\n')
+        # The CGI change runs under the site's web locks; the native operation takes the domain the moment they are
+        # given back.
+        self._script(
+            "after-web-release",
+            f'[ -e "{self.root}/released" ] && exit 0\ntouch "{self.root}/released"\n'
+            f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{lock}" ]; do sleep 0.01; done\n',
+        )
+
+        def stop_holder() -> None:
+            if lock.exists() and lock.read_text().strip().isdigit():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(lock.read_text().strip()), signal.SIGKILL)
+
+        self.addCleanup(stop_holder)
+        busy = self.run_program("converge", "163")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+        self.assertIn("reload", (self.root / "reloads").read_text())
+        self.assertTrue((self.root / "tenant/failed/163").exists())
+    def _kill_holder(self, lock: Path) -> None:
+        def stop() -> None:
+            if lock.exists() and lock.read_text().strip().isdigit():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(lock.read_text().strip()), signal.SIGKILL)
+
+        self.addCleanup(stop)
+
+    def test_a_vhost_lock_taken_after_the_look_ends_the_attempt_and_gives_back_the_domain(self) -> None:
+        # A native operation takes the site's vhost in the instant between the repair's look and Virtualmin's
+        # obtain_lock_web, which then holds the domain while it waits for the vhost: a circular wait with an
+        # operation that holds the vhost (or httpd.conf) and wants the domain. The bounded acquire ends the attempt
+        # as Contended and gives the domain back, so the repair never waits inside Webmin.
+        self.account("165", "udbv", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbv")
+        self.vhost("165", dirs=["/home/udbv/cgi-bin"], scriptalias=[])
+        (self.root / "real-locks").write_text("")
+        vhost_lock = self.root / "vhosts/165-80.json.lock"
+        holder = self._script("vhost-holder", f'take "{self.root}/vhosts/165-80.json"\nexec sleep 30\n')
+        self._script(
+            "while-waiting",
+            f'[ -e "{self.root}/started" ] && exit 0\ntouch "{self.root}/started"\n'
+            f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{vhost_lock}" ]; do sleep 0.01; done\n',
+        )
+        self._kill_holder(vhost_lock)
+        started = time.monotonic()
+        busy = self.run_program("converge", "165", env={"FAKE_LOCK_TRY": "0.5", "FAKE_IDLE_SECONDS": "2"})
+        self.assertLess(time.monotonic() - started, 6, busy.stderr)
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertNotIn("still waiting", busy.stderr)
+        # The domain the timed-out acquire had already taken was given back.
+        self.assertIn(f"unlock {self.native}/domains/165", (self.root / "locks").read_text())
+
+    def test_a_domain_lock_taken_after_the_look_ends_the_attempt_instead_of_blocking(self) -> None:
+        self.account("166", "udbw", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "real-locks").write_text("")
+        domain_lock = self.native / "domains/166.lock"
+        holder = self._script("domain-holder", f'take "{self.native}/domains/166"\nexec sleep 30\n')
+        self._script("before-lock-domain", f'"{holder}" >/dev/null 2>&1 &\nwhile [ ! -s "{domain_lock}" ]; do sleep 0.01; done\n')
+        self._kill_holder(domain_lock)
+        started = time.monotonic()
+        busy = self.run_program("converge", "166", env={"FAKE_LOCK_TRY": "0.5", "FAKE_IDLE_SECONDS": "2"})
+        self.assertLess(time.monotonic() - started, 6, busy.stderr)
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertNotIn("still waiting", busy.stderr)
+        self.assertEqual(self.passwd("udbw")[6], "/bin/bash")
+
+    def test_an_owner_changed_under_the_web_lock_leaves_the_site_untouched(self) -> None:
+        self.account("164", "udbu", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbu")
+        vhost = self.vhost("164", dirs=["/home/udbu/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        # Runs inside the web lock step, after the account-wide inspection: the owner's UID changes under its name.
+        self._script(
+            "while-waiting",
+            f'sed "s/^udbu:x:1001:/udbu:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new" && mv "{self.root}/passwd.new" "{self.root}/passwd"\n',
+        )
+        refused = self.run_program("converge", "164")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
+    def test_an_owner_changed_while_the_cgi_locks_are_taken_leaves_cgi_untouched(self) -> None:
+        self.account("167", "udbc", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbc", fake_cgi="fcgiwrap")
+        self.vhost("167", dirs=[], scriptalias=[])
+        # Runs inside the web lock step the CGI change takes first: the owner's UID changes under its name.
+        self._script(
+            "while-waiting",
+            f'sed "s/^udbc:x:1001:/udbc:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new" && mv "{self.root}/passwd.new" "{self.root}/passwd"\n',
+        )
+        refused = self.run_program("converge", "167")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        # Judged again under the locks, before anything changes: CGI stays as it was and no reload is left pending.
+        self.assertEqual(self.domain("167")["fake_cgi"], "fcgiwrap")
+        self.assertFalse((self.root / "tenant/apache-reload-pending").exists())
+
+    def test_an_account_record_whose_uid_changed_leaves_the_site_untouched(self) -> None:
+        # The account's own record changes identity while passwd still holds the old one: refused before any edit.
+        self.account("168", "udbm", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbm")
+        vhost = self.vhost("168", dirs=["/home/udbm/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        record = self.native / "domains/168"
+        self._script("while-waiting", f'sed "s/^uid=1001$/uid=2002/" "{record}" > "{record}.new" && mv "{record}.new" "{record}"\n')
+        refused = self.run_program("converge", "168")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
+    def test_an_account_that_stops_being_a_unix_account_mid_repair_leaves_the_site_untouched(self) -> None:
+        self.account("169", "udbz", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbz")
+        vhost = self.vhost("169", dirs=["/home/udbz/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        record = self.native / "domains/169"
+        self._script("while-waiting", f'sed "s/^unix=1$/unix=0/" "{record}" > "{record}.new" && mv "{record}.new" "{record}"\n')
+        refused = self.run_program("converge", "169")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no longer a top-level Unix account", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+
+    def test_a_lock_refusal_that_never_ends_is_a_recorded_busy_failure(self) -> None:
+        self.account("165", "udbr", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "refuse-always").write_text("")
+        started = time.monotonic()
+        busy = self.run_program("converge", "165")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertTrue((self.root / "tenant/failed/165").exists())
+
+    def test_a_holder_appearing_as_usermod_fails_keeps_usermods_own_reason(self) -> None:
+        self.account("166", "udbf", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        (self.root / "usermod-fails").write_text("")
+        (self.root / "holder-at-failure").write_text("")
+        self.assertNotEqual(self.run_program("converge", "166").returncode, 0)
+        recorded = (self.root / "tenant/failed/166").read_text()
+        self.assertIn("(status 9)", recorded)
+        self.assertNotIn("Busy", recorded)
+    def test_an_owner_changed_while_the_repair_waited_leaves_the_site_untouched(self) -> None:
+        # The holder changes the owner's UID before it lets go: the attempt judges the owner after its wait, before
+        # any site change.
+        self.account("158", "udbo", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbo")
+        vhost = self.vhost("158", dirs=["/home/udbo/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        (self.root / "etc").mkdir()
+        writer = self._script(
+            "uid-writer",
+            f'echo $$ > "{self.root}/etc/passwd.lock"\nsleep 0.5\n'
+            f'sed "s/^udbo:x:1001:/udbo:x:2002:/" "{self.root}/passwd" > "{self.root}/passwd.new"'
+            f' && mv "{self.root}/passwd.new" "{self.root}/passwd"\nrm -f "{self.root}/etc/passwd.lock"\n',
+        )
+        subprocess.run(["/bin/sh", "-c", f'"{writer}" >/dev/null 2>&1 &'], check=True)  # noqa: S603 -- a script this test wrote
+        deadline = time.monotonic() + 2
+        while not (self.root / "etc/passwd.lock").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        refused = self.run_program("converge", "158")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("owner identity does not match", refused.stderr)
+        self.assertEqual(vhost.read_text(), before)
+        self.assertFalse((self.root / "usermod-calls").exists())
+        self.assertTrue((self.root / "tenant/failed/158").exists())
+
+    def test_shadows_lock_refusal_alone_is_retried_not_recorded(self) -> None:
+        self.account("161", "udbq", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "refuse-at-usermod").write_text("")
+        result = self.run_program("converge", "161")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbq")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/161").exists())
+
+    def test_shadows_lock_refusal_is_recognised_whatever_the_callers_locale(self) -> None:
+        self.account("163", "udbl", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "refuse-at-usermod").write_text("")
+        romanian = {"LC_ALL": "ro_RO.UTF-8", "LC_MESSAGES": "ro_RO.UTF-8", "LANG": "ro_RO.UTF-8", "LANGUAGE": "ro"}
+        result = self.run_program("converge", "163", env=romanian)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwd("udbl")[6], "/bin/false")
+        self.assertFalse((self.root / "tenant/failed/163").exists())
+
+    def test_a_usermod_failure_records_its_decoded_status_and_words(self) -> None:
+        self.account("162", "udbf", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "usermod-fails").write_text("")
+        self.assertNotEqual(self.run_program("converge", "162").returncode, 0)
+        recorded = (self.root / "tenant/failed/162").read_text()
+        self.assertIn("(status 9)", recorded)
+        self.assertIn("is currently used by process 1", recorded)
+
+    def test_a_stale_user_database_lock_does_not_stall_the_repair(self) -> None:
+        self.account("157", "udbs", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        (self.root / "etc/passwd.lock").write_text(f"{gone.pid}\n")
+        started = time.monotonic()
+        result = self.run_program("converge", "157")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(self.passwd("udbs")[6], "/bin/false")
+
+    def test_a_user_database_lock_holds_the_whole_repair_not_only_usermod(self) -> None:
+        # The owner is already converged; only the vhost has work. A restore creating the user still holds the account.
+        self.account("154", "udbv", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", dir="1", home="/home/udbv")
+        vhost = self.vhost("154", dirs=["/home/udbv/cgi-bin"], scriptalias=[])
+        before = vhost.read_text()
+        (self.root / "etc").mkdir()
+        holder = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(holder.kill)
+        (self.root / "etc/group.lock").write_text(f"{holder.pid}\n")
+        busy = self.run_program("converge", "154")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        self.assertEqual(vhost.read_text(), before)
+        self.assertTrue((self.root / "tenant/failed/154").exists())
+
+    def test_a_user_database_lock_that_outlasts_the_wait_is_a_recorded_busy_failure(self) -> None:
+        self.account("150", "udbh", login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+        (self.root / "etc").mkdir()
+        holder = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(holder.kill)
+        (self.root / "etc/passwd.lock").write_text(f"{holder.pid}\n")
+        busy = self.run_program("converge", "150")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Busy", busy.stderr)
+        # Still a durable failure: the account stays unconverged and is reported, never silently skipped.
+        self.assertEqual(self.passwd("udbh")[6], "/bin/bash")
+        self.assertTrue((self.root / "tenant/failed/150").exists())
+
+    def test_a_pending_run_leaves_an_account_it_cannot_finish_in_time_queued_and_untouched(self) -> None:
+        # Two accounts, both contended for the whole run: the first spends the run's budget and is a recorded Busy
+        # failure; the second is never started and stays queued for the next run, so the run ends inside its unit's
+        # timeout instead of being killed in the middle of an account.
+        for account_id, user in (("170", "pdla"), ("171", "pdlb")):
+            self.account(account_id, user, login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+            self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": account_id})
+        (self.root / "etc").mkdir()
+        holder = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(holder.kill)
+        (self.root / "etc/passwd.lock").write_text(f"{holder.pid}\n")
+        started = time.monotonic()
+        result = self.run_program("converge-pending", env={"FAKE_IDLE_SECONDS": "2", "FAKE_PENDING_SECONDS": "2", "FAKE_PENDING_FLOOR": "0.5"})
+        self.assertLess(time.monotonic() - started, 3.5, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.root / "tenant/failed/170").exists())
+        self.assertFalse((self.root / "tenant/failed/171").exists())
+        self.assertTrue((self.root / "tenant/dirty/171").exists())
+        self.assertFalse((self.root / "tenant/processing/171").exists())
+        self.assertEqual((self.passwd("pdla")[6], self.passwd("pdlb")[6]), ("/bin/bash", "/bin/bash"))
+
     def test_a_home_outside_the_owner_never_becomes_an_open_basedir(self) -> None:
         self.account("145", "kapb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapb", pool=False)
         self.vhost("145", dirs=[], scriptalias=[])
@@ -2381,7 +2860,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         result = self.run_program("check-account", self.domain("189")["dom"], "op-c", self.NODE)
         evidence = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         self.assertIs(evidence["verified"], False)
-        self.assertIn("htaccess", evidence["drift"])
+        # Named apart from a wide vhost override: no converge can repair restored content, so Platform never tries one.
+        self.assertEqual(evidence["drift"], ["htaccess_content"])
         self.assertFalse((self.root / "tenant/failed/189").exists())
 
     def test_check_account_reports_a_pending_reload_and_leaves_it_for_a_repair(self) -> None:

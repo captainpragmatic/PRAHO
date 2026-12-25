@@ -560,6 +560,11 @@ def test_real_component_worker_uses_consumed_approval_and_preserves_imported_mai
                 return
             account.refresh_from_db()
             assert account.server_id == target_server.pk
+            # Activated disabled, converged by the node and enabled only after its verify: no review, no hold.
+            assert migration.barrier_state["component_target_activation_enabled"] is False
+            assert migration.barrier_state["component_target_activation_intended"] is True
+            assert migration.barrier_state["component_target_activation_complete"] is True
+            assert account.tenant_hold_reason == ""
             assert migration.component_approval_id == approval.pk
             assert migration.component_source_obligation.source_server_id == source.server.pk
             assert not hasattr(migration.component_source_obligation, "release")
@@ -593,6 +598,18 @@ print('retained_native_services_verified')
             )
             assert json.loads(public)["proof"] == "selected-sql-and-php"
             assert json.loads(public)["rows"] == 1
+            # What serves after Virtualmin's enable (which restores what its disable saved) still verifies, read-only
+            # and pinned to the target's native id and owner.
+            from apps.provisioning.tenant_verification import verify_account_tenancy  # noqa: PLC0415
+
+            served = verify_account_tenancy(
+                target_server,
+                account.domain,
+                f"{migration.pk}-served",
+                converge=False,
+                expect=(str(migration.barrier_state["target_domain_id"]), account.virtualmin_username),
+            )
+            assert served.is_ok(), served
             assert json.loads(public)["uid"] == int(target.exec("id", "-u", mixed_source.owner).strip()) > 0
             # Explicitly advance only the disposable fixture retention deadline;
             # fresh real authority/cache observations still gate the actual worker.
