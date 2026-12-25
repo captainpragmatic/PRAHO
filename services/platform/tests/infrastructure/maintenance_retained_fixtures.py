@@ -31,7 +31,11 @@ from tests.infrastructure.maintenance_component_fixtures import MaintenanceCompo
 class RetainedMaintenanceFixture(MaintenanceComponentFixture):
     def setUp(self) -> None:
         super().setUp()
-        answer_tenant_verification(self)  # a converged tenant node answers lifecycle verify calls (ADR-0078)
+        # A converged tenant node answers lifecycle verify calls (ADR-0078), for the moved website's own native account:
+        # the component activation's checks are pinned to the target's domain id and owner.
+        answer_tenant_verification(
+            self, domain_id="987654321", owner=self.account.virtualmin_username, sites=["987654321"]
+        )
         self.customer.primary_email = "retained-maintenance@example.test"
         self.customer.save(update_fields=["primary_email"])
         import_module("apps.infrastructure.migrations.0008_node_maintenance_templates").seed_templates(
