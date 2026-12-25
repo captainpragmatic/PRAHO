@@ -608,6 +608,53 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.migration.refresh_from_db()
         self.assertTrue(self.migration.barrier_state["component_target_activation_complete"])
 
+    def test_an_enable_whose_reply_is_lost_is_switched_off_and_held(self):
+        # The node enabled the site, but its reply never arrived: it may serve, so it is contained like a refusal.
+        self._activating()
+        order, calls = [], []
+
+        def lost_after_enabling(_migration, _token, action, *, enabled=None):
+            order.append((action, enabled))
+            if action == "target_policy" and enabled:
+                raise RuntimeError("Component action reply lost")
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=lost_after_enabling),
+            self._node_in_turn([], calls),
+            self.assertRaisesMessage(ValueError, "Component action reply lost"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.migration.refresh_from_db()
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_an_enable_followed_by_a_policy_that_keeps_changing_is_switched_off_and_deferred(self):
+        from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
+
+        self._activating()
+        order, calls = [], []
+
+        def enabled_then_deferred(_migration, _token, action, *, enabled=None):
+            order.append((action, enabled))
+            if action == "target_policy" and enabled:
+                raise MigrationDeferredError(timezone.now(), "Hosting policy changed during component activation")
+            return {"target_domain_id": "987654321", "phase": "active"}
+
+        with (
+            patch("apps.provisioning.component_migration_worker.run_target_operation", side_effect=enabled_then_deferred),
+            self._node_in_turn([], calls),
+            self.assertRaises(MigrationDeferredError),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(order[-1], ("target_policy", False))
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.tenant_hold_reason, "")
+        self.assertEqual(self.account.status, "suspended")
+
     def test_an_enabled_target_the_node_could_not_judge_yet_is_switched_off_and_deferred(self):
         from apps.provisioning.virtualmin_migration_service import MigrationDeferredError  # noqa: PLC0415
 

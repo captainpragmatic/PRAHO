@@ -59,6 +59,9 @@ def _forward_only(migration: VirtualminMigration) -> bool:
 class ComponentMigrationWorker(VirtualminMigrationService):
     """Every remote mutation has its own native identity receipt and current lease guard."""
 
+    # Set once an activation's guarded policy step has sent an enable, whatever its reply.
+    _enable_issued = False
+
     def _state(self, migration: VirtualminMigration, token: UUID, **fields: object) -> None:
         self._store_barrier_state(migration, token, {**migration.barrier_state, **fields})
 
@@ -171,6 +174,8 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                 if current_policy(migration.account) != policy:
                     continue  # a hold that arrived during the check is applied, never the stale enable
             self._move(migration, token, migration.status)
+            # Recorded before the call: an enable whose reply is lost may have switched the site on.
+            self._enable_issued = self._enable_issued or policy.enabled
             run_target_operation(migration, token, "target_policy", enabled=policy.enabled)
             if current_policy(migration.account) == policy:
                 return policy
@@ -216,19 +221,33 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             with activation_guard(migration, token):
                 contained = self._contain_refused_target(migration, token, refusal)
             raise self._refused(refusal, contained=contained)
-        with activation_guard(migration, token):
-            # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
-            late_hold = migration.account.tenant_hold_reason
-            generation = migration.account.tenant_hold_generation
-            if late_hold:
-                # Contained like every other refusal, and committed with the guard: the row then records the disabled
-                # target it is, so the ordinary reconcile enables it only through the gated unsuspend. The hold that
-                # arrived keeps its own reason.
-                contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
-            else:
-                policy = self._converge_policy(migration, token, check_enabled=False)
-                if not policy.enabled:
-                    self._complete_activation(migration, token, policy)
+        self._enable_issued = False
+        try:
+            with activation_guard(migration, token):
+                # Enabled only now, through the guarded policy step, and never past a hold that arrived after the verify.
+                late_hold = migration.account.tenant_hold_reason
+                generation = migration.account.tenant_hold_generation
+                if late_hold:
+                    # Contained like every other refusal, and committed with the guard: the row then records the
+                    # disabled target it is, so the ordinary reconcile enables it only through the gated unsuspend. The
+                    # hold that arrived keeps its own reason.
+                    contained = self._contain_refused_target(migration, token, late_hold, keep_hold=True)
+                else:
+                    policy = self._converge_policy(migration, token, check_enabled=False)
+                    if not policy.enabled:
+                        self._complete_activation(migration, token, policy)
+        except Exception as error:
+            if not self._enable_issued:
+                raise
+            # The enable was sent and its outcome is unknown (a lost or malformed reply, a policy change after it):
+            # the site may serve the restored configuration unjudged, so it is switched off and held, under a fresh
+            # guard, like every other refusal.
+            # A policy that kept changing around the enable is only not judged yet: switched off and deferred.
+            prefix = _TRANSIENT_CHECK if isinstance(error, MigrationDeferredError) else _NOT_VERIFIED
+            refusal = f"{prefix}the outcome of its enable is unknown: {error}"
+            with activation_guard(migration, token):
+                contained = self._contain_refused_target(migration, token, refusal)
+            raise self._refused(refusal, contained=contained) from error
         if late_hold:
             raise self._late_hold(late_hold, contained=contained)
         if policy.enabled:
