@@ -401,6 +401,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
             "/var/lib/praho/component-web-fences": str(self.root / "web-fences"),
             # Short by default, so a Busy test is quick; an interleaving test that must finish takes a longer budget.
             "my $idle_seconds = 180;": "my $idle_seconds = $ENV{'FAKE_IDLE_SECONDS'} // 2;",
+            "my $pending_seconds = 240;": "my $pending_seconds = $ENV{'FAKE_PENDING_SECONDS'} // 240;",
+            "my $pending_floor = 10;": "my $pending_floor = $ENV{'FAKE_PENDING_FLOOR'} // 10;",
             "my $user_db_dir = '/etc';": f"my $user_db_dir = '{self.root}/etc';",
             "/usr/sbin/php-fpm": str(self.root / "php-fpm"),
             # Site homes must be owned by the account; the test's directories belong to the test user.
@@ -1985,6 +1987,27 @@ class TenantPolicyProgramTests(SimpleTestCase):
         # Still a durable failure: the account stays unconverged and is reported, never silently skipped.
         self.assertEqual(self.passwd("udbh")[6], "/bin/bash")
         self.assertTrue((self.root / "tenant/failed/150").exists())
+
+    def test_a_pending_run_leaves_an_account_it_cannot_finish_in_time_queued_and_untouched(self) -> None:
+        # Two accounts, both contended for the whole run: the first spends the run's budget and is a recorded Busy
+        # failure; the second is never started and stays queued for the next run, so the run ends inside its unit's
+        # timeout instead of being killed in the middle of an account.
+        for account_id, user in (("170", "pdla"), ("171", "pdlb")):
+            self.account(account_id, user, login_shell="/bin/bash", gecos="Hosting account", owner="Hosting account")
+            self.run_program("mark-dirty", env={"VIRTUALSERVER_ID": account_id})
+        (self.root / "etc").mkdir()
+        holder = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(holder.kill)
+        (self.root / "etc/passwd.lock").write_text(f"{holder.pid}\n")
+        started = time.monotonic()
+        result = self.run_program("converge-pending", env={"FAKE_IDLE_SECONDS": "2", "FAKE_PENDING_SECONDS": "2", "FAKE_PENDING_FLOOR": "0.5"})
+        self.assertLess(time.monotonic() - started, 3.5, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.root / "tenant/failed/170").exists())
+        self.assertFalse((self.root / "tenant/failed/171").exists())
+        self.assertTrue((self.root / "tenant/dirty/171").exists())
+        self.assertFalse((self.root / "tenant/processing/171").exists())
+        self.assertEqual((self.passwd("pdla")[6], self.passwd("pdlb")[6]), ("/bin/bash", "/bin/bash"))
 
     def test_a_home_outside_the_owner_never_becomes_an_open_basedir(self) -> None:
         self.account("145", "kapb", login_shell="/bin/false", gecos="Hosting account", owner="Hosting account", web="1", home="/home/kapb", pool=False)

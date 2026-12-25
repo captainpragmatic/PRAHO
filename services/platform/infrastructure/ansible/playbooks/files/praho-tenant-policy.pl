@@ -65,6 +65,11 @@ my $verify_lock_seconds = 300;
 # A native operation (a restore, say) can hold an account's vhost while it waits for the domain lock. A repair
 # that took the domain lock first would deadlock with it, so a repair starts only once the account is idle.
 my $idle_seconds = 180;
+# One budget for a whole converge-pending run, below the repair unit's TimeoutStartSec (300 s) by a margin for the
+# writes, test and reload of the account a wait ends in: every account's waits share it, an account that cannot start
+# with $pending_floor seconds left goes back to the queue, and the unit is never stopped in the middle of an account.
+my $pending_seconds = 240;
+my $pending_floor = 10;
 # Webmin's user-database locks (useradmin's lock_user_files), which a restore holds while it creates or modifies the
 # owner. shadow's usermod refuses to run while one of them names a live process, this program's own included.
 my $user_db_dir = '/etc';
@@ -72,7 +77,8 @@ my @user_db_files = map { "$user_db_dir/$_" } qw(passwd shadow group gshadow);
 # Changes every attempt of the current account repair made: an attempt that ends Contended keeps what it did.
 my $tenant_changes = 0;
 # In verify mode every wait (the usage lock, the tenant lock, an idle account) shares one deadline, so Platform's
-# bound (TENANT_VERIFY_TIMEOUT) covers the waits, one converge and the SSH around it with margin.
+# bound (TENANT_VERIFY_TIMEOUT) covers the waits, one converge and the SSH around it with margin. A converge-pending
+# run shares one deadline the same way ($pending_seconds), so the repair unit's timeout never stops it mid-account.
 my $wait_deadline;
 # CGI runs nothing on a PRAHO node: no per-account fcgiwrap, no suexec, no module that executes scripts.
 my @cgi_modules = qw(cgi cgid fcgid suexec userdir);
@@ -1606,9 +1612,9 @@ sub tenant_nap { my ($until, $step) = @_; my $left = $until - Time::HiRes::time(
 
 sub tenant_user_db_holder { my @busy = grep { my $pid = &test_lock($_); $pid && $pid != $$ } @user_db_files; return $busy[0]; }
 
-# One idle budget per account repair: every attempt and wait in it shares it, so the repair stays inside the repair
-# unit's timeout (TimeoutStartSec 300) and a native lock that outlasts it is recorded as Busy. A verify keeps its own
-# bound.
+# One idle budget per account repair: every attempt and wait in it shares it, and a native lock that outlasts it is
+# recorded as Busy. It never runs past the run's own deadline ($wait_deadline): a verify's, or a converge-pending
+# run's, which is what keeps the repair unit inside its TimeoutStartSec.
 sub tenant_idle_deadline {
     my $until = Time::HiRes::time() + $idle_seconds;
     return defined($wait_deadline) && $wait_deadline < $until ? $wait_deadline : $until;
@@ -1946,6 +1952,7 @@ if ($mode eq 'verify') {
     $lock_seconds = $verify_lock_seconds;
     $wait_deadline = Time::HiRes::time() + $verify_lock_seconds;
 }
+$wait_deadline = Time::HiRes::time() + $pending_seconds if $mode eq 'converge-pending';
 my @locks;
 if ($mode eq 'verify') {
     @locks = eval { tenant_locks() };
@@ -2142,9 +2149,17 @@ elsif ($mode eq 'converge-pending') {
         unlink("$state_root/processing/all") or die "Repair state cannot be updated\n";
     }
     my ($held, $held_unknown) = tenant_held_ids();
+    my $queued = 0;
     for my $marker (tenant_list_dir("$state_root/processing")) {
         my @ids = $marker eq 'all' ? map { $_->{'id'} } tenant_repair_domains() : ($marker);
         for my $id (@ids) {
+            if (Time::HiRes::time() >= $wait_deadline - $pending_floor) {
+                # Too little of the run is left to finish an account: back to the queue, untouched, so the path unit
+                # starts the next run once this one ends.
+                tenant_private_write("$state_root/dirty/$id", time()."\n");
+                $queued++;
+                next;
+            }
             if (my $reason = tenant_deferral($id, $held, $held_unknown)) { tenant_defer($id, $reason); next; }
             my ($reason, $still) = tenant_hold_still($id);
             if ($reason) { tenant_defer($id, $reason); next; }
@@ -2158,7 +2173,7 @@ elsif ($mode eq 'converge-pending') {
         unlink("$state_root/processing/$marker");
     }
     $errors++ if -e $reload_pending;
-    print "PRAHO_TENANT_PENDING errors=$errors\n";
+    print "PRAHO_TENANT_PENDING errors=$errors queued=$queued\n";
     exit($errors ? 1 : 0);
 }
 elsif ($mode eq 'converge-all') {

@@ -78,8 +78,10 @@ them is safe, because Virtualmin takes an account's domain lock and the user-dat
 So a repair's only blocking wait is the idle wait, taken while it holds nothing. Every native lock after it is a
 try-lock: the holder is looked for first (`test_lock`), and a live holder makes the attempt Contended. A Contended
 attempt releases everything it holds, backs off with jitter, and starts again from a fresh read, so the owner is judged
-again before any change. Every attempt shares one 180-second budget, inside the repair unit's 300-second
-`TimeoutStartSec`. A lock that outlasts it is a Busy failure, recorded like any other failure, which Platform treats
+again before any change. Every attempt on an account shares one 180-second budget. A whole repair run shares one 240-second deadline,
+60 seconds inside the repair unit's 300-second `TimeoutStartSec`: no account's wait runs past it, and an account that
+cannot start with 10 seconds left goes back to the queue untouched, for the next run the path unit starts. So the unit
+is never stopped in the middle of an account. A lock that outlasts its budget is a Busy failure, recorded like any other failure, which Platform treats
 as transient. The owner's shell and description are changed with `usermod`, which takes shadow's own user-database
 lock; its refusal of a held lock is contention, and any other failure records usermod's decoded status and words.
 Webmin's `lock_file` has no non-blocking form, so a lock taken between the look and `lock_file` still blocks inside
