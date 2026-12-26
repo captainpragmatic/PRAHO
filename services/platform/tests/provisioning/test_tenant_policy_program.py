@@ -1538,6 +1538,8 @@ class TenantPolicyProgramTests(SimpleTestCase):
         receipt = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("PRAHO_TENANT_VERIFY ")).partition(" ")[2])
         self.assertIs(receipt["verified"], False)
         self.assertEqual(receipt["error"], "Unknown account")
+        # Schema 2: drift names restored .htaccess content apart (htaccess_content) from a wide override.
+        self.assertEqual(receipt["schema"], 2)
 
     def panel_logs(self, *, link: bool = False) -> Path:
         # Virtualmin's web template on the panel's site: /var/log/virtualmin/${DOM}_{access,error}_log, with /var/log
@@ -2862,6 +2864,7 @@ class TenantPolicyProgramTests(SimpleTestCase):
         self.assertIs(evidence["verified"], False)
         # Named apart from a wide vhost override: no converge can repair restored content, so Platform never tries one.
         self.assertEqual(evidence["drift"], ["htaccess_content"])
+        self.assertEqual(evidence["schema"], 2)
         self.assertFalse((self.root / "tenant/failed/189").exists())
 
     def test_check_account_reports_a_pending_reload_and_leaves_it_for_a_repair(self) -> None:

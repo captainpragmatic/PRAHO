@@ -245,7 +245,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             depths.append(len(connection.atomic_blocks))
             type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": self.account.virtualmin_username, "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "", "verified": True,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -350,7 +350,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         def restore_starts_during_a_refusing_check(_server, request, **_options):
             type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": self.account.virtualmin_username, "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "", "verified": False,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -377,7 +377,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             mode = "converge" if options.get("converge", True) else "check"
             calls.append(mode)
             receipt = {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
                 "verified": True, "drift": [], "node": dict.fromkeys(TENANT_CONTROLS, "pass"), **self.pinned,
             }
@@ -399,7 +399,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             calls.append("converge" if options.get("converge", True) else "check")
             self.verify_depths.append(len(connection.atomic_blocks))
             receipt = {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
                 "verified": True, "drift": [], "node": dict.fromkeys(TENANT_CONTROLS, "pass"), **self.pinned,
             }
@@ -918,7 +918,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         def suspend_while_checking(_server, request, **_options):
             type(self.account.service).objects.filter(pk=self.account.service_id).update(status="suspended")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "", "verified": True,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),

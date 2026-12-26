@@ -253,7 +253,7 @@ class EnabledOwnershipDuringRecoveryTests(MigrationTestBase):
             suspended = ServiceManagementService.manage_service(str(self.service.pk), "suspend", reason="payment_overdue")
             self.assertTrue(suspended.is_ok())
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
