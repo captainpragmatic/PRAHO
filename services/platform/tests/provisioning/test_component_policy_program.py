@@ -146,3 +146,22 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["disable_unix", "disable_web"])
         self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_a_retry_after_a_containment_that_stopped_before_its_record_save_disables_nothing_twice(self) -> None:
+        # The first containment locked the owner and disabled the vhost, then died before saving the record.
+        self.write_domain(disabled="")
+        (self.root / "owner-locked").write_text("")
+        self.vhost_disabled("80")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_an_already_disabled_vhost_the_record_does_not_list_is_listed_without_disabling_it_again(self) -> None:
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        self.vhost_disabled("80")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
