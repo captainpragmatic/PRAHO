@@ -45,6 +45,8 @@ if ($p->{'enabled'}) {
     my ($owner) = grep { $_->{'user'} eq $d->{'user'} } &foreign_call($usermodule, 'list_users');
     die "Native component policy owner missing" unless $owner;
     my $open = ($owner->{'pass'} // '') !~ /^[!*]/;
+    # An owner already locked counts as disabled, listed or not: it is never disabled again.
+    $listed{'unix'} = 1 if $d->{'unix'} && !$open;
     foreach my $feature (qw(unix web ssl)) {
         next unless $d->{$feature} && ($feature eq 'unix' ? $open : !$listed{$feature});
         my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);

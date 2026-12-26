@@ -112,3 +112,11 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["disable_web"])
         self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_a_locked_owner_missing_from_the_record_is_listed_without_disabling_it_again(self) -> None:
+        self.write_domain(disabled="web")
+        (self.root / "owner-locked").write_text("")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
