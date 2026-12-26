@@ -86,7 +86,10 @@ class FenceTests(SftpCase):
 
     def test_a_disabled_listener_never_counts_as_fenced(self) -> None:
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={}, listener="disabled")))
+        dropped = self.drop(Ok({"status": "ok", "dropped": True}))
         self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_err())
+        dropped.assert_not_called()
+        self.assertEqual(SftpNodeState.objects.get(server=self.server).applied_generation, 0)
 
     def test_unconfirmed_session_drop_is_uncertain(self) -> None:
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))
