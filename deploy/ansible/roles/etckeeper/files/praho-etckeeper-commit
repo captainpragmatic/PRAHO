@@ -226,7 +226,8 @@ close_deferred() {
 	done
 }
 
-# Prints committed or raced. A refused commit with changes still pending is an error.
+# Prints committed or raced. A refused commit with changes still pending is an error. A second argument is a trailer,
+# kept as the message's last paragraph so git reads it as one.
 commit() {
 	others=$(open_runs)
 	if [ -n "$others" ]; then
@@ -234,6 +235,7 @@ commit() {
 	else
 		message=$1
 	fi
+	[ -z "${2:-}" ] || message=$(printf '%s\n\n%s' "$message" "$2")
 	if etckeeper commit -d "$ETC" "$message" >/dev/null; then
 		close_deferred
 		echo committed
@@ -249,10 +251,14 @@ utc() {
 	perl -MPOSIX -e 'print POSIX::strftime(shift, gmtime(shift))' "$1" "$2"
 }
 
-# This event is already in a commit: the runner died after recording it, before retiring its claim. Timestamps never
-# decide this: a writer can stage before the hook and commit after it.
+# This event is already in one of the last 50 commits, as a parsed trailer: the runner died after recording it,
+# before retiring its claim. Timestamps never decide this: a writer can stage before the hook and commit after it. A
+# history that cannot be read is an error, never a new event.
 panel_captured() {
-	[ -n "$(git -C "$ETC" log -n 200 -E --grep="^PRAHO-Panel-Event: ${run}\$" --format=%H 2>/dev/null)" ]
+	git -C "$ETC" rev-parse --verify -q HEAD >/dev/null || return 1
+	recorded=$(git -C "$ETC" log -n 50 --format='%(trailers:key=PRAHO-Panel-Event,valueonly)') ||
+		die "git log failed in $ETC"
+	printf '%s\n' "$recorded" | grep -qxF "$run"
 }
 
 panel_done() {
@@ -264,10 +270,13 @@ panel_done() {
 # The subject never exceeds the 100 characters the drift explainer shows, and its qualifier always survives: a long
 # domain is shortened here, and stays whole in the body.
 panel_message() {
-	since="the start of this history"
+	since="the first commit"
+	qualifier="(every /etc change so far)"
 	head_time=$(git -C "$ETC" log -1 --format=%ct 2>/dev/null) || head_time=""
-	[ -z "$head_time" ] || since=$(utc '%Y-%m-%dT%H:%MZ' "$head_time")
-	qualifier="(every /etc change since $since)"
+	if [ -n "$head_time" ]; then
+		since=$(utc '%Y-%m-%dT%H:%MZ' "$head_time")
+		qualifier="(every /etc change since $since)"
+	fi
 	subject="virtualmin: after $panel_action $panel_domain $qualifier"
 	if [ "${#subject}" -gt 100 ]; then
 		room=$((100 - ${#subject} + ${#panel_domain} - 3))
@@ -278,10 +287,9 @@ panel_message() {
 	if [ -n "$head_time" ] && [ "$head_time" -ge "$panel_epoch" ]; then
 		earlier=" A commit made after the hook may already hold its change."
 	fi
-	printf '%s\n\n%s\n%s\n\n%s\n' "$subject" \
+	printf '%s\n\n%s\n%s\n' "$subject" \
 		"Virtualmin's post-change hook ran for $panel_action $panel_domain at $(utc '%Y-%m-%dT%H:%M:%SZ' "$panel_epoch")." \
-		"This commit holds every /etc change since $since, not only Virtualmin's.$earlier Work Virtualmin did after its hook lands in a later commit." \
-		"PRAHO-Panel-Event: $run"
+		"This commit holds every /etc change since $since, not only Virtualmin's.$earlier Work Virtualmin did after its hook lands in a later commit."
 }
 
 open_record() {
@@ -347,7 +355,7 @@ panel)
 	elif writer_busy; then
 		result=deferred
 	elif dirty; then
-		result=$(commit "$(panel_message)")
+		result=$(commit "$(panel_message)" "PRAHO-Panel-Event: $run")
 	else
 		close_deferred
 	fi

@@ -356,6 +356,10 @@ def panel(node: Node, action: str = "CREATE_DOMAIN", domain: str = "example.com"
     return execute([SH, str(HELPER), "panel", action, domain, event, when], env={**node.env, **env})
 
 
+def event_trailer(node: Node, revision: str = "HEAD") -> str:
+    return git(node.etc, "log", "-1", "--format=%(trailers:key=PRAHO-Panel-Event,valueonly)", revision).strip()
+
+
 def head_minute_utc(node: Node) -> str:
     stamp = int(git(node.etc, "log", "-1", "--format=%ct").strip())
     return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(stamp))
@@ -395,6 +399,53 @@ def test_a_panel_commit_names_open_runs_and_closes_deferred_ones(node: Node) -> 
     assert f"{RUN} virtualmin_quota.yml since " in body
     assert not (node.state / "runs" / f"{RUN}--virtualmin_quota.yml").exists(), "the deferred run ends at this commit"
     assert (node.state / "runs" / "feedc0de--virtualmin_harden.yml").exists(), "an open run stays open"
+    # The event is the message's last paragraph, a real trailer, after the open runs.
+    assert event_trailer(node) == EVENT
+    (node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    (node.state / "panel" / "done" / EVENT).unlink()
+    assert panel(node).stdout.startswith("praho-etckeeper: captured panel")
+
+
+def test_an_event_line_in_ordinary_message_text_is_not_a_recorded_event(node: Node) -> None:
+    (node.etc / "hand.conf").write_text("edited by hand\n")
+    git(node.etc, "add", "-A")
+    git(node.etc, "commit", "-q", "-m", f"hand edit\n\nPRAHO-Panel-Event: {EVENT}\n\nwritten in prose afterwards")
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
+
+
+def test_only_the_last_50_commits_are_searched_for_a_recorded_event(node: Node) -> None:
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
+    for index in range(50):
+        git(node.etc, "commit", "-q", "--allow-empty", "-m", f"later commit {index}")
+    (node.state / "panel" / "done" / EVENT).unlink()
+    assert not panel(node).stdout.startswith("praho-etckeeper: captured panel")
+
+
+def test_a_history_that_cannot_be_read_is_an_error_never_a_new_event(node: Node) -> None:
+    (node.etc / "a.conf").write_text("1\n")
+    git(node.etc, "add", "-A")
+    git(node.etc, "commit", "-q", "-m", "a")
+    parent = git(node.etc, "rev-parse", "HEAD~1").strip()
+    (node.etc / ".git" / "objects" / parent[:2] / parent[2:]).unlink()
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    result = panel(node)
+    assert result.returncode != 0
+    assert "git log failed" in result.stderr
+    assert not (node.state / "panel" / "done" / EVENT).exists()
+
+
+def test_a_history_without_commits_keeps_the_subject_within_100_characters(node: Node) -> None:
+    shutil.rmtree(node.etc / ".git")
+    git(node.etc, "init", "-q")
+    git(node.etc, "config", "user.email", "root@node.test")
+    git(node.etc, "config", "user.name", "root")
+    domain = ".".join(["a" * 60] * 4) + ".example"
+    assert panel(node, action="A" * 32, domain=domain).stdout.startswith("praho-etckeeper: committed panel")
+    subject = node.subjects()[0]
+    assert len(subject) <= 100, subject
+    assert subject.endswith("... (every /etc change so far)")
 
 
 def test_a_commit_made_after_the_hook_never_retires_it_and_the_label_says_what_is_known(node: Node) -> None:
