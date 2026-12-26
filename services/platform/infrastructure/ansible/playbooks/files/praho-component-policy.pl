@@ -41,19 +41,36 @@ if ($p->{'enabled'}) {
     die "Native component policy owner missing" unless $owner;
     my $open = ($owner->{'pass'} // '') !~ /^[!*]/;
     my %listed = map { $_ => 1 } split(/,/, $d->{'disabled'} || '');
-    my @off = grep { $d->{$_} && !&feature_serving($d, $_) } qw(web ssl);
-    if (!%listed && $open && !@off) {
+    # Each website feature judged live; a vhost that cannot be found is remembered, never counted as disabled.
+    my (%serving, $unresolved);
+    foreach my $feature (qw(web ssl)) {
+        next unless $d->{$feature};
+        my $live = eval { &feature_serving($d, $feature) };
+        if ($@) { $unresolved = $@; next; }
+        $serving{$feature} = $live;
+    }
+    if (!%listed && $open && !$unresolved && !grep { !$serving{$_} } keys %serving) {
         # Nothing disabled yet: Virtualmin's own disable, with its hooks and its reason recorded.
         $error=&disable_virtual_server($d, 'manual', 'Current component hosting policy', ['unix','web','ssl']);
     } else {
-        # Something is already disabled: an enable that stopped after enable_unix reopened the owner (and possibly a
-        # vhost) before it saved the record, or a containment that stopped partway. Each feature is judged live and
-        # disabled only while it serves: the owner only while its login is open (on a locked owner disable_unix would
-        # save the lock string as the password to restore), web and ssl only while their vhost serves.
-        # disable_virtual_server would disable a feature a second time and rewrite the list from what it disabled.
-        foreach my $feature (qw(unix web ssl)) {
-            next unless $d->{$feature};
-            if ($feature eq 'unix' ? $open : &feature_serving($d, $feature)) {
+        # Something is already disabled (an enable that stopped after enable_unix reopened the owner, and possibly a
+        # vhost, before it saved the record; or a containment that stopped partway), or a vhost cannot be found. The
+        # owner's login is locked first, and that progress saved, whatever the vhosts say. Each feature is disabled
+        # only while it serves: the owner only while its login is open (on a locked owner disable_unix would save the
+        # lock string as the password to restore), web and ssl only while their vhost serves. disable_virtual_server
+        # would disable a feature a second time and rewrite the list from what it disabled.
+        if ($d->{'unix'}) {
+            if ($open) {
+                my ($ok, $changed) = &try_function('unix', 'disable_unix', $d);
+                die "Native component policy could not disable unix" unless $ok && $changed;
+            }
+            $listed{'unix'} = 1;
+            $d->{'disabled'} = join(',', sort keys %listed);
+            &lock_domain($p->{'domain_id'});
+            &save_domain($d) or die "Native component policy could not save the disabled record";
+        }
+        foreach my $feature (grep { exists($serving{$_}) } qw(web ssl)) {
+            if ($serving{$feature}) {
                 my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
                 die "Native component policy could not disable $feature" unless $ok && $changed;
             }
@@ -62,6 +79,8 @@ if ($p->{'enabled'}) {
         $d->{'disabled'} = join(',', sort keys %listed);
         &lock_domain($p->{'domain_id'});
         &save_domain($d) or die "Native component policy could not save the disabled record";
+        # A vhost that cannot be found fails the containment, after everything that could be disabled is.
+        die $unresolved if $unresolved;
     }
 }
 die "Native component policy callback failed" if $error;

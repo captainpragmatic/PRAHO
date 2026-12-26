@@ -173,3 +173,12 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         result = self.disable()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.domain_record()["disabled"], "unix")
+
+    def test_a_missing_vhost_never_stops_the_owner_being_locked_first(self) -> None:
+        # Containment still fails overall, but only after the owner's login is locked and that progress is saved.
+        self.write_domain(disabled="")
+        (self.root / "vhost-missing-80").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), ["disable_unix"])
+        self.assertEqual(self.domain_record()["disabled"], "unix")
