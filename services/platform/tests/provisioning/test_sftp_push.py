@@ -53,7 +53,8 @@ class SftpCase(TestCase):
         self.addCleanup(enqueue.stop)
         self.server = make_server()
         self.account = bind(make_account(self.server))
-        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
 
     def users(self) -> list[str]:
         return [entry["user"] for entry in sftp_push.sftp_access_for(self.server)]
@@ -306,10 +307,12 @@ class PushTests(SftpCase):
 
     def test_a_success_clears_pending_work_only_when_it_carried_the_latest_wish(self) -> None:
         def newer_wish(plan: sftp_push.PushPlan) -> Any:
-            sftp_push.sftp_access_changed(self.server.pk)  # a revoke committed while this push was in flight
+            with self.captureOnCommitCallbacks(execute=True):  # a revoke committed while this push was in flight
+                sftp_push.sftp_access_changed(self.server.pk)
             return Ok(receipt(plan.accounts, plan.generation))
 
-        sftp_push.sftp_access_changed(self.server.pk)
+        with self.captureOnCommitCallbacks(execute=True):
+            sftp_push.sftp_access_changed(self.server.pk)
         self.answering(newer_wish)
         sftp_push.push_node(self.server)
         state = self.state()
@@ -355,19 +358,29 @@ class PushTests(SftpCase):
 
 
 class ChangeTests(SftpCase):
-    def test_the_request_is_recorded_in_the_callers_transaction(self) -> None:
-        with transaction.atomic():
+    def test_the_request_is_recorded_and_queued_once_the_caller_commits(self) -> None:
+        with self.captureOnCommitCallbacks(execute=True):
             sftp_push.sftp_access_changed(self.server.pk)
             state = SftpNodeState.objects.get(server=self.server)
-            self.assertEqual(state.desired_revision, 2)  # the add in setUp was the first
-            self.assertIsNotNone(state.revoke_requested_at)
+            self.assertEqual(state.desired_revision, 1)  # nothing is locked or written inside the caller's work
+        state.refresh_from_db()
+        self.assertEqual(state.desired_revision, 2)
+        self.assertIsNotNone(state.revoke_requested_at)
+        self.enqueued.assert_called_with(str(self.server.pk))
+
+    def test_a_caller_that_rolls_back_requests_nothing(self) -> None:
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            sftp_push.sftp_access_changed(self.server.pk)
+        self.assertEqual(len(callbacks), 1)  # discarded with the caller's rollback; never run here
+        self.assertEqual(SftpNodeState.objects.get(server=self.server).desired_revision, 1)
 
     def test_allowlist_writes_request_a_push(self) -> None:
         state = SftpNodeState.objects.get(server=self.server)
         self.assertEqual(state.desired_revision, 1)
         self.assertIsNone(state.revoke_requested_at)  # an add grants; it revokes nothing
         entry = SftpAllowedNetwork.objects.get(account=self.account)
-        sftp_allowlist.remove_network(self.account.pk, entry.pk).unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            sftp_allowlist.remove_network(self.account.pk, entry.pk).unwrap()
         state.refresh_from_db()
         self.assertEqual(state.desired_revision, 2)
         self.assertIsNotNone(state.revoke_requested_at)

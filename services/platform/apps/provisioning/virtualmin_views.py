@@ -2277,9 +2277,9 @@ def virtualmin_accounts_sync(  # noqa: C901, PLR0912, PLR0915  # Complexity: mul
                             continue
                         if account.server_id != server.pk:
                             move_interval(account.pk, server.pk)
+                        previous_server_id, previous_domain = account.server_id, account.domain
                         account.domain = account_data["primary_domain"]
                         account.domains = account_data["domains"]
-                        previous_server_id = account.server_id
                         account.server = server
                         account.last_sync_at = timezone.now()
                         # Discovery owns identity; only the measured publisher owns usage.
@@ -2289,7 +2289,7 @@ def virtualmin_accounts_sync(  # noqa: C901, PLR0912, PLR0915  # Complexity: mul
                         sftp_account_changed(
                             account,
                             previous_server_id=previous_server_id,
-                            identity_changed=previous_server_id != server.pk,
+                            identity_changed=previous_server_id != server.pk or previous_domain != account.domain,
                         )
                     sync_results["accounts_updated"] += 1
 

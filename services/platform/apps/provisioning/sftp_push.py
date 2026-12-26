@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -321,36 +322,51 @@ def _enqueue(server_id: str) -> None:
     async_task(PUSH_TASK, server_id, timeout=120, sync=False)
 
 
-def _enqueue_after_commit(server_id: str) -> Callable[[], None]:
-    """A named hook: Django's robust on_commit logs a failing hook by its qualified name."""
+def _record_requests(server_ids: set[str], revoke: bool) -> None:
+    """After the caller's commit: a new desired revision per SFTP node, then its push queued.
 
-    def enqueue_sftp_push() -> None:
-        _enqueue(server_id)
-
-    return enqueue_sftp_push
-
-
-def sftp_access_changed(*server_ids: UUID | str | None, revoke: bool = True) -> None:
-    """Record, in the caller's transaction, that these nodes' lists must be pushed again; queue it after commit.
-
-    The durable request (a revision and a request time) commits with the caller's change; an enqueue that fails
-    after the commit is logged, never raised into the caller, and the 5-minute reconcile pushes it anyway.
+    Done after the commit, not inside it, so a lifecycle transaction never takes a node's state lock between its
+    own row locks (two lifecycle writes on one node would otherwise lock in opposite orders). A process that dies
+    before this runs loses only the prompt push: the list it changed no longer matches the node's applied digest,
+    and the 5-minute reconcile pushes it. Each node is handled on its own; a failure is logged, never raised.
     """
     from .virtualmin_models import VirtualminServer  # noqa: PLC0415 -- app cycle
 
-    now = timezone.now()
-    for server in VirtualminServer.objects.filter(pk__in={sid for sid in server_ids if sid}):
+    for server in VirtualminServer.objects.filter(pk__in=server_ids):
         if not node_takes_sftp(server):
             continue
-        SftpNodeState.objects.get_or_create(server=server)
-        SftpNodeState.objects.filter(server=server).update(
-            desired_revision=F("desired_revision") + 1, push_requested_at=now, updated_at=now
-        )
-        if revoke:
-            SftpNodeState.objects.filter(server=server, revoke_requested_at__isnull=True).update(
-                revoke_requested_at=now
+        try:
+            now = timezone.now()
+            SftpNodeState.objects.get_or_create(server=server)
+            SftpNodeState.objects.filter(server=server).update(
+                desired_revision=F("desired_revision") + 1, push_requested_at=now, updated_at=now
             )
-        transaction.on_commit(_enqueue_after_commit(str(server.pk)), robust=True)
+            if revoke:
+                SftpNodeState.objects.filter(server=server, revoke_requested_at__isnull=True).update(
+                    revoke_requested_at=now
+                )
+            _enqueue(str(server.pk))
+        except Exception:  # one node's bookkeeping or queue failure must not cost the others theirs
+            logger.exception("🔥 [SFTP] Could not request a push to %s", server.hostname)
+
+
+def _request_after_commit(server_ids: set[str], revoke: bool) -> Callable[[], None]:
+    """A named hook: Django's robust on_commit logs a failing hook by its qualified name."""
+
+    def request_sftp_pushes() -> None:
+        _record_requests(server_ids, revoke)
+
+    return request_sftp_pushes
+
+
+def sftp_access_changed(*server_ids: UUID | str | None, revoke: bool = True) -> None:
+    """These nodes' lists must be pushed again: recorded and queued once the caller's transaction commits.
+
+    Outside a transaction it happens at once. A failure after the commit is logged, never raised into the caller.
+    """
+    wanted = {str(server_id) for server_id in server_ids if server_id}
+    if wanted:
+        transaction.on_commit(_request_after_commit(wanted, revoke), robust=True)
 
 
 def sftp_account_changed(
@@ -364,21 +380,29 @@ def sftp_account_changed(
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
     if identity_changed:
-        VirtualminAccount.objects.filter(pk=account.pk).update(sftp_native_identity={})
-        account.sftp_native_identity = {}  # a later full save of this instance must not write the old owner back
+        # A new generation, so a check that read the old owner can no longer record it (record_sftp_identity).
+        VirtualminAccount.objects.filter(pk=account.pk).update(
+            sftp_native_identity={}, sftp_identity_generation=F("sftp_identity_generation") + 1
+        )
+        # A later full save of this instance must write neither the old owner nor the old generation back.
+        account.refresh_from_db(fields=["sftp_native_identity", "sftp_identity_generation"])
     sftp_access_changed(account.server_id, previous_server_id)
 
 
 def _due(state: SftpNodeState | None, wanted: str, now: datetime) -> bool:
     if state is None:
         return True
-    if state.acked_revision < state.desired_revision or state.applied_digest != wanted:
-        return True
-    if state.next_retry_at is not None:
-        # A failed node is retried when its retry is due, not on every pass: an unreachable node never answers the
-        # hourly confirmation, and must not take the other nodes' share of the pass.
-        return state.next_retry_at <= now
-    return state.applied_at is None or state.applied_at <= now - CONFIRM_EVERY
+    if state.next_retry_at is not None and state.next_retry_at > now:
+        # A failed node waits for its retry time, whatever is pending: an unreachable node must not take every
+        # pass's time from the others. A change made meanwhile was already queued as its own push.
+        return False
+    return (
+        state.acked_revision < state.desired_revision
+        or state.applied_digest != wanted
+        or state.next_retry_at is not None
+        or state.applied_at is None
+        or state.applied_at <= now - CONFIRM_EVERY
+    )
 
 
 def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None = None) -> list[Any]:
@@ -388,14 +412,20 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
 
     moment = now or timezone.now()
     connection = connection_identity(server)
-    candidates = VirtualminAccount.objects.filter(
-        server=server,
-        status="active",
-        tenant_hold_reason="",
-        restore_hold="",
-        sftp_networks__expires_at__gt=moment,
-    ).distinct()
-    return [account.pk for account in candidates if _identity_for(account, server, connection) is None]
+    candidates = (
+        VirtualminAccount.objects.filter(
+            server=server,
+            status="active",
+            tenant_hold_reason="",
+            restore_hold="",
+            sftp_networks__expires_at__gt=moment,
+        )
+        .exclude(pk__in=_excluded_accounts(server))
+        .distinct()
+    )
+    unbound = [account.pk for account in candidates if _identity_for(account, server, connection) is None]
+    # A fair share each pass: accounts whose check keeps failing never hold the others back.
+    return random.sample(unbound, len(unbound))
 
 
 def bind_identity_task(account_id: str) -> None:
@@ -412,6 +442,8 @@ def bind_identity_task(account_id: str) -> None:
     account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
     if account is None or not node_takes_sftp(account.server) or account.tenant_hold_reason or account.restore_hold:
         return
+    if account.pk in _excluded_accounts(account.server):
+        return  # a restore or a move is changing the owner; its own check records the new one
     result = verify_account_tenancy(account.server, account.domain, f"sftp-identity-{uuid4().hex}", converge=False)
     if result.is_err():
         logger.warning("⚠️ [SFTP] No native owner recorded for %s: %s", account.domain, result.unwrap_err())

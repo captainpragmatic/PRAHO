@@ -181,6 +181,7 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
             return Ok({"verified": True, "skipped": "profile"})
         identity = connection_identity(current)
         holds = _holds_before(current, domain)
+        owners = _owner_generations(current, domain)
         request = {"domain": domain, "operation": operation, "identity": identity}
         # converge=False judges without writing or locking (a sealed component target); the receipt is the same.
         receipt = (
@@ -244,12 +245,28 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
                 _("The account's tenant hold changed while it was being checked; it is checked again."),
                 retriability=Retriability.RETRIABLE,
             )
-        record_sftp_identity(current, domain, receipt, identity)
+        record_sftp_identity(current, receipt, identity, owners)
     return Ok(receipt)
 
 
-def record_sftp_identity(server: VirtualminServer, domain: str, receipt: dict[str, Any], identity: str) -> None:
-    """Bind the account to the native owner this node's passing receipt names (#787, ADR-0073)."""
+def _owner_generations(server: VirtualminServer, domain: str) -> dict[Any, int]:
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    return dict(
+        VirtualminAccount.objects.filter(domain=domain, server=server).values_list("pk", "sftp_identity_generation")
+    )
+
+
+def record_sftp_identity(
+    server: VirtualminServer, receipt: dict[str, Any], identity: str, owners: dict[Any, int]
+) -> None:
+    """Bind the account to the native owner this node's passing receipt names (#787, ADR-0073).
+
+    Only accounts whose owner generation is the one read before the check: a restore, move or newer check since
+    then has newer evidence, and this receipt is not recorded over it.
+    """
+    from django.db.models import Q  # noqa: PLC0415
+
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
     native = {
@@ -260,8 +277,15 @@ def record_sftp_identity(server: VirtualminServer, domain: str, receipt: dict[st
         "uid": int(receipt["uid"]),
         "home": str(receipt["home"]),
     }
-    VirtualminAccount.objects.filter(domain=domain, server=server).exclude(sftp_native_identity=native).update(
-        sftp_native_identity=native, updated_at=timezone.now()
+    current = Q()
+    for pk, generation in owners.items():
+        current |= Q(pk=pk, sftp_identity_generation=generation)
+    if not owners:
+        return
+    VirtualminAccount.objects.filter(current, server=server).exclude(sftp_native_identity=native).update(
+        sftp_native_identity=native,
+        sftp_identity_generation=F("sftp_identity_generation") + 1,
+        updated_at=timezone.now(),
     )
 
 

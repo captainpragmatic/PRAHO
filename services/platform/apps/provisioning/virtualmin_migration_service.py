@@ -383,6 +383,10 @@ class VirtualminMigrationService:
 
                 invalidate_gauge(migration.account_id)
                 settle_after_migration(migration.pk, migration.account_id)
+                from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                # The move no longer excludes the account from its source (or a rolled-back target).
+                sftp_access_changed(migration.source_server_id, migration.target_server_id)
             self._audit(migration, status, compensation_failure=compensation_failure, actor=actor)
             if status in _TERMINAL_STATUSES and migration.contract != VirtualminMigration.Contract.RECOVERY:
                 from .migration_artifact_cleanup import schedule_artifact_cleanup  # noqa: PLC0415

@@ -30,7 +30,8 @@ class SiteCase(TestCase):
         self.addCleanup(enqueue.stop)
         self.server = make_server()
         self.account = bind(make_account(self.server))
-        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
 
     def revision(self) -> int:
         return SftpNodeState.objects.get(server=self.server).desired_revision
@@ -42,22 +43,26 @@ class SiteCase(TestCase):
 class AccessSiteTests(SiteCase):
     def test_a_tenant_hold_requests_a_push_and_leaves_the_account_off(self) -> None:
         before = self.revision()
-        set_tenant_hold(self.account.pk, "drift")
+        with self.captureOnCommitCallbacks(execute=True):
+            set_tenant_hold(self.account.pk, "drift")
         self.assertEqual(self.revision(), before + 1)
         self.assertFalse(self.listed())
 
     def test_a_restore_hold_and_its_release_each_request_a_push(self) -> None:
         before = self.revision()
-        hold_half_restored(self.account, {"safety_backup_id": "b1"})
+        with self.captureOnCommitCallbacks(execute=True):
+            hold_half_restored(self.account, {"safety_backup_id": "b1"})
         self.assertEqual(self.revision(), before + 1)
         self.assertFalse(self.listed())
-        self.assertTrue(release_restore_hold(self.account.pk, how="test", actor="staff"))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(release_restore_hold(self.account.pk, how="test", actor="staff"))
         self.assertEqual(self.revision(), before + 2)
         self.assertTrue(self.listed())
 
     def test_the_reconciled_hosting_policy_requests_a_push(self) -> None:
         before = self.revision()
-        self.assertTrue(_record_account_policy(self.account, EnabledPolicy(False, "suspended", None, "billing")))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(_record_account_policy(self.account, EnabledPolicy(False, "suspended", None, "billing")))
         self.assertEqual(self.revision(), before + 1)
         self.assertFalse(self.listed())
 
@@ -66,10 +71,12 @@ class AccessSiteTests(SiteCase):
             operation="restore_domain", server=self.server, account=self.account, status="running"
         )
         before = self.revision()
-        _restore_changed_sftp(job, identity_changed=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            _restore_changed_sftp(job, identity_changed=True)
         self.account.refresh_from_db()
         self.assertEqual(self.account.sftp_native_identity, {})
-        _restore_changed_sftp(job)
+        with self.captureOnCommitCallbacks(execute=True):
+            _restore_changed_sftp(job)
         self.assertEqual(self.revision(), before + 2)
 
 
@@ -86,7 +93,8 @@ class IdentityClearingTests(SiteCase):
         before = self.revision()
         VirtualminAccount.objects.filter(pk=self.account.pk).update(server=target)
         self.account.refresh_from_db()
-        sftp_push.sftp_account_changed(self.account, previous_server_id=self.server.pk, identity_changed=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            sftp_push.sftp_account_changed(self.account, previous_server_id=self.server.pk, identity_changed=True)
         self.assertEqual(self.revision(), before + 1)
         self.assertEqual(SftpNodeState.objects.get(server=target).desired_revision, 1)
         self.assertEqual(sftp_push.sftp_access_for(target), [])
@@ -134,15 +142,92 @@ class LifecycleServiceSiteTests(VirtualminServiceCoverageCase):
 
     def test_suspend_and_unsuspend_each_request_a_push(self) -> None:
         account = self._account()
-        self.provisioning.suspend_account(account, "billing hold").unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.provisioning.suspend_account(account, "billing hold").unwrap()
         self.assertEqual(self.revision(), 1)
-        self.provisioning.unsuspend_account(account).unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.provisioning.unsuspend_account(account).unwrap()
         self.assertEqual(self.revision(), 2)
 
     def test_a_delete_requests_a_push_and_clears_the_recorded_owner(self) -> None:
         account = self._account("error")
         VirtualminAccount.objects.filter(pk=account.pk).update(sftp_native_identity={"user": "x"})
-        self.provisioning.delete_account(account).unwrap()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.provisioning.delete_account(account).unwrap()
         account.refresh_from_db()
         self.assertEqual(account.sftp_native_identity, {})
         self.assertGreaterEqual(self.revision(), 1)
+
+
+class PolicyReceiverTests(SiteCase):
+    def test_a_service_save_requests_a_push(self) -> None:
+        before = self.revision()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.account.service.save()
+        self.assertEqual(self.revision(), before + 1)
+
+    def test_a_binding_or_bound_domain_change_requests_a_push(self) -> None:
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        from apps.provisioning import signals  # noqa: PLC0415
+
+        before = self.revision()
+        with self.captureOnCommitCallbacks(execute=True):
+            signals.sftp_on_domain_binding_change(object, SimpleNamespace(service_id=self.account.service_id))
+        self.assertEqual(self.revision(), before + 1)
+        bound = patch.object(signals.ServiceDomain.objects, "filter")
+        with bound as rows, self.captureOnCommitCallbacks(execute=True):
+            rows.return_value.values_list.return_value = [self.account.service_id]
+            signals.sftp_on_domain_change(object, SimpleNamespace(pk=7))
+        rows.assert_called_with(domain_id=7)
+        self.assertEqual(self.revision(), before + 2)
+
+    def test_the_domain_receivers_are_connected(self) -> None:
+        from django.apps import apps  # noqa: PLC0415
+        from django.db.models.signals import post_delete, post_save  # noqa: PLC0415
+
+        domain = apps.get_model("domains", "Domain")
+        for signal, uid in (
+            (post_save, "provisioning_sftp_on_domain_save"),
+            (post_delete, "provisioning_sftp_on_domain_delete"),
+        ):
+            self.assertTrue(any(entry[0][0] == uid for entry in signal.receivers))
+            self.assertTrue(signal.has_listeners(domain))
+
+
+class OwnerGenerationTests(SiteCase):
+    def test_a_check_that_began_before_the_owner_was_cleared_records_nothing(self) -> None:
+        from apps.provisioning.tenant_verification import _owner_generations, record_sftp_identity  # noqa: PLC0415
+
+        owners = _owner_generations(self.server, self.account.domain)
+        sftp_push.sftp_account_changed(self.account, identity_changed=True)  # a restore began meanwhile
+        receipt = {
+            "domain_id": "1700000001",
+            "owner": self.account.virtualmin_username,
+            "uid": 1001,
+            "home": f"/home/{self.account.virtualmin_username}",
+        }
+        record_sftp_identity(self.server, receipt, CONNECTION, owners)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.sftp_native_identity, {})
+        fresh = _owner_generations(self.server, self.account.domain)
+        record_sftp_identity(self.server, receipt, CONNECTION, fresh)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.sftp_native_identity["uid"], 1001)
+        self.assertEqual(self.account.sftp_identity_generation, fresh[self.account.pk] + 1)
+
+    def test_a_restore_elsewhere_keeps_the_accounts_own_owner(self) -> None:
+        job = VirtualminProvisioningJob.objects.create(
+            operation="restore_domain", server=make_server(), account=self.account, status="running"
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            _restore_changed_sftp(job, identity_changed=True)
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.sftp_native_identity)
+
+    def test_failing_restore_bookkeeping_never_raises_into_the_runner(self) -> None:
+        job = VirtualminProvisioningJob.objects.create(
+            operation="restore_domain", server=self.server, account=self.account, status="running"
+        )
+        with patch.object(sftp_push, "sftp_account_changed", side_effect=RuntimeError("db gone")):
+            _restore_changed_sftp(job, identity_changed=True)

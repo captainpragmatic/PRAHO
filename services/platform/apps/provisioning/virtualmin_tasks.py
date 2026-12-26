@@ -903,8 +903,14 @@ def _restore_changed_sftp(job: VirtualminProvisioningJob, *, identity_changed: b
     """A restore job entered or left the active set: its account's SFTP access changed (#787)."""
     from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle
 
-    if job.account is not None:
-        sftp_account_changed(job.account, identity_changed=identity_changed)
+    if job.account is None:
+        return
+    try:
+        # A restore onto another node leaves the account's own node, and its recorded owner, as they are.
+        here = job.server_id == job.account.server_id
+        sftp_account_changed(job.account, identity_changed=identity_changed and here)
+    except Exception:  # bookkeeping never costs the runner its claim or its terminal cleanup; reconcile catches up
+        logger.exception("🔥 [BackupJobs] SFTP bookkeeping failed for restore job %s", job.pk)
 
 
 def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # noqa: C901, PLR0911, PLR0912, PLR0915  # Cohesive claim→run→terminal pipeline

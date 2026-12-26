@@ -42,6 +42,7 @@ from .models import (
     ServiceGroup,
     ServicePlan,
     ServicePlanPrice,
+    VirtualminAccount,
 )
 from .security_utils import (
     IdempotencyManager,
@@ -870,7 +871,9 @@ def _trigger_automatic_virtualmin_provisioning(service: Service) -> None:
             locked_service = _lock_automatic_provisioning_service(service)
 
             # Perform all validation checks within transaction
-            if not _validate_service_for_provisioning(locked_service) or _check_existing_virtualmin_account(locked_service):
+            if not _validate_service_for_provisioning(locked_service) or _check_existing_virtualmin_account(
+                locked_service
+            ):
                 return
 
             primary_domain = _get_and_validate_primary_domain(locked_service)
@@ -953,3 +956,54 @@ def _trigger_automatic_virtualmin_provisioning(service: Service) -> None:
         if "idempotency_key" in locals() and idempotency_key:
             IdempotencyManager.clear(idempotency_key)
         raise
+
+
+# ===============================================================================
+# CUSTOMER SFTP (#787): the hosting policy decides who may log in
+# ===============================================================================
+
+
+def _sftp_policy_changed(service_ids: set[Any]) -> None:
+    """A Service, a bound Domain or a binding changed: its accounts' nodes push again (plan 3.5, v6 A1).
+
+    Not behind DISABLE_AUDIT_SIGNALS: this is access, not auditing. A write through `.update()` skips the
+    receivers; the 5-minute reconcile recomputes every node anyway.
+    """
+    if not service_ids:
+        return
+    from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
+
+    servers = VirtualminAccount.objects.filter(service_id__in=service_ids).values_list("server_id", flat=True)
+    sftp_access_changed(*set(servers))
+
+
+@receiver(post_save, sender=Service)
+@receiver(post_delete, sender=Service)
+def sftp_on_service_change(sender: type[Service], instance: Service, **kwargs: Any) -> None:
+    if not kwargs.get("raw"):
+        _sftp_policy_changed({instance.pk})
+
+
+@receiver(post_save, sender=ServiceDomain)
+@receiver(post_delete, sender=ServiceDomain)
+def sftp_on_domain_binding_change(sender: type[ServiceDomain], instance: ServiceDomain, **kwargs: Any) -> None:
+    if not kwargs.get("raw"):
+        _sftp_policy_changed({instance.service_id})
+
+
+def sftp_on_domain_change(sender: type[Any], instance: Any, **kwargs: Any) -> None:
+    """A domain's status can hold its services' hosting off (domain_veto)."""
+    if not kwargs.get("raw"):
+        bound = ServiceDomain.objects.filter(domain_id=instance.pk).values_list("service_id", flat=True)
+        _sftp_policy_changed(set(bound))
+
+
+def _connect_domain_receivers() -> None:
+    from django.apps import apps  # noqa: PLC0415 -- the domains app is loaded by the time this module is
+
+    domain = apps.get_model("domains", "Domain")
+    post_save.connect(sftp_on_domain_change, sender=domain, dispatch_uid="provisioning_sftp_on_domain_save")
+    post_delete.connect(sftp_on_domain_change, sender=domain, dispatch_uid="provisioning_sftp_on_domain_delete")
+
+
+_connect_domain_receivers()

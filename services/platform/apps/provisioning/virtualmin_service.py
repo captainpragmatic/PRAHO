@@ -1210,7 +1210,8 @@ class VirtualminProvisioningService:
             account.save(update_fields=["status", "status_message", "updated_at"])
             from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
 
-            sftp_account_changed(account)
+            # A compensation may have deleted the domain a check just recorded the owner of.
+            sftp_account_changed(account, identity_changed=True)
             return rollback_status, rollback_details
 
         except Exception as e:
