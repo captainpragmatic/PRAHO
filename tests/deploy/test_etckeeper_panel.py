@@ -198,13 +198,53 @@ def test_a_stalled_helper_is_stopped_before_the_units_timeout_and_its_claim_is_k
     )
 
 
-def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel: Panel, monkeypatch) -> None:
-    # A run killed right after moving a claim to deferred must not leave the old time on it: the next run would queue
-    # it again at once.
+def test_a_descendant_holding_the_helpers_output_never_keeps_the_runner_waiting(panel: Panel, tmp_path: Path) -> None:
+    # A commit hook that started its own session and kept stderr open survives both signals to the helper's group.
+    escaping = tmp_path / "escaping-helper"
+    escaping.write_text(
+        f"#!{sys.executable}\nimport signal, subprocess, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "subprocess.Popen(['sleep', '45'], start_new_session=True)\ntime.sleep(60)\n"
+    )
+    escaping.chmod(0o755)
+    name = panel.drop()
+    started = time.monotonic()
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(escaping), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="2")
+    assert time.monotonic() - started < 30
+    assert panel.entries("deferred") == [name]
+
+
+def load_runner(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("PRAHO_ETCKEEPER_PANEL_STATE", str(panel.node.state))
     spec = importlib.util.spec_from_file_location("praho_etckeeper_panel_under_test", RUNNER)
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
+    return runner
+
+
+def test_no_pending_claim_starts_once_a_slow_scan_has_used_up_the_start_window(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop()
+    scan = runner.markers
+
+    def slow_scan(directory: Path) -> list[str]:
+        names = scan(directory)
+        if directory == runner.PENDING:
+            runner.STARTED = time.monotonic() - runner.LAST_START - 1
+        return names
+
+    monkeypatch.setattr(runner, "markers", slow_scan)
+    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("a claim started after the start window"))
+    assert runner.main() == 0
+    assert panel.entries("pending") == [name]
+
+
+def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel: Panel, monkeypatch) -> None:
+    # A run killed right after moving a claim to deferred must not leave the old time on it: the next run would queue
+    # it again at once.
+    runner = load_runner(panel, monkeypatch)
     name = panel.drop(directory="processing")
     old = time.time() - 3600
     os.utime(panel.queue / "processing" / name, (old, old))

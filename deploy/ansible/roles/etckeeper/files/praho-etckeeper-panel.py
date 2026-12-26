@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 STATE = Path(os.environ.get("PRAHO_ETCKEEPER_PANEL_STATE", "/var/lib/praho-etckeeper"))
@@ -99,6 +100,22 @@ def read_marker(path: Path) -> tuple[str, str]:
     return (lines[0] if lines else ""), (lines[1] if len(lines) > 1 else "")
 
 
+def stop(process: subprocess.Popen[str]) -> None:
+    """SIGTERM to the helper's own process group, then SIGKILL. Never waits on a pipe a descendant kept open."""
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=STOP_GRACE)
+    for pipe in (process.stdout, process.stderr):
+        if pipe is not None:
+            pipe.close()
+
+
 def record(name: str) -> str:
     """One helper call for one claimed event; its result word, or "error"."""
     action, domain = read_marker(PROCESSING / name)
@@ -115,12 +132,7 @@ def record(name: str) -> str:
         stdout, stderr = process.communicate(timeout=max(1.0, STOP_AFTER - (time.monotonic() - STARTED)))
     except subprocess.TimeoutExpired:
         # Its own process group: the helper and the git it runs stop together, SIGTERM first.
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.communicate(timeout=STOP_GRACE)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+        stop(process)
         log(f"{name} error: the helper was stopped after {STOP_AFTER} seconds")
         return "error"
     answer = ANSWER.match(stdout)
@@ -184,7 +196,8 @@ def main() -> int:
         handle(name)
     while time.monotonic() - STARTED < LAST_START:
         waiting = markers(PENDING)
-        if not waiting:
+        # The scan itself takes time: the window is checked again before a claim starts.
+        if not waiting or time.monotonic() - STARTED >= LAST_START:
             break
         try:
             os.replace(PENDING / waiting[0], PROCESSING / waiting[0])
