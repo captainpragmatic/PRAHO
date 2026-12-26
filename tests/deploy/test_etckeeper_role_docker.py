@@ -330,11 +330,14 @@ def hook(container: str, action: str, domain: str) -> None:
 
 def settled(container: str, count: int) -> list[str]:
     """Waits until the unit has recorded `count` panel events and its queue is empty; returns their journal lines."""
+    queue = "/var/lib/praho-etckeeper/panel"
     script = (
         "for i in $(seq 1 60); do"
-        f" [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/journal 2>/dev/null)\" -ge {count} ]"
-        " && [ -z \"$(ls -A /var/lib/praho-etckeeper/panel/pending /var/lib/praho-etckeeper/panel/processing)\" ]"
-        " && ! systemctl is-active -q praho-etckeeper-panel.service && break; sleep 1; done"
+        f" if [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/journal 2>/dev/null)\" -ge {count} ]"
+        f" && [ -z \"$(find {queue}/pending {queue}/processing -mindepth 1)\" ]"
+        " && [ \"$(systemctl is-active praho-etckeeper-panel.service)\" = inactive ]; then exit 0; fi; sleep 1; done;"
+        f" echo unsettled; find {queue} -mindepth 1; cat /var/lib/praho-etckeeper/journal;"
+        " systemctl status praho-etckeeper-panel.service --no-pager; exit 1"
     )
     sh(container, script)
     return [line for line in sh(container, "cat /var/lib/praho-etckeeper/journal").splitlines() if " panel virtualmin " in line]
@@ -380,5 +383,6 @@ def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_ta
     assert all(line.split("result=")[1] in {"committed", "clean"} for line in lines[2:]), lines
     assert sh(container, "systemctl is-failed praho-etckeeper-panel.service", check=False).strip() != "failed"
     assert sh(container, "git -C /etc status --porcelain") == ""
-    assert sh(container, "find /var/lib/praho-etckeeper/panel/deferred /var/lib/praho-etckeeper/panel/failed -mindepth 1") == ""
+    queue = "/var/lib/praho-etckeeper/panel"
+    assert sh(container, f"find {queue}/pending {queue}/processing {queue}/deferred {queue}/failed -mindepth 1") == ""
     assert sh(container, "find /var/lib/praho-etckeeper/panel -perm /077") == ""
