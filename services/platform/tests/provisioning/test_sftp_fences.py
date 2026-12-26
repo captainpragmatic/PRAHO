@@ -74,6 +74,13 @@ class FenceTests(SftpCase):
                 result = sftp_push.fence_account_sftp(self.account, self.server)
                 self.assertIs(retriability_of(result), expected)
 
+    def test_a_restore_elsewhere_never_sends_the_source_owner_to_the_target(self) -> None:
+        target = make_server()
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))
+        dropped = self.drop(Ok({"status": "ok", "dropped": True}))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, target).is_ok())
+        dropped.assert_not_called()  # the owner recorded is the source node's; the target's cleanup already ran
+
     def test_unconfirmed_session_drop_is_uncertain(self) -> None:
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))
         self.drop(Err("Node helper outcome unknown (closed)"))

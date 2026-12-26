@@ -355,9 +355,19 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
     if not isinstance(users, dict) or account.virtualmin_username in users:
         return Err("The node still lists the account after the fence", retriability=Retriability.UNKNOWN)
     _settle(server, plan)
+    # The applied list just shrank, so the helper's own cleanup already ended the account's sessions there. The
+    # explicit drop-user is for an owner recorded on this very node: a restore elsewhere carries the source's owner,
+    # which the target never had (it would refuse the foreign uid).
+    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+
     native = account.sftp_native_identity if isinstance(account.sftp_native_identity, dict) else {}
     uid = native.get("uid")
-    if type(uid) is int and native.get("user") == account.virtualmin_username:
+    if (
+        type(uid) is int
+        and native.get("user") == account.virtualmin_username
+        and native.get("server_id") == str(plan.server.pk)
+        and native.get("connection_identity") == connection_identity(plan.server)
+    ):
         dropped = helper_rpc(
             plan.server,
             key_path=str(getattr(settings, "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH", "") or ""),
@@ -536,8 +546,7 @@ def bind_identity_task(account_id: str) -> None:
     result = verify_account_tenancy(account.server, account.domain, f"sftp-identity-{uuid4().hex}", converge=False)
     if result.is_err():
         logger.warning("⚠️ [SFTP] No native owner recorded for %s: %s", account.domain, result.unwrap_err())
-        return
-    sftp_access_changed(account.server_id, revoke=False)
+    # A passing check that records the owner requests the node's push itself (record_sftp_identity).
 
 
 def _enqueue_bind(account_id: str) -> None:

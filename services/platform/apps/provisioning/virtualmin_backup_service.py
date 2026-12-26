@@ -1084,6 +1084,11 @@ class VirtualminBackupService:
             if fenced.is_err():
                 determinate = True  # nothing destructive ran; an uncertain fence parks the job for attention
                 return Err(f"SFTP fence before restore: {fenced.unwrap_err()}", retriability=retriability_of(fenced))
+            if not self._owns_execution():  # the fence's RPCs outlasted this runner's claim
+                return Err(
+                    "Restore execution superseded; no destructive work performed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
             self._update_restore_progress(restore_id, "restoring", 70)
             if not self._mark_restore_limits_issued():
                 determinate = True
