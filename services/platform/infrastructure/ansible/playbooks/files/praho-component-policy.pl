@@ -4,7 +4,7 @@ package virtual_server;
 use strict;
 use warnings;
 use JSON::PP qw(decode_json encode_json);
-our ($first_print, $second_print, $indent_print, $outdent_print, $usermodule);
+our ($first_print, $second_print, $indent_print, $outdent_print);
 die "Component policy requires root" unless $> == 0;
 my $encoded; { local $/; $encoded = <STDIN>; }
 die "Oversized component policy request" unless defined($encoded) && length($encoded) <= 4096;
@@ -36,24 +36,7 @@ if ($p->{'enabled'}) {
     }
     $error=&enable_virtual_server($d) if @disabled;
 } else {
-    &require_useradmin();
-    my ($before) = grep { $_->{'user'} eq $d->{'user'} } &foreign_call($usermodule, 'list_users');
-    die "Native component policy owner missing" unless $before;
-    my %prior = map { $_ => $d->{$_} } grep { exists($d->{$_}) } qw(disabled_oldpass disabled_shell);
     $error=&disable_virtual_server($d, 'manual', 'Current component hosting policy', ['unix','web','ssl']);
-    if (!$error && ($before->{'pass'} // '') =~ /^[!*]/) {
-        # A retried disable on an owner an earlier one already locked: Virtualmin's disable_unix has just saved the
-        # lock string and the no-login shell as what enable restores. Keep what the earlier disable saved.
-        # disable_virtual_server released the domain lock: re-read the record under it and set only these fields.
-        my ($nologin) = &get_common_available_shells();
-        &lock_domain($p->{'domain_id'});
-        $d=&get_domain($p->{'domain_id'}, undef, 1);
-        die "Native component policy owner changed" unless $d && $d->{'user'} eq $p->{'owner'};
-        $d->{'disabled_oldpass'} = $prior{'disabled_oldpass'} if exists($prior{'disabled_oldpass'});
-        $d->{'disabled_shell'} = $prior{'disabled_shell'}
-            if $nologin && $before->{'shell'} eq $nologin->{'shell'} && exists($prior{'disabled_shell'});
-        &save_domain($d) or die "Native component policy could not keep the saved credential";
-    }
 }
 die "Native component policy callback failed" if $error;
 &unlock_domain($p->{'domain_id'});
