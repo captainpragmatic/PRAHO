@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
@@ -157,6 +158,7 @@ class AccessRuleTests(SftpCase):
             archive_name="archive",
             status="activating",
             cutover_committed_at=timezone.now(),
+            contract=VirtualminMigration.Contract.IMPORTED_WEB,
         )
         self.assertEqual(self.users(), [])
         move.barrier_state = {"target_activation": {"complete": True, "server_id": str(source.pk)}}
@@ -165,6 +167,37 @@ class AccessRuleTests(SftpCase):
         move.barrier_state = {"target_activation": {"complete": True, "server_id": str(self.server.pk)}}
         move.save(update_fields=["barrier_state"])
         self.assertEqual(self.users(), [self.account.virtualmin_username])
+
+    def test_other_committed_contracts_rely_on_the_target_tenancy_check_they_already_ran(self) -> None:
+        for contract in ("cutover", "recovery"):
+            with self.subTest(contract=contract):
+                move = VirtualminMigration.objects.create(
+                    account=self.account,
+                    source_server=make_server(),
+                    target_server=self.server,
+                    archive_name=f"archive-{contract}",
+                    status="activating",
+                    cutover_committed_at=timezone.now(),
+                    contract=contract,
+                )
+                self.assertEqual(self.users(), [self.account.virtualmin_username])
+                move.delete()
+
+    def test_an_owner_outside_the_helpers_wire_bounds_is_left_off_alone(self) -> None:
+        other = bind(make_account(self.server))
+        sftp_allowlist.add_network(other.pk, "8.8.4.4").unwrap()
+        for overrides in (
+            {"user": "customer.one"},
+            {"domain_id": "17x"},
+            {"uid": 999},
+            {"home": "/var/www/x"},
+        ):
+            with self.subTest(overrides=overrides):
+                if "user" in overrides:
+                    VirtualminAccount.objects.filter(pk=self.account.pk).update(virtualmin_username="customer.one")
+                    self.account.refresh_from_db()
+                bind(self.account, **overrides)
+                self.assertEqual(self.users(), [other.virtualmin_username])
 
     def test_expired_entries_are_never_pushed(self) -> None:
         SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())
@@ -273,6 +306,37 @@ class PushTests(SftpCase):
         self.assertIsNotNone(state.push_requested_at)
         self.assertIsNotNone(state.revoke_requested_at)
 
+    def test_a_failure_arriving_after_a_newer_success_leaves_the_node_confirmed(self) -> None:
+        first = sftp_push.build_push(self.server)
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation)))
+        self.assertTrue(sftp_push.push_node(self.server).is_ok())
+        sftp_push._record_failure(self.server, "late timeout", first.generation)
+        state = self.state()
+        self.assertEqual((state.last_error, state.next_retry_at), ("", None))
+        self.assertEqual(AuditEvent.objects.filter(action="sftp_push_failed").count(), 1)
+
+    def test_a_push_binds_to_the_node_as_it_is_after_the_lock(self) -> None:
+        stale = self.server
+        type(stale).objects.filter(pk=stale.pk).update(security_policy_version="virtualmin-web-only-v3")
+        self.assertEqual(sftp_push.build_push(stale).accounts, [])
+
+    def test_an_unbuildable_push_is_recorded_and_the_next_node_still_runs(self) -> None:
+        second = make_server()
+        bind(make_account(second))
+        calls = []
+
+        def identity(server: Any) -> str:
+            calls.append(server.pk)
+            if server.pk == self.server.pk:
+                raise ValidationError("trust file unreadable")
+            return CONNECTION
+
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation)))
+        with patch("apps.provisioning.virtualmin_security.connection_identity", side_effect=identity):
+            outcome = sftp_push.reconcile([self.server, second])
+        self.assertEqual((outcome["failed"], outcome["pushed"]), (1, 1))
+        self.assertIn("trust file unreadable", self.state().last_error)
+
     def test_a_node_without_customer_sftp_is_never_contacted(self) -> None:
         with patch.object(sftp_push, "_send") as send:
             self.assertEqual(sftp_push.push_node(make_server("virtualmin-web-only-v3")).unwrap(), {"status": "skipped"})
@@ -348,6 +412,12 @@ class ReconcileTests(SftpCase):
                     calls = send.call_count
                     sftp_push.reconcile([self.server])
                     self.assertEqual(send.call_count, calls + 1)
+
+    def test_a_disabled_node_is_still_reconciled(self) -> None:
+        type(self.server).objects.filter(pk=self.server.pk).update(status="disabled")
+        with self.push_answers_ok() as send:
+            self.assertEqual(sftp_push.reconcile()["pushed"], 1)
+        self.assertEqual(send.call_count, 1)
 
     def test_the_schedule_is_registered_once(self) -> None:
         setup_virtualmin_scheduled_tasks()

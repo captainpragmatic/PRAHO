@@ -20,11 +20,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
@@ -53,6 +55,11 @@ ACCEPTED_LISTENER = frozenset({"active", "disabled"})
 _TERMINAL_MIGRATION = ("completed", "failed", "rolled_back")
 _BEFORE_FENCE = ("pending", "lowering_ttl")
 _ACTIVE_JOB = ("pending", "running", "attention")
+# The helper's request bounds (praho-sftp-allow USER, DOMAIN_ID, MIN_UID, MAX_UID, home == /home/<user>).
+_WIRE_USER = re.compile(r"[a-z0-9_][a-z0-9_-]{0,31}")
+_WIRE_DOMAIN_ID = re.compile(r"[0-9]{1,30}")
+_MIN_UID = 1000
+_MAX_UID = 2**31
 
 
 def node_takes_sftp(server: VirtualminServer) -> bool:
@@ -82,6 +89,15 @@ def _identity_for(account: VirtualminAccount, server: VirtualminServer, connecti
         or not isinstance(native.get("home"), str)
     ):
         return None
+    if (
+        not _WIRE_USER.fullmatch(native["user"])
+        or not _WIRE_DOMAIN_ID.fullmatch(native["domain_id"])
+        or not _MIN_UID <= native["uid"] < _MAX_UID
+        or native["home"] != f"/home/{native['user']}"
+    ):
+        # Outside what the helper accepts on the wire: one such owner would refuse the whole list, revokes included.
+        logger.warning("⚠️ [SFTP] %s has a native owner the helper cannot take; left off the list", account.domain)
+        return None
     return {"domain_id": native["domain_id"], "user": native["user"], "uid": native["uid"], "home": native["home"]}
 
 
@@ -102,11 +118,18 @@ def _excluded_accounts(server: VirtualminServer) -> set[Any]:
 
 
 def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> bool:
-    """A committed move to this node counts only once its activation on this node is recorded."""
+    """A committed component move to this node counts only once its activation here is recorded (plan D3, v5 #6).
+
+    Other contracts verify tenancy on the target before activating, and that verification is what records the
+    native owner this list binds to.
+    """
     from .virtualmin_migration_models import VirtualminMigration  # noqa: PLC0415 -- app cycle
 
     moves = VirtualminMigration.objects.filter(
-        account=account, target_server=server, cutover_committed_at__isnull=False
+        account=account,
+        target_server=server,
+        cutover_committed_at__isnull=False,
+        contract=VirtualminMigration.Contract.IMPORTED_WEB,
     ).exclude(status__in=_TERMINAL_MIGRATION)
     for move in moves:
         proof = (move.barrier_state or {}).get("target_activation") or {}
@@ -148,6 +171,7 @@ class PushPlan:
     generation: int
     accounts: list[dict[str, Any]]
     revision: int
+    server: VirtualminServer
 
 
 def _locked_state(server: VirtualminServer) -> SftpNodeState:
@@ -157,23 +181,30 @@ def _locked_state(server: VirtualminServer) -> SftpNodeState:
 
 def build_push(server: VirtualminServer, *, above: int = 0) -> PushPlan:
     """Lock the node's state first, then read the list and allocate its generation in the same transaction."""
+    from .virtualmin_models import VirtualminServer as ServerRow  # noqa: PLC0415 -- app cycle
+
     with transaction.atomic():
         state = _locked_state(server)
-        accounts = sftp_access_for(server)
+        # Read the node afresh under the lock: the list and the transport bind to its current identity, not to
+        # whatever the caller loaded before waiting.
+        current = ServerRow.objects.select_related("node_deployment").get(pk=server.pk)
+        accounts = sftp_access_for(current)
         state.generation = max(state.generation, above) + 1
         state.in_flight_generation = state.generation
         state.save(update_fields=["generation", "in_flight_generation", "updated_at"])
-        return PushPlan(state.generation, accounts, state.desired_revision)
+        return PushPlan(state.generation, accounts, state.desired_revision, current)
 
 
-def _record_failure(server: VirtualminServer, error: str) -> None:
+def _record_failure(server: VirtualminServer, error: str, generation: int | None = None) -> None:
+    """Audit every failure; mark the node failed only if no newer push has settled since this one was built."""
     from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
 
     with transaction.atomic():
         state = _locked_state(server)
-        state.last_error = error[:255]
-        state.next_retry_at = timezone.now() + RETRY_AFTER
-        state.save(update_fields=["last_error", "next_retry_at", "updated_at"])
+        if generation is None or generation > state.applied_generation:
+            state.last_error = error[:255]
+            state.next_retry_at = timezone.now() + RETRY_AFTER
+            state.save(update_fields=["last_error", "next_retry_at", "updated_at"])
         AuditService.log_simple_event(
             "sftp_push_failed",
             content_object=server,
@@ -209,7 +240,7 @@ def _send(server: VirtualminServer, plan: PushPlan) -> Result[dict[str, Any], st
 
     payload = {"mode": "apply", "schema": 1, "generation": plan.generation, "accounts": plan.accounts}
     return helper_rpc(
-        server,
+        plan.server,
         key_path=str(getattr(settings, "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH", "") or ""),
         payload=payload,
         result_prefix=RESULT_PREFIX,
@@ -229,25 +260,42 @@ def _receipt_refusal(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
     return None
 
 
-def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:
+def _build(server: VirtualminServer, *, above: int = 0) -> Result[PushPlan, str]:
+    """Build a push, or the reason it could not be built (an unreadable identity input), recorded for this node."""
+    try:
+        return Ok(build_push(server, above=above))
+    except (ValidationError, ValueError, OSError) as error:
+        detail = "; ".join(getattr(error, "messages", [])) or type(error).__name__
+        message = f"the push could not be built: {detail}"[:255]
+        _record_failure(server, message)
+        return Err(message)
+
+
+def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa: PLR0911 -- each outcome named
     """Push the node's full list; Ok only for a receipt that answers exactly this push."""
     if not node_takes_sftp(server):
         return Ok({"status": "skipped"})
-    plan = build_push(server)
+    built = _build(server)
+    if built.is_err():
+        return Err(built.unwrap_err())
+    plan = built.unwrap()
     result = _send(server, plan)
     if result.is_ok() and result.unwrap().get("status") == "stale_generation":
         reported = result.unwrap().get("applied_generation")
         if type(reported) is not int or reported < 0:
-            _record_failure(server, "the node reported no usable generation")
+            _record_failure(server, "the node reported no usable generation", plan.generation)
             return Err("the node reported no usable generation")
-        plan = build_push(server, above=reported)
+        built = _build(server, above=reported)
+        if built.is_err():
+            return Err(built.unwrap_err())
+        plan = built.unwrap()
         result = _send(server, plan)
     if result.is_err():
-        _record_failure(server, result.unwrap_err())
+        _record_failure(server, result.unwrap_err(), plan.generation)
         return Err(result.unwrap_err())
     receipt = result.unwrap()
     if refusal := _receipt_refusal(plan, receipt):
-        _record_failure(server, refusal)
+        _record_failure(server, refusal, plan.generation)
         return Err(refusal)
     omitted = receipt.get("omitted") or []
     if omitted:
@@ -326,12 +374,17 @@ def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, in
     for account_id in list(expired):
         swept += sweep_expired(account_id, now=now)
     pushed = failed = 0
-    candidates = servers if servers is not None else VirtualminServer.objects.exclude(status="disabled")
+    # Every SFTP node, whatever its placement status: a disabled node may still serve and still hold grants.
+    candidates = servers if servers is not None else VirtualminServer.objects.all()
     for server in candidates:
         if not node_takes_sftp(server):
             continue
         state = SftpNodeState.objects.filter(server=server).first()
-        if not _due(state, list_digest(sftp_access_for(server, now=now)), now):
+        try:
+            wanted = list_digest(sftp_access_for(server, now=now))
+        except (ValidationError, ValueError, OSError):
+            wanted = ""  # unreadable now: push_node records why, and the other nodes still run
+        if not _due(state, wanted, now):
             continue
         if push_node(server).is_ok():
             pushed += 1

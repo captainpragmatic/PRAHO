@@ -8,6 +8,7 @@ from unittest.mock import patch
 from django.db import connection, transaction
 from django.test import TransactionTestCase
 
+from apps.common.types import Ok
 from apps.provisioning import sftp_push
 from apps.provisioning.sftp_allowlist_models import SftpNodeState
 from tests.common.postgres_locking import backend_pid, database_worker, wait_for_blocker
@@ -48,6 +49,9 @@ class SftpPushPostgreSQLTests(TransactionTestCase):
         held.__enter__()
         try:
             plan = sftp_push.build_push(self.server)
+            changed = patch.object(sftp_push, "_enqueue", side_effect=RuntimeError("queue down"))
+            changed.start()
+            self.addCleanup(changed.stop)
             with database_worker(lambda: sftp_push.sftp_access_changed(self.server.pk)) as (pid, pending):
                 wait_for_blocker(pid, main, pending, table=STATES, operation="UPDATE")
                 held.__exit__(None, None, None)
@@ -58,3 +62,24 @@ class SftpPushPostgreSQLTests(TransactionTestCase):
             raise
         state = SftpNodeState.objects.get(server=self.server)
         self.assertEqual((plan.revision, state.desired_revision), (0, 1))
+        # The older push succeeds after the change committed (its enqueue lost): the newer wish stays pending.
+        self.assertTrue(sftp_push._settle(self.server, plan))
+        state.refresh_from_db()
+        self.assertEqual((state.acked_revision, state.desired_revision), (0, 1))
+        self.assertIsNotNone(state.push_requested_at)
+        self.assertIsNotNone(state.revoke_requested_at)
+
+        def send(_server: object, newer: sftp_push.PushPlan) -> Ok[dict[str, object]]:
+            return Ok(
+                {
+                    "status": "ok",
+                    "applied_generation": newer.generation,
+                    "digest": sftp_push._helper_digest(newer.generation, newer.accounts),
+                    "listener": "disabled",
+                }
+            )
+
+        with patch.object(sftp_push, "_send", side_effect=send):
+            self.assertEqual(sftp_push.reconcile([self.server])["pushed"], 1)
+        state.refresh_from_db()
+        self.assertEqual((state.acked_revision, state.push_requested_at, state.revoke_requested_at), (1, None, None))
