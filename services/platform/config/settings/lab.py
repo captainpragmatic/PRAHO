@@ -114,3 +114,7 @@ if _MAINTENANCE_MODE:
     EMAIL_BACKEND = "django.core.mail.backends.filebased.EmailBackend"
     EMAIL_FILE_PATH = str(_run_dir / "mail")
     Q_CLUSTER = {**Q_CLUSTER, "name": "maintenance-lab", "orm": "default", "sync": False}
+
+# The lab's clients sit on a private Docker bridge, so its SFTP allowlist accepts private networks (#787).
+# No other settings module defines this; everywhere else private networks are refused.
+SFTP_ALLOWLIST_ACCEPT_PRIVATE = True
