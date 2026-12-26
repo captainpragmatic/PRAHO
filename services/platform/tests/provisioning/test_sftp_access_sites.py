@@ -231,3 +231,46 @@ class OwnerGenerationTests(SiteCase):
         )
         with patch.object(sftp_push, "sftp_account_changed", side_effect=RuntimeError("db gone")):
             _restore_changed_sftp(job, identity_changed=True)
+
+
+class FollowUpTests(SiteCase):
+    def test_a_failed_list_waits_for_its_retry_but_a_changed_list_is_pushed(self) -> None:
+        from datetime import timedelta  # noqa: PLC0415
+
+        from django.utils import timezone  # noqa: PLC0415
+
+        wanted = sftp_push.list_digest(sftp_push.sftp_access_for(self.server))
+        SftpNodeState.objects.filter(server=self.server).update(
+            next_retry_at=timezone.now() + timedelta(minutes=4), failed_digest=wanted
+        )
+        with patch.object(sftp_push, "push_node", return_value=Ok({})) as push:
+            sftp_push.reconcile([self.server])
+            push.assert_not_called()
+            entry = self.account.sftp_networks.get()
+            with self.captureOnCommitCallbacks(execute=True):
+                sftp_allowlist.remove_network(self.account.pk, entry.pk).unwrap()  # its queued push was lost
+            sftp_push.reconcile([self.server])
+        push.assert_called_once()
+
+    def test_deleting_the_service_requests_a_push_for_the_cascaded_account(self) -> None:
+        before = self.revision()
+        service = self.account.service
+        with self.captureOnCommitCallbacks(execute=True):
+            VirtualminAccount.objects.filter(pk=self.account.pk).delete()
+        self.assertEqual(self.revision(), before + 1)
+        self.assertTrue(type(service).objects.filter(pk=service.pk).exists())
+
+    def test_confirming_the_same_owner_advances_the_generation(self) -> None:
+        from apps.provisioning.tenant_verification import _owner_generations, record_sftp_identity  # noqa: PLC0415
+
+        older = _owner_generations(self.server, self.account.domain)
+        receipt = {
+            "domain_id": "1700000001",
+            "owner": self.account.virtualmin_username,
+            "uid": 1001,
+            "home": f"/home/{self.account.virtualmin_username}",
+        }
+        record_sftp_identity(self.server, receipt, CONNECTION, dict(older))  # the newer check: same owner
+        record_sftp_identity(self.server, {**receipt, "uid": 4242}, CONNECTION, older)  # the older one, late
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.sftp_native_identity["uid"], 1001)

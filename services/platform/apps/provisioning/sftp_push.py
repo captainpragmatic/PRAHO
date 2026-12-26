@@ -198,7 +198,9 @@ def build_push(server: VirtualminServer, *, above: int = 0) -> PushPlan:
         return PushPlan(state.generation, accounts, state.desired_revision, current)
 
 
-def _record_failure(server: VirtualminServer, error: str, generation: int | None = None) -> None:
+def _record_failure(
+    server: VirtualminServer, error: str, generation: int | None = None, accounts: list[dict[str, Any]] | None = None
+) -> None:
     """Audit every failure; mark the node failed only if no newer push has settled since this one was built."""
     from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
 
@@ -207,7 +209,8 @@ def _record_failure(server: VirtualminServer, error: str, generation: int | None
         if generation is None or generation > state.applied_generation:
             state.last_error = error[:255]
             state.next_retry_at = timezone.now() + RETRY_AFTER
-            state.save(update_fields=["last_error", "next_retry_at", "updated_at"])
+            state.failed_digest = list_digest(accounts) if accounts is not None else ""
+            state.save(update_fields=["last_error", "next_retry_at", "failed_digest", "updated_at"])
         AuditService.log_simple_event(
             "sftp_push_failed",
             content_object=server,
@@ -231,6 +234,7 @@ def _settle(server: VirtualminServer, plan: PushPlan) -> bool:
         state.acked_revision = max(state.acked_revision, plan.revision)
         state.last_error = ""
         state.next_retry_at = None
+        state.failed_digest = ""
         if state.acked_revision == state.desired_revision:
             state.push_requested_at = None
             state.revoke_requested_at = None
@@ -286,7 +290,7 @@ def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa:
     if result.is_ok() and result.unwrap().get("status") == "stale_generation":
         reported = result.unwrap().get("applied_generation")
         if type(reported) is not int or reported < 0:
-            _record_failure(server, "the node reported no usable generation", plan.generation)
+            _record_failure(server, "the node reported no usable generation", plan.generation, plan.accounts)
             return Err("the node reported no usable generation")
         built = _build(server, above=reported)
         if built.is_err():
@@ -294,11 +298,11 @@ def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa:
         plan = built.unwrap()
         result = _send(server, plan)
     if result.is_err():
-        _record_failure(server, result.unwrap_err(), plan.generation)
+        _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
         return Err(result.unwrap_err())
     receipt = result.unwrap()
     if refusal := _receipt_refusal(plan, receipt):
-        _record_failure(server, refusal, plan.generation)
+        _record_failure(server, refusal, plan.generation, plan.accounts)
         return Err(refusal)
     omitted = receipt.get("omitted") or []
     if omitted:
@@ -392,9 +396,9 @@ def sftp_account_changed(
 def _due(state: SftpNodeState | None, wanted: str, now: datetime) -> bool:
     if state is None:
         return True
-    if state.next_retry_at is not None and state.next_retry_at > now:
-        # A failed node waits for its retry time, whatever is pending: an unreachable node must not take every
-        # pass's time from the others. A change made meanwhile was already queued as its own push.
+    if state.next_retry_at is not None and state.next_retry_at > now and state.failed_digest == wanted:
+        # A failed node waits for its retry time while Platform still wants the list that failed: an unreachable node
+        # must not take every pass's time from the others. A changed list (a revocation) is pushed at once.
         return False
     return (
         state.acked_revision < state.desired_revision
@@ -423,7 +427,15 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
         .exclude(pk__in=_excluded_accounts(server))
         .distinct()
     )
-    unbound = [account.pk for account in candidates if _identity_for(account, server, connection) is None]
+    from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
+
+    unbound = [
+        account.pk
+        for account in candidates
+        if _identity_for(account, server, connection) is None
+        and current_policy(account).enabled
+        and _activated_here(account, server)
+    ]
     # A fair share each pass: accounts whose check keeps failing never hold the others back.
     return random.sample(unbound, len(unbound))
 
@@ -442,8 +454,8 @@ def bind_identity_task(account_id: str) -> None:
     account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
     if account is None or not node_takes_sftp(account.server) or account.tenant_hold_reason or account.restore_hold:
         return
-    if account.pk in _excluded_accounts(account.server):
-        return  # a restore or a move is changing the owner; its own check records the new one
+    if account.pk not in accounts_needing_identity(account.server):
+        return  # no longer listable, already bound, or a restore or move is changing the owner
     result = verify_account_tenancy(account.server, account.domain, f"sftp-identity-{uuid4().hex}", converge=False)
     if result.is_err():
         logger.warning("⚠️ [SFTP] No native owner recorded for %s: %s", account.domain, result.unwrap_err())

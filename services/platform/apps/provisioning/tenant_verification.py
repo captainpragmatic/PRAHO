@@ -282,7 +282,9 @@ def record_sftp_identity(
         current |= Q(pk=pk, sftp_identity_generation=generation)
     if not owners:
         return
-    VirtualminAccount.objects.filter(current, server=server).exclude(sftp_native_identity=native).update(
+    # Every accepted pass advances the generation, a confirmation of the same owner included: an older check that saw
+    # something else can then never record over it.
+    VirtualminAccount.objects.filter(current, server=server).update(
         sftp_native_identity=native,
         sftp_identity_generation=F("sftp_identity_generation") + 1,
         updated_at=timezone.now(),

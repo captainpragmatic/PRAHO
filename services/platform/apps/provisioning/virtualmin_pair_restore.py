@@ -597,7 +597,8 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
         status_changed = True
         from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
 
-        sftp_account_changed(account, identity_changed=True)  # the restore may bring back another native owner
+        # A restore on the account's own node may bring back another native owner; one elsewhere leaves it be.
+        sftp_account_changed(account, identity_changed=target_server.pk == account.server_id)
 
         # ---- ONE locked node execution --------------------------------------------------------------
         service._update_restore_progress(restore_id, "restoring", 70)

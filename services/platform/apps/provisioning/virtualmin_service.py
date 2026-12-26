@@ -1210,8 +1210,10 @@ class VirtualminProvisioningService:
             account.save(update_fields=["status", "status_message", "updated_at"])
             from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
 
-            # A compensation may have deleted the domain a check just recorded the owner of.
-            sftp_account_changed(account, identity_changed=True)
+            # A compensation that deleted (or tried to delete) its domain leaves no owner a check could have recorded;
+            # an enable or disable compensation leaves the owner as it was.
+            deleted = any(operation["operation"] == "delete-domain" for operation in rollback_operations)
+            sftp_account_changed(account, identity_changed=deleted)
             return rollback_status, rollback_details
 
         except Exception as e:

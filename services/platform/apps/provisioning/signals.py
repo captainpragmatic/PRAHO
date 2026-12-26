@@ -991,6 +991,15 @@ def sftp_on_domain_binding_change(sender: type[ServiceDomain], instance: Service
         _sftp_policy_changed({instance.service_id})
 
 
+@receiver(post_delete, sender=VirtualminAccount)
+def sftp_on_account_delete(sender: type[VirtualminAccount], instance: VirtualminAccount, **kwargs: Any) -> None:
+    """A deleted account (its Service's cascade included) leaves its node's list: the server is on the instance."""
+    if not kwargs.get("raw") and instance.server_id:
+        from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
+
+        sftp_access_changed(instance.server_id)
+
+
 def sftp_on_domain_change(sender: type[Any], instance: Any, **kwargs: Any) -> None:
     """A domain's status can hold its services' hosting off (domain_veto)."""
     if not kwargs.get("raw"):
