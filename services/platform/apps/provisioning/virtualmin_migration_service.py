@@ -1179,6 +1179,9 @@ class VirtualminMigrationService:
 
             move_interval(account.pk, migration.target_server_id)
             account.save(update_fields=["server", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account, previous_server_id=migration.source_server_id, identity_changed=True)
             hostname.target_server = migration.target_server
             hostname.save(update_fields=["target_server", "updated_at"])
             from .managed_dns_service import advance_target_locked  # noqa: PLC0415  # Customer-zone ownership commit
@@ -1464,6 +1467,9 @@ class VirtualminMigrationService:
 
             move_interval(account.pk, migration.target_server_id)
             account.save(update_fields=["server", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account, previous_server_id=migration.source_server_id, identity_changed=True)
             if hostname is not None:
                 hostname.target_server = migration.target_server
                 hostname.save(update_fields=["target_server", "updated_at"])

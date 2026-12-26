@@ -67,6 +67,9 @@ def set_tenant_hold(account_id: UUID | str, refusal: str) -> None:
         VirtualminAccount.objects.filter(pk=account_id).update(
             tenant_hold_reason=reason, tenant_hold_generation=F("tenant_hold_generation") + 1, updated_at=timezone.now()
         )
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
         if previous == reason:
             return
         AuditService.log_simple_event(
@@ -109,6 +112,9 @@ def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, 
                 pk=account.pk, server=server, tenant_hold_generation=generation, tenant_hold_reason=reason
             ).update(tenant_hold_reason="", updated_at=timezone.now())
             if cleared:
+                from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                sftp_account_changed(account)
                 AuditService.log_simple_event(
                     "tenant_hold_cleared",
                     content_object=account,

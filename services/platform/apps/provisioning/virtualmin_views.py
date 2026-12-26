@@ -763,6 +763,14 @@ def virtualmin_bridge_control(request: HttpRequest, account_id: str) -> HttpResp
     return redirect("provisioning:virtualmin_account_detail", account_id=account_id)
 
 
+def _restore_left_active_set(job: VirtualminProvisioningJob) -> None:
+    """A resolved restore job leaves the active restore set: its account's SFTP access may return (#787)."""
+    if job.operation == "restore_domain" and job.account is not None:
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle
+
+        sftp_account_changed(job.account)
+
+
 @login_required
 @user_passes_test(is_staff_or_superuser)
 @require_http_methods(["POST"])
@@ -830,6 +838,7 @@ def virtualmin_job_resolve(request: HttpRequest, job_id: str) -> HttpResponse:  
         from .virtualmin_signals import audit_job_status_transition  # noqa: PLC0415  # Circular
 
         job.refresh_from_db()
+        _restore_left_active_set(job)
         audit_job_status_transition(
             job, actor_type="user", user=request.user if request.user.is_authenticated else None
         )
@@ -2270,10 +2279,18 @@ def virtualmin_accounts_sync(  # noqa: C901, PLR0912, PLR0915  # Complexity: mul
                             move_interval(account.pk, server.pk)
                         account.domain = account_data["primary_domain"]
                         account.domains = account_data["domains"]
+                        previous_server_id = account.server_id
                         account.server = server
                         account.last_sync_at = timezone.now()
                         # Discovery owns identity; only the measured publisher owns usage.
                         account.save(update_fields=["domain", "domains", "server", "last_sync_at", "updated_at"])
+                        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                        sftp_account_changed(
+                            account,
+                            previous_server_id=previous_server_id,
+                            identity_changed=previous_server_id != server.pk,
+                        )
                     sync_results["accounts_updated"] += 1
 
                 except VirtualminAccount.DoesNotExist:

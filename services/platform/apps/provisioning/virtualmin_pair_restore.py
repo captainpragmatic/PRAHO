@@ -111,6 +111,9 @@ def pair_restore_may_have_restored(parameters: Mapping[str, Any]) -> bool:
 
 def hold_half_restored(locked: VirtualminAccount, parameters: Mapping[str, Any], *, message: str = "") -> None:
     """Hold the (locked) account disabled after a pair restore that may have restored something."""
+    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+    sftp_account_changed(locked)
     VirtualminAccount.objects.filter(pk=locked.pk).update(
         restore_hold=HOLD_HALF_RESTORED,
         restore_hold_safety_backup_id=str(parameters.get("safety_backup_id", "")),
@@ -132,6 +135,10 @@ def release_restore_hold(account_id: Any, *, how: str, actor: str) -> bool:
             .exclude(restore_hold="")
             .update(restore_hold="", restore_hold_safety_backup_id="", status_message="", updated_at=timezone.now())
         )
+        if rows:
+            from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_access_changed(*VirtualminAccount.objects.filter(pk=account_id).values_list("server_id", flat=True))
     if not rows:
         return False
     logger.warning("⚠️ [PairRestore] Restore hold released: account=%s how=%s by=%s", account_id, how, actor)
@@ -588,6 +595,9 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             status="suspended", status_message="Pair restore in progress", updated_at=timezone.now()
         )
         status_changed = True
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account, identity_changed=True)  # the restore may bring back another native owner
 
         # ---- ONE locked node execution --------------------------------------------------------------
         service._update_restore_progress(restore_id, "restoring", 70)
@@ -714,6 +724,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 ).update(  # fsm-bypass: CharField account status
                     status=prior_status, status_message="", updated_at=timezone.now()
                 )
+                sftp_account_changed(account)
         elif pushed and service._owns_execution():
             # Kept on purpose for reconciliation: the job says exactly what is on the target.
             service._note_staged_left(note_sink, list(pushed))

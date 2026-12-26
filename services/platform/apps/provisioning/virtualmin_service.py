@@ -457,6 +457,9 @@ class VirtualminProvisioningService:
                 account.status = "error"  # fsm-bypass: CharField status
                 account.status_message = error_msg
                 account.save(update_fields=["status", "status_message", "updated_at"])
+                from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                sftp_account_changed(account)
 
                 return Err(error_msg, retriability=retriability_of(provisioning_result))
 
@@ -534,6 +537,9 @@ class VirtualminProvisioningService:
                 account.status = "provisioning"
                 account.status_message = "Reprovisioning from PRAHO (disaster recovery)"
                 account.save(update_fields=["encrypted_password", "status", "status_message", "updated_at"])
+                from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                sftp_account_changed(account, previous_server_id=previous_server.pk, identity_changed=True)
 
                 job = VirtualminProvisioningJob(
                     operation="create_domain",
@@ -570,6 +576,9 @@ class VirtualminProvisioningService:
             account.status = "error"  # fsm-bypass: CharField status
             account.status_message = error_msg
             account.save(update_fields=["status", "status_message", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
             return Err(error_msg, retriability=retriability_of(provisioning_result))
 
         except ValidationError as e:
@@ -830,6 +839,9 @@ class VirtualminProvisioningService:
                             # "server" is stored here, with the active state: a reprovision stages its
                             # target on the instance and only a verified create may persist it.
                             account.save(update_fields=["status", "provisioned_at", "server", "updated_at"])
+                            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                            sftp_account_changed(account)
                             # The held target receipt becomes current only with this
                             # exact canonical ownership commit, never from a source receipt.
                             account.refresh_from_db(fields=["quota_generation"])
@@ -1196,6 +1208,9 @@ class VirtualminProvisioningService:
                 previous_status_message if restored else str(_("Provisioning failed - rollback executed"))
             )
             account.save(update_fields=["status", "status_message", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
             return rollback_status, rollback_details
 
         except Exception as e:
@@ -1298,6 +1313,9 @@ class VirtualminProvisioningService:
                             account.status = "suspended"  # fsm-bypass: CharField status
                             account.status_message = reason
                             account.save(update_fields=["status", "status_message", "updated_at"])
+                            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                            sftp_account_changed(account)
                             job.mark_completed(response.data)
 
                         # Mark idempotency as complete
@@ -1449,6 +1467,9 @@ class VirtualminProvisioningService:
                             account.status = "active"
                             account.status_message = ""
                             account.save(update_fields=["status", "status_message", "updated_at"])
+                            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                            sftp_account_changed(account)
                             job.mark_completed(response.data)
 
                         # Mark idempotency as complete
@@ -1628,6 +1649,9 @@ class VirtualminProvisioningService:
                             # Mark account as terminated (don't delete for audit trail)
                             account.status = "terminated"  # fsm-bypass: CharField status
                             account.save(update_fields=["status", "updated_at"])
+                            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                            sftp_account_changed(account, identity_changed=True)
 
                             job.mark_completed(response.data)
 
@@ -1930,6 +1954,9 @@ class VirtualminProvisioningService:
             VirtualminAccount.objects.filter(pk=account.pk).update(  # fsm-bypass: observed native state
                 status="active", updated_at=timezone.now()
             )
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
         job.mark_attention(
             tenancy.unwrap_err(), {**response_data, "tenant_refused": tenancy.unwrap_err(), "re_disabled": contained}
         )
@@ -2014,6 +2041,9 @@ class VirtualminProvisioningService:
                     )
                     if not flagged:
                         return Ok(True)
+                    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                    sftp_account_changed(account)
                     logger.error("🔥 [VirtualminService] Unverified create %s could not be contained", account.domain)
                     return Err(str(job.result["tenant_unverified"]), retriability=Retriability.UNKNOWN)
                 reconcile_virtualmin_service_state_async(str(account.service_id))
@@ -2202,6 +2232,9 @@ class VirtualminProvisioningService:
             reason = (job.parameters or {}).get("reason", "")
             account.status_message = reason
             account.save(update_fields=["status", "status_message", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account, identity_changed=job.operation == "delete_domain")
             if job.operation == "delete_domain" and previous_status != "terminated":
                 # Clamped: counter drift must never underflow the PositiveInteger
                 VirtualminServer.objects.filter(pk=account.server_id, current_domains__gt=0).update(

@@ -1322,6 +1322,9 @@ class VirtualminBackupService:
             VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).update(  # fsm-bypass: observed
                 status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
             )
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
         return contained
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:

@@ -186,18 +186,29 @@ class AccessRuleTests(SftpCase):
     def test_an_owner_outside_the_helpers_wire_bounds_is_left_off_alone(self) -> None:
         other = bind(make_account(self.server))
         sftp_allowlist.add_network(other.pk, "8.8.4.4").unwrap()
-        for overrides in (
-            {"user": "customer.one"},
-            {"domain_id": "17x"},
-            {"uid": 999},
-            {"home": "/var/www/x"},
+        both = sorted([self.account.virtualmin_username, other.virtualmin_username])
+        valid_name = self.account.virtualmin_username
+        for field, value in (
+            ("user", "customer.one"),
+            ("domain_id", "17x"),
+            ("uid", 999),
+            ("uid", 2**31 + 1),
+            ("home", "/var/www/x"),
         ):
-            with self.subTest(overrides=overrides):
-                if "user" in overrides:
-                    VirtualminAccount.objects.filter(pk=self.account.pk).update(virtualmin_username="customer.one")
+            with self.subTest(field=field, value=value):
+                VirtualminAccount.objects.filter(pk=self.account.pk).update(virtualmin_username=valid_name)
+                self.account.refresh_from_db()
+                bind(self.account)
+                self.assertEqual(self.users(), both)  # the baseline is listed before only one field changes
+                if field == "user":
+                    VirtualminAccount.objects.filter(pk=self.account.pk).update(virtualmin_username=value)
                     self.account.refresh_from_db()
-                bind(self.account, **overrides)
+                bind(self.account, **{field: value})
                 self.assertEqual(self.users(), [other.virtualmin_username])
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(virtualmin_username=valid_name)
+        self.account.refresh_from_db()
+        bind(self.account, uid=2**31)
+        self.assertEqual(self.users(), both)  # the helper's largest uid is accepted
 
     def test_expired_entries_are_never_pushed(self) -> None:
         SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())

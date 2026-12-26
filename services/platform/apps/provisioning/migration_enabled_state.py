@@ -197,6 +197,9 @@ def _act_on_target_tenancy(
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
         account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
     set_tenant_hold(account.pk, tenancy.unwrap_err())
     if not policy.enabled:
         # Held meanwhile: contained all the same, and the caller decides again from the current policy.
@@ -217,6 +220,9 @@ def _record_account_policy(account: VirtualminAccount, policy: EnabledPolicy) ->
     account.status = desired  # fsm-bypass: VirtualminAccount status is a CharField; reconciled native state.
     account.status_message = reason
     account.save(update_fields=["status", "status_message", "updated_at"])
+    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+    sftp_account_changed(account)
     return True
 
 

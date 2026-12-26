@@ -49,6 +49,8 @@ PUSH_DEADLINE_SECONDS = 30.0
 RETRY_AFTER = timedelta(minutes=5)
 CONFIRM_EVERY = timedelta(hours=1)
 PUSH_TASK = "apps.provisioning.sftp_push.push_node_task"
+BIND_TASK = "apps.provisioning.sftp_push.bind_identity_task"
+BINDS_PER_PASS = 20
 # Until the listener is turned on (commit 4 of #787) a node reports it disabled; afterwards only `active` is a push.
 ACCEPTED_LISTENER = frozenset({"active", "disabled"})
 # A migration away from the node excludes the account from `quiescing` on, until it commits or ends.
@@ -92,7 +94,7 @@ def _identity_for(account: VirtualminAccount, server: VirtualminServer, connecti
     if (
         not _WIRE_USER.fullmatch(native["user"])
         or not _WIRE_DOMAIN_ID.fullmatch(native["domain_id"])
-        or not _MIN_UID <= native["uid"] < _MAX_UID
+        or not _MIN_UID <= native["uid"] <= _MAX_UID
         or native["home"] != f"/home/{native['user']}"
     ):
         # Outside what the helper accepts on the wire: one such owner would refuse the whole list, revokes included.
@@ -351,16 +353,78 @@ def sftp_access_changed(*server_ids: UUID | str | None, revoke: bool = True) -> 
         transaction.on_commit(_enqueue_after_commit(str(server.pk)), robust=True)
 
 
+def sftp_account_changed(
+    account: VirtualminAccount, *, previous_server_id: UUID | str | None = None, identity_changed: bool = False
+) -> None:
+    """A lifecycle write changed who may log in: request the affected nodes' pushes in the caller's transaction.
+
+    identity_changed: the account's native owner may differ from the one recorded (it moved, was restored, deleted
+    or created again), so the recorded owner is cleared until a passing tenant check on its node records it anew.
+    """
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    if identity_changed:
+        VirtualminAccount.objects.filter(pk=account.pk).update(sftp_native_identity={})
+        account.sftp_native_identity = {}  # a later full save of this instance must not write the old owner back
+    sftp_access_changed(account.server_id, previous_server_id)
+
+
 def _due(state: SftpNodeState | None, wanted: str, now: datetime) -> bool:
     if state is None:
         return True
-    return (
-        state.acked_revision < state.desired_revision
-        or state.applied_digest != wanted
-        or (state.next_retry_at is not None and state.next_retry_at <= now)
-        or state.applied_at is None
-        or state.applied_at <= now - CONFIRM_EVERY
-    )
+    if state.acked_revision < state.desired_revision or state.applied_digest != wanted:
+        return True
+    if state.next_retry_at is not None:
+        # A failed node is retried when its retry is due, not on every pass: an unreachable node never answers the
+        # hourly confirmation, and must not take the other nodes' share of the pass.
+        return state.next_retry_at <= now
+    return state.applied_at is None or state.applied_at <= now - CONFIRM_EVERY
+
+
+def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None = None) -> list[Any]:
+    """Accounts that would be listed but for a missing or stale recorded owner on this node."""
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+
+    moment = now or timezone.now()
+    connection = connection_identity(server)
+    candidates = VirtualminAccount.objects.filter(
+        server=server,
+        status="active",
+        tenant_hold_reason="",
+        restore_hold="",
+        sftp_networks__expires_at__gt=moment,
+    ).distinct()
+    return [account.pk for account in candidates if _identity_for(account, server, connection) is None]
+
+
+def bind_identity_task(account_id: str) -> None:
+    """Record an account's native owner through a read-only tenant check on its node (#787).
+
+    The account moved, was restored, created again, or its node's connection identity changed since its last
+    passing check. A passing check records the owner it reports; anything else leaves the account off the list.
+    """
+    from uuid import uuid4  # noqa: PLC0415
+
+    from .tenant_verification import verify_account_tenancy  # noqa: PLC0415 -- app cycle
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
+    if account is None or not node_takes_sftp(account.server) or account.tenant_hold_reason or account.restore_hold:
+        return
+    result = verify_account_tenancy(account.server, account.domain, f"sftp-identity-{uuid4().hex}", converge=False)
+    if result.is_err():
+        logger.warning("⚠️ [SFTP] No native owner recorded for %s: %s", account.domain, result.unwrap_err())
+        return
+    sftp_access_changed(account.server_id, revoke=False)
+
+
+def _enqueue_bind(account_id: str) -> None:
+    from django_q.tasks import async_task  # noqa: PLC0415  # Optional queue boundary
+
+    from .tenant_verification import TENANT_VERIFY_TIMEOUT  # noqa: PLC0415 -- app cycle
+
+    async_task(BIND_TASK, account_id, timeout=TENANT_VERIFY_TIMEOUT + 60, sync=False)
 
 
 def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, int]:
@@ -373,7 +437,7 @@ def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, in
     expired = SftpAllowedNetwork.objects.filter(expires_at__lte=now).values_list("account_id", flat=True).distinct()
     for account_id in list(expired):
         swept += sweep_expired(account_id, now=now)
-    pushed = failed = 0
+    pushed = failed = binding = 0
     # Every SFTP node, whatever its placement status: a disabled node may still serve and still hold grants.
     candidates = servers if servers is not None else VirtualminServer.objects.all()
     for server in candidates:
@@ -382,15 +446,22 @@ def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, in
         state = SftpNodeState.objects.filter(server=server).first()
         try:
             wanted = list_digest(sftp_access_for(server, now=now))
+            unbound = accounts_needing_identity(server, now=now)[:BINDS_PER_PASS]
         except (ValidationError, ValueError, OSError):
-            wanted = ""  # unreadable now: push_node records why, and the other nodes still run
+            wanted, unbound = "", []  # unreadable now: push_node records why, and the other nodes still run
+        for account_id in unbound:
+            try:
+                _enqueue_bind(str(account_id))
+                binding += 1
+            except Exception:  # an enqueue that fails is retried by the next pass
+                logger.exception("🔥 [SFTP] Could not queue the owner check for account %s", account_id)
         if not _due(state, wanted, now):
             continue
         if push_node(server).is_ok():
             pushed += 1
         else:
             failed += 1
-    return {"swept": swept, "pushed": pushed, "failed": failed}
+    return {"swept": swept, "pushed": pushed, "failed": failed, "binding": binding}
 
 
 def reconcile_task() -> dict[str, int]:

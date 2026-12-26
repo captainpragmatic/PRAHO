@@ -343,6 +343,8 @@ class CreateRetryCurrentPolicyTests(CreateRetryFixture):
                 not interrupted
                 and sql.startswith(f'UPDATE "{VirtualminAccount._meta.db_table}"')
                 and len(self.gateway.get_calls("create-domain")) == 2
+                # The passing tenant check records the SFTP owner first (#787); the settlement is the next write.
+                and '"sftp_native_identity"' not in sql.split(" WHERE ", 1)[0]
             ):
                 interrupted = True
                 raise DatabaseError("Injected one-shot accepted-create settlement failure")

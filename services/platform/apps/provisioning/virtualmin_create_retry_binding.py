@@ -228,6 +228,7 @@ def _settle_retry_created(
         # Previously verified on the same target is already counted, including
         # a domain subsequently disabled by a policy recovery.
         counted = account.provisioned_at is not None and account.server_id == binding.target_server_id
+        previous_server_id = account.server_id
         account.server_id = binding.target_server_id
         # A domain confirmed disabled (by an earlier busy attempt, or after this one's refusal) is recorded so in this
         # same commit, so nothing ever sees it active while it does not serve (the gated enable turns it on).
@@ -243,6 +244,13 @@ def _settle_retry_created(
             account.status_message = ""
         account.provisioned_at = account.provisioned_at or timezone.now()
         account.save(update_fields=["server", "status", "status_message", "provisioned_at", "updated_at"])
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(
+            account,
+            previous_server_id=previous_server_id,
+            identity_changed=previous_server_id != binding.target_server_id,
+        )
         if held:
             # A refused account is held in this same commit, and only here: no interruption before the caller's own
             # bookkeeping can leave it eligible for an ungated enable, and one refusal is one hold revision (ADR-0078).

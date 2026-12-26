@@ -341,6 +341,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         VirtualminAccount.objects.filter(pk=migration.account_id).update(  # fsm-bypass: observed native state
             status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
         )
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(migration.account)
         return True
 
     @staticmethod
