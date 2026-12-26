@@ -35994,3 +35994,78 @@ msgstr "Blocarea pentru izolarea contului s-a schimbat în timpul verificării; 
 #: apps/provisioning/virtualmin_models.py:417
 msgid "Advanced by every tenant refusal, even one with the same reason: a passing check releases only the hold revision that was current when it began"
 msgstr "Crește la fiecare refuz al izolării contului, chiar și cu același motiv: o verificare reușită ridică doar revizia blocării care era curentă când a început"
+
+#: templates/provisioning/virtualmin/security.html:68
+msgid "Configuration changes since the last clean observation"
+msgstr "Modificări de configurare de la ultima observație fără derivă"
+
+#: templates/provisioning/virtualmin/security.html:71
+msgid "No /etc history was recorded with this inspection."
+msgstr "Nu s-a înregistrat istoricul /etc la această inspecție."
+
+#: templates/provisioning/virtualmin/security.html:71
+msgid "This review is a policy verification, which records no /etc history."
+msgstr "Această revizuire este o verificare a politicii, care nu înregistrează istoricul /etc."
+
+#: templates/provisioning/virtualmin/security.html:73
+msgid "This node keeps no /etc history."
+msgstr "Acest nod nu păstrează istoricul /etc."
+
+#: templates/provisioning/virtualmin/security.html:75
+msgid "The /etc history could not be read."
+msgstr "Istoricul /etc nu a putut fi citit."
+
+#: templates/provisioning/virtualmin/security.html:79
+#, python-format
+msgid "Since the last clean observation: commit %(head)s, %(at)s."
+msgstr "De la ultima observație fără derivă: commit %(head)s, %(at)s."
+
+#: templates/provisioning/virtualmin/security.html:81
+#, python-format
+msgid "Since the last completed hardening run: commit %(head)s, %(at)s. This is approximate: a completed run does not prove the node was clean."
+msgstr "De la ultima rulare de securizare încheiată: commit %(head)s, %(at)s. Este aproximativ: o rulare încheiată nu dovedește că nodul era fără derivă."
+
+#: templates/provisioning/virtualmin/security.html:83
+msgid "No clean observation to compare with: the most recent commits are shown."
+msgstr "Nu există o observație fără derivă pentru comparație: sunt afișate cele mai recente commituri."
+
+#: templates/provisioning/virtualmin/security.html:87
+msgid "The /etc history moved during this inspection, so it will not be used as a clean boundary."
+msgstr "Istoricul /etc s-a modificat în timpul acestei inspecții, deci nu va fi folosit ca reper fără derivă."
+
+#: templates/provisioning/virtualmin/security.html:93
+#, python-format
+msgid "account %(account)s"
+msgstr "contul %(account)s"
+
+#: templates/provisioning/virtualmin/security.html:95
+msgid "changed, not yet committed"
+msgstr "modificat, încă neînregistrat"
+
+#: templates/provisioning/virtualmin/security.html:97
+msgid "changed since the boundary"
+msgstr "modificat de la reper"
+
+#: templates/provisioning/virtualmin/security.html:102
+msgid "No changed file name can be listed."
+msgstr "Niciun nume de fișier modificat nu poate fi listat."
+
+#: templates/provisioning/virtualmin/security.html:104
+msgid "No file was found in the commits read."
+msgstr "Niciun fișier nu a fost găsit în commiturile citite."
+
+#: templates/provisioning/virtualmin/security.html:106
+msgid "No /etc file changed."
+msgstr "Niciun fișier din /etc nu s-a modificat."
+
+#: templates/provisioning/virtualmin/security.html:112
+msgid "The history scan stopped early, so older changes may be missing."
+msgstr "Citirea istoricului s-a oprit devreme, deci pot lipsi modificări mai vechi."
+
+#: templates/provisioning/virtualmin/security.html:109
+#, python-format
+msgid "%(counter)s more file is not listed."
+msgid_plural "%(counter)s more files are not listed."
+msgstr[0] "%(counter)s fișier în plus nu este listat."
+msgstr[1] "%(counter)s fișiere în plus nu sunt listate."
+msgstr[2] "%(counter)s de fișiere în plus nu sunt listate."

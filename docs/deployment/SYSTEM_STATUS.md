@@ -72,6 +72,12 @@ metadata (counts by kind, subjects and file names, never diffs) over the node SS
 unavailable without SSH, so API monitoring keeps working without SSH. Until then, read it on the host with
 `git -C /etc log --stat` and `/var/lib/praho-etckeeper/journal`.
 
+One reading exists already, on a managed node's Security page rather than here (ADR-0077 §6). An Inspect lists the
+`/etc` files changed since the last clean observation, with the commits that touched them:
+- file names and commit subjects only, never diffs;
+- at most 10 files with 3 commits each, and an 8 KiB answer;
+- the apt command line in etckeeper's subject replaced by `"..."`.
+
 ## Backup deployment
 
 Configure private off-server S3 settings under **Backup Storage**, then enable

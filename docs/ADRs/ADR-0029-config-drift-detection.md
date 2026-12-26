@@ -150,6 +150,16 @@ The application layer's per-account security drift no longer waits for a Platfor
 Remediation is the node program's own repair, not a Platform playbook re-run. Full check mode of `virtualmin.yml`
 stays out of scope. A second `virtualmin_harden.yml` run on a converged node reports `changed=0`. Status unchanged.
 
+## Amendment (2026-12-25, ADR-0077 §6): drift findings name the commits behind them
+
+- A dry run of `virtualmin_harden.yml` now prints the `/etc` files touched since the last completed hardening run, and
+  the commits that touched them (subjects and file names only).
+- An Inspect on a managed node stores the same answer beside the security review, measured from the last stable
+  observation with a clean tenant baseline. The Security page shows it.
+- The answer is a display aid, outside the evidence digest. It never decides admission or remediation.
+
+Status unchanged.
+
 ## References
 
 - ADR-0027: hcloud SDK Infrastructure Provisioning

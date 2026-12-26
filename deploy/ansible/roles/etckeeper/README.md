@@ -99,6 +99,16 @@ git -C /etc log <before head>..<after head> --stat
 ls /var/lib/praho-etckeeper/runs/        # open runs; a dead one is stale after a day
 ```
 
+## Reading the history from Platform
+
+Drift attribution (ADR-0077 §6) reads this history: the files changed since the last clean observation, and the
+commits that touched them, by subject and file name only.
+- **Not installed by this role:** the explainer, `playbooks/files/praho-etckeeper-explain.py`, is shipped with each
+  run, like the security inspector.
+- **Read-only:** `GIT_OPTIONAL_LOCKS=0`. It never takes the recording lock or git's index lock, and it never commits.
+- **Its own journal boundary:** the last `after virtualmin_harden.yml … result=committed|clean|raced`, or a
+  `closed … result=deferred-closed` line.
+
 ## A host whose history already holds a key
 
 The role refuses to adopt it. Choose one on the host, as root, with the key paths in hand:
