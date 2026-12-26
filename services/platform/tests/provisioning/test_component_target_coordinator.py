@@ -838,6 +838,21 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.assertEqual(target.activate("c" * 64, enabled=False)["phase"], "active")
         policy.assert_not_called()
 
+    def test_a_disable_always_asks_the_node_so_a_reopened_website_is_never_taken_as_contained(self):
+        # An interrupted enable reopened the owner and the website; a first containment relocked the owner and then
+        # failed before the website. The record lists everything and the owner is locked: only the node's live
+        # judgement of the vhost can tell the website still serves.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=True, policy_enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        self.assertEqual(target.reconcile_policy(enabled=False)["phase"], "active")
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
+
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():

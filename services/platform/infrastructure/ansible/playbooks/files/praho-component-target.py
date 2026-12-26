@@ -700,12 +700,11 @@ class TargetCoordinator:
             private = archives.read_component_archive(self.archive, self.checksum, self.operation, self.manifest)
             state.update(phase="policy_changing", policy_enabled=enabled)
             self.journal.write(state)
-            # A disable also runs when the record already says disabled but the owner's login is open: an enable that
-            # stopped after enable_unix restored the password and shell, before it saved the record. A still-locked
-            # owner is never disabled again (that would save the lock string as the password to restore).
-            if bool(fields.get("disabled")) is enabled or (
-                not enabled and (not self._owner_locked() or not self._policy_disabled(fields))
-            ):
+            # Every disable asks the node: only its live judgement (the owner's login, each vhost) can tell a target
+            # whose record already says disabled is in fact contained, e.g. after an enable that reopened the owner and
+            # the website before it saved the record. The callback disables only what still serves, and never a
+            # locked owner again. An enable runs only for a record that says disabled.
+            if not enabled or bool(fields.get("disabled")):
                 self._policy_native(state, enabled=enabled)
             if self.manifest["databases"]:
                 # A disable here follows this coordinator's own native disable: the SQL lock may contain an
