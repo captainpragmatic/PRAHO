@@ -12195,6 +12195,125 @@ msgstr "Acceptat de furnizor"
 msgid "Accepted by the provider (delivery details no longer kept)"
 msgstr "Acceptat de furnizor (detaliile de livrare nu mai sunt păstrate)"
 
+msgid "SFTP Network Allowed"
+msgstr "Rețea SFTP permisă"
+
+msgid "SFTP Network Extended"
+msgstr "Rețea SFTP prelungită"
+
+msgid "SFTP Network Removed"
+msgstr "Rețea SFTP eliminată"
+
+msgid "SFTP Network Expired"
+msgstr "Rețea SFTP expirată"
+
+msgid "SFTP Allowlist Push Failed"
+msgstr "Trimiterea listei SFTP a eșuat"
+
+msgid "The hosting account no longer exists"
+msgstr "Contul de găzduire nu mai există"
+
+msgid "This network is already allowed"
+msgstr "Această rețea este deja permisă"
+
+#, python-format
+msgid "At most %(count)s networks can be allowed"
+msgstr "Se pot permite cel mult %(count)s rețele"
+
+msgid "This network is no longer allowed"
+msgstr "Această rețea nu mai este permisă"
+
+msgid "SFTP Allowed Network"
+msgstr "Rețea permisă pentru SFTP"
+
+msgid "SFTP Allowed Networks"
+msgstr "Rețele permise pentru SFTP"
+
+msgid "SFTP Node State"
+msgstr "Starea SFTP a nodului"
+
+msgid "SFTP Node States"
+msgstr "Stările SFTP ale nodurilor"
+
+msgid "The dedicated SFTP allowlist SSH public identity is unavailable or invalid."
+msgstr "Identitatea publică SSH dedicată listei SFTP lipsește sau nu este validă."
+
+msgid "Customer SFTP needs the Platform egress networks before its helper key is pinned."
+msgstr "SFTP pentru clienți are nevoie de rețelele de ieșire ale Platformei înainte de fixarea cheii sale."
+
+msgid "The SFTP allowlist key must be its own key, not one Platform or an operator already uses."
+msgstr "Cheia listei SFTP trebuie să fie o cheie separată, nu una folosită deja de Platformă sau de un operator."
+
+msgid "Platform egress or the SFTP allowlist key differ from the reviewed preview."
+msgstr "Rețelele de ieșire ale Platformei sau cheia listei SFTP diferă de previzualizarea verificată."
+
+msgid "Enter an IP address or network."
+msgstr "Introduceți o adresă IP sau o rețea."
+
+#, python-format
+msgid "The network must be between /%(low)s and /%(high)s."
+msgstr "Rețeaua trebuie să fie între /%(low)s și /%(high)s."
+
+msgid "This kind of network cannot be allowed."
+msgstr "Acest tip de rețea nu poate fi permis."
+
+msgid "Private networks cannot be allowed."
+msgstr "Rețelele private nu pot fi permise."
+
+#, python-format
+msgid "Customer SFTP evidence is incomplete or unreviewed (%(detail)s)."
+msgstr "Dovezile pentru SFTP-ul clienților sunt incomplete sau neverificate (%(detail)s)."
+
+#, python-format
+msgid "%(network)s removed; the node is updated now."
+msgstr "%(network)s a fost eliminată; nodul este actualizat acum."
+
+msgid "The native owner a passing tenant check on this node reported (#787): server, connection identity, domain id, owner, uid and home. The SFTP allowlist binds to it; empty when no check on the current node has passed"
+msgstr "Proprietarul nativ raportat de o verificare reușită a izolării pe acest nod (#787): serverul, identitatea conexiunii, id-ul domeniului, proprietarul, uid-ul și directorul personal. Lista SFTP se leagă de el; gol când nicio verificare pe nodul curent nu a reușit"
+
+msgid "Advanced whenever the recorded SFTP owner is cleared or recorded: a tenant check records its owner only if this has not moved since the check began (#787)"
+msgstr "Crește de fiecare dată când proprietarul SFTP înregistrat este șters sau înregistrat: o verificare a izolării își înregistrează proprietarul doar dacă valoarea nu s-a schimbat de la începutul verificării (#787)"
+
+msgid "The account's node offers customer SFTP and this target does not; choose a node that does."
+msgstr "Nodul contului oferă SFTP pentru clienți, iar această destinație nu; alegeți un nod care îl oferă."
+
+msgid "Customer SFTP needs a managed node deployment; an imported node is not a destination for it."
+msgstr "SFTP pentru clienți are nevoie de un nod administrat; un nod importat nu poate fi destinație pentru el."
+
+msgid "SFTP access"
+msgstr "Acces SFTP"
+
+msgid "Back to the account"
+msgstr "Înapoi la cont"
+
+msgid "SFTP unavailable on this node"
+msgstr "SFTP indisponibil pe acest nod"
+
+msgid "The entries below are kept but inactive: this node has no customer SFTP listener."
+msgstr "Intrările de mai jos sunt păstrate, dar inactive: acest nod nu are serviciu SFTP pentru clienți."
+
+msgid "A revocation is not confirmed"
+msgstr "O revocare nu este confirmată"
+
+msgid "The node has not acknowledged a removal for more than 5 minutes. It is retried every 5 minutes."
+msgstr "Nodul nu a confirmat o eliminare de peste 5 minute. Se reîncearcă la fiecare 5 minute."
+
+msgid "The last push to this node failed"
+msgstr "Ultima trimitere către acest nod a eșuat"
+
+#, python-format
+msgid "The node applied list %(generation)s at %(applied)s."
+msgstr "Nodul a aplicat lista %(generation)s la %(applied)s."
+
+msgid "The node has not confirmed a list yet."
+msgstr "Nodul nu a confirmat încă nicio listă."
+
+msgid "Remove this network? Its SFTP sessions end at once."
+msgstr "Eliminați această rețea? Sesiunile SFTP de pe ea se încheie imediat."
+
+msgid "No networks are allowed for SFTP."
+msgstr "Nicio rețea nu este permisă pentru SFTP."
+
 #~ msgid ""
 #~ "The service's owner changed. Review the current details before submitting "
 #~ "again."

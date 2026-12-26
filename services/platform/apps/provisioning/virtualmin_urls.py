@@ -8,6 +8,7 @@ from . import (
     component_migration_views,
     hosted_domain_dns_views,
     hosting_node_views,
+    sftp_views,
     virtualmin_drain_views,
     virtualmin_security_views,
     virtualmin_views,
@@ -49,6 +50,12 @@ urlpatterns = [
     path("accounts/new/", virtualmin_views.virtualmin_account_new, name="virtualmin_account_new"),
     path("accounts/sync/", virtualmin_views.virtualmin_accounts_sync, name="virtualmin_accounts_sync"),
     path("accounts/<uuid:account_id>/", virtualmin_views.virtualmin_account_detail, name="virtualmin_account_detail"),
+    path("accounts/<uuid:account_id>/sftp-access/", sftp_views.sftp_access, name="sftp_access"),
+    path(
+        "accounts/<uuid:account_id>/sftp-access/<uuid:entry_id>/remove/",
+        sftp_views.sftp_access_remove,
+        name="sftp_access_remove",
+    ),
     path(
         "accounts/<uuid:account_id>/delete/",
         virtualmin_views.virtualmin_account_delete,

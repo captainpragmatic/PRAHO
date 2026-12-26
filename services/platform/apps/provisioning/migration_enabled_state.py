@@ -231,7 +231,7 @@ def record_activation(
 ) -> None:
     """Grant only enabled-policy convergence after all one-time native work and hold release."""
     account = migration.account
-    _record_account_policy(account, policy)
+    policy_changed = _record_account_policy(account, policy)  # a change already requests the target's push
     proof = {
         "complete": True,
         "server_id": str(migration.target_server_id),
@@ -242,10 +242,11 @@ def record_activation(
         "completed_at": timezone.now().isoformat(),
     }
     service._move(migration, token, phase, barrier_state={**migration.barrier_state, "target_activation": proof})
-    from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+    if not policy_changed:
+        from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
 
-    # A component target lists the account only once this proof exists (sftp_push._activated_here).
-    sftp_access_changed(migration.target_server_id, revoke=False)
+        # A component target lists the account only once this proof exists (sftp_push._activated_here).
+        sftp_access_changed(migration.target_server_id, revoke=False)
     from .virtualmin_migration_service import _reconcile_after_migration  # noqa: PLC0415  # Post-commit seam
 
     transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)

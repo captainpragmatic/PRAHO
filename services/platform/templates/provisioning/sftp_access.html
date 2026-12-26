@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% load i18n localisation_tags ui_components %}
+
+{% block title %}{% trans "SFTP access" %} - {{ account.domain }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+  {% url 'provisioning:virtualmin_account_detail' account.pk as account_url %}
+  {% trans "Back to the account" as back_label %}{% button back_label href=account_url variant="secondary" size="sm" %}
+  <h1 class="text-2xl font-bold text-slate-100">{% trans "SFTP access" %}: {{ account.domain }}</h1>
+
+  {% if not node_has_sftp %}
+    {% trans "SFTP unavailable on this node" as unavailable_title %}
+    {% trans "The entries below are kept but inactive: this node has no customer SFTP listener." as unavailable_text %}
+    {% alert unavailable_text variant="warning" title=unavailable_title %}
+  {% endif %}
+
+  {% if revoke_overdue %}
+    {% trans "A revocation is not confirmed" as overdue_title %}
+    {% trans "The node has not acknowledged a removal for more than 5 minutes. It is retried every 5 minutes." as overdue_text %}
+    {% alert overdue_text variant="error" title=overdue_title %}
+  {% endif %}
+
+  {% if state and state.last_error %}
+    {% trans "The last push to this node failed" as error_title %}
+    {% alert state.last_error variant="error" title=error_title %}
+  {% endif %}
+
+  <div class="text-sm text-slate-400">
+    {% if state and state.applied_at %}
+      {% blocktrans with generation=state.applied_generation applied=state.applied_at|date:"Y-m-d H:i" %}The node applied list {{ generation }} at {{ applied }}.{% endblocktrans %}
+    {% else %}
+      {% trans "The node has not confirmed a list yet." %}
+    {% endif %}
+  </div>
+
+  {% if entries %}
+    <table class="min-w-full text-sm text-slate-200">
+      <thead>
+        <tr class="text-left text-slate-400">
+          <th class="py-2">{% trans "Network" %}</th>
+          <th class="py-2">{% trans "Label" %}</th>
+          <th class="py-2">{% trans "Expires" %}</th>
+          <th class="py-2"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in entries %}
+          <tr class="border-t border-slate-700">
+            <td class="py-2 font-mono">{{ entry.network }}</td>
+            <td class="py-2">{{ entry.label }}</td>
+            <td class="py-2">
+              {{ entry.expires_at|date:"Y-m-d" }}
+              {% if entry.expires_at <= now %}{% trans "Expired" as expired_label %}{% badge expired_label variant="secondary" %}{% elif not node_has_sftp %}{% trans "Inactive" as inactive_label %}{% badge inactive_label variant="secondary" %}{% endif %}
+            </td>
+            <td class="py-2 text-right">
+              <form method="post" action="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-post="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-target="body" hx-confirm="{% trans 'Remove this network? Its SFTP sessions end at once.' %}">
+                {% csrf_token %}
+                {% trans "Remove" as remove_label %}{% button remove_label type="submit" variant="danger" size="sm" %}
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="text-slate-400">{% trans "No networks are allowed for SFTP." %}</p>
+  {% endif %}
+</div>
+{% endblock %}
