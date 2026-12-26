@@ -705,7 +705,14 @@ class TargetCoordinator:
             # the website before it saved the record. The callback disables only what still serves, and never a
             # locked owner again. An enable runs only for a record that says disabled.
             if not enabled or bool(fields.get("disabled")):
-                self._policy_native(state, enabled=enabled)
+                try:
+                    self._policy_native(state, enabled=enabled)
+                except Exception:
+                    # A containment whose native step failed still locks the SQL logins an interrupted enable may
+                    # have unlocked, then reports the native failure.
+                    if not enabled and self.manifest["databases"]:
+                        self._sql(state, private).reconcile_policy(enabled=False, contain=True)
+                    raise
             if self.manifest["databases"]:
                 # A disable here follows this coordinator's own native disable: the SQL lock may contain an
                 # interrupted unlock.

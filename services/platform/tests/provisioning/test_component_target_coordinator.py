@@ -853,6 +853,25 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.assertEqual(target.reconcile_policy(enabled=False)["phase"], "active")
         self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
 
+    def test_a_failed_native_containment_still_locks_the_sql_logins(self):
+        # An interrupted enable had unlocked SQL; the native disable now fails. The databases are contained anyway.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=False, policy_enabled=True)
+            target.journal.write(state)
+        self.fields["disabled"] = ""
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        self.enterContext(
+            patch.object(target, "_policy_native", side_effect=ValueError("Current native component policy is uncertain"))
+        )
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            target.reconcile_policy(enabled=False)
+        self.assertEqual(
+            [(call.kwargs["enabled"], call.kwargs["contain"]) for call in sql.reconcile_policy.call_args_list],
+            [(False, True)],
+        )
+
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():
