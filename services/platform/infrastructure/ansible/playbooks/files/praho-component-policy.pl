@@ -79,8 +79,13 @@ if ($p->{'enabled'}) {
         $d->{'disabled'} = join(',', sort keys %listed);
         &lock_domain($p->{'domain_id'});
         &save_domain($d) or die "Native component policy could not save the disabled record";
-        # A vhost that cannot be found fails the containment, after everything that could be disabled is.
-        die $unresolved if $unresolved;
+        # A vhost that cannot be found fails the containment, after everything that could be disabled is, and after
+        # the pending native actions (the Apache reload) have applied what was disabled.
+        if ($unresolved) {
+            &unlock_domain($p->{'domain_id'});
+            &run_post_actions() or die "Native component policy post-actions failed; $unresolved";
+            die $unresolved;
+        }
     }
 }
 die "Native component policy callback failed" if $error;

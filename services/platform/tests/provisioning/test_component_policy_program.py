@@ -53,7 +53,7 @@ sub disable_virtual_server {
     return undef;
 }
 sub enable_virtual_server { return undef; }
-sub run_post_actions { return 1; }
+sub run_post_actions { open(my $l, '>>', "$root/post-actions") or die; print $l "ran\n"; close $l; return !-e "$root/post-actions-fail"; }
 1;
 """
 
@@ -182,3 +182,22 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.calls(), ["disable_unix"])
         self.assertEqual(self.domain_record()["disabled"], "unix")
+
+    def test_an_unresolved_vhost_still_applies_the_disable_of_the_vhost_that_was_found(self) -> None:
+        # Web cannot be found, ssl serves: ssl is disabled, and its pending Apache reload runs before the failure.
+        self.write_domain(disabled="", ssl="1")
+        (self.root / "vhost-missing-80").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
+        self.assertTrue((self.root / "post-actions").exists())
+        self.assertIn("cannot find the web vhost", result.stderr)
+        self.assertEqual(self.domain_record()["disabled"], "ssl,unix")
+
+    def test_failed_post_actions_on_that_path_are_reported(self) -> None:
+        self.write_domain(disabled="", ssl="1")
+        (self.root / "vhost-missing-80").write_text("")
+        (self.root / "post-actions-fail").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("post-actions failed", result.stderr)
