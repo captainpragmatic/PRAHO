@@ -282,6 +282,7 @@ class PushTests(SftpCase):
         cases = [
             Err("Node helper outcome unknown (deadline)"),
             lambda plan: Ok(receipt(plan.accounts, plan.generation, listener="stopped")),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, listener="disabled")),  # the listener is on now
             lambda plan: Ok(receipt(plan.accounts, plan.generation, digest="0" * 64)),
             lambda plan: Ok(receipt(plan.accounts, plan.generation + 1)),
             Ok({"status": "generation_conflict", "applied_generation": 1}),

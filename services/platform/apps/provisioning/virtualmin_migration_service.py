@@ -847,6 +847,15 @@ class VirtualminMigrationService:
 
         fenced = fence_account_sftp(migration.account, migration.source_server)
         if fenced.is_err():
+            if (
+                migration.contract != VirtualminMigration.Contract.CUTOVER
+                and migration.source_disabled_at is None
+                and migration.pre_migration_snapshot["status"] != "suspended"
+                and self._domain(migration.source_server, migration.account.domain)["enabled"] is not True
+            ):
+                # A resumed legacy quiesce whose disable ran before its record was written: record it now, so the
+                # compensation re-enables the source instead of finishing rolled back with the site down.
+                self._move(migration, token, migration.status, source_disabled_at=timezone.now())
             self._abort(migration, token, DefiniteMigrationFailureError(f"SFTP fence: {fenced.unwrap_err()}"))
             return False
         return True

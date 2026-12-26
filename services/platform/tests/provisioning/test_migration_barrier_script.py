@@ -676,6 +676,13 @@ class SftpBarrierTests(BarrierScriptCase):
                     (self.state / name).unlink(missing_ok=True)
                 self.marker.touch()
 
+    def test_a_full_node_receipt_larger_than_one_argument_is_read(self) -> None:
+        # 3000 users with ten networks each: far beyond the kernel's 128 KiB per-argument limit once encoded.
+        self.users({f"u{n:04d}": [f"10.{n // 250}.{n % 250}.{k}/32" for k in range(10)] for n in range(3000)})
+        self.assertGreater((self.state / "sftp_users").stat().st_size, 131072)
+        recorded = self.record()
+        self.assertEqual(self.apply(recorded)["outcome"], "ok")
+
     def test_a_network_shared_with_another_user_still_holds(self) -> None:
         self.users({"other": ["203.0.113.0/24"], "third": ["203.0.113.0/24"]})
         recorded = self.record()

@@ -239,7 +239,7 @@ def test_an_owner_logs_in_only_from_its_own_network_and_a_deleted_owner_loses_ac
         lab.exec(HELPER, "check")
         assert lab.exec("cat", "/var/lib/praho/sftp/allow-users.conf") == f"AllowUsers {b['user']}@198.51.100.0/24\n"
         assert login(lab, (a["user"], lab.password), node).returncode != 0
-    assert unit_state(lab, "sshd-sftp.service")[1] in {"inactive", "failed"}
+    assert unit_state(lab, "sshd-sftp.service")[0] == "enabled"  # the listener stays on; the module teardown stops it
 
 
 def test_the_inspector_evidence_passes_the_judge_and_carries_no_allowlist_entry(lab: Lab) -> None:

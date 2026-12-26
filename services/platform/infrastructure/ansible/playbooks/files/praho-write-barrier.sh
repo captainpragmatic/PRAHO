@@ -422,11 +422,12 @@ sftp_result() {
 sftp_state() {
   local encoded
   encoded=$(sftp_result '{"mode":"read","schema":1}') || return 1
-  SFTP_OWNER=$owner perl -MJSON::PP -MMIME::Base64 -e '
-    my $r = eval { decode_json(decode_base64($ARGV[0])) } or exit 1;
+  # On stdin, not argv: a valid receipt for a full node can exceed the kernel's per-argument limit.
+  printf '%s' "$encoded" | SFTP_OWNER=$owner perl -MJSON::PP -MMIME::Base64 -e '
+    my $r = eval { local $/; decode_json(decode_base64(<STDIN>)) } or exit 1;
     exit 1 unless ref $r eq "HASH" && ($r->{status} // "") eq "ok" && ref $r->{users} eq "HASH";
     print exists $r->{users}{$ENV{SFTP_OWNER}} ? "listed" : "absent", " ", ($r->{union_matches} ? "union" : "drift"), "\n";
-  ' "$encoded"
+  '
 }
 
 # sftp_drop_owner : end the owner's listener sessions, confirmed by the helper. An owner outside the
@@ -438,10 +439,10 @@ sftp_drop_owner() {
   [[ $uid =~ ^[0-9]{1,10}$ ]] || return 1
   ((uid >= 1000)) || return 0
   encoded=$(sftp_result "$(printf '{"mode":"drop-user","schema":1,"user":"%s","uid":%s}' "$owner" "$uid")") || return 1
-  perl -MJSON::PP -MMIME::Base64 -e '
-    my $r = eval { decode_json(decode_base64($ARGV[0])) } or exit 1;
+  printf '%s' "$encoded" | perl -MJSON::PP -MMIME::Base64 -e '
+    my $r = eval { local $/; decode_json(decode_base64(<STDIN>)) } or exit 1;
     exit((ref $r eq "HASH" && ($r->{status} // "") eq "ok" && $r->{dropped}) ? 0 : 1);
-  ' "$encoded"
+  '
 }
 
 barrier_broken() {

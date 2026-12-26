@@ -84,6 +84,10 @@ class FenceTests(SftpCase):
         self.assertTrue(sftp_push.fence_account_sftp(self.account, target).is_ok())
         dropped.assert_not_called()  # the owner recorded is the source node's; the target's cleanup already ran
 
+    def test_a_disabled_listener_never_counts_as_fenced(self) -> None:
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={}, listener="disabled")))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_err())
+
     def test_unconfirmed_session_drop_is_uncertain(self) -> None:
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))
         self.drop(Err("Node helper outcome unknown (closed)"))
@@ -155,6 +159,18 @@ class MigrationFenceTests(BarrierCase):
         self.assertIn("disable-domain", self._programs("source"))
         migration.refresh_from_db()
         self.assertEqual(migration.status, "backing_up")
+
+    def test_a_resumed_legacy_quiesce_whose_disable_already_ran_is_re_enabled_on_abort(self) -> None:
+        migration, token = self._held("quiescing", contract="legacy")
+        source = self.source_gateway.domain_state_of(self.account.domain)
+        assert source is not None
+        source.enabled = False
+        self.assertIsNone(migration.source_disabled_at)
+        self.quiesce(migration, token, Err("unknown", retriability=Retriability.UNKNOWN))
+        migration.refresh_from_db()
+        self.assertEqual(migration.status, "rolled_back")
+        self.assertIn("enable-domain", self._programs("source"))
+        self.assertTrue(source.enabled)
 
     def test_a_failed_fence_aborts_before_anything_is_disabled(self) -> None:
         for answer in (

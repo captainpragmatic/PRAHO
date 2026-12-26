@@ -287,7 +287,7 @@ def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(nod
     from apps.provisioning.sftp_policy import verify_sftp_network, verify_sftp_node  # noqa: PLC0415
 
     docker("cp", str(PLAYBOOKS / "files/praho-node-security-inspect.py"), f"{node.container}:/root/inspect.py")
-    assert converge(node.container, listener=False).returncode == 0
+    assert converge(node.container, listener=True).returncode == 0  # the judge requires the listener enabled
     apply(node, 1, node.alice.account(f"{node.address}/32", "203.0.113.0/24"))
     evidence = inspect(node)
     verify_sftp_node(evidence["services"], LAB_PROFILE, required=True)
