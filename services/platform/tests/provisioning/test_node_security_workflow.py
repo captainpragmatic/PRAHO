@@ -5,6 +5,7 @@ import json
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
@@ -16,7 +17,12 @@ from apps.provisioning.virtualmin_node_capability import destination_refusal
 from apps.provisioning.virtualmin_security import connection_identity, record_inspection
 from apps.provisioning.virtualmin_security_execution import claim_hardening
 from apps.provisioning.virtualmin_security_models import NodeSecurityExecution
-from apps.provisioning.virtualmin_security_tasks import collect_inspection, review_node_security
+from apps.provisioning.virtualmin_security_tasks import (
+    ATTRIBUTION_TIMEOUT_SECONDS,
+    INSPECTION_TIMEOUT_SECONDS,
+    collect_inspection,
+    review_node_security,
+)
 from apps.users.models import User
 from tests.provisioning.test_node_security_policy import node_policy_evidence
 
@@ -174,6 +180,16 @@ class SecurityWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(queue.call_args.args[3], "inspect")
         self.assertEqual(queue.call_args.args[1], str(self.server.pk))
+
+    def test_the_inspect_task_outlives_its_inspection_play(self):
+        with patch("apps.provisioning.virtualmin_security_views.async_task", return_value="task-id") as queue:
+            self.client.post(self.url, {"action": "inspect"})
+        timeout = queue.call_args.kwargs["timeout"]
+        # The play may take the inspection budget plus the attribution budget. A minute more covers the SSH wait and
+        # the work around the play, as before attribution existed; the queue must not kill the task first.
+        self.assertGreaterEqual(timeout, INSPECTION_TIMEOUT_SECONDS + ATTRIBUTION_TIMEOUT_SECONDS + 60)
+        # django-q2 redelivers a task still running past the broker's retry window.
+        self.assertLess(timeout, settings.Q_CLUSTER["retry"])
 
     def test_explicit_acknowledgment_and_reason_are_required(self):
         with patch("apps.provisioning.virtualmin_security_views.async_task") as queue:

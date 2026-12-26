@@ -304,6 +304,12 @@ redesign of the hook slot, so they show in the next daily or PRAHO commit. Priva
 password-bearing files (domain files, `shadow`) are kept root-only. The history is never copied off the node: the
 Virtualmin backups don't include `/etc`, but provider disk snapshots do.
 
+**Drift attribution (ADR-0077 §6):** the node's Security page, after an Inspect on a managed node, lists the `/etc`
+files changed since the last clean observation and the commits that touched them. The drifted accounts' files come
+first. A dry run of `virtualmin_harden.yml` prints the same as `Drift attribution: …`, measured from the last
+completed hardening run (approximate). Subjects are shown as committed, so a panel change appears under the next
+daily or PRAHO commit.
+
 ## 🔄 Migration Strategy
 
 ### From Manual Virtualmin

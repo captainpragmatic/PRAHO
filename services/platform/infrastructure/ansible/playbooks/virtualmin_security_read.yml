@@ -21,3 +21,50 @@
     - name: Return bounded technical evidence
       ansible.builtin.debug:
         msg: "PRAHO_SECURITY_INSPECTION={{ security_observations.stdout | trim | b64encode }}"
+
+    # Drift attribution (#777, ADR-0077), only when Platform asks for it on a managed node's inspection: the /etc
+    # commits that touched files since the last clean observation, by file name and commit subject. The explainer
+    # ships with the run and only reads. Neither of its runs can fail this inspection or spend its time: the
+    # inspection serves every Security action, and Platform adds the explainer's budget to the play's.
+    - name: Name the /etc commits since the last clean observation
+      ansible.builtin.script:
+        cmd: >-
+          files/praho-etckeeper-explain.py explain --journal-playbook virtualmin_harden.yml
+          --expect-head={{ (etc_observation_head.stdout | default('') | trim | regex_search('^[0-9a-f]{40}$')) | default('', true) }}
+          --since-head={{ (security_attribution_since | default('') | string | regex_search('^[0-9a-f]{40}$')) | default('', true) }}
+          --tenant-b64={{ ((security_observations.stdout | default('{}') | from_json).services | default([]) | select('string')
+          | select('match', 'PRAHO_TENANT_V1 ') | first | default('')) | b64encode }}
+        executable: /usr/bin/python3
+      register: etc_attribution
+      changed_when: false
+      failed_when: false
+      ignore_errors: true
+      # A lost connection here is not a failed inspection: the evidence above is already returned.
+      ignore_unreachable: true
+      no_log: true
+      timeout: 15
+      when: security_attribution | default(false) | bool
+
+    - name: Return the bounded /etc attribution
+      ansible.builtin.debug:
+        msg: "PRAHO_ETC_ATTRIBUTION={{ etc_attribution.stdout | default('') | trim | b64encode }}"
+      when:
+        - security_attribution | default(false) | bool
+        - (etc_attribution.rc | default(1)) == 0
+        - (etc_attribution.stdout | default('') | trim) | length > 0
+
+  # Runs before the tasks above, wherever it sits in this file: the /etc head as the observation starts, so the
+  # explainer can tell whether a commit landed during the inspection (#777).
+  pre_tasks:
+    - name: Read the /etc head before the observation starts
+      ansible.builtin.script:
+        cmd: files/praho-etckeeper-explain.py head
+        executable: /usr/bin/python3
+      register: etc_observation_head
+      changed_when: false
+      failed_when: false
+      ignore_errors: true
+      ignore_unreachable: true
+      no_log: true
+      timeout: 10
+      when: security_attribution | default(false) | bool

@@ -658,6 +658,11 @@ Every PRAHO host keeps `/etc` in an etckeeper git history: `/etc/.git` and `/etc
 - **Never pushed off the host.** It is inside provider disk snapshots like the rest of `/etc`.
 - **Existing repositories:** the role refuses one whose history or index already holds a secret path or any blob with
   a PEM private key, and it never rewrites history.
+- **What leaves the host:** only drift attribution (ADR-0077 §6), on a managed node's Inspect: file names and commit
+  subjects, bounded to 10 files and 3 commits each. Paths and subjects are printable ASCII. The quoted apt command
+  line becomes `"..."`, and `.etckeeper` is never listed. Never a diff or a file's contents. Platform re-validates the
+  answer and stores it beside the security review, outside its digest. The explainer only reads: it never takes git's
+  index lock.
 
 ## Related Documents
 
