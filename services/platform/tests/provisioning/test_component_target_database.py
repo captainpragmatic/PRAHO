@@ -262,9 +262,14 @@ class ComponentTargetDatabaseTests(TargetDatabaseFixture):
         with self.assertRaises(TimeoutError):
             target.reconcile_policy(enabled=True)
         self.assertFalse(self.sql.accounts[("webapp", "localhost")]["locked"])
-        # Containment always wins over a half-finished unlock: every owned login is locked again.
-        self.manager().reconcile_policy(enabled=False)
+        # A lock from any other caller never erases the evidence of the uncertain unlock.
+        with self.assertRaisesRegex(ValueError, "uncertain SQL policy"):
+            self.manager().reconcile_policy(enabled=False)
+        self.assertEqual(self.manager().journal.read()["phase"], "policy_changing")
+        # The coordinator's containment, after its native disable, always wins: every owned login is locked again.
+        self.manager().reconcile_policy(enabled=False, contain=True)
         self.assertTrue(all(row["locked"] for row in self.sql.accounts.values()))
+        self.assertIs(self.manager().journal.read()["overrode_interrupted_unlock"], True)
         self.manager().verify(active=True)
 
     def test_an_interrupted_lock_is_finished_before_any_unlock(self):

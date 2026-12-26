@@ -691,7 +691,9 @@ class TargetCoordinator:
             if bool(fields.get("disabled")) is enabled or (not enabled and not self._owner_locked()):
                 self._policy_native(state, enabled=enabled)
             if self.manifest["databases"]:
-                self._sql(state, private).reconcile_policy(enabled=enabled)
+                # A disable here follows this coordinator's own native disable: the SQL lock may contain an
+                # interrupted unlock.
+                self._sql(state, private).reconcile_policy(enabled=enabled, contain=not enabled)
             state["enabled"] = enabled
             receipt = self._active(state, private)
             state["phase"] = "active"

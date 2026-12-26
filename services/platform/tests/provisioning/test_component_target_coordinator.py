@@ -708,6 +708,8 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.assertTrue(self.fields["disabled"])
         self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [True, False])
         self.assertEqual([call.kwargs["enabled"] for call in sql.reconcile_policy.call_args_list], [True, False])
+        # Only the coordinator's own containment, after its native disable, may lock over the interrupted unlock.
+        self.assertEqual([call.kwargs["contain"] for call in sql.reconcile_policy.call_args_list], [False, True])
         self.assertIs(target.journal.read()["enabled"], False)
 
     def test_containment_disables_a_target_whose_enable_stopped_after_unlocking_the_owner(self):
