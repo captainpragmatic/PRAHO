@@ -624,6 +624,10 @@ class TargetCoordinator:
             if self._held(state, private)["target_receipt_sha256"] != expected_receipt:
                 raise ValueError("The held component activation receipt changed")
             hold = self._billing_hold(state, billing_hold)
+            if not enabled and not self._policy_disabled(self._domain(state, held=True)):
+                # Checked while both ingress guards are held and before any native change: a disabled activation must
+                # end contained, and nothing here can make it so.
+                raise ValueError("A disabled activation needs every policy feature disabled on the held target")
             state.update(phase="activating", enabled=enabled)
             self.journal.write(state)
             self._activate_native(state, private, enabled=enabled, billing_hold=hold)

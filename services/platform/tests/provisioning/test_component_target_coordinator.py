@@ -770,6 +770,17 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         # The callback ran again for the missing feature, but the record still does not list web: never contained.
         self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
 
+    def test_a_disabled_activation_refuses_a_target_not_fully_disabled_before_any_native_change(self):
+        target = self.activation_target()
+        target.seal("c" * 64)
+        self.fields["disabled"] = "unix"
+        callback = self.enterContext(patch.object(target, "_activate_native"))
+        with self.assertRaisesRegex(ValueError, "every policy feature"):
+            target.activate("c" * 64, enabled=False)
+        # Nothing ran, so both ingress guards are still held and the target stays sealed for a retry.
+        callback.assert_not_called()
+        self.assertEqual(target.journal.read()["phase"], "sealed")
+
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():
