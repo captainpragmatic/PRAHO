@@ -95,8 +95,9 @@ $d=&get_domain($p->{'domain_id'}, undef, 1);
 die "Native component policy did not converge" if $p->{'enabled'} ? $d->{'disabled'} : !$d->{'disabled'};
 print encode_json({'enabled'=>$p->{'enabled'}, 'domain_id'=>$p->{'domain_id'}});
 
-# Whether a website feature's vhost serves now, judged as Virtualmin's own remove_disable_directives reads it: a
-# disabled vhost carries an AliasMatch from every path to the disabled page, or a RedirectMatch from every path. The
+# Whether a website feature's vhost serves now, judged by the directives Virtualmin's create_disable_directives
+# writes: an AliasMatch from every path to the disabled page, or a RedirectMatch from every path to the domain's
+# disabled URL. The
 # domain record's disabled list is not proof: an enable rewrites the vhosts before it saves the record.
 sub feature_serving {
     my ($d, $feature) = @_;
@@ -110,6 +111,11 @@ sub feature_serving {
         grep { defined($_) && length($_) }
         ($virtual_server::disabled_website, &disabled_website_html($d, 0), &disabled_website_html($d, 1));
     return 0 if grep { $disabled_page{$_} } &apache::find_directive('AliasMatch', $vconf);
-    return 0 if grep { substr($_, 0, 5) eq '^/.*$' } &apache::find_directive('RedirectMatch', $vconf);
+    # The redirect form counts only when it goes to the domain's own disabled URL, as create_disable_directives
+    # writes it from the template: a customer's own site-wide redirect is serving, and is disabled for real.
+    my $template = &get_template($d->{'template'});
+    my $url = $template && ($template->{'disabled_url'} // 'none') ne 'none'
+        ? &substitute_domain_template($template->{'disabled_url'}, $d) : undef;
+    return 0 if defined($url) && grep { $_ eq "^/.*\$ $url" } &apache::find_directive('RedirectMatch', $vconf);
     return 1;
 }

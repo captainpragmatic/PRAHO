@@ -34,10 +34,18 @@ sub disable_web { called('disable_web'); mark_off($_[0]->{'web_port'}); return 1
 sub disable_ssl { called('disable_ssl'); mark_off($_[0]->{'web_sslport'}); return 1; }
 sub require_apache {}
 sub get_apache_virtual { my ($name, $port) = @_; return -e "$root/vhost-missing-$port" ? () : ("vhost", $port); }
+# The template's disabled URL, as create_disable_directives redirects to it: with ${DOM} substituted.
+sub get_template { return { disabled_url => 'https://disabled.example.net/${DOM}' }; }
+sub substitute_domain_template { my ($text, $d) = @_; $text =~ s/\$\{DOM\}/$d->{'dom'}/g; return $text; }
 sub disabled_website_html { return "/home/customer/public_html/disabled_by_virtualmin.html"; }
 package apache;
 sub find_directive {
     my ($name, $port) = @_;
+    if ($name eq 'RedirectMatch') {
+        open(my $f, '<', "$virtual_server::root/vhost-redirect-$port") or return ();
+        chomp(my $value = <$f>);
+        return ($value);
+    }
     return () unless $name eq 'AliasMatch' && -e "$virtual_server::root/vhost-off-$port";
     return ('^/.*$ /home/customer/public_html/disabled_by_virtualmin.html');
 }
@@ -201,3 +209,23 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         result = self.disable()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("post-actions failed", result.stderr)
+
+    def write_redirect(self, port: str, value: str) -> None:
+        (self.root / f"vhost-redirect-{port}").write_text(value + "\n")
+
+    def test_a_customers_own_site_wide_redirect_is_serving_and_gets_disabled(self) -> None:
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        self.write_redirect("80", "^/.*$ https://elsewhere.example.org/")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["disable_web"])
+
+    def test_virtualmins_own_disable_redirect_is_recognised_as_disabled(self) -> None:
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        self.write_redirect("80", "^/.*$ https://disabled.example.net/example.test")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
