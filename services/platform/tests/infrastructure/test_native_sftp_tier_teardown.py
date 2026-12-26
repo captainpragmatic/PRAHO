@@ -385,3 +385,41 @@ class SftpTierAcceptanceShapeTests(SimpleTestCase):
         for bad in ([{"id": 1}], [{"id": 1, "decisions": False}], [{"id": 1, "decisions": [{"id": 2}]}]):
             with patch.object(acceptance, "cscli", return_value=bad), self.assertRaises(AssertionError):
                 acceptance.decisions_for("192.0.2.1")
+
+
+class SftpTierAddressTests(SimpleTestCase):
+    """The tier reads the VM's public addresses from `ip -j` as Ubuntu 26.04 prints it (#787 VM run sftp1)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tier = load("hosting_native_sftp_tier", "sftp_tier_acceptance.py")
+
+    def addresses(self, records: list[dict]) -> tuple[str, str | None]:
+        completed = Mock(stdout=json.dumps(records))
+        with patch.object(self.tier, "run", return_value=completed):
+            return self.tier.public_addresses()
+
+    def test_entries_without_a_local_address_are_skipped(self):
+        # iproute2 on 26.04 with `scope global`: the addresses the filter leaves out still come through, as empty
+        # objects, and an entry can carry only its lifetimes.
+        records = [
+            {"ifindex": 1, "ifname": "lo", "flags": ["LOOPBACK", "UP"], "addr_info": [{}, {}]},
+            {
+                "ifindex": 2,
+                "ifname": "eth0",
+                "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"],
+                "addr_info": [
+                    {"valid_life_time": 4294967295, "preferred_life_time": 4294967295},
+                    {"family": "inet", "local": "95.216.10.20", "prefixlen": 32, "scope": "global", "dynamic": True},
+                    {},
+                    {"family": "inet6", "local": "2a01:4f9:c010:1234::1", "prefixlen": 64, "scope": "global"},
+                    {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"},
+                ],
+            },
+        ]
+        self.assertEqual(self.addresses(records), ("95.216.10.20", "2a01:4f9:c010:1234::1"))
+
+    def test_a_vm_without_a_public_ipv4_is_still_refused(self):
+        with self.assertRaisesMessage(AssertionError, "no public IPv4"):
+            self.addresses([{"ifindex": 2, "ifname": "eth0", "addr_info": [{}, {"family": "inet6"}]}])

@@ -82,6 +82,9 @@ def public_addresses() -> tuple[str, str | None]:
     v4 = v6 = None
     for link in found:
         for info in link.get("addr_info", []):
+            # iproute2 on 26.04 prints the addresses a scope filter leaves out as entries without `local`.
+            if not isinstance(info, dict) or not isinstance(info.get("local"), str):
+                continue
             address = ipaddress.ip_address(info["local"])
             if address.version == 4 and address.is_global and v4 is None:
                 v4 = str(address)
