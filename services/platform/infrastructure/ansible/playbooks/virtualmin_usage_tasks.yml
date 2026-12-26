@@ -57,6 +57,18 @@
     or not usage_tenant_policy.stat.exists
     or not usage_dispatcher.stat.exists
 
+# A kept dispatcher keeps its bytes (the tenant inspection reports bytes it does not recognise) but never a drifted
+# owner or mode. A link in its place fails the run.
+- name: Keep the usage dispatcher root-only and executable
+  ansible.builtin.file:
+    path: /usr/local/libexec/praho-usage-hook
+    state: file
+    follow: false
+    owner: root
+    group: root
+    mode: '0700'
+  when: usage_dispatcher.stat.exists
+
 - name: Initialize node installation identity
   ansible.builtin.command:
     argv: [/usr/bin/python3, /usr/local/libexec/praho_usage.py, init]

@@ -57,6 +57,22 @@ class DispatcherPanelLineTests(SimpleTestCase):
             .replace(QUEUE, str(self.queue))
         )
 
+    def failing(self, *commands: str) -> str:
+        """A PATH on which these commands fail, independent of the test's privileges."""
+        fake = self.root / "fake-bin"
+        fake.mkdir(exist_ok=True)
+        for command in commands:
+            (fake / command).write_text("#!/bin/sh\nexit 1\n")
+            (fake / command).chmod(0o755)
+        return f"{fake}:{os.environ['PATH']}"
+
+    def previous_hook(self) -> tuple[Path, Path]:
+        ran, umask_file = self.root / "previous-ran", self.root / "previous-umask"
+        (self.root / "usage/previous-hook").write_text(
+            f"umask > {shlex.quote(str(umask_file))}; printf ran > {shlex.quote(str(ran))}"
+        )
+        return ran, umask_file
+
     def run_hook(self, **env: str) -> subprocess.CompletedProcess[str]:
         environment = {key: value for key, value in os.environ.items() if not key.startswith("VIRTUALSERVER_")}
         return subprocess.run(  # noqa: S603 -- the shipped dispatcher with its paths moved into the test directory
@@ -93,22 +109,30 @@ class DispatcherPanelLineTests(SimpleTestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(list(self.queue.iterdir()), [])
 
-    def test_a_queue_it_cannot_write_never_fails_the_hook_or_skips_the_previous_one(self) -> None:
-        marker = self.root / "previous-ran"
-        umask_file = self.root / "previous-umask"
-        (self.root / "usage/previous-hook").write_text(
-            f"umask > {shlex.quote(str(umask_file))}; printf ran > {shlex.quote(str(marker))}"
+    def test_a_failed_queue_and_a_failed_cleanup_never_fail_the_hook_or_skip_the_previous_one(self) -> None:
+        ran, umask_file = self.previous_hook()
+        result = self.run_hook(
+            VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com", PATH=self.failing("mv", "rm")
         )
-        self.queue.chmod(0o500)
-        self.addCleanup(self.queue.chmod, 0o700)
-        result = self.run_hook(VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com")
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PRAHO /etc history commit could not be queued", result.stderr)
-        self.assertTrue(marker.exists())
+        self.assertEqual(self.markers(), [])
+        self.assertTrue(ran.exists())
         # The marker's private umask never leaks into the operator's own hook.
         current = os.umask(0)
         os.umask(current)
         self.assertEqual(int(umask_file.read_text().strip(), 8), current)
+
+    def test_a_failed_clock_read_queues_nothing_rather_than_a_marker_without_its_time(self) -> None:
+        ran, _ = self.previous_hook()
+        result = self.run_hook(
+            VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com", PATH=self.failing("date")
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PRAHO /etc history commit could not be queued", result.stderr)
+        self.assertEqual(self.markers(), [])
+        self.assertEqual([path.name for path in self.queue.iterdir()], ["pending"])
+        self.assertTrue(ran.exists())
 
     def test_the_line_comes_after_the_tenant_line_and_before_the_previous_hook(self) -> None:
         text = HOOK.read_text()
@@ -147,6 +171,16 @@ class DispatcherInstallTests(SimpleTestCase):
         self.assertEqual(probe["path"], "/usr/local/libexec/praho-tenant-policy")
         installed = tasks["Read whether a usage dispatcher is installed"]["ansible.builtin.stat"]
         self.assertEqual(installed["path"], "/usr/local/libexec/praho-usage-hook")
+        # A kept dispatcher keeps its bytes but never its drifted mode; a link in its place fails the run.
+        kept = tasks["Keep the usage dispatcher root-only and executable"]
+        self.assertEqual(
+            kept["ansible.builtin.file"],
+            {
+                "path": "/usr/local/libexec/praho-usage-hook", "state": "file", "follow": False,
+                "owner": "root", "group": "root", "mode": "0700",
+            },
+        )
+        self.assertEqual(kept["when"], "usage_dispatcher.stat.exists")
         dispatcher = tasks["Install the usage dispatcher"]
         self.assertEqual(dispatcher["ansible.builtin.copy"]["src"], "files/praho-usage-hook")
         # Through the tenant baseline, on a node with no tenant program, or where no dispatcher is installed at all.

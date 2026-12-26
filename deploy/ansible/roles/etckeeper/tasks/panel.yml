@@ -23,18 +23,10 @@
     mode: "0700"
   loop: ["", /pending, /processing, /deferred, /failed, /done]
 
-- name: Create the root program directory
-  ansible.builtin.file:
-    path: /usr/local/libexec
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-
 - name: Install the panel recording runner
   ansible.builtin.copy:
     src: praho-etckeeper-panel.py
-    dest: /usr/local/libexec/praho-etckeeper-panel
+    dest: /usr/local/sbin/praho-etckeeper-panel
     owner: root
     group: root
     mode: "0700"
@@ -52,7 +44,7 @@
       StartLimitIntervalSec=0
       [Service]
       Type=oneshot
-      ExecStart=/usr/bin/python3 /usr/local/libexec/praho-etckeeper-panel
+      ExecStart=/usr/bin/python3 /usr/local/sbin/praho-etckeeper-panel
       TimeoutStartSec=300
       UMask=0077
       Nice=10

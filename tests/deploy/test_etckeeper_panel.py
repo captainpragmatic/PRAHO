@@ -339,18 +339,16 @@ def tasks_named(tasks: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def test_the_role_installs_the_runner_its_queue_and_its_units() -> None:
     tasks = tasks_named(yaml.safe_load(PANEL_TASKS.read_text()))
     runner = tasks["Install the panel recording runner"]["ansible.builtin.copy"]
-    assert (runner["dest"], runner["mode"]) == ("/usr/local/libexec/praho-etckeeper-panel", "0700")
-    # Platform and Portal hosts may have no /usr/local/libexec yet.
-    libexec = tasks["Create the root program directory"]["ansible.builtin.file"]
-    assert (libexec["path"], libexec["state"], libexec["mode"]) == ("/usr/local/libexec", "directory", "0755")
-    names = list(tasks)
-    assert names.index("Create the root program directory") < names.index("Install the panel recording runner")
+    # Beside the role's other helpers: /usr/local/sbin exists on every Ubuntu host, so even a check-mode run on a
+    # fresh Platform or Portal host (no /usr/local/libexec) can plan the copy.
+    assert (runner["dest"], runner["mode"]) == ("/usr/local/sbin/praho-etckeeper-panel", "0700")
+    assert "/usr/local/libexec" not in yaml.safe_dump(yaml.safe_load(PANEL_TASKS.read_text()))
     queue = tasks["Create the panel recording queue"]
     assert queue["ansible.builtin.file"]["mode"] == "0700"
     assert set(queue["loop"]) == {"", "/pending", "/processing", "/deferred", "/failed", "/done"}
     service = tasks["Install the panel recording service"]["ansible.builtin.copy"]["content"]
     assert "StartLimitIntervalSec=0" in service
-    assert "ExecStart=/usr/bin/python3 /usr/local/libexec/praho-etckeeper-panel" in service
+    assert "ExecStart=/usr/bin/python3 /usr/local/sbin/praho-etckeeper-panel" in service
     trigger = tasks["Install the panel recording trigger"]["ansible.builtin.copy"]["content"]
     assert "DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/pending" in trigger
     assert "DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/processing" in trigger
