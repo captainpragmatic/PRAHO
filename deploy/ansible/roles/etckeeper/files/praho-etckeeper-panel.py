@@ -100,17 +100,33 @@ def read_marker(path: Path) -> tuple[str, str]:
     return (lines[0] if lines else ""), (lines[1] if len(lines) > 1 else "")
 
 
+def group_alive(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def stop(process: subprocess.Popen[str]) -> None:
-    """SIGTERM to the helper's own process group, then SIGKILL. Never waits on a pipe a descendant kept open."""
+    """SIGTERM to the helper's own process group, then SIGKILL to whatever of the group is left after the grace.
+
+    The whole group is watched, not only the helper: a commit hook that ignores SIGTERM can outlive it. The helper is
+    reaped as it goes, so its own exit never counts as the group still running. No pipe is ever drained.
+    """
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=STOP_GRACE)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + STOP_GRACE
+    while group_alive(process.pid) and time.monotonic() < deadline:
+        process.poll()
+        time.sleep(0.1)
+    if group_alive(process.pid):
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        with suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=STOP_GRACE)
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=STOP_GRACE)
     for pipe in (process.stdout, process.stderr):
         if pipe is not None:
             pipe.close()

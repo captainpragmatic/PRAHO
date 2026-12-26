@@ -214,6 +214,28 @@ def test_a_descendant_holding_the_helpers_output_never_keeps_the_runner_waiting(
     assert panel.entries("deferred") == [name]
 
 
+def test_a_child_that_ignores_sigterm_is_killed_even_after_the_helper_itself_stopped(
+    panel: Panel, tmp_path: Path
+) -> None:
+    child_pid = tmp_path / "child.pid"
+    stubborn = tmp_path / "stubborn-child"
+    stubborn.write_text(
+        f"#!{sys.executable}\nimport os, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(child_pid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(45)\n"
+    )
+    stubborn.chmod(0o755)
+    helper = tmp_path / "helper-with-stubborn-hook"
+    helper.write_text(f"#!/bin/sh\n{stubborn} &\nsleep 60\n")
+    helper.chmod(0o755)
+    panel.drop()
+    started = time.monotonic()
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(helper), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="2")
+    assert time.monotonic() - started < 30
+    pid = int(child_pid.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
 def load_runner(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("PRAHO_ETCKEEPER_PANEL_STATE", str(panel.node.state))
     spec = importlib.util.spec_from_file_location("praho_etckeeper_panel_under_test", RUNNER)
