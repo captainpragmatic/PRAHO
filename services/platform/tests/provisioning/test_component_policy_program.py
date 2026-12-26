@@ -24,6 +24,9 @@ sub lock_domain {}
 sub unlock_domain {}
 sub get_domain { return read_kv("$root/domain"); }
 sub save_domain { write_kv("$root/domain", $_[0]); return 1; }
+our $usermodule = 'useradmin';
+sub require_useradmin {}
+sub foreign_call { return ({ user => 'customer', pass => (-e "$root/owner-locked" ? '!$6$live' : '$6$live') }); }
 sub disable_unix { called('disable_unix'); $_[0]->{'disabled_oldpass'} = '$6$live'; return 1; }
 sub disable_web { called('disable_web'); return 1; }
 sub disable_ssl { called('disable_ssl'); return 1; }
@@ -99,3 +102,13 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         record = self.domain_record()
         self.assertEqual(record["disabled"], "unix,web")
         self.assertEqual(record["disabled_oldpass"], "$6$live")
+
+    def test_a_retry_after_a_failed_web_disable_disables_web_and_leaves_the_locked_owner_alone(self) -> None:
+        # An earlier containment locked the owner and then failed on web: the record lists unix only. Disabling unix
+        # again would save the lock string as the password to restore.
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["disable_web"])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")

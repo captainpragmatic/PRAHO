@@ -755,6 +755,21 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         with self.assertRaisesRegex(ValueError, "owner login"):
             target.reconcile_policy(enabled=False)
 
+    def test_containment_is_reported_only_once_every_policy_feature_is_disabled(self):
+        # An earlier containment locked the owner, then failed on web: the record lists unix only.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=True, policy_enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix"
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        with self.assertRaisesRegex(ValueError, "contained"):
+            target.reconcile_policy(enabled=False)
+        # The callback ran again for the missing feature, but the record still does not list web: never contained.
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
+
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():

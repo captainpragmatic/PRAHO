@@ -4,7 +4,7 @@ package virtual_server;
 use strict;
 use warnings;
 use JSON::PP qw(decode_json encode_json);
-our ($first_print, $second_print, $indent_print, $outdent_print);
+our ($first_print, $second_print, $indent_print, $outdent_print, $usermodule);
 die "Component policy requires root" unless $> == 0;
 my $encoded; { local $/; $encoded = <STDIN>; }
 die "Oversized component policy request" unless defined($encoded) && length($encoded) <= 4096;
@@ -37,10 +37,16 @@ if ($p->{'enabled'}) {
     $error=&enable_virtual_server($d) if @disabled;
 } elsif (my %listed = map { $_ => 1 } split(/,/, $d->{'disabled'} || '')) {
     # The record already says disabled: an enable stopped after enable_unix reopened the owner's login, before it
-    # saved the record. Disable only the owner again, and any of web or ssl the record does not list: running
-    # disable_virtual_server would disable web a second time, and it rewrites the list from what it disabled.
+    # saved the record, or an earlier containment stopped partway. Disable the owner again only while its login is
+    # open (on a locked owner disable_unix would save the lock string as the password to restore), and any of web or
+    # ssl the record does not list: disable_virtual_server would disable web a second time, and it rewrites the list
+    # from what it disabled.
+    &require_useradmin();
+    my ($owner) = grep { $_->{'user'} eq $d->{'user'} } &foreign_call($usermodule, 'list_users');
+    die "Native component policy owner missing" unless $owner;
+    my $open = ($owner->{'pass'} // '') !~ /^[!*]/;
     foreach my $feature (qw(unix web ssl)) {
-        next unless $d->{$feature} && ($feature eq 'unix' || !$listed{$feature});
+        next unless $d->{$feature} && ($feature eq 'unix' ? $open : !$listed{$feature});
         my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
         die "Native component policy could not disable $feature" unless $ok && $changed;
         $listed{$feature} = 1;

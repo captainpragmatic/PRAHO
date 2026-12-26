@@ -565,6 +565,12 @@ class TargetCoordinator:
         self._web(state).release_after_native_change(state["activation_web_sha256"])
         self._pair("release", state)
 
+    @staticmethod
+    def _policy_disabled(fields: dict[str, str]) -> bool:
+        """The record lists every feature the policy callback disables (unix, web, and ssl when configured)."""
+        wanted = {"unix", "web"} | ({"ssl"} if fields.get("ssl") == "1" else set())
+        return wanted <= set(fields.get("disabled", "").split(","))
+
     def _owner_locked(self) -> bool:
         shadow = archives.source.inspection._command(["/usr/bin/getent", "shadow", self.owner]).strip().split(":")
         return len(shadow) > 1 and shadow[1].startswith(("!", "*"))
@@ -573,9 +579,9 @@ class TargetCoordinator:
         fields = self._domain(state, held=not state["enabled"])
         if bool(fields.get("disabled")) is state["enabled"]:
             raise ValueError("The active component target policy changed")
-        if not state["enabled"] and not self._owner_locked():
-            # Contained means the owner cannot log in, whatever the domain record says.
-            raise ValueError("The contained component target's owner login is not locked")
+        if not state["enabled"] and not (self._owner_locked() and self._policy_disabled(fields)):
+            # Contained means the owner cannot log in and every policy feature is disabled.
+            raise ValueError("The component target is not contained: its owner login is open or a feature is enabled")
         if self.manifest["databases"]:
             self._sql(state, private).verify(active=True)
         return {"operation_id": self.operation, "target_domain_id": state["target_domain_id"], "phase": "active"}
@@ -688,7 +694,9 @@ class TargetCoordinator:
             # A disable also runs when the record already says disabled but the owner's login is open: an enable that
             # stopped after enable_unix restored the password and shell, before it saved the record. A still-locked
             # owner is never disabled again (that would save the lock string as the password to restore).
-            if bool(fields.get("disabled")) is enabled or (not enabled and not self._owner_locked()):
+            if bool(fields.get("disabled")) is enabled or (
+                not enabled and (not self._owner_locked() or not self._policy_disabled(fields))
+            ):
                 self._policy_native(state, enabled=enabled)
             if self.manifest["databases"]:
                 # A disable here follows this coordinator's own native disable: the SQL lock may contain an
