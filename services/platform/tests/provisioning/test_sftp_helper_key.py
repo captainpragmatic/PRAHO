@@ -163,7 +163,7 @@ class HelperKeyPlaybookTests(SimpleTestCase):
         names = [task.get("name") for task in role]
         closing = names.index("Close the Webmin tunnel identity's home to the owners sharing the /home chroot")
         task = role[closing]["ansible.builtin.file"]
-        self.assertEqual((task["path"], task["mode"]), ("/home/praho-webmin-tunnel", "0700"))
+        self.assertEqual((task["path"], task["group"], task["mode"]), ("/home/praho-webmin-tunnel", "praho-webmin-tunnel", "0750"))
         self.assertLess(closing, names.index("Enable the listener"))
 
     def test_the_listener_is_on_by_default_now_that_the_barrier_fences_it(self) -> None:

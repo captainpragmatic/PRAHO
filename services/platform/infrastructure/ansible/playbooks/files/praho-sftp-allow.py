@@ -833,12 +833,17 @@ def owner_of(path: Path) -> int:
 
 
 def home_refusal(accounts: dict[str, Any]) -> str | None:
-    """The shared /home chroot holds only because no home is open to other tenants."""
+    """The shared /home chroot holds only because no home is open to other tenants.
+
+    A root-owned service home (the CrowdSec gateway's, whose integrity contract requires root:root parents) may be
+    traversable by others, never listable or writable: its principal still has to reach its keys.
+    """
     for entry in HOME.iterdir() if HOME.is_dir() else []:
         if entry.is_symlink():
             return f"home_symlink:{entry.name}"
-        mode = entry.lstat().st_mode
-        if mode & stat.S_IRWXO:
+        status = entry.lstat()
+        others = status.st_mode & stat.S_IRWXO
+        if others and not (status.st_uid == 0 and others == stat.S_IXOTH):
             return f"home_mode:{entry.name}"
     for user, account in accounts.items():
         try:

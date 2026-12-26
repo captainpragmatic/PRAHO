@@ -202,7 +202,14 @@ def test_node_base_purge_is_unchanged_but_selected_extension_defers_retirement(p
     task = next(
         item for item in play["tasks"] if item.get("name") == "Purge unused authentication and file transfer packages"
     )
-    context = {"ansible_facts": {"packages": {"fail2ban": [], "usermin": [], "proftpd-basic": [], "crowdsec": []}}}
+    # The play reads its profile lists from the shared vars file (vars_files), as Ansible would.
+    profiles = yaml.safe_load(
+        (ROOT / "services/platform/infrastructure/ansible/playbooks/vars/node_security_profiles.yml").read_text()
+    )
+    context = {
+        **profiles,
+        "ansible_facts": {"packages": {"fail2ban": [], "usermin": [], "proftpd-basic": [], "crowdsec": []}},
+    }
     if profile is not None:
         context["security_policy_version"] = profile
     environment = NativeEnvironment()

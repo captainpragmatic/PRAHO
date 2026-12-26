@@ -321,8 +321,6 @@
     - {path: /etc/systemd/system/crowdsec-hubupdate.timer.d, mode: '0755'}
     - {path: /usr/local/libexec, mode: '0755'}
     - {path: /usr/local/share/doc/praho-crowdsec-bouncer, mode: '0755'}
-    - {path: /home/praho-crowdsec, mode: '0755'}
-    - {path: /home/praho-crowdsec/.ssh, mode: '0755'}
 
 - name: Inspect the local CLI diversion
   ansible.builtin.command:
@@ -369,6 +367,25 @@
     system: true
     create_home: false
     password_lock: true
+
+# root:root like every parent of a managed file (gateway.py), but traverse-only for others: on a customer SFTP node
+# every owner is chrooted to /home, and the allowlist helper refuses a home there that others can list (ADR-0073).
+# The gateway principal still reaches its keys.
+- name: Create the gateway home, traversable but not listable by others
+  ansible.builtin.file:
+    path: /home/praho-crowdsec
+    state: directory
+    owner: root
+    group: root
+    mode: '0711'
+
+- name: Create the gateway key directory
+  ansible.builtin.file:
+    path: /home/praho-crowdsec/.ssh
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
 
 - name: Keep bootstrap credential paths local and suppress package registration
   ansible.builtin.copy:

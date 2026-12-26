@@ -835,6 +835,28 @@ class FailClosedListenerTests(HelperTestCase):
         self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
         self.assertFalse((self.node.root / "unit-active").exists())
 
+    def test_only_a_root_owned_service_home_may_be_traversable_by_others(self) -> None:
+        import os  # noqa: PLC0415
+        from types import SimpleNamespace  # noqa: PLC0415
+        from unittest.mock import patch  # noqa: PLC0415
+
+        def home(name: str, uid: int, mode: int) -> SimpleNamespace:
+            status = os.stat_result((0o040000 | mode, 0, 0, 2, uid, 0, 0, 0, 0, 0))
+            return SimpleNamespace(name=name, is_symlink=lambda: False, lstat=lambda: status)
+
+        cases = [
+            (home("praho-crowdsec", 0, 0o711), None),
+            (home("praho-crowdsec", 0, 0o755), "home_mode:praho-crowdsec"),
+            (home("praho-crowdsec", 0, 0o713), "home_mode:praho-crowdsec"),
+            (home("examplecom", 1001, 0o711), "home_mode:examplecom"),
+            (home("praho-webmin-tunnel", 999, 0o750), None),
+        ]
+        for entry, expected in cases:
+            with self.subTest(entry=entry.name, expected=expected), patch.object(
+                self.helper, "HOME", SimpleNamespace(is_dir=lambda: True, iterdir=lambda entry=entry: [entry])
+            ):
+                self.assertEqual(self.helper.home_refusal({}), expected)
+
     def test_a_push_after_home_drift_publishes_the_list_but_keeps_the_listener_stopped(self) -> None:
         self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
         (self.node.root / "home/examplecom").chmod(0o755)

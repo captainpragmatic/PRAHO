@@ -39,9 +39,11 @@
       - security_policy_version | default('') not in praho_profiles_crowdsec or crowdsec_ssh_acquisition | default('journalctl') == 'journalctl'
     fail_msg: "Customer SFTP needs Virtualmin homes under /home named for their owner, hashed passwords, /home 0711 root:root and nftables.service disabled."
 
-# The operator tunnel identity (ssh-hardening) is the one non-tenant home under /home. useradd leaves a system home
-# world-readable, which every chrooted owner could list; the helper refuses any home open to others and would stop
-# the listener (home_mode). Closed here, before the listener can run; useradd never reopens an existing home.
+# The operator tunnel identity (ssh-hardening) keeps a home under /home. useradd leaves a system home world-readable,
+# which every chrooted owner could list; the helper refuses any home open to others and would stop the listener
+# (home_mode). Closed here, before the listener can run, to its own group only: the owner (root or the tunnel user)
+# is kept and the tunnel user still reaches its authorized_keys. useradd never reopens an existing home. The CrowdSec
+# gateway home is closed by its own role.
 - name: Read the Webmin tunnel identity's home
   ansible.builtin.stat:
     path: /home/praho-webmin-tunnel
@@ -52,7 +54,8 @@
   ansible.builtin.file:
     path: /home/praho-webmin-tunnel
     state: directory
-    mode: '0700'
+    group: praho-webmin-tunnel
+    mode: '0750'
   when: sftp_tunnel_home.stat.exists and sftp_tunnel_home.stat.isdir and not sftp_tunnel_home.stat.islnk
 
 - name: Install the listener configuration and the minute check
