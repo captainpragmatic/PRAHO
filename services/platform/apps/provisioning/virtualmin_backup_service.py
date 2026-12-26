@@ -1077,6 +1077,13 @@ class VirtualminBackupService:
             except (ValidationError, ValueError, OSError, tarfile.TarError) as error:
                 determinate = True
                 return Err(str(error), retriability=Retriability.NOT_RETRIABLE)
+            # Customer SFTP off this account on the node, confirmed, before anything destructive (#787, plan 3.6a).
+            from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+            fenced = fence_account_sftp(account, target_server)
+            if fenced.is_err():
+                determinate = True  # nothing destructive ran; an uncertain fence parks the job for attention
+                return Err(f"SFTP fence before restore: {fenced.unwrap_err()}", retriability=retriability_of(fenced))
             self._update_restore_progress(restore_id, "restoring", 70)
             if not self._mark_restore_limits_issued():
                 determinate = True

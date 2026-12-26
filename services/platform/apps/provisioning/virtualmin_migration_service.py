@@ -48,7 +48,7 @@ from .virtualmin_migration_models import (
     account_has_active_operation,
 )
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
-from .virtualmin_node_capability import destination_refusal, new_destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal, sftp_destination_refusal
 
 if TYPE_CHECKING:
     from apps.infrastructure.ansible_service import AnsibleService as AnsibleRunner
@@ -295,6 +295,7 @@ class VirtualminMigrationService:
             and server.node_deployment is not None
             and server.can_host_domain()
             and new_destination_refusal(server) is None
+            and sftp_destination_refusal(account.server, server) is None
             and server.current_domains + VirtualminMigration.active_reservations(server) < server.max_domains
         ]
         return order_placement_candidates(candidates, preferred_region)
@@ -432,6 +433,10 @@ class VirtualminMigrationService:
             raise ValueError("An earlier move's bridge is still standing for this account")
         if account.server_id == target.pk:
             raise ValueError("Source and target must differ")
+        # Here, not in _admission_preflight: recovery inherits that one and is exempt (D10b). The callers hold both
+        # server rows locked in pk order (start_migration), so the profiles read here are the ones admitted.
+        if refusal := sftp_destination_refusal(account.server, target):
+            raise ValueError(str(refusal))
         if account.status not in {"active", "suspended"}:
             raise ValueError("Only active or suspended accounts can migrate")
         if account.domains not in ([], [account.domain]):

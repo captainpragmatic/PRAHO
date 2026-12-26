@@ -74,6 +74,7 @@ class RestoreFailClosedTests(TestCase):
         self.account.domain = "example.com"
         self.account.service_id = 42
         self.account.virtualmin_username = "owner"
+        self.account.server_id = self.server.pk  # restored on its own node
         self.config = RestoreConfig(backup_id="bk-1")
         self.metadata = {
             "archive_name": "virtualmin_backup_" + "a" * 32 + ".tar.gz",
@@ -515,3 +516,24 @@ class RestoreFailClosedTests(TestCase):
                 self.assertIs(retriability_of(result), Retriability.UNKNOWN)
                 self.remote_cleanup.assert_not_called()
                 self.assertIn({"staged_archive_left": [self.metadata["archive_name"]]}, notes)
+
+    def test_an_unconfirmed_sftp_fence_dispatches_nothing(self) -> None:
+        from apps.provisioning import sftp_push  # noqa: PLC0415
+
+        for answer, expected in (
+            (Err("unknown", retriability=Retriability.UNKNOWN), Retriability.UNKNOWN),
+            (Err("refused", retriability=Retriability.NOT_RETRIABLE), Retriability.NOT_RETRIABLE),
+        ):
+            with self.subTest(expected=expected), patch.object(sftp_push, "fence_account_sftp", return_value=answer):
+                result = self.service.restore_domain(account=self.account, config=self.config)
+                self.assertIs(retriability_of(result), expected)
+                self.assertIn("SFTP fence", result.unwrap_err())
+            self.assertNotIn("restore-domain", [call.args[0] for call in self.gateway.call.call_args_list])
+
+    def test_a_confirmed_sftp_fence_lets_the_restore_run(self) -> None:
+        from apps.provisioning import sftp_push  # noqa: PLC0415
+
+        with patch.object(sftp_push, "fence_account_sftp", return_value=Ok(None)) as fence:
+            self.service.restore_domain(account=self.account, config=self.config)
+        fence.assert_called_once()
+        self.assertIn("restore-domain", [call.args[0] for call in self.gateway.call.call_args_list])

@@ -84,6 +84,13 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         ComponentManifest.parse(approval.review.manifest).assert_ready(approved=True)
 
     def _quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
+        # An SFTP session would hold website files the source fence must bind read-only: take the account off the
+        # source's SFTP list and end its sessions first (#787, plan 3.6).
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(migration.account, migration.source_server)
+        if fenced.is_err():
+            raise ValueError(f"SFTP fence before the component source hold: {fenced.unwrap_err()}")
         self._state(migration, token, component_source_hold_issued=True)
         run_source_operation(migration, token, "source_hold")
         run_source_operation(migration, token, "source_verify")

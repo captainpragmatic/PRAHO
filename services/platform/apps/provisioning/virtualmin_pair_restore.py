@@ -600,6 +600,14 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
         # A restore on the account's own node may bring back another native owner; one elsewhere leaves it be.
         sftp_account_changed(account, identity_changed=target_server.pk == account.server_id)
 
+        # Customer SFTP off this account on the node, confirmed, before anything destructive (#787, plan 3.6a).
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(account, target_server)
+        if fenced.is_err():
+            determinate = True  # nothing destructive ran; an uncertain fence parks the job for attention
+            return Err(f"SFTP fence before restore: {fenced.unwrap_err()}", retriability=retriability_of(fenced))
+
         # ---- ONE locked node execution --------------------------------------------------------------
         service._update_restore_progress(restore_id, "restoring", 70)
         variables = {

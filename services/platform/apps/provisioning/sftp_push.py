@@ -141,7 +141,9 @@ def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> boo
     return True
 
 
-def sftp_access_for(server: VirtualminServer, *, now: datetime | None = None) -> list[dict[str, Any]]:
+def sftp_access_for(
+    server: VirtualminServer, *, now: datetime | None = None, without: frozenset[Any] = frozenset()
+) -> list[dict[str, Any]]:
     """The full list for one node, as the helper takes it: one entry per account, sorted by user."""
     from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
@@ -151,7 +153,7 @@ def sftp_access_for(server: VirtualminServer, *, now: datetime | None = None) ->
         return []
     moment = now or timezone.now()
     connection = connection_identity(server)
-    excluded = _excluded_accounts(server)
+    excluded = _excluded_accounts(server) | set(without)
     networks: dict[Any, list[dict[str, Any]]] = {}
     for row in SftpAllowedNetwork.objects.filter(account__server=server, expires_at__gt=moment).order_by("network"):
         networks.setdefault(row.account_id, []).append(
@@ -182,7 +184,7 @@ def _locked_state(server: VirtualminServer) -> SftpNodeState:
     return SftpNodeState.objects.select_for_update().get(server=server)
 
 
-def build_push(server: VirtualminServer, *, above: int = 0) -> PushPlan:
+def build_push(server: VirtualminServer, *, above: int = 0, without: frozenset[Any] = frozenset()) -> PushPlan:
     """Lock the node's state first, then read the list and allocate its generation in the same transaction."""
     from .virtualmin_models import VirtualminServer as ServerRow  # noqa: PLC0415 -- app cycle
 
@@ -191,7 +193,7 @@ def build_push(server: VirtualminServer, *, above: int = 0) -> PushPlan:
         # Read the node afresh under the lock: the list and the transport bind to its current identity, not to
         # whatever the caller loaded before waiting.
         current = ServerRow.objects.select_related("node_deployment").get(pk=server.pk)
-        accounts = sftp_access_for(current)
+        accounts = sftp_access_for(current, without=without)
         state.generation = max(state.generation, above) + 1
         state.in_flight_generation = state.generation
         state.save(update_fields=["generation", "in_flight_generation", "updated_at"])
@@ -267,10 +269,10 @@ def _receipt_refusal(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
     return None
 
 
-def _build(server: VirtualminServer, *, above: int = 0) -> Result[PushPlan, str]:
+def _build(server: VirtualminServer, *, above: int = 0, without: frozenset[Any] = frozenset()) -> Result[PushPlan, str]:
     """Build a push, or the reason it could not be built (an unreadable identity input), recorded for this node."""
     try:
-        return Ok(build_push(server, above=above))
+        return Ok(build_push(server, above=above, without=without))
     except (ValidationError, ValueError, OSError) as error:
         detail = "; ".join(getattr(error, "messages", [])) or type(error).__name__
         message = f"the push could not be built: {detail}"[:255]
@@ -310,6 +312,63 @@ def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa:
     _settle(server, plan)
     logger.info("✅ [SFTP] %s applied generation %d", server.hostname, plan.generation)
     return Ok(receipt)
+
+
+def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> Result[None, str]:  # noqa: PLR0911 -- each outcome named
+    """Take one account off a node's SFTP list and end its sessions, confirmed, before a destructive step (#787).
+
+    A synchronous push of the node's list without the account; Ok only when the node applied that list (or a later
+    one, after one rebuild above a node ahead of Platform) and the account is absent from it, and, with a recorded
+    owner, its sessions were dropped. A definite refusal is NOT_RETRIABLE; anything uncertain is UNKNOWN. A node
+    without customer SFTP has nothing to fence.
+    """
+    from apps.common.types import Retriability, retriability_of  # noqa: PLC0415
+
+    from .node_helper_transport import helper_rpc  # noqa: PLC0415 -- transport boundary
+
+    if not node_takes_sftp(server):
+        return Ok(None)
+    without = frozenset({account.pk})
+    built = _build(server, without=without)
+    if built.is_err():
+        return Err(built.unwrap_err(), retriability=Retriability.UNKNOWN)
+    plan = built.unwrap()
+    result = _send(server, plan)
+    if result.is_ok() and result.unwrap().get("status") == "stale_generation":
+        reported = result.unwrap().get("applied_generation")
+        if type(reported) is not int or reported < 0:
+            return Err("The node reported no usable generation", retriability=Retriability.UNKNOWN)
+        built = _build(server, above=reported, without=without)
+        if built.is_err():
+            return Err(built.unwrap_err(), retriability=Retriability.UNKNOWN)
+        plan = built.unwrap()
+        result = _send(server, plan)
+    if result.is_err():
+        _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
+        return Err(result.unwrap_err(), retriability=retriability_of(result))
+    receipt = result.unwrap()
+    if refusal := _receipt_refusal(plan, receipt):
+        _record_failure(server, refusal, plan.generation, plan.accounts)
+        definite = receipt.get("status") not in {"ok", "stale_generation"}
+        return Err(refusal, retriability=Retriability.NOT_RETRIABLE if definite else Retriability.UNKNOWN)
+    users = receipt.get("users")
+    if not isinstance(users, dict) or account.virtualmin_username in users:
+        return Err("The node still lists the account after the fence", retriability=Retriability.UNKNOWN)
+    _settle(server, plan)
+    native = account.sftp_native_identity if isinstance(account.sftp_native_identity, dict) else {}
+    uid = native.get("uid")
+    if type(uid) is int and native.get("user") == account.virtualmin_username:
+        dropped = helper_rpc(
+            plan.server,
+            key_path=str(getattr(settings, "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH", "") or ""),
+            payload={"mode": "drop-user", "schema": 1, "user": account.virtualmin_username, "uid": uid},
+            result_prefix=RESULT_PREFIX,
+            deadline_seconds=PUSH_DEADLINE_SECONDS,
+        )
+        if dropped.is_err() or dropped.unwrap().get("dropped") is not True:
+            return Err("The node did not confirm the account's SFTP sessions ended", retriability=Retriability.UNKNOWN)
+    logger.info("✅ [SFTP] %s fenced off %s at generation %d", account.domain, server.hostname, plan.generation)
+    return Ok(None)
 
 
 def push_node_task(server_id: str) -> None:
@@ -440,6 +499,24 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
     return random.sample(unbound, len(unbound))
 
 
+def _needs_identity(account: VirtualminAccount) -> bool:
+    """The scheduler's rule for one account, without scanning the node's other accounts."""
+    from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+
+    server = account.server
+    return (
+        account.status == "active"
+        and not account.tenant_hold_reason
+        and not account.restore_hold
+        and account.sftp_networks.filter(expires_at__gt=timezone.now()).exists()
+        and account.pk not in _excluded_accounts(server)
+        and _identity_for(account, server, connection_identity(server)) is None
+        and current_policy(account).enabled
+        and _activated_here(account, server)
+    )
+
+
 def bind_identity_task(account_id: str) -> None:
     """Record an account's native owner through a read-only tenant check on its node (#787).
 
@@ -454,7 +531,7 @@ def bind_identity_task(account_id: str) -> None:
     account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
     if account is None or not node_takes_sftp(account.server) or account.tenant_hold_reason or account.restore_hold:
         return
-    if account.pk not in accounts_needing_identity(account.server):
+    if not _needs_identity(account):
         return  # no longer listable, already bound, or a restore or move is changing the owner
     result = verify_account_tenancy(account.server, account.domain, f"sftp-identity-{uuid4().hex}", converge=False)
     if result.is_err():

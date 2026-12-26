@@ -284,11 +284,19 @@ def record_sftp_identity(
         return
     # Every accepted pass advances the generation, a confirmation of the same owner included: an older check that saw
     # something else can then never record over it.
-    VirtualminAccount.objects.filter(current, server=server).update(
+    accepted = VirtualminAccount.objects.filter(current, server=server)
+    newly_bound = accepted.exclude(sftp_native_identity=native).exists()
+    accepted.update(
         sftp_native_identity=native,
         sftp_identity_generation=F("sftp_identity_generation") + 1,
         updated_at=timezone.now(),
     )
+    if newly_bound:
+        # A move's target, a restore or a re-create is now bound here: its node gets the account's grants (D9: a
+        # failed push never blocks serving; the list stays without it and the reconcile retries).
+        from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
+
+        sftp_access_changed(server.pk, revoke=False)
 
 
 # The node's own words for a state that passes: it waited out its bound for a lock, an idle account, or a component

@@ -1,0 +1,103 @@
+"""SFTP fences before destructive steps, and moves that may not drop SFTP (#787, plan 3.6, 3.6a, 3.7)."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import patch
+
+from apps.common.types import Err, Ok, Retriability, retriability_of
+from apps.provisioning import sftp_allowlist, sftp_push
+from apps.provisioning.sftp_allowlist_models import SftpNodeState
+from apps.provisioning.virtualmin_node_capability import sftp_destination_refusal
+from apps.provisioning.virtualmin_restore_policy import restore_destination_refusal
+from tests.provisioning.sftp_fixtures import make_account, make_server
+from tests.provisioning.test_sftp_push import SftpCase, bind, receipt
+
+
+class FenceTests(SftpCase):
+    def answering(self, *answers: Any) -> list[Any]:
+        plans: list[Any] = []
+        replies = iter(answers)
+
+        def send(_server: object, plan: sftp_push.PushPlan) -> Any:
+            plans.append(plan)
+            answer = next(replies)
+            return answer(plan) if callable(answer) else answer
+
+        patcher = patch.object(sftp_push, "_send", side_effect=send)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return plans
+
+    def drop(self, answer: Any) -> Any:
+        patcher = patch("apps.provisioning.node_helper_transport.helper_rpc", return_value=answer)
+        mocked = patcher.start()
+        self.addCleanup(patcher.stop)
+        return mocked
+
+    def test_the_fence_pushes_the_list_without_the_account_and_drops_its_sessions(self) -> None:
+        other = bind(make_account(self.server))
+        sftp_allowlist.add_network(other.pk, "8.8.4.4").unwrap()
+        plans = self.answering(
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, users={other.virtualmin_username: []}))
+        )
+        dropped = self.drop(Ok({"status": "ok", "dropped": True}))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
+        self.assertEqual([entry["user"] for entry in plans[0].accounts], [other.virtualmin_username])
+        payload = dropped.call_args.kwargs["payload"]
+        self.assertEqual(
+            (payload["mode"], payload["user"], payload["uid"]), ("drop-user", self.account.virtualmin_username, 1001)
+        )
+        self.assertEqual(SftpNodeState.objects.get(server=self.server).applied_generation, plans[0].generation)
+
+    def test_a_node_ahead_is_overtaken_once_and_a_later_list_without_the_account_is_accepted(self) -> None:
+        plans = self.answering(
+            Ok({"status": "stale_generation", "applied_generation": 30}),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})),
+        )
+        self.drop(Ok({"status": "ok", "dropped": True}))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
+        self.assertEqual(plans[-1].generation, 31)
+
+    def test_outcomes_that_prove_nothing_are_uncertain_and_refusals_are_definite(self) -> None:
+        cases = [
+            (Err("Node helper outcome unknown (deadline)"), Retriability.UNKNOWN),
+            (
+                lambda plan: Ok(receipt(plan.accounts, plan.generation, users={self.account.virtualmin_username: []})),
+                Retriability.UNKNOWN,
+            ),
+            (Ok({"status": "refused", "applied_generation": 0}), Retriability.NOT_RETRIABLE),
+        ]
+        for answer, expected in cases:
+            with self.subTest(expected=expected):
+                self.answering(answer)
+                result = sftp_push.fence_account_sftp(self.account, self.server)
+                self.assertIs(retriability_of(result), expected)
+
+    def test_unconfirmed_session_drop_is_uncertain(self) -> None:
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))
+        self.drop(Err("Node helper outcome unknown (closed)"))
+        self.assertIs(retriability_of(sftp_push.fence_account_sftp(self.account, self.server)), Retriability.UNKNOWN)
+
+    def test_a_node_without_customer_sftp_has_nothing_to_fence(self) -> None:
+        with patch.object(sftp_push, "_send") as send:
+            self.assertTrue(sftp_push.fence_account_sftp(self.account, make_server("virtualmin-web-only-v3")).is_ok())
+        send.assert_not_called()
+
+
+class MoveRefusalTests(SftpCase):
+    def test_a_move_may_not_drop_customer_sftp(self) -> None:
+        v4, other_v4, v3, other_v3 = (
+            self.server,
+            make_server(),
+            make_server("virtualmin-web-only-v3"),
+            make_server("virtualmin-web-only-v3"),
+        )
+        self.assertIsNotNone(sftp_destination_refusal(v4, v3))
+        for source, target in ((v3, v4), (v4, other_v4), (v3, other_v3), (v4, v4)):
+            with self.subTest(source=source.security_policy_version, target=target.security_policy_version):
+                self.assertIsNone(sftp_destination_refusal(source, target))
+
+    def test_a_restore_elsewhere_is_refused_onto_a_node_without_sftp(self) -> None:
+        refusal = restore_destination_refusal(self.account, make_server("virtualmin-web-only-v3"), force=False)
+        self.assertIn("SFTP", str(refusal))

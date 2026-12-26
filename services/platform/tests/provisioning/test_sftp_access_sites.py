@@ -147,7 +147,10 @@ class LifecycleServiceSiteTests(VirtualminServiceCoverageCase):
         self.assertEqual(self.revision(), 1)
         with self.captureOnCommitCallbacks(execute=True):
             self.provisioning.unsuspend_account(account).unwrap()
-        self.assertEqual(self.revision(), 2)
+        # The status write requests one; the gated enable's passing tenant check, which records the owner, another.
+        self.assertEqual(self.revision(), 3)
+        account.refresh_from_db()
+        self.assertTrue(account.sftp_native_identity)
 
     def test_a_delete_requests_a_push_and_clears_the_recorded_owner(self) -> None:
         account = self._account("error")
