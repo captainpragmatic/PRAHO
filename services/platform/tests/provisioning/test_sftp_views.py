@@ -9,6 +9,8 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from apps.common.types import Ok
+
 from apps.audit.models import AuditEvent
 from apps.provisioning import sftp_allowlist, sftp_push
 from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
@@ -42,13 +44,20 @@ class SftpAccessViewTests(TestCase):
         self.assertTrue(SftpAllowedNetwork.objects.filter(pk=self.entry.pk).exists())
 
     def test_the_page_lists_entries_reads_nothing_and_shows_no_node_address(self) -> None:
+        type(self.server).objects.filter(pk=self.server.pk).update(
+            ipv4_address="203.0.113.7", ipv6_address="2001:db8::7"
+        )
+        SftpNodeState.objects.update_or_create(server=self.server, defaults={"last_error": "push refused"})
         self.client.force_login(self.staff)
         audits = AuditEvent.objects.count()
         response = self.client.get(self.page)
         self.assertContains(response, "8.8.8.8/32")
         self.assertContains(response, "office")
         self.assertEqual(AuditEvent.objects.count(), audits)
+        self.assertContains(response, "push refused")
         self.assertNotContains(response, "203.0.113.")
+        self.assertNotContains(response, "2001:db8::7")
+        self.assertNotContains(response, self.server.hostname)
         self.assertEqual(self.client.post(self.page).status_code, 405)
 
     def test_remove_deletes_audits_and_requests_a_push(self) -> None:
@@ -79,3 +88,22 @@ class SftpAccessViewTests(TestCase):
         self.assertNotContains(self.client.get(self.page), "A revocation is not confirmed")
         SftpNodeState.objects.filter(pk=state.pk).update(revoke_requested_at=timezone.now() - timedelta(minutes=6))
         self.assertContains(self.client.get(self.page), "A revocation is not confirmed")
+
+    def test_an_account_the_node_left_out_is_shown_until_a_push_includes_it(self) -> None:
+        from tests.provisioning.test_sftp_push import receipt  # noqa: PLC0415
+
+        self.client.force_login(self.staff)
+        user = self.account.virtualmin_username
+        omitted = [{"user": user, "reason": "identity_mismatch"}]
+        with patch.object(
+            sftp_push,
+            "_send",
+            side_effect=lambda _s, plan: Ok(receipt(plan.accounts, plan.generation, omitted=omitted)),
+        ):
+            sftp_push.push_node(self.server).unwrap()
+        response = self.client.get(self.page)
+        self.assertContains(response, "The node left this account out of its list")
+        self.assertContains(response, "identity_mismatch")
+        with patch.object(sftp_push, "_send", side_effect=lambda _s, plan: Ok(receipt(plan.accounts, plan.generation))):
+            sftp_push.push_node(self.server).unwrap()
+        self.assertNotContains(self.client.get(self.page), "The node left this account out of its list")

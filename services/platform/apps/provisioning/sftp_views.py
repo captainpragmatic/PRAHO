@@ -48,6 +48,7 @@ def sftp_access(request: HttpRequest, account_id: str) -> HttpResponse:
         "node_has_sftp": node_takes_sftp(account.server),
         "state": state,
         "revoke_overdue": revoke_overdue,
+        "omitted_reason": (state.applied_omitted or {}).get(account.virtualmin_username, "") if state else "",
         "now": now,
     }
     return render(request, "provisioning/sftp_access.html", context)
@@ -58,7 +59,11 @@ def sftp_access(request: HttpRequest, account_id: str) -> HttpResponse:
 def sftp_access_remove(request: HttpRequest, account_id: str, entry_id: str) -> HttpResponse:
     result = remove_network(account_id, entry_id, user=cast("User", request.user))  # staff_required_strict: signed in
     if result.is_ok():
-        messages.success(request, _("%(network)s removed; the node is updated now.") % {"network": result.unwrap()})
+        messages.success(
+            request,
+            _("%(network)s removed. The node is being updated; this page shows when it confirms.")
+            % {"network": result.unwrap()},
+        )
     else:
         messages.error(request, result.unwrap_err())
     return redirect("provisioning:sftp_access", account_id=account_id)

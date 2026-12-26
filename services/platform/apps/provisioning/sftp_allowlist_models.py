@@ -108,6 +108,8 @@ class SftpNodeState(models.Model):
     next_retry_at = models.DateTimeField(null=True, blank=True)
     # The list the failed push carried: the retry wait holds only while Platform still wants that same list.
     failed_digest = models.CharField(max_length=64, blank=True, default="")
+    # The accounts the node left out of the applied list, by username, with the helper's reason code.
+    applied_omitted = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

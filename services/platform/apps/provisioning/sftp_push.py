@@ -223,7 +223,16 @@ def _record_failure(
     logger.warning("⚠️ [SFTP] Push to %s failed: %s", server.hostname, error)
 
 
-def _settle(server: VirtualminServer, plan: PushPlan) -> bool:
+def _omissions(receipt: dict[str, Any]) -> dict[str, str]:
+    """The receipt's omitted accounts as username -> reason code, keeping only well-formed short strings."""
+    found: dict[str, str] = {}
+    for row in receipt.get("omitted") or []:
+        if isinstance(row, dict) and isinstance(row.get("user"), str) and isinstance(row.get("reason"), str):
+            found[row["user"][:32]] = row["reason"][:64]
+    return found
+
+
+def _settle(server: VirtualminServer, plan: PushPlan, omitted: dict[str, str] | None = None) -> bool:
     """Record the receipt only if it answers the generation still in flight; an older one changes nothing."""
     with transaction.atomic():
         state = _locked_state(server)
@@ -237,6 +246,7 @@ def _settle(server: VirtualminServer, plan: PushPlan) -> bool:
         state.last_error = ""
         state.next_retry_at = None
         state.failed_digest = ""
+        state.applied_omitted = omitted or {}
         if state.acked_revision == state.desired_revision:
             state.push_requested_at = None
             state.revoke_requested_at = None
@@ -306,10 +316,10 @@ def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa:
     if refusal := _receipt_refusal(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
         return Err(refusal)
-    omitted = receipt.get("omitted") or []
+    omitted = _omissions(receipt)
     if omitted:
-        logger.warning("⚠️ [SFTP] %s omitted %d account(s): %s", server.hostname, len(omitted), omitted[:10])
-    _settle(server, plan)
+        logger.warning("⚠️ [SFTP] %s omitted %d account(s): %s", server.hostname, len(omitted), sorted(omitted)[:10])
+    _settle(server, plan, omitted)
     logger.info("✅ [SFTP] %s applied generation %d", server.hostname, plan.generation)
     return Ok(receipt)
 
@@ -354,7 +364,7 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
     users = receipt.get("users")
     if not isinstance(users, dict) or account.virtualmin_username in users:
         return Err("The node still lists the account after the fence", retriability=Retriability.UNKNOWN)
-    _settle(server, plan)
+    _settle(server, plan, _omissions(receipt))
     # The applied list just shrank, so the helper's own cleanup already ended the account's sessions there. The
     # explicit drop-user is for an owner recorded on this very node: a restore elsewhere carries the source's owner,
     # which the target never had (it would refuse the foreign uid).

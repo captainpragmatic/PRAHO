@@ -12265,8 +12265,8 @@ msgid "Customer SFTP evidence is incomplete or unreviewed (%(detail)s)."
 msgstr "Dovezile pentru SFTP-ul clienților sunt incomplete sau neverificate (%(detail)s)."
 
 #, python-format
-msgid "%(network)s removed; the node is updated now."
-msgstr "%(network)s a fost eliminată; nodul este actualizat acum."
+msgid "%(network)s removed. The node is being updated; this page shows when it confirms."
+msgstr "%(network)s a fost eliminată. Nodul este în curs de actualizare; această pagină arată când confirmă."
 
 msgid "The native owner a passing tenant check on this node reported (#787): server, connection identity, domain id, owner, uid and home. The SFTP allowlist binds to it; empty when no check on the current node has passed"
 msgstr "Proprietarul nativ raportat de o verificare reușită a izolării pe acest nod (#787): serverul, identitatea conexiunii, id-ul domeniului, proprietarul, uid-ul și directorul personal. Lista SFTP se leagă de el; gol când nicio verificare pe nodul curent nu a reușit"
@@ -12308,8 +12308,15 @@ msgstr "Nodul a aplicat lista %(generation)s la %(applied)s."
 msgid "The node has not confirmed a list yet."
 msgstr "Nodul nu a confirmat încă nicio listă."
 
-msgid "Remove this network? Its SFTP sessions end at once."
-msgstr "Eliminați această rețea? Sesiunile SFTP de pe ea se încheie imediat."
+msgid "Remove this network? The account's open SFTP sessions end once the node applies the change."
+msgstr "Eliminați această rețea? Sesiunile SFTP deschise ale contului se încheie după ce nodul aplică modificarea."
+
+msgid "The node left this account out of its list"
+msgstr "Nodul a lăsat acest cont în afara listei sale"
+
+#, python-format
+msgid "The node did not accept this account (reason: %(reason)s). Its networks have no effect until a tenant check records the account's owner again."
+msgstr "Nodul nu a acceptat acest cont (motiv: %(reason)s). Rețelele sale nu au efect până când o verificare a izolării înregistrează din nou proprietarul contului."
 
 msgid "No networks are allowed for SFTP."
 msgstr "Nicio rețea nu este permisă pentru SFTP."

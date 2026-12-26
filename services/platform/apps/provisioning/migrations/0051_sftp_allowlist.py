@@ -53,6 +53,7 @@ class Migration(migrations.Migration):
                 ('last_error', models.CharField(blank=True, default='', max_length=255)),
                 ('next_retry_at', models.DateTimeField(blank=True, null=True)),
                 ('failed_digest', models.CharField(blank=True, default='', max_length=64)),
+                ('applied_omitted', models.JSONField(blank=True, default=dict)),
                 ('created_at', models.DateTimeField(auto_now_add=True)),
                 ('updated_at', models.DateTimeField(auto_now=True)),
                 ('server', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, related_name='sftp_node_state', to='provisioning.virtualminserver')),
