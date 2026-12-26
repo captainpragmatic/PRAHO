@@ -414,6 +414,27 @@ def test_an_event_line_in_ordinary_message_text_is_not_a_recorded_event(node: No
     assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
 
 
+def test_a_continued_trailer_is_read_whole_and_only_an_exact_event_counts(node: Node) -> None:
+    (node.etc / "hand.conf").write_text("edited by hand\n")
+    git(node.etc, "add", "-A")
+    git(node.etc, "commit", "-q", "-m", f"hand edit\n\nPRAHO-Panel-Event: {EVENT}\n additional context")
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
+
+
+def test_a_head_that_cannot_be_read_is_an_error_never_an_empty_history(node: Node) -> None:
+    # Only HEAD's own lookup fails; every other git call works, so nothing else would stop a mislabelled commit.
+    wrapper = Path(node.env["PRAHO_ETCKEEPER_BIN_DIR"]) / "git"
+    wrapper.write_text(f'#!/bin/sh\n[ "$3 $4 $5 $6" = "rev-parse --verify -q HEAD" ] && exit 1\nexec {GIT} "$@"\n')
+    wrapper.chmod(0o755)
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    result = panel(node)
+    assert result.returncode != 0
+    assert "HEAD cannot be read" in result.stderr
+    assert node.subjects() == ["Initial commit"]
+    assert not (node.state / "panel" / "done" / EVENT).exists()
+
+
 def test_only_the_last_50_commits_are_searched_for_a_recorded_event(node: Node) -> None:
     (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
     assert panel(node).stdout.startswith("praho-etckeeper: committed panel")

@@ -255,8 +255,14 @@ utc() {
 # before retiring its claim. Timestamps never decide this: a writer can stage before the hook and commit after it. A
 # history that cannot be read is an error, never a new event.
 panel_captured() {
-	git -C "$ETC" rev-parse --verify -q HEAD >/dev/null || return 1
-	recorded=$(git -C "$ETC" log -n 50 --format='%(trailers:key=PRAHO-Panel-Event,valueonly)') ||
+	if ! git -C "$ETC" rev-parse --verify -q HEAD >/dev/null; then
+		# A history without any commit is the only HEAD that may be missing.
+		any=$(git -C "$ETC" rev-list -n 1 --all) || die "git rev-list failed in $ETC"
+		[ -z "$any" ] || die "HEAD cannot be read in $ETC"
+		return 1
+	fi
+	# Unfolded, so a continued trailer is one whole value that must equal the event id.
+	recorded=$(git -C "$ETC" log -n 50 --format='%(trailers:key=PRAHO-Panel-Event,valueonly,unfold)') ||
 		die "git log failed in $ETC"
 	printf '%s\n' "$recorded" | grep -qxF "$run"
 }
