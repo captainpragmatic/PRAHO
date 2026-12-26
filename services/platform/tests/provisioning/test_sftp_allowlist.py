@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
@@ -33,6 +34,8 @@ class NetworkRuleTests(TestCase):
             "2001:0:1::1": "network_class",
             "2002:cb00:7105::1": "network_class",
             "fec0::1": "network_class",
+            "2606:4700:4700::1111%eth0/128": "network_malformed",
+            "2606:4700:4700::1111%eth0": "network_malformed",
             "10.1.2.3": "network_private",
             "192.168.1.0/24": "network_private",
             "100.64.0.1": "network_private",
@@ -108,6 +111,23 @@ class ChokepointTests(TestCase):
         self.assertEqual(entry.expires_at, now + timedelta(days=90))
         self.assertEqual(self.events("sftp_network_expired"), 1)
 
+    def test_the_clock_is_read_after_the_lock_so_a_wait_that_crosses_expiry_is_judged_now(self) -> None:
+        start = timezone.now() - timedelta(days=90, seconds=-1)  # expires one second from now
+        self.add("8.8.8.8", now=start)
+        later = timezone.now() + timedelta(seconds=5)
+        locked = sftp_allowlist._locked_account
+
+        def lock_then_time_passes(account_id: object) -> object:
+            account = locked(account_id)
+            patcher.start()  # the clock moves on while this caller waited for the lock
+            return account
+
+        patcher = patch.object(sftp_allowlist.timezone, "now", return_value=later)
+        self.addCleanup(patch.stopall)
+        with patch.object(sftp_allowlist, "_locked_account", side_effect=lock_then_time_passes):
+            entry = self.add("8.8.8.8")
+        self.assertEqual(entry.expires_at, later + timedelta(days=90))
+
     def test_extending_gives_a_fresh_lifetime_and_is_audited(self) -> None:
         start = timezone.now() - timedelta(days=30)
         entry = self.add("8.8.8.8", now=start)
@@ -157,7 +177,20 @@ class ModelGuardTests(TestCase):
             self.entry.save(update_fields=["network"])
 
     def test_queryset_writes_cannot_skip_the_rule(self) -> None:
-        with self.assertRaises(UncheckedNetworkWriteError):
-            SftpAllowedNetwork.objects.update(network="10.0.0.1/32")
-        with self.assertRaises(UncheckedNetworkWriteError):
-            SftpAllowedNetwork.objects.bulk_create([])
+        for manager in (SftpAllowedNetwork.objects, SftpAllowedNetwork._base_manager, self.entry.account.sftp_networks):
+            with self.subTest(manager=manager), self.assertRaises(UncheckedNetworkWriteError):
+                manager.filter(pk=self.entry.pk).update(family=6)
+            with self.subTest(manager=manager), self.assertRaises(UncheckedNetworkWriteError):
+                manager.bulk_create([])
+            with self.subTest(manager=manager), self.assertRaises(UncheckedNetworkWriteError):
+                manager.bulk_update([self.entry], ["network"])
+
+    def test_positional_save_arguments_are_refused_and_update_fields_may_be_any_iterable(self) -> None:
+        self.entry.network, self.entry.family = "2606:4700::/48", 6
+        with self.assertRaises(TypeError):
+            self.entry.save(False, False, None, ["network"])
+        self.entry.refresh_from_db()
+        self.entry.label = "office"
+        self.entry.save(update_fields=iter(["label", "updated_at"]))
+        self.entry.refresh_from_db()
+        self.assertEqual((self.entry.label, self.entry.family), ("office", 4))

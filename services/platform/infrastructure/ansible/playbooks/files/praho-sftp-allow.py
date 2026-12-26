@@ -234,6 +234,8 @@ def network_refusal(text: object, *, allow_private: bool) -> str | None:  # noqa
     """The canonical form only; refused classes are named explicitly (is_global is True for multicast)."""
     if type(text) is not str:
         return "network_type"
+    if "%" in text or len(text) > 43:  # noqa: PLR2004 -- a scope id is outside the include grammar; 43 is the longest
+        return "network_malformed"
     try:
         network = ipaddress.ip_network(text, strict=True)
     except ValueError:

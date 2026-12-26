@@ -34,6 +34,8 @@ def parse_sftp_network(raw: object) -> Network:
     if not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > MAX_INPUT:
         raise ValidationError(_("Enter an IP address or network."), code="network_malformed")
     text = raw.strip()
+    if "%" in text:  # an IPv6 scope id names a local interface; the node's include grammar has none
+        raise ValidationError(_("Enter an IP address or network."), code="network_malformed")
     try:
         if "/" in text:
             network: Network = ipaddress.ip_network(text, strict=False)

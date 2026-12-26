@@ -33,6 +33,7 @@ class Migration(migrations.Migration):
                 'verbose_name_plural': 'SFTP Allowed Networks',
                 'db_table': 'provisioning_sftp_allowed_networks',
                 'ordering': ['account', 'network'],
+                'base_manager_name': 'objects',
                 'constraints': [models.UniqueConstraint(fields=('account', 'network'), name='unique_sftp_network_per_account'), models.CheckConstraint(condition=models.Q(('family__in', [4, 6])), name='sftp_network_family')],
             },
         ),

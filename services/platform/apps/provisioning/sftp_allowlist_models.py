@@ -62,6 +62,7 @@ class SftpAllowedNetwork(models.Model):
 
     class Meta:
         db_table = "provisioning_sftp_allowed_networks"
+        base_manager_name = "objects"
         verbose_name = _("SFTP Allowed Network")
         verbose_name_plural = _("SFTP Allowed Networks")
         ordering: ClassVar[list[str]] = ["account", "network"]
@@ -75,9 +76,12 @@ class SftpAllowedNetwork(models.Model):
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         """Every save re-applies the rule to the stored form; a partial save of the rule's fields is refused."""
-        update_fields = kwargs.get("update_fields")
-        if update_fields is not None and _RULE_FIELDS & set(update_fields) and not set(update_fields) >= _RULE_FIELDS:
-            raise UncheckedNetworkWriteError(_UNCHECKED)
+        if args:
+            raise TypeError("SftpAllowedNetwork.save takes keyword arguments only")
+        if kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = update_fields = frozenset(kwargs["update_fields"])
+            if _RULE_FIELDS & update_fields and not update_fields >= _RULE_FIELDS:
+                raise UncheckedNetworkWriteError(_UNCHECKED)
         network, family = canonical_sftp_network(self.network)
         if network != self.network or family != self.family:
             raise UncheckedNetworkWriteError(_UNCHECKED)

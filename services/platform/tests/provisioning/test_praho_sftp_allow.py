@@ -389,6 +389,7 @@ class ApplyTests(HelperTestCase):
             ("fe80::/64", "network_class"),
             ("86.120.14.7/24", "network_malformed"),
             ("2A02:2F0C:1::/64", "network_not_canonical"),
+            ("2606:4700:4700::1111%eth0/128", "network_malformed"),
         ):
             with self.subTest(cidr=cidr):
                 self.assertEqual(self.helper.network_refusal(cidr, allow_private=False), reason)

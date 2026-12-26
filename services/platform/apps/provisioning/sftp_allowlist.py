@@ -78,11 +78,11 @@ def add_network(
         network, family = canonical_sftp_network(raw)
     except ValidationError as error:
         return Err(error.messages[0])
-    moment = now or timezone.now()
     with transaction.atomic():
         account = _locked_account(account_id)
         if account is None:
             return Err(_("The hosting account no longer exists"))
+        moment = now or timezone.now()  # read after the lock: a wait for it can cross an expiry
         _sweep_locked(account, moment)
         current = SftpAllowedNetwork.objects.filter(account=account)
         if current.filter(network=network).exists():
@@ -106,11 +106,11 @@ def add_network(
 def extend_network(
     account_id: UUID | str, entry_id: UUID | str, *, user: User | None = None, now: datetime | None = None
 ) -> Result[SftpAllowedNetwork, str]:
-    moment = now or timezone.now()
     with transaction.atomic():
         account = _locked_account(account_id)
         if account is None:
             return Err(_("The hosting account no longer exists"))
+        moment = now or timezone.now()  # read after the lock: a wait for it can cross an expiry
         entry = SftpAllowedNetwork.objects.filter(pk=entry_id, account=account).first()
         if entry is None:
             return Err(_("This network is no longer allowed"))
