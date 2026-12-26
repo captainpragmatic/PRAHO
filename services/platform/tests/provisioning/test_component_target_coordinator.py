@@ -778,28 +778,52 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.enterContext(patch.object(target, "_sql"))
         return target
 
-    def test_a_disabled_activation_disables_a_feature_the_restore_left_on_before_any_native_change(self):
+    def test_a_disabled_activation_disables_a_feature_the_restore_left_on_inside_its_journalled_activation(self):
+        # The per-feature disable rewrites the native vhost, so it runs only once the journal says activating: the
+        # activation re-binds the vhost digest when it releases the web fence, and a sealed target is never changed
+        # behind its fence's back.
         target = self._sealed_with_ssl_turned_on()
         order = []
 
         def native_policy(_state, enabled):
-            order.append(("policy", enabled))
+            order.append(("policy", enabled, target.journal.read()["phase"]))
             self.fields["disabled"] = "ssl,unix,web"
 
         self.enterContext(patch.object(target, "_policy_native", side_effect=native_policy))
-        self.enterContext(patch.object(target, "_activate_native", side_effect=lambda *_a, **_k: order.append(("activate",))))
-        self.assertEqual(target.activate("c" * 64, enabled=False)["phase"], "active")
-        # Disabled through the per-feature policy step while both guards are held, before the native activation.
-        self.assertEqual(order, [("policy", False), ("activate",)])
+        # The native activation's first step after the policy: stop there.
+        self.enterContext(patch.object(target, "_recovery", side_effect=RuntimeError("stop after the policy step")))
+        with self.assertRaisesRegex(RuntimeError, "stop after the policy step"):
+            target.activate("c" * 64, enabled=False)
+        self.assertEqual(order, [("policy", False, "activating")])
 
-    def test_a_disabled_activation_that_cannot_disable_every_feature_is_refused_before_any_native_change(self):
+    def test_a_death_during_the_activation_disable_leaves_both_guards_held_and_the_retry_refused(self):
+        target = self._sealed_with_ssl_turned_on()
+
+        def disabled_then_died(_state, enabled):
+            self.fields["disabled"] = "ssl,unix,web"
+            raise TimeoutError("Lost policy reply")
+
+        self.enterContext(patch.object(target, "_policy_native", side_effect=disabled_then_died))
+        web = self.enterContext(patch.object(target, "_web"))
+        pair = self.enterContext(patch.object(target, "_pair"))
+        with self.assertRaises(TimeoutError):
+            target.activate("c" * 64, enabled=False)
+        # An interrupted activation, as any other: never replayed, nothing released.
+        self.assertEqual(target.journal.read()["phase"], "activating")
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            target.activate("c" * 64, enabled=False)
+        web.return_value.release_after_native_change.assert_not_called()
+        pair.assert_not_called()
+
+    def test_a_disabled_activation_that_cannot_disable_every_feature_stops_before_any_guard_is_released(self):
         target = self._sealed_with_ssl_turned_on()
         self.enterContext(patch.object(target, "_policy_native"))
-        callback = self.enterContext(patch.object(target, "_activate_native"))
+        recovery = self.enterContext(patch.object(target, "_recovery"))
+        web = self.enterContext(patch.object(target, "_web"))
         with self.assertRaisesRegex(ValueError, "every policy feature"):
             target.activate("c" * 64, enabled=False)
-        callback.assert_not_called()
-        self.assertEqual(target.journal.read()["phase"], "sealed")
+        recovery.assert_not_called()
+        web.return_value.release_after_native_change.assert_not_called()
 
     def test_a_completed_disabled_activation_keeps_its_recorded_decision_on_retry(self):
         # Recorded active before containment required every feature listed: its replay is unchanged.

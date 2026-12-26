@@ -524,6 +524,13 @@ class TargetCoordinator:
     def _activate_native(
         self, state: dict[str, Any], private: dict[str, Any], *, enabled: bool, billing_hold: dict[str, Any] | None
     ) -> None:
+        if not enabled and not self._policy_disabled(self._domain(state, held=True)):
+            # A restore can leave a configured feature (ssl) on without listing it. It is disabled here, per feature,
+            # first in the journalled activation: the vhost it rewrites is re-bound when the web fence is released
+            # below, and an interruption is an interrupted activation like any other, with both guards still held.
+            self._policy_native(state, enabled=False)
+            if not self._policy_disabled(self._domain(state, held=True)):
+                raise ValueError("A disabled activation needs every policy feature disabled on the held target")
         recovery = self._recovery()
         payload = self._activation_payload(private)
         # This callback stages the original Unix hash/aging while Unix remains
@@ -626,13 +633,6 @@ class TargetCoordinator:
             if self._held(state, private)["target_receipt_sha256"] != expected_receipt:
                 raise ValueError("The held component activation receipt changed")
             hold = self._billing_hold(state, billing_hold)
-            if not enabled and not self._policy_disabled(self._domain(state, held=True)):
-                # A restore can leave a configured feature (ssl) on without listing it. It is disabled now, per
-                # feature, while both ingress guards are held and before any native change; a target that still
-                # is not contained is refused here, never after a guard is released.
-                self._policy_native(state, enabled=False)
-                if not self._policy_disabled(self._domain(state, held=True)):
-                    raise ValueError("A disabled activation needs every policy feature disabled on the held target")
             state.update(phase="activating", enabled=enabled)
             self.journal.write(state)
             self._activate_native(state, private, enabled=enabled, billing_hold=hold)
