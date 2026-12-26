@@ -261,15 +261,20 @@ else's label.
   - The tenant baseline installs the new dispatcher together with the tenant program that pins its bytes.
   - A standalone usage run (`virtualmin_usage.yml`, a `virtualmin.yml` re-run) keeps a tenant node's installed
     dispatcher and only restores its owner and mode.
-  - Nodes on a v2 profile take no new work (ADR-0078). They keep their dispatcher and make no panel commits: their
-    panel changes land in the next commit, as before.
+  - Nodes on a v2 profile take no new work (ADR-0078), so nothing re-hardens them or reinstalls their dispatcher, and
+    they make no panel commits. Their panel changes land in the next commit, as before. A standalone usage run on a
+    node with no tenant program does install the new dispatcher. If the role's queue is there, that node records its
+    panel changes too.
 - **A Virtualmin action that runs no post-change command** makes no panel commit. Its change lands in the next commit
   made on the node.
 - **Deploying.** The dispatcher's bytes are pinned twice: by the tenant program (`$dispatcher_sha256`) and by
   component usage. Component usage accepts the new digest and both earlier ones.
-  - Deploy Platform, then re-harden every Virtualmin node.
-  - Platform runs only the tenant program it ships, so until a node is re-hardened, a fresh inspection of it yields
-    no tenant report. Verified reviews already stored keep admitting.
+  - Deploying Platform revokes nothing. Destination authority comes from the node's stored verified review, so a
+    node keeps serving on the dispatcher and tenant program it has.
+  - Then re-harden each tenant-profile node with the Security page's inspect-then-apply flow (ADR-0078). Recording an
+    inspection sets the node `unreviewed`, so it takes no new work until the hardening is applied. On a node that
+    still has the old tenant program, the inspection also finds no usable tenant checker, because the inspector runs
+    only the program this Platform ships. Inspect, then apply, in one sitting.
 - **Rollback is a forward fix**, as for ADR-0078. A re-hardened node runs a dispatcher only the new tenant program
   pins. A fix keeps that digest accepted. It never reverts to a program that refuses it.
 

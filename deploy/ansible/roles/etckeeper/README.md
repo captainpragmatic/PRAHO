@@ -103,15 +103,18 @@ waits (ADR-0077 §7).
     (oneshot, no start limit, 300-second timeout).
   - The service runs `/usr/local/sbin/praho-etckeeper-panel`.
   - `praho-etckeeper-panel.timer` starts the same service every five minutes.
-- **One commit per hook:** the runner calls `praho-etckeeper-commit panel …` once per marker, oldest first. The subject
-  is `virtualmin: after <action> <domain> (every /etc change since <time>)` and the trailer is
+- **One recording per hook:** the runner calls `praho-etckeeper-commit panel …` once per marker, oldest first. It
+  commits only when `/etc` has changed since the previous commit. Two hooks close together can share one commit: the
+  second finds nothing left and the journal says `clean`. The subject is
+  `virtualmin: after <action> <domain> (every /etc change since <time>)` and the trailer is
   `PRAHO-Panel-Event: <event id>`. Results:
   - `committed`, `clean`, `raced`, or `captured` (the event is already recorded) retire the marker;
   - `deferred` (a package run or the daily commit) or an error moves it to `deferred`, which the timer queues again
     after five minutes;
   - a marker a day old moves to `failed`, and so does anything in the queue that is not a marker.
-- **Recorded once:** the helper writes `panel/done/<event id>` right after its commit, under the lock, so a claim
-  replayed after a crash is never committed twice.
+- **Recorded once:** the helper writes `panel/done/<event id>` right after its commit, under the lock. A claim replayed
+  after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between
+  its commit and its record, with 50 more commits before the replay, records an event twice (ADR-0077 §7).
 - **Never held up:** the runner stops a slow helper after 270 seconds (SIGTERM to its process group, then SIGKILL),
   keeps the claim, and starts no claim after 180 seconds.
 
