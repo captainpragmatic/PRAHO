@@ -770,16 +770,49 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         # The callback ran again for the missing feature, but the record still does not list web: never contained.
         self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
 
-    def test_a_disabled_activation_refuses_a_target_not_fully_disabled_before_any_native_change(self):
+    def _sealed_with_ssl_turned_on(self):
         target = self.activation_target()
         target.seal("c" * 64)
-        self.fields["disabled"] = "unix"
+        # The restore turned ssl on without listing it as disabled.
+        self.fields.update(ssl="1", disabled="unix,web")
+        self.enterContext(patch.object(target, "_sql"))
+        return target
+
+    def test_a_disabled_activation_disables_a_feature_the_restore_left_on_before_any_native_change(self):
+        target = self._sealed_with_ssl_turned_on()
+        order = []
+
+        def native_policy(_state, enabled):
+            order.append(("policy", enabled))
+            self.fields["disabled"] = "ssl,unix,web"
+
+        self.enterContext(patch.object(target, "_policy_native", side_effect=native_policy))
+        self.enterContext(patch.object(target, "_activate_native", side_effect=lambda *_a, **_k: order.append(("activate",))))
+        self.assertEqual(target.activate("c" * 64, enabled=False)["phase"], "active")
+        # Disabled through the per-feature policy step while both guards are held, before the native activation.
+        self.assertEqual(order, [("policy", False), ("activate",)])
+
+    def test_a_disabled_activation_that_cannot_disable_every_feature_is_refused_before_any_native_change(self):
+        target = self._sealed_with_ssl_turned_on()
+        self.enterContext(patch.object(target, "_policy_native"))
         callback = self.enterContext(patch.object(target, "_activate_native"))
         with self.assertRaisesRegex(ValueError, "every policy feature"):
             target.activate("c" * 64, enabled=False)
-        # Nothing ran, so both ingress guards are still held and the target stays sealed for a retry.
         callback.assert_not_called()
         self.assertEqual(target.journal.read()["phase"], "sealed")
+
+    def test_a_completed_disabled_activation_keeps_its_recorded_decision_on_retry(self):
+        # Recorded active before containment required every feature listed: its replay is unchanged.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields.update(ssl="1", disabled="unix,web")
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        self.assertEqual(target.activate("c" * 64, enabled=False)["phase"], "active")
+        policy.assert_not_called()
 
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()

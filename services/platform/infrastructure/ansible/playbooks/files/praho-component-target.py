@@ -575,11 +575,11 @@ class TargetCoordinator:
         shadow = archives.source.inspection._command(["/usr/bin/getent", "shadow", self.owner]).strip().split(":")
         return len(shadow) > 1 and shadow[1].startswith(("!", "*"))
 
-    def _active(self, state: dict[str, Any], private: dict[str, Any]) -> dict[str, Any]:
+    def _active(self, state: dict[str, Any], private: dict[str, Any], *, every_feature: bool = True) -> dict[str, Any]:
         fields = self._domain(state, held=not state["enabled"])
         if bool(fields.get("disabled")) is state["enabled"]:
             raise ValueError("The active component target policy changed")
-        if not state["enabled"] and not (self._owner_locked() and self._policy_disabled(fields)):
+        if not state["enabled"] and not (self._owner_locked() and (self._policy_disabled(fields) or not every_feature)):
             # Contained means the owner cannot log in and every policy feature is disabled.
             raise ValueError("The component target is not contained: its owner login is open or a feature is enabled")
         if self.manifest["databases"]:
@@ -618,16 +618,21 @@ class TargetCoordinator:
             if state["phase"] == "active":
                 if state.get("enabled") is not enabled:
                     raise ValueError("Completed component activation policy changed")
-                return self._with_hold(state, self._active(state, private))
+                # A completed activation keeps the decision it recorded: the every-feature containment check is not
+                # applied to it retroactively.
+                return self._with_hold(state, self._active(state, private, every_feature=False))
             if state["phase"] != "sealed":
                 raise ValueError("Component activation requires a sealed target and no interrupted native work")
             if self._held(state, private)["target_receipt_sha256"] != expected_receipt:
                 raise ValueError("The held component activation receipt changed")
             hold = self._billing_hold(state, billing_hold)
             if not enabled and not self._policy_disabled(self._domain(state, held=True)):
-                # Checked while both ingress guards are held and before any native change: a disabled activation must
-                # end contained, and nothing here can make it so.
-                raise ValueError("A disabled activation needs every policy feature disabled on the held target")
+                # A restore can leave a configured feature (ssl) on without listing it. It is disabled now, per
+                # feature, while both ingress guards are held and before any native change; a target that still
+                # is not contained is refused here, never after a guard is released.
+                self._policy_native(state, enabled=False)
+                if not self._policy_disabled(self._domain(state, held=True)):
+                    raise ValueError("A disabled activation needs every policy feature disabled on the held target")
             state.update(phase="activating", enabled=enabled)
             self.journal.write(state)
             self._activate_native(state, private, enabled=enabled, billing_hold=hold)
