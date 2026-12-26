@@ -33,7 +33,7 @@ sub mark_off { open(my $m, '>', "$root/vhost-off-$_[0]") or die; close $m; }
 sub disable_web { called('disable_web'); mark_off($_[0]->{'web_port'}); return 1; }
 sub disable_ssl { called('disable_ssl'); mark_off($_[0]->{'web_sslport'}); return 1; }
 sub require_apache {}
-sub get_apache_virtual { my ($name, $port) = @_; return ("vhost", $port); }
+sub get_apache_virtual { my ($name, $port) = @_; return -e "$root/vhost-missing-$port" ? () : ("vhost", $port); }
 sub disabled_website_html { return "/home/customer/public_html/disabled_by_virtualmin.html"; }
 package apache;
 sub find_directive {
@@ -165,3 +165,11 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_a_configured_vhost_that_cannot_be_found_is_never_counted_as_disabled(self) -> None:
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        (self.root / "vhost-missing-80").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.domain_record()["disabled"], "unix")

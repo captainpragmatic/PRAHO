@@ -79,7 +79,8 @@ sub feature_serving {
     &require_apache();
     my $port = $feature eq 'ssl' ? ($d->{'web_sslport'} || 443) : ($d->{'web_port'} || 80);
     my ($virt, $vconf) = &get_apache_virtual($d->{'dom'}, $port);
-    return 0 unless $virt;
+    # A configured feature whose vhost cannot be found is not known to be disabled: never count it as such.
+    die "Native component policy cannot find the $feature vhost" unless $virt;
     no warnings 'once';
     my %disabled_page = map { ("^/.*\$ $_" => 1) }
         grep { defined($_) && length($_) }
