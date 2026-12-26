@@ -44,12 +44,15 @@ if ($p->{'enabled'}) {
     if (!$error && ($before->{'pass'} // '') =~ /^[!*]/) {
         # A retried disable on an owner an earlier one already locked: Virtualmin's disable_unix has just saved the
         # lock string and the no-login shell as what enable restores. Keep what the earlier disable saved.
-        $d->{'disabled_oldpass'} = $prior{'disabled_oldpass'} if exists($prior{'disabled_oldpass'});
+        # disable_virtual_server released the domain lock: re-read the record under it and set only these fields.
         my ($nologin) = &get_common_available_shells();
+        &lock_domain($p->{'domain_id'});
+        $d=&get_domain($p->{'domain_id'}, undef, 1);
+        die "Native component policy owner changed" unless $d && $d->{'user'} eq $p->{'owner'};
+        $d->{'disabled_oldpass'} = $prior{'disabled_oldpass'} if exists($prior{'disabled_oldpass'});
         $d->{'disabled_shell'} = $prior{'disabled_shell'}
             if $nologin && $before->{'shell'} eq $nologin->{'shell'} && exists($prior{'disabled_shell'});
-        &lock_domain($d);
-        &save_domain($d);
+        &save_domain($d) or die "Native component policy could not keep the saved credential";
     }
 }
 die "Native component policy callback failed" if $error;

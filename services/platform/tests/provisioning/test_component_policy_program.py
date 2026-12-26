@@ -35,6 +35,8 @@ sub disable_virtual_server {
     write_kv("$root/owner", $u);
     $d->{'disabled'} = 'unix,web';
     save_domain($d);
+    # Virtualmin unlocks the domain inside disable_virtual_server: another writer can change the record now.
+    if (-e "$root/concurrent-writer") { my $fresh = read_kv("$root/domain"); $fresh->{'owner'} = 'Changed meanwhile'; write_kv("$root/domain", $fresh); }
     return undef;
 }
 sub enable_virtual_server { return undef; }
@@ -94,3 +96,13 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         domain = self.read("domain")
         self.assertEqual((domain["disabled_oldpass"], domain["disabled_shell"]), ("$6$original", "/bin/bash"))
         self.assertEqual(domain["disabled"], "unix,web")
+
+    def test_the_kept_values_are_written_into_the_record_as_it_is_now_not_over_another_writers_change(self) -> None:
+        self.write("domain", {**self.domain, "disabled_oldpass": "$6$original", "disabled_shell": "/bin/bash"})
+        self.write("owner", {"user": "customer", "pass": "!", "shell": "/usr/sbin/nologin"})
+        (self.root / "concurrent-writer").write_text("")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        domain = self.read("domain")
+        self.assertEqual(domain["owner"], "Changed meanwhile")
+        self.assertEqual((domain["disabled_oldpass"], domain["disabled_shell"]), ("$6$original", "/bin/bash"))
