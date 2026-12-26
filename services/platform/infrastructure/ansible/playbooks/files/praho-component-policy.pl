@@ -48,7 +48,7 @@ if ($p->{'enabled'}) {
     # An owner already locked counts as disabled, listed or not: it is never disabled again.
     $listed{'unix'} = 1 if $d->{'unix'} && !$open;
     foreach my $feature (qw(unix web ssl)) {
-        next unless $d->{$feature} && ($feature eq 'unix' ? $open : !$listed{$feature});
+        next unless $d->{$feature} && ($feature eq 'unix' ? $open : &feature_serving($d, $feature));
         my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
         die "Native component policy could not disable $feature" unless $ok && $changed;
         $listed{$feature} = 1;
@@ -65,3 +65,21 @@ die "Native component policy callback failed" if $error;
 $d=&get_domain($p->{'domain_id'}, undef, 1);
 die "Native component policy did not converge" if $p->{'enabled'} ? $d->{'disabled'} : !$d->{'disabled'};
 print encode_json({'enabled'=>$p->{'enabled'}, 'domain_id'=>$p->{'domain_id'}});
+
+# Whether a website feature's vhost serves now, judged as Virtualmin's own remove_disable_directives reads it: a
+# disabled vhost carries an AliasMatch from every path to the disabled page, or a RedirectMatch from every path. The
+# domain record's disabled list is not proof: an enable rewrites the vhosts before it saves the record.
+sub feature_serving {
+    my ($d, $feature) = @_;
+    &require_apache();
+    my $port = $feature eq 'ssl' ? ($d->{'web_sslport'} || 443) : ($d->{'web_port'} || 80);
+    my ($virt, $vconf) = &get_apache_virtual($d->{'dom'}, $port);
+    return 0 unless $virt;
+    no warnings 'once';
+    my %disabled_page = map { ("^/.*\$ $_" => 1) }
+        grep { defined($_) && length($_) }
+        ($virtual_server::disabled_website, &disabled_website_html($d, 0), &disabled_website_html($d, 1));
+    return 0 if grep { $disabled_page{$_} } &apache::find_directive('AliasMatch', $vconf);
+    return 0 if grep { substr($_, 0, 5) eq '^/.*$' } &apache::find_directive('RedirectMatch', $vconf);
+    return 1;
+}

@@ -28,8 +28,20 @@ our $usermodule = 'useradmin';
 sub require_useradmin {}
 sub foreign_call { return ({ user => 'customer', pass => (-e "$root/owner-locked" ? '!$6$live' : '$6$live') }); }
 sub disable_unix { called('disable_unix'); $_[0]->{'disabled_oldpass'} = '$6$live'; return 1; }
-sub disable_web { called('disable_web'); return 1; }
-sub disable_ssl { called('disable_ssl'); return 1; }
+# A vhost's live disabled state, as Virtualmin's create_disable_directives leaves it: an AliasMatch to the disabled page.
+sub mark_off { open(my $m, '>', "$root/vhost-off-$_[0]") or die; close $m; }
+sub disable_web { called('disable_web'); mark_off($_[0]->{'web_port'}); return 1; }
+sub disable_ssl { called('disable_ssl'); mark_off($_[0]->{'web_sslport'}); return 1; }
+sub require_apache {}
+sub get_apache_virtual { my ($name, $port) = @_; return ("vhost", $port); }
+sub disabled_website_html { return "/home/customer/public_html/disabled_by_virtualmin.html"; }
+package apache;
+sub find_directive {
+    my ($name, $port) = @_;
+    return () unless $name eq 'AliasMatch' && -e "$virtual_server::root/vhost-off-$port";
+    return ('^/.*$ /home/customer/public_html/disabled_by_virtualmin.html');
+}
+package virtual_server;
 sub try_function { my ($feature, $function, $d) = @_; no strict 'refs'; my $ok = &{"virtual_server::$function"}($d); return (1, $ok); }
 sub disable_virtual_server {
     my ($d, $reason, $why, $only) = @_;
@@ -63,8 +75,11 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.program.write_text(source)
         self.domain = {
             "id": "987654321", "dom": "example.test", "user": "customer", "uid": "1201", "gid": "1201",
-            "home": "/home/customer", "unix": "1", "web": "1",
+            "home": "/home/customer", "unix": "1", "web": "1", "web_port": "80", "web_sslport": "443",
         }
+
+    def vhost_disabled(self, port: str) -> None:
+        (self.root / f"vhost-off-{port}").write_text("")
 
     def write_domain(self, **fields: str) -> None:
         values = {**self.domain, **fields}
@@ -96,6 +111,7 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         # The enable stopped after enable_unix reopened the owner's login and before the record was saved: web is still
         # disabled and must not be disabled a second time.
         self.write_domain(disabled="unix,web")
+        self.vhost_disabled("80")
         result = self.disable()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["disable_unix"])
@@ -115,8 +131,18 @@ class ComponentPolicyProgramTests(SimpleTestCase):
 
     def test_a_locked_owner_missing_from_the_record_is_listed_without_disabling_it_again(self) -> None:
         self.write_domain(disabled="web")
+        self.vhost_disabled("80")
         (self.root / "owner-locked").write_text("")
         result = self.disable()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_a_listed_web_the_stopped_enable_already_reopened_is_disabled_again(self) -> None:
+        # The owner is open, so the enable got past enable_unix; it also reopened the vhost before it saved the
+        # record, which still lists web. The live vhost decides, not the list.
+        self.write_domain(disabled="unix,web")
+        result = self.disable()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["disable_unix", "disable_web"])
         self.assertEqual(self.domain_record()["disabled"], "unix,web")
