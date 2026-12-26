@@ -192,6 +192,9 @@
     state: started
   when: not ansible_check_mode
 
+- name: Record Virtualmin post-change hooks
+  ansible.builtin.import_tasks: panel.yml
+
 - name: Record that this host's /etc repository is installed
   ansible.builtin.copy:
     content: "installed by the PRAHO etckeeper role\n"

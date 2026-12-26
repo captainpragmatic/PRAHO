@@ -300,6 +300,7 @@ exclude = [
 [tool.ruff.per-file-target-version]
 "services/platform/infrastructure/ansible/playbooks/files/praho_usage.py" = "py310"
 "services/platform/infrastructure/ansible/playbooks/files/praho-etckeeper-explain.py" = "py310"
+"deploy/ansible/roles/etckeeper/files/praho-etckeeper-panel.py" = "py310"
 
 [tool.ruff.lint]
 # ===============================================================================

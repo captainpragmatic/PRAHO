@@ -440,6 +440,20 @@
         security_policy_version | default('virtualmin-web-only-v3') in
         ['virtualmin-web-only-v3', 'virtualmin-web-only-v3+crowdsec-v1', 'virtualmin-web-only-v3+lab-v1']
 
+    # The Virtualmin post-change commit (#777, ADR-0077): the runner the dispatcher's marker wakes, and the helper it
+    # calls, shipped in the same run as the dispatcher. Only where the etckeeper role keeps /etc history.
+    - name: Read whether this node keeps /etc history
+      ansible.builtin.stat:
+        path: /var/lib/praho-etckeeper/installed
+      register: etckeeper_installed
+      check_mode: false
+
+    - name: Install the Virtualmin post-change recording
+      ansible.builtin.import_role:
+        name: etckeeper
+        tasks_from: panel
+      when: etckeeper_installed.stat.exists
+
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers
 
