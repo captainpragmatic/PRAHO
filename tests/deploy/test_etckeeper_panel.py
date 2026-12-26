@@ -7,6 +7,7 @@ the fake etckeeper of test_etckeeper_role.py. The real package and systemd run i
 from __future__ import annotations
 
 import ast
+import fcntl
 import importlib.util
 import os
 import re
@@ -217,11 +218,14 @@ def test_a_descendant_holding_the_helpers_output_never_keeps_the_runner_waiting(
 def test_a_child_that_ignores_sigterm_is_killed_even_after_the_helper_itself_stopped(
     panel: Panel, tmp_path: Path
 ) -> None:
-    child_pid = tmp_path / "child.pid"
+    lock = tmp_path / "child.lock"
+    started_file = tmp_path / "child.started"
     stubborn = tmp_path / "stubborn-child"
+    # It holds a lock while it lives: a dead process holds none, even before its new parent reaps it.
     stubborn.write_text(
-        f"#!{sys.executable}\nimport os, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        f"open({str(child_pid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(45)\n"
+        f"#!{sys.executable}\nimport fcntl, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"held = open({str(lock)!r}, 'w')\nfcntl.flock(held, fcntl.LOCK_EX)\n"
+        f"open({str(started_file)!r}, 'w').close()\ntime.sleep(45)\n"
     )
     stubborn.chmod(0o755)
     helper = tmp_path / "helper-with-stubborn-hook"
@@ -231,9 +235,16 @@ def test_a_child_that_ignores_sigterm_is_killed_even_after_the_helper_itself_sto
     started = time.monotonic()
     panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(helper), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="2")
     assert time.monotonic() - started < 30
-    pid = int(child_pid.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    assert started_file.exists()
+    with lock.open("w") as probe:
+        for _ in range(50):
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("the child that ignores SIGTERM is still alive")
 
 
 def load_runner(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> Any:
