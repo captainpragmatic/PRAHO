@@ -3,7 +3,8 @@
 ## Status
 
 **Accepted** — 2026-12-18 (#777, the buildable half). Drift attribution added 2026-12-25 (§6). The Virtualmin
-post-change commit and the Node status card reading the history stay open in #777 (see "Not yet built").
+post-change commit added 2026-12-27 (§7). The Node status card reading the history stays open in #777 (see "Not yet
+built").
 
 ## Date
 
@@ -222,6 +223,56 @@ the security inspector, so Platform never runs a copy left on a node.
   - Decisions (acknowledge, apply, verify) never ask for it.
   - An imported node is never asked: its history, if any, is the operator's own.
 
+### 7. A Virtualmin change is committed after its post-change hook
+
+Without this, a change made in Virtualmin waits for the daily commit or the next PRAHO before-commit, under someone
+else's label.
+
+- **The dispatcher only queues.** Virtualmin waits for its `post_command`, so the dispatcher (`praho-usage-hook`,
+  extended, never replaced, ADR-0078) only writes the hook's raw action and domain to
+  `/var/lib/praho-etckeeper/panel/pending/<epoch>-<pid>` and returns. It writes a temporary file, then renames it, with
+  umask 077 in a subshell. It does this only when that queue exists. It takes no lock, never waits, never changes the
+  hook's result, and always runs the operator's previous hook.
+- **A root unit commits.** `praho-etckeeper-panel.path` starts the oneshot `praho-etckeeper-panel.service`, which runs
+  `/usr/local/sbin/praho-etckeeper-panel`. It hands each marker to
+  `praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>`, oldest first, one helper call per marker,
+  under the recording lock the run brackets use. There is no batching, change list or classifier.
+- **Labelled honestly.** The subject is `virtualmin: after <action> <domain> (every /etc change since <time>)`. The
+  action is mapped from `CREATE_DOMAIN` to `create-domain`, and an invalid action or domain reads `unknown`. The body
+  says:
+  - the commit holds every /etc change since the previous commit, not only Virtualmin's;
+  - a commit made after the hook may already hold its change;
+  - work Virtualmin did after its hook lands in a later commit.
+
+  Open runs are named, as in every commit. The last paragraph is the trailer `PRAHO-Panel-Event: <event id>`.
+- **Never held up (ADR-0078's no-hold-and-wait rule).**
+  - The helper defers during a package run or etckeeper's daily commit. A deferred claim leaves the watched
+    directories, and a five-minute timer queues it again. After a day it moves to `panel/failed`.
+  - The runner stops a slow helper itself after 270 seconds, inside the unit's 300-second timeout. It sends SIGTERM to
+    the helper's whole process group first, then SIGKILL, and keeps the claim. It starts no claim after 180 seconds.
+  - Anything in the queue that is not a regular file named like a marker is moved aside.
+  - The service has no start limit, so a burst of hooks never leaves the queue without a consumer.
+- **Recorded once.** The helper writes `panel/done/<event id>` under the lock right after the commit. A claim replayed
+  after a crash is retired by that record, or by its trailer among the last 50 commits. A helper killed between its
+  commit and its record, with 50 more commits landing before the replay, records the event twice. `panel/processing`
+  is watched, so the replay starts at once.
+- **Where it runs.** The role installs the runner, the queue (root, 0700) and the units, and idles on a host without
+  the dispatcher. `virtualmin_harden.yml` imports these tasks on a node where the role is installed.
+  - The tenant baseline installs the new dispatcher together with the tenant program that pins its bytes.
+  - A standalone usage run (`virtualmin_usage.yml`, a `virtualmin.yml` re-run) keeps a tenant node's installed
+    dispatcher and only restores its owner and mode.
+  - Nodes on a v2 profile take no new work (ADR-0078). They keep their dispatcher and make no panel commits: their
+    panel changes land in the next commit, as before.
+- **A Virtualmin action that runs no post-change command** makes no panel commit. Its change lands in the next commit
+  made on the node.
+- **Deploying.** The dispatcher's bytes are pinned twice: by the tenant program (`$dispatcher_sha256`) and by
+  component usage. Component usage accepts the new digest and both earlier ones.
+  - Deploy Platform, then re-harden every Virtualmin node.
+  - Platform runs only the tenant program it ships, so until a node is re-hardened, a fresh inspection of it yields
+    no tenant report. Verified reviews already stored keep admitting.
+- **Rollback is a forward fix**, as for ADR-0078. A re-hardened node runs a dispatcher only the new tenant program
+  pins. A fix keeps that digest accepted. It never reverts to a program that refuses it.
+
 ### Known gaps
 
 - The ssh-hardening rollback timer rewrites `sshd_config` after the play. That change shows as a change outside the
@@ -234,9 +285,6 @@ the security inspector, so Platform never runs a copy left on a node.
 
 ## Not yet built (stays in #777)
 
-- **The Virtualmin post-change commit** (`virtualmin: <program> <domain>`). The post-change hook slot is held by
-  `praho-usage-hook`, whose guard (`WRAPPER_SHA256`, refusing another `post_command` or a `previous-hook`) must be
-  redesigned with #772.
 - **The #775 Node status card reading the history over SSH.** Until it exists, the configuration history is read on
   the host and is unavailable without SSH, which keeps "API monitoring works without SSH" (ADR-0064).
 
