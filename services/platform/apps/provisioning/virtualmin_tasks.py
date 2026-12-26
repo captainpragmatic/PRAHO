@@ -2429,5 +2429,17 @@ def setup_virtualmin_scheduled_tasks() -> dict[str, str]:
     else:
         tasks_created["retry_jobs"] = "already_exists"
 
+    # The customer SFTP allowlist (#787): one pass every 5 minutes sweeps expired entries and pushes each due node.
+    _, created = ScheduleModel.objects.update_or_create(
+        name="sftp-allowlist-reconcile",
+        defaults={
+            "func": "apps.provisioning.sftp_push.reconcile_task",
+            "schedule_type": "I",
+            "minutes": 5,
+            "cluster": "praho-cluster",
+        },
+    )
+    tasks_created["sftp_allowlist"] = "created" if created else "updated"
+
     logger.info(f"✅ [VirtualminTask] Scheduled tasks setup: {tasks_created}")
     return tasks_created

@@ -49,6 +49,12 @@ def _audit(event: str, entry: SftpAllowedNetwork, account: VirtualminAccount, us
     )
 
 
+def _changed(account: VirtualminAccount, *, revoke: bool) -> None:
+    from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
+
+    sftp_access_changed(account.server_id, revoke=revoke)
+
+
 def _locked_account(account_id: UUID | str) -> VirtualminAccount | None:
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
@@ -61,6 +67,8 @@ def _sweep_locked(account: VirtualminAccount, now: datetime) -> int:
     for entry in expired:
         _audit("sftp_network_expired", entry, account, None, expires_at=entry.expires_at.isoformat())
         entry.delete()
+    if expired:
+        _changed(account, revoke=True)
     return len(expired)
 
 
@@ -99,6 +107,7 @@ def add_network(
         )
         entry.save()
         _audit("sftp_network_added", entry, account, user, expires_at=entry.expires_at.isoformat())
+        _changed(account, revoke=False)
     logger.info("✅ [SFTP] %s allowed on %s", network, account.domain)
     return Ok(entry)
 
@@ -130,6 +139,7 @@ def extend_network(
             previous_expires_at=previous.isoformat(),
             expires_at=entry.expires_at.isoformat(),
         )
+        _changed(account, revoke=False)
     return Ok(entry)
 
 
@@ -143,5 +153,6 @@ def remove_network(account_id: UUID | str, entry_id: UUID | str, *, user: User |
             return Err(_("This network is no longer allowed"))
         _audit("sftp_network_removed", entry, account, user)
         entry.delete()
+        _changed(account, revoke=True)
     logger.info("✅ [SFTP] %s removed on %s", entry.network, account.domain)
     return Ok(entry.network)

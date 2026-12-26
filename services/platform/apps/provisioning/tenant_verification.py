@@ -231,12 +231,32 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
             )
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
     # A passing receipt from this node is the only thing that releases a tenant hold, and only the one it answers for.
-    if not _clear_tenant_hold(current, domain, holds):
-        return Err(
-            _("The account's tenant hold changed while it was being checked; it is checked again."),
-            retriability=Retriability.RETRIABLE,
-        )
+    # The native owner it reports is recorded in the same transaction: the SFTP allowlist binds to nothing else.
+    with transaction.atomic():
+        if not _clear_tenant_hold(current, domain, holds):
+            return Err(
+                _("The account's tenant hold changed while it was being checked; it is checked again."),
+                retriability=Retriability.RETRIABLE,
+            )
+        record_sftp_identity(current, domain, receipt, identity)
     return Ok(receipt)
+
+
+def record_sftp_identity(server: VirtualminServer, domain: str, receipt: dict[str, Any], identity: str) -> None:
+    """Bind the account to the native owner this node's passing receipt names (#787, ADR-0073)."""
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    native = {
+        "server_id": str(server.pk),
+        "connection_identity": identity,
+        "domain_id": str(receipt["domain_id"]),
+        "user": str(receipt["owner"]),
+        "uid": int(receipt["uid"]),
+        "home": str(receipt["home"]),
+    }
+    VirtualminAccount.objects.filter(domain=domain, server=server).exclude(sftp_native_identity=native).update(
+        sftp_native_identity=native, updated_at=timezone.now()
+    )
 
 
 # The node's own words for a state that passes: it waited out its bound for a lock, an idle account, or a component

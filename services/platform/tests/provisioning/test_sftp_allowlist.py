@@ -128,6 +128,22 @@ class ChokepointTests(TestCase):
             entry = self.add("8.8.8.8")
         self.assertEqual(entry.expires_at, later + timedelta(days=90))
 
+    def test_an_extension_reads_the_clock_after_the_lock(self) -> None:
+        entry = self.add("8.8.8.8", now=timezone.now() - timedelta(days=90, seconds=-1))
+        later = timezone.now() + timedelta(seconds=5)
+        locked = sftp_allowlist._locked_account
+        patcher = patch.object(sftp_allowlist.timezone, "now", return_value=later)
+        self.addCleanup(patch.stopall)
+
+        def lock_then_time_passes(account_id: object) -> object:
+            account = locked(account_id)
+            patcher.start()
+            return account
+
+        with patch.object(sftp_allowlist, "_locked_account", side_effect=lock_then_time_passes):
+            extended = sftp_allowlist.extend_network(self.account.pk, entry.pk).unwrap()
+        self.assertEqual(extended.expires_at, later + timedelta(days=90))
+
     def test_extending_gives_a_fresh_lifetime_and_is_audited(self) -> None:
         start = timezone.now() - timedelta(days=30)
         entry = self.add("8.8.8.8", now=start)

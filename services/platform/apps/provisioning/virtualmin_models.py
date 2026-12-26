@@ -418,6 +418,15 @@ class VirtualminAccount(models.Model):
             "revision that was current when it began"
         ),
     )
+    sftp_native_identity = models.JSONField(
+        default=dict,
+        blank=True,
+        editable=False,
+        help_text=_(
+            "The native owner a passing tenant check on this node reported (#787): server, connection identity, domain "
+            "id, owner, uid and home. The SFTP allowlist binds to it; empty when no check on the current node has passed"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )

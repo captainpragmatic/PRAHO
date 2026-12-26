@@ -1,0 +1,390 @@
+"""Who reaches a node's SFTP listener, and pushing that full list (#787, ADR-0073, plan D3/D7)."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+from unittest.mock import patch
+
+from django.db import transaction
+from django.test import TestCase, TransactionTestCase
+from django.utils import timezone
+from django_q.models import Schedule
+
+from apps.audit.models import AuditEvent
+from apps.common.types import Err, Ok
+from apps.provisioning import sftp_allowlist, sftp_push
+from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
+from apps.provisioning.tenant_verification import verify_account_tenancy
+from apps.provisioning.virtualmin_migration_models import VirtualminMigration
+from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
+from apps.provisioning.virtualmin_security import connection_identity
+from apps.provisioning.virtualmin_tasks import setup_virtualmin_scheduled_tasks
+from tests.factories.node_security_factories import tenant_node
+from tests.provisioning.sftp_fixtures import make_account, make_server
+from tests.provisioning.test_virtualmin_tasks import VirtualminTaskTestBase
+
+CONNECTION = "connection-identity-1"
+
+
+def bind(account: VirtualminAccount, **overrides: object) -> VirtualminAccount:
+    identity = {
+        "server_id": str(account.server_id),
+        "connection_identity": CONNECTION,
+        "domain_id": "1700000001",
+        "user": account.virtualmin_username,
+        "uid": 1001,
+        "home": f"/home/{account.virtualmin_username}",
+        **overrides,
+    }
+    VirtualminAccount.objects.filter(pk=account.pk).update(sftp_native_identity=identity)
+    account.refresh_from_db()
+    return account
+
+
+class SftpCase(TestCase):
+    def setUp(self) -> None:
+        patcher = patch("apps.provisioning.virtualmin_security.connection_identity", return_value=CONNECTION)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        enqueue = patch.object(sftp_push, "_enqueue")
+        self.enqueued = enqueue.start()
+        self.addCleanup(enqueue.stop)
+        self.server = make_server()
+        self.account = bind(make_account(self.server))
+        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+
+    def users(self) -> list[str]:
+        return [entry["user"] for entry in sftp_push.sftp_access_for(self.server)]
+
+
+class AccessRuleTests(SftpCase):
+    def test_a_bound_active_account_with_a_live_entry_is_pushed_with_its_native_owner(self) -> None:
+        (entry,) = sftp_push.sftp_access_for(self.server)
+        self.assertEqual(
+            {key: entry[key] for key in ("domain_id", "user", "uid", "home")},
+            {
+                "domain_id": "1700000001",
+                "user": self.account.virtualmin_username,
+                "uid": 1001,
+                "home": f"/home/{self.account.virtualmin_username}",
+            },
+        )
+        (network,) = entry["networks"]
+        self.assertEqual(network["cidr"], "8.8.8.8/32")
+        self.assertIsInstance(network["expires_at"], int)
+
+    def test_a_node_without_customer_sftp_gets_no_list(self) -> None:
+        v3 = make_server("virtualmin-web-only-v3")
+        account = bind(make_account(v3))
+        sftp_allowlist.add_network(account.pk, "8.8.8.9").unwrap()
+        self.assertEqual(sftp_push.sftp_access_for(v3), [])
+
+    def test_identity_must_name_this_node_its_current_connection_and_this_owner(self) -> None:
+        for overrides in (
+            {"server_id": str(make_server().pk)},
+            {"connection_identity": "another"},
+            {"user": "someoneelse"},
+            {"uid": "1001"},
+        ):
+            with self.subTest(overrides=overrides):
+                bind(self.account, **overrides)
+                self.assertEqual(self.users(), [])
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
+        self.assertEqual(self.users(), [])
+
+    def test_status_holds_and_policy_exclude_the_account(self) -> None:
+        cases: list[dict[str, Any]] = [
+            {"status": "suspended"},
+            {"tenant_hold_reason": "drift"},
+            {"restore_hold": "restore"},
+        ]
+        for fields in cases:
+            with self.subTest(fields=fields):
+                VirtualminAccount.objects.filter(pk=self.account.pk).update(**fields)
+                self.assertEqual(self.users(), [])
+                VirtualminAccount.objects.filter(pk=self.account.pk).update(
+                    status="active", tenant_hold_reason="", restore_hold=""
+                )
+        type(self.account.service).objects.filter(pk=self.account.service_id).update(status="suspended")
+        self.assertEqual(self.users(), [])
+
+    def test_a_running_restore_job_excludes_the_account(self) -> None:
+        job = VirtualminProvisioningJob.objects.create(
+            operation="restore_domain", server=self.server, account=self.account, status="running"
+        )
+        self.assertEqual(self.users(), [])
+        for status in ("attention", "pending"):
+            job.status = status
+            job.save(update_fields=["status"])
+            self.assertEqual(self.users(), [], status)
+        job.status = "completed"
+        job.save(update_fields=["status"])
+        self.assertEqual(self.users(), [self.account.virtualmin_username])
+
+    def migration(self, **fields: Any) -> VirtualminMigration:
+        values: dict[str, Any] = {
+            "account": self.account,
+            "source_server": self.server,
+            "target_server": make_server(),
+            "archive_name": "archive",
+            **fields,
+        }
+        return VirtualminMigration.objects.create(**values)
+
+    def test_a_move_away_excludes_from_quiescing_until_it_commits_or_ends(self) -> None:
+        move = self.migration(status="pending")
+        self.assertEqual(self.users(), [self.account.virtualmin_username])
+        for status in ("lowering_ttl",):
+            move.status = status
+            move.save(update_fields=["status"])
+            self.assertEqual(self.users(), [self.account.virtualmin_username], status)
+        for status in ("quiescing", "backing_up", "restoring", "compensating", "needs_review"):
+            move.status = status
+            move.save(update_fields=["status"])
+            self.assertEqual(self.users(), [], status)
+        for status in ("failed", "rolled_back"):
+            move.status = status
+            move.save(update_fields=["status"])
+            self.assertEqual(self.users(), [self.account.virtualmin_username], status)
+
+    def test_a_committed_target_needs_its_recorded_activation_here(self) -> None:
+        source = make_server()
+        move = VirtualminMigration.objects.create(
+            account=self.account,
+            source_server=source,
+            target_server=self.server,
+            archive_name="archive",
+            status="activating",
+            cutover_committed_at=timezone.now(),
+        )
+        self.assertEqual(self.users(), [])
+        move.barrier_state = {"target_activation": {"complete": True, "server_id": str(source.pk)}}
+        move.save(update_fields=["barrier_state"])
+        self.assertEqual(self.users(), [])
+        move.barrier_state = {"target_activation": {"complete": True, "server_id": str(self.server.pk)}}
+        move.save(update_fields=["barrier_state"])
+        self.assertEqual(self.users(), [self.account.virtualmin_username])
+
+    def test_expired_entries_are_never_pushed(self) -> None:
+        SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())
+        self.assertEqual(self.users(), [])
+
+
+def receipt(plan_accounts: list[dict[str, Any]], generation: int, **fields: Any) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "generation": generation,
+        "applied_generation": generation,
+        "digest": sftp_push._helper_digest(generation, plan_accounts),
+        "listener": "disabled",
+        "omitted": [],
+        **fields,
+    }
+
+
+class PushTests(SftpCase):
+    def answering(self, *answers: Any) -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+        replies = iter(answers)
+
+        def send(_server: object, plan: sftp_push.PushPlan) -> Any:
+            sent.append({"generation": plan.generation, "accounts": plan.accounts})
+            answer = next(replies)
+            return answer(plan) if callable(answer) else answer
+
+        patcher = patch.object(sftp_push, "_send", side_effect=send)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def state(self) -> SftpNodeState:
+        return SftpNodeState.objects.get(server=self.server)
+
+    def test_a_push_settles_the_generation_it_sent_and_generations_only_grow(self) -> None:
+        sent = self.answering(
+            lambda plan: Ok(receipt(plan.accounts, plan.generation)),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation)),
+        )
+        self.assertTrue(sftp_push.push_node(self.server).is_ok())
+        self.assertTrue(sftp_push.push_node(self.server).is_ok())
+        self.assertEqual([push["generation"] for push in sent], [1, 2])
+        state = self.state()
+        self.assertEqual((state.applied_generation, state.in_flight_generation), (2, None))
+        self.assertEqual(state.applied_digest, sftp_push.list_digest(sent[-1]["accounts"]))
+
+    def test_a_node_ahead_of_platform_is_overtaken_once(self) -> None:
+        sent = self.answering(
+            Ok({"status": "stale_generation", "applied_generation": 41}),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation)),
+        )
+        self.assertTrue(sftp_push.push_node(self.server).is_ok())
+        self.assertEqual([push["generation"] for push in sent], [1, 42])
+        self.assertEqual(self.state().applied_generation, 42)
+
+    def test_a_second_stale_answer_is_a_failure(self) -> None:
+        self.answering(
+            Ok({"status": "stale_generation", "applied_generation": 41}),
+            Ok({"status": "stale_generation", "applied_generation": 90}),
+        )
+        self.assertTrue(sftp_push.push_node(self.server).is_err())
+        state = self.state()
+        self.assertEqual(state.applied_generation, 0)
+        self.assertGreaterEqual(state.generation, 42)
+        self.assertTrue(state.last_error)
+
+    def test_failures_record_an_error_a_retry_time_and_an_audit(self) -> None:
+        cases = [
+            Err("Node helper outcome unknown (deadline)"),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, listener="stopped")),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, digest="0" * 64)),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation + 1)),
+            Ok({"status": "generation_conflict", "applied_generation": 1}),
+        ]
+        self.answering(*cases)
+        for _case in cases:
+            before = timezone.now()
+            self.assertTrue(sftp_push.push_node(self.server).is_err())
+            state = self.state()
+            self.assertEqual(state.applied_generation, 0)
+            self.assertGreaterEqual(state.next_retry_at, before + timedelta(minutes=5) - timedelta(seconds=1))
+        self.assertEqual(AuditEvent.objects.filter(action="sftp_push_failed").count(), len(cases))
+
+    def test_an_older_receipt_never_settles_over_a_newer_push(self) -> None:
+        def overtaken(plan: sftp_push.PushPlan) -> Any:
+            sftp_push.build_push(self.server)  # a newer push went out meanwhile
+            return Ok(receipt(plan.accounts, plan.generation))
+
+        self.answering(overtaken)
+        sftp_push.push_node(self.server)
+        state = self.state()
+        self.assertEqual((state.applied_generation, state.in_flight_generation), (0, 2))
+
+    def test_a_success_clears_pending_work_only_when_it_carried_the_latest_wish(self) -> None:
+        def newer_wish(plan: sftp_push.PushPlan) -> Any:
+            sftp_push.sftp_access_changed(self.server.pk)  # a revoke committed while this push was in flight
+            return Ok(receipt(plan.accounts, plan.generation))
+
+        sftp_push.sftp_access_changed(self.server.pk)
+        self.answering(newer_wish)
+        sftp_push.push_node(self.server)
+        state = self.state()
+        self.assertLess(state.acked_revision, state.desired_revision)
+        self.assertIsNotNone(state.push_requested_at)
+        self.assertIsNotNone(state.revoke_requested_at)
+
+    def test_a_node_without_customer_sftp_is_never_contacted(self) -> None:
+        with patch.object(sftp_push, "_send") as send:
+            self.assertEqual(sftp_push.push_node(make_server("virtualmin-web-only-v3")).unwrap(), {"status": "skipped"})
+        send.assert_not_called()
+
+
+class ChangeTests(SftpCase):
+    def test_the_request_is_recorded_in_the_callers_transaction(self) -> None:
+        with transaction.atomic():
+            sftp_push.sftp_access_changed(self.server.pk)
+            state = SftpNodeState.objects.get(server=self.server)
+            self.assertEqual(state.desired_revision, 2)  # the add in setUp was the first
+            self.assertIsNotNone(state.revoke_requested_at)
+
+    def test_allowlist_writes_request_a_push(self) -> None:
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual(state.desired_revision, 1)
+        self.assertIsNone(state.revoke_requested_at)  # an add grants; it revokes nothing
+        entry = SftpAllowedNetwork.objects.get(account=self.account)
+        sftp_allowlist.remove_network(self.account.pk, entry.pk).unwrap()
+        state.refresh_from_db()
+        self.assertEqual(state.desired_revision, 2)
+        self.assertIsNotNone(state.revoke_requested_at)
+
+
+class EnqueueAfterCommitTests(TransactionTestCase):
+    def test_an_enqueue_that_fails_after_commit_never_undoes_the_callers_change(self) -> None:
+        with patch("apps.provisioning.virtualmin_security.connection_identity", return_value=CONNECTION):
+            server = make_server()
+            account = make_account(server)
+            with patch.object(sftp_push, "_enqueue", side_effect=RuntimeError("queue down")), transaction.atomic():
+                VirtualminAccount.objects.filter(pk=account.pk).update(status="suspended")
+                sftp_push.sftp_access_changed(server.pk)
+        account.refresh_from_db()
+        self.assertEqual(account.status, "suspended")
+        state = SftpNodeState.objects.get(server=server)
+        self.assertEqual(state.desired_revision, 1)
+        self.assertIsNotNone(state.push_requested_at)
+
+
+class ReconcileTests(SftpCase):
+    def push_answers_ok(self) -> Any:
+        def send(_server: object, plan: sftp_push.PushPlan) -> Any:
+            return Ok(receipt(plan.accounts, plan.generation))
+
+        return patch.object(sftp_push, "_send", side_effect=send)
+
+    def test_an_unchanged_recently_confirmed_node_gets_no_call(self) -> None:
+        with self.push_answers_ok() as send:
+            self.assertEqual(sftp_push.reconcile([self.server])["pushed"], 1)
+            self.assertEqual(sftp_push.reconcile([self.server])["pushed"], 0)
+        self.assertEqual(send.call_count, 1)
+
+    def test_an_expired_entry_is_swept_audited_and_gone_from_the_next_push(self) -> None:
+        with self.push_answers_ok() as send:
+            sftp_push.reconcile([self.server])
+            SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())
+            outcome = sftp_push.reconcile([self.server])
+        self.assertEqual((outcome["swept"], outcome["pushed"]), (1, 1))
+        self.assertEqual(send.call_args.args[1].accounts, [])
+        self.assertTrue(AuditEvent.objects.filter(action="sftp_network_expired").exists())
+
+    def test_a_due_retry_unacknowledged_wish_or_hour_old_confirmation_pushes_again(self) -> None:
+        with self.push_answers_ok() as send:
+            sftp_push.reconcile([self.server])
+            for change in (
+                {"next_retry_at": timezone.now() - timedelta(seconds=1)},
+                {"desired_revision": 99},
+                {"applied_at": timezone.now() - timedelta(hours=1, seconds=1)},
+            ):
+                SftpNodeState.objects.filter(server=self.server).update(**change)
+                with self.subTest(change=change):
+                    calls = send.call_count
+                    sftp_push.reconcile([self.server])
+                    self.assertEqual(send.call_count, calls + 1)
+
+    def test_the_schedule_is_registered_once(self) -> None:
+        setup_virtualmin_scheduled_tasks()
+        setup_virtualmin_scheduled_tasks()
+        schedule = Schedule.objects.get(name="sftp-allowlist-reconcile")
+        self.assertEqual((schedule.func, schedule.minutes), ("apps.provisioning.sftp_push.reconcile_task", 5))
+
+
+class NativeIdentityTests(VirtualminTaskTestBase):
+    """The allowlist binds only to the owner a passing tenant check on this node reported."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tenant_node.stop()
+
+    def test_a_passing_check_records_the_native_owner_it_reported(self) -> None:
+        with tenant_node(domain_id="1700000009", sites=["1700000009"], owner="tenant", uid=1042, home="/home/tenant"):
+            self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1").is_ok())
+        self.account.refresh_from_db()
+        self.assertEqual(
+            self.account.sftp_native_identity,
+            {
+                "server_id": str(self.server.pk),
+                "connection_identity": connection_identity(self.server),
+                "domain_id": "1700000009",
+                "user": "tenant",
+                "uid": 1042,
+                "home": "/home/tenant",
+            },
+        )
+
+    def test_a_refused_or_unfinished_check_records_nothing(self) -> None:
+        for answer in (
+            {"verified": False, "drift": ["1001:php"], "error": ""},
+            {"verified": False, "error": "Busy: x"},
+        ):
+            with self.subTest(answer=answer), tenant_node(**answer):
+                self.assertTrue(verify_account_tenancy(self.server, self.account.domain, "op-1").is_err())
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.sftp_native_identity, {})
