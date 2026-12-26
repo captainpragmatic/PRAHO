@@ -35,6 +35,19 @@ if ($p->{'enabled'}) {
         &save_domain($d);
     }
     $error=&enable_virtual_server($d) if @disabled;
+} elsif (my %listed = map { $_ => 1 } split(/,/, $d->{'disabled'} || '')) {
+    # The record already says disabled: an enable stopped after enable_unix reopened the owner's login, before it
+    # saved the record. Disable only the owner again, and any of web or ssl the record does not list: running
+    # disable_virtual_server would disable web a second time, and it rewrites the list from what it disabled.
+    foreach my $feature (qw(unix web ssl)) {
+        next unless $d->{$feature} && ($feature eq 'unix' || !$listed{$feature});
+        my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
+        die "Native component policy could not disable $feature" unless $ok && $changed;
+        $listed{$feature} = 1;
+    }
+    $d->{'disabled'} = join(',', sort keys %listed);
+    &lock_domain($p->{'domain_id'});
+    &save_domain($d) or die "Native component policy could not save the disabled record";
 } else {
     $error=&disable_virtual_server($d, 'manual', 'Current component hosting policy', ['unix','web','ssl']);
 }
