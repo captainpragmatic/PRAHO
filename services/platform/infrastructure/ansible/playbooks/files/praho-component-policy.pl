@@ -59,38 +59,51 @@ if ($p->{'enabled'}) {
         # only while it serves: the owner only while its login is open (on a locked owner disable_unix would save the
         # lock string as the password to restore), web and ssl only while their vhost serves. disable_virtual_server
         # would disable a feature a second time and rewrite the list from what it disabled.
+        # A feature whose disable fails is never listed; the others are still disabled, and the failure is reported
+        # after their progress is saved and applied.
+        my @failed;
         if ($d->{'unix'}) {
+            my $locked = !$open;
             if ($open) {
                 my ($ok, $changed) = &try_function('unix', 'disable_unix', $d);
-                die "Native component policy could not disable unix" unless $ok && $changed;
+                $locked = $ok && $changed;
+                push @failed, "Native component policy could not disable unix" unless $locked;
             }
-            $listed{'unix'} = 1;
-            $d->{'disabled'} = join(',', sort keys %listed);
-            &lock_domain($p->{'domain_id'});
-            &save_domain($d) or die "Native component policy could not save the disabled record";
+            if ($locked) {
+                $listed{'unix'} = 1;
+                $d->{'disabled'} = join(',', sort keys %listed);
+                &lock_domain($p->{'domain_id'});
+                &save_domain($d) or die "Native component policy could not save the disabled record";
+            }
         }
         foreach my $feature (grep { exists($serving{$_}) } qw(web ssl)) {
             if ($serving{$feature}) {
                 my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
-                die "Native component policy could not disable $feature" unless $ok && $changed;
+                unless ($ok && $changed) {
+                    push @failed, "Native component policy could not disable $feature";
+                    next;
+                }
             }
             $listed{$feature} = 1;
         }
         $d->{'disabled'} = join(',', sort keys %listed);
         &lock_domain($p->{'domain_id'});
         &save_domain($d) or die "Native component policy could not save the disabled record";
-        # A vhost that cannot be found fails the containment, after everything that could be disabled is, and after
-        # the pending native actions (the Apache reload) have applied what was disabled.
-        if ($unresolved) {
+        # A failed feature or a vhost that cannot be found fails the containment, after everything that could be
+        # disabled is, and after the pending native actions (the Apache reload) have applied what was disabled.
+        push @failed, $unresolved if $unresolved;
+        if (@failed) {
+            my $reason = join('; ', map { my $line = $_; chomp($line); $line } @failed);
             &unlock_domain($p->{'domain_id'});
-            &run_post_actions() or die "Native component policy post-actions failed; $unresolved";
-            die $unresolved;
+            &run_post_actions() or die "Native component policy post-actions failed; $reason\n";
+            die "$reason\n";
         }
     }
 }
 die "Native component policy callback failed" if $error;
 &unlock_domain($p->{'domain_id'});
-&run_post_actions();
+# The pending native actions (the Apache reload) are what make a disable or enable take effect: a failure fails the call.
+&run_post_actions() or die "Native component policy post-actions failed";
 $d=&get_domain($p->{'domain_id'}, undef, 1);
 die "Native component policy did not converge" if $p->{'enabled'} ? $d->{'disabled'} : !$d->{'disabled'};
 print encode_json({'enabled'=>$p->{'enabled'}, 'domain_id'=>$p->{'domain_id'}});

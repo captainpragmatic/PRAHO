@@ -27,11 +27,12 @@ sub save_domain { write_kv("$root/domain", $_[0]); return 1; }
 our $usermodule = 'useradmin';
 sub require_useradmin {}
 sub foreign_call { return ({ user => 'customer', pass => (-e "$root/owner-locked" ? '!$6$live' : '$6$live') }); }
-sub disable_unix { called('disable_unix'); $_[0]->{'disabled_oldpass'} = '$6$live'; return 1; }
+sub disable_unix { called('disable_unix'); return 0 if -e "$root/disable-fail-unix"; $_[0]->{'disabled_oldpass'} = '$6$live'; return 1; }
 # A vhost's live disabled state, as Virtualmin's create_disable_directives leaves it: an AliasMatch to the disabled page.
 sub mark_off { open(my $m, '>', "$root/vhost-off-$_[0]") or die; close $m; }
 sub disable_web { called('disable_web'); mark_off($_[0]->{'web_port'}); return 1; }
-sub disable_ssl { called('disable_ssl'); mark_off($_[0]->{'web_sslport'}); return 1; }
+# disable-fail-<feature>: that feature's native disable reports failure and leaves its vhost serving.
+sub disable_ssl { called('disable_ssl'); return 0 if -e "$root/disable-fail-ssl"; mark_off($_[0]->{'web_sslport'}); return 1; }
 sub require_apache {}
 sub get_apache_virtual { my ($name, $port) = @_; return -e "$root/vhost-missing-$port" ? () : ("vhost", $port); }
 # The template's disabled URL, as create_disable_directives redirects to it: with ${DOM} substituted.
@@ -229,3 +230,46 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.domain_record()["disabled"], "unix,web")
+
+    def test_a_failed_ssl_disable_after_web_saves_the_web_progress_and_applies_it_before_failing(self) -> None:
+        # The owner is already locked; web disables, then ssl fails. Web's disable is recorded and its pending Apache
+        # reload runs, so Apache stops serving the old HTTP configuration; ssl is not listed.
+        self.write_domain(disabled="unix", ssl="1")
+        (self.root / "owner-locked").write_text("")
+        (self.root / "disable-fail-ssl").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not disable ssl", result.stderr)
+        self.assertEqual(self.calls(), ["disable_web", "disable_ssl"])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")
+        self.assertTrue((self.root / "post-actions").exists())
+
+    def test_failed_post_actions_after_a_per_feature_disable_fail_the_callback(self) -> None:
+        self.write_domain(disabled="unix")
+        (self.root / "owner-locked").write_text("")
+        (self.root / "post-actions-fail").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("post-actions failed", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_failed_post_actions_after_a_whole_disable_fail_the_callback(self) -> None:
+        self.write_domain(disabled="")
+        (self.root / "post-actions-fail").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("post-actions failed", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_failed_owner_lock_still_disables_the_serving_website_and_is_reported(self) -> None:
+        # A partial containment: web listed, then the owner reopened and unix fails. Ssl still serves and is disabled;
+        # unix is not listed, so a retry locks the owner, and the failure is reported after ssl's reload.
+        self.write_domain(disabled="web", ssl="1")
+        self.vhost_disabled("80")
+        (self.root / "disable-fail-unix").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not disable unix", result.stderr)
+        self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
+        self.assertEqual(self.domain_record()["disabled"], "ssl,web")
+        self.assertTrue((self.root / "post-actions").exists())
