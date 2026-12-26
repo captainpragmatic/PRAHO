@@ -7,6 +7,7 @@ the fake etckeeper of test_etckeeper_role.py. The real package and systemd run i
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import re
 import sys
@@ -155,6 +156,71 @@ def test_an_oversized_or_malformed_marker_is_read_bounded_and_still_recorded(pan
     assert panel.subjects()[0].startswith("virtualmin: after create-domain unknown (every /etc change since ")
 
 
+def test_a_nul_in_a_marker_is_recorded_as_unknown_and_later_work_still_runs(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    now = int(time.time()) + 1
+    (panel.queue / "pending" / f"{now}-1").write_bytes(b"CREATE_\x00DOMAIN\nexam\x00ple.com\n")
+    later = panel.drop("MODIFY_DOMAIN", "later.example", epoch=now, pid=2)
+    result = panel.run()
+    assert f"{now}-1 committed" in result.stdout
+    assert f"{later} clean" in result.stdout
+    assert panel.subjects()[0].startswith("virtualmin: after unknown unknown (every /etc change since ")
+    assert panel.entries("processing") == panel.entries("pending") == []
+
+
+def test_a_queue_entry_that_is_not_a_regular_file_is_moved_aside_and_work_continues(panel: Panel) -> None:
+    now = int(time.time()) + 1
+    os.mkfifo(panel.queue / "pending" / f"{now}-1")
+    (panel.queue / "processing" / f"{now}-2").symlink_to(panel.queue / "nowhere")
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    valid = panel.drop(epoch=now, pid=3)
+    started = time.monotonic()
+    result = panel.run()
+    assert time.monotonic() - started < 30, "a FIFO must never block the runner"
+    assert f"{valid} committed" in result.stdout
+    assert panel.entries("pending") == panel.entries("processing") == []
+    assert len(panel.entries("failed")) == 2
+
+
+def test_a_stalled_helper_is_stopped_before_the_units_timeout_and_its_claim_is_kept(panel: Panel, tmp_path: Path) -> None:
+    stalled = tmp_path / "stalled-helper"
+    stalled.write_text("#!/bin/sh\nsleep 60\n")
+    stalled.chmod(0o755)
+    name = panel.drop()
+    second = panel.drop(pid=4343, directory="processing")
+    started = time.monotonic()
+    result = panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stalled), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="3")
+    assert time.monotonic() - started < 20
+    assert "error" in result.stdout
+    # Whatever was claimed is kept for a later run; nothing is lost and nothing loops.
+    assert sorted(panel.entries("deferred") + panel.entries("processing") + panel.entries("pending")) == sorted(
+        [name, second]
+    )
+
+
+def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel: Panel, monkeypatch) -> None:
+    # A run killed right after moving a claim to deferred must not leave the old time on it: the next run would queue
+    # it again at once.
+    monkeypatch.setenv("PRAHO_ETCKEEPER_PANEL_STATE", str(panel.node.state))
+    spec = importlib.util.spec_from_file_location("praho_etckeeper_panel_under_test", RUNNER)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    name = panel.drop(directory="processing")
+    old = time.time() - 3600
+    os.utime(panel.queue / "processing" / name, (old, old))
+    real = os.replace
+
+    def killed_after_the_move(source, target):
+        real(source, target)
+        raise SystemExit("killed")
+
+    monkeypatch.setattr(runner.os, "replace", killed_after_the_move)
+    monkeypatch.setattr(runner, "record", lambda _name: "deferred")
+    with pytest.raises(SystemExit):
+        runner.handle(name)
+    assert time.time() - (panel.queue / "deferred" / name).stat().st_mtime < 60
+
+
 def test_a_host_without_the_queue_does_nothing(tmp_path: Path) -> None:
     node = Node(tmp_path)
     result = execute(
@@ -201,6 +267,11 @@ def test_the_role_installs_the_runner_its_queue_and_its_units() -> None:
     tasks = tasks_named(yaml.safe_load(PANEL_TASKS.read_text()))
     runner = tasks["Install the panel recording runner"]["ansible.builtin.copy"]
     assert (runner["dest"], runner["mode"]) == ("/usr/local/libexec/praho-etckeeper-panel", "0700")
+    # Platform and Portal hosts may have no /usr/local/libexec yet.
+    libexec = tasks["Create the root program directory"]["ansible.builtin.file"]
+    assert (libexec["path"], libexec["state"], libexec["mode"]) == ("/usr/local/libexec", "directory", "0755")
+    names = list(tasks)
+    assert names.index("Create the root program directory") < names.index("Install the panel recording runner")
     queue = tasks["Create the panel recording queue"]
     assert queue["ansible.builtin.file"]["mode"] == "0700"
     assert set(queue["loop"]) == {"", "/pending", "/processing", "/deferred", "/failed", "/done"}
@@ -219,16 +290,21 @@ def test_the_role_installs_the_runner_its_queue_and_its_units() -> None:
     assert main["Record Virtualmin post-change hooks"]["ansible.builtin.import_tasks"] == "panel.yml"
 
 
-def test_the_last_helper_call_finishes_inside_the_units_timeout() -> None:
+def test_the_runner_stops_its_helper_itself_before_the_units_timeout() -> None:
     source = RUNNER.read_text()
-    deadline = int(re.search(r"^DEADLINE = ([0-9]+)$", source, re.MULTILINE).group(1))
+    stop = int(re.search(r'"PRAHO_ETCKEEPER_PANEL_STOP_AFTER", "([0-9]+)"', source).group(1))
+    grace = int(re.search(r"^STOP_GRACE = ([0-9]+)$", source, re.MULTILINE).group(1))
+    assert re.search(r"^LAST_START = STOP_AFTER \* 2 // 3$", source, re.MULTILINE)
+    starts = stop - stop * 2 // 3
     helper = HELPER.read_text()
     lock = int(re.search(r"flock -w ([0-9]+) 9", helper).group(1))
     index = int(re.search(r"INDEX_WAIT=\$\{PRAHO_ETCKEEPER_INDEX_WAIT:-([0-9]+)\}", helper).group(1))
     service = tasks_named(yaml.safe_load(PANEL_TASKS.read_text()))["Install the panel recording service"]
     timeout = int(re.search(r"TimeoutStartSec=([0-9]+)", service["ansible.builtin.copy"]["content"]).group(1))
-    # A margin for the commit itself: systemd must never stop a commit half way and leave git's index lock behind.
-    assert deadline + lock + index + 30 <= timeout
+    # The runner, not systemd, ends a slow helper, with SIGTERM first (git removes its lock files on it).
+    assert stop + grace < timeout
+    # A claim started at the last moment still has room for the helper's own lock and index waits.
+    assert starts > lock + 2 * index
 
 
 def test_hardening_ships_the_recording_only_where_the_role_keeps_history() -> None:

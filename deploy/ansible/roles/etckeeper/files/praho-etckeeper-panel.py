@@ -13,15 +13,22 @@ nothing while it waits.
                                       panel/failed/
 
 A claim a killed run left in panel/processing/ is redone first: its completion record (panel/done/<event>, written by
-the helper under the lock) or its commit trailer stops it from being recorded twice.
+the helper under the lock right after the commit) or its commit trailer among the last 50 commits stops it from being
+recorded twice. processing/ is watched, so that recovery starts at once.
 
-PRAHO_ETCKEEPER_PANEL_STATE and _HELPER exist for the tests; the unit runs with systemd's clean environment.
+The runner stops a slow helper itself, SIGTERM first (git removes its lock files on it), well before the unit's
+timeout, and keeps the claim for a later run.
+
+PRAHO_ETCKEEPER_PANEL_STATE, _HELPER and _STOP_AFTER exist for the tests; the unit runs with systemd's clean
+environment.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -41,9 +48,13 @@ MAX_MARKER_BYTES = 1024
 RETRY_AFTER = 300
 GIVE_UP_AFTER = 86400
 STALE_DONE_AFTER = 86400
-# No claim starts after this many seconds: the last helper call (its lock and index waits are 60 and 10 seconds) still
-# finishes inside the unit's 300-second TimeoutStartSec, so systemd never stops a commit half way.
-DEADLINE = 180
+# The runner ends any helper call this many seconds after it started, inside the unit's 300-second TimeoutStartSec, so
+# systemd never stops a commit half way. After SIGTERM the helper gets STOP_GRACE seconds before SIGKILL.
+STOP_AFTER = int(os.environ.get("PRAHO_ETCKEEPER_PANEL_STOP_AFTER", "270"))
+STOP_GRACE = 10
+# No claim starts in the last third: the helper's own lock and index waits (60 and 10 seconds) fit in it.
+LAST_START = STOP_AFTER * 2 // 3
+STARTED = time.monotonic()
 
 
 def epoch_of(name: str) -> str:
@@ -54,13 +65,20 @@ def log(message: str) -> None:
     print(f"praho-etckeeper-panel: {message}", flush=True)
 
 
+def regular(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def markers(directory: Path) -> list[str]:
-    """The directory's markers, oldest first. Anything else in a watched directory is moved aside, never looped on."""
+    """The directory's markers, oldest first. Anything else in a queue directory is moved aside, never looped on."""
     names = []
     for entry in sorted(os.listdir(directory)):
-        if MARKER.fullmatch(entry):
+        if MARKER.fullmatch(entry) and regular(directory / entry):
             names.append(entry)
-        elif directory in (PENDING, PROCESSING):
+        elif directory != DONE:
             log(f"moved aside an entry that is not a marker: {entry[:64]!r}")
             os.replace(directory / entry, FAILED / f"invalid-{time.time_ns()}")
     return sorted(names, key=lambda name: tuple(int(part) for part in name.split("-")))
@@ -68,29 +86,46 @@ def markers(directory: Path) -> list[str]:
 
 def read_marker(path: Path) -> tuple[str, str]:
     """The hook's raw action and domain, bounded. The helper checks both; anything malformed becomes "unknown"."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # Never blocks on a FIFO, never follows a link, reads only a regular file.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("not a regular file")
         raw = os.read(descriptor, MAX_MARKER_BYTES)
     finally:
         os.close(descriptor)
-    lines = raw.decode("utf-8", "replace").split("\n")
+    # A NUL cannot be an argument: it becomes a character the helper refuses, so the field reads "unknown".
+    lines = raw.replace(b"\x00", b"?").decode("utf-8", "replace").split("\n")
     return (lines[0] if lines else ""), (lines[1] if len(lines) > 1 else "")
 
 
 def record(name: str) -> str:
     """One helper call for one claimed event; its result word, or "error"."""
     action, domain = read_marker(PROCESSING / name)
-    completed = subprocess.run(  # noqa: S603 -- the fixed root-owned helper, validated arguments by position
+    process = subprocess.Popen(  # noqa: S603 -- the fixed root-owned helper, validated arguments by position
         [HELPER, "panel", action, domain, name, epoch_of(name)],
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        check=False,
+        start_new_session=True,
     )
-    answer = ANSWER.match(completed.stdout)
-    if completed.returncode != 0 or answer is None:
-        log(f"{name} error: {(completed.stderr.strip() or completed.stdout.strip())[:300]}")
+    try:
+        stdout, stderr = process.communicate(timeout=max(1.0, STOP_AFTER - (time.monotonic() - STARTED)))
+    except subprocess.TimeoutExpired:
+        # Its own process group: the helper and the git it runs stop together, SIGTERM first.
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.communicate(timeout=STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+        log(f"{name} error: the helper was stopped after {STOP_AFTER} seconds")
+        return "error"
+    answer = ANSWER.match(stdout)
+    if process.returncode != 0 or answer is None:
+        log(f"{name} error: {(stderr.strip() or stdout.strip())[:300]}")
         return "error"
     return answer.group(1)
 
@@ -107,7 +142,7 @@ def handle(name: str) -> None:
         return
     try:
         result = record(name)
-    except OSError as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         log(f"{name} error: {error}")
         result = "error"
     if result in TERMINAL:
@@ -115,8 +150,9 @@ def handle(name: str) -> None:
         retire(name)
         return
     log(f"{name} {result}; queued again in {RETRY_AFTER // 60} minutes")
+    # Stamped before the move: a run killed between the two never leaves an old time on a deferred claim.
+    os.utime(PROCESSING / name)
     os.replace(PROCESSING / name, DEFERRED / name)
-    os.utime(DEFERRED / name)
 
 
 def requeue_deferred(now: float) -> None:
@@ -141,11 +177,12 @@ def main() -> int:
         return 0
     for directory in (PROCESSING, DEFERRED, FAILED, DONE):
         directory.mkdir(mode=0o700, exist_ok=True)
-    started = time.monotonic()
     requeue_deferred(time.time())
     for name in markers(PROCESSING):
+        if time.monotonic() - STARTED >= LAST_START:
+            return 0
         handle(name)
-    while time.monotonic() - started < DEADLINE:
+    while time.monotonic() - STARTED < LAST_START:
         waiting = markers(PENDING)
         if not waiting:
             break

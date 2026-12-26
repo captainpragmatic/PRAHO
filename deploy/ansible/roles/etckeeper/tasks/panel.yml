@@ -23,6 +23,14 @@
     mode: "0700"
   loop: ["", /pending, /processing, /deferred, /failed, /done]
 
+- name: Create the root program directory
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Install the panel recording runner
   ansible.builtin.copy:
     src: praho-etckeeper-panel.py
