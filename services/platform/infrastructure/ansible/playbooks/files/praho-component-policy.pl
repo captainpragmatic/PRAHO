@@ -67,7 +67,11 @@ if ($p->{'enabled'}) {
             if ($open) {
                 my ($ok, $changed) = &try_function('unix', 'disable_unix', $d);
                 $locked = $ok && $changed;
-                push @failed, "Native component policy could not disable unix" unless $locked;
+                unless ($locked) {
+                    push @failed, "Native component policy could not disable unix";
+                    # A stopped enable may have left it listed while the owner is open: the record never says so.
+                    delete $listed{'unix'};
+                }
             }
             if ($locked) {
                 $listed{'unix'} = 1;
@@ -81,6 +85,7 @@ if ($p->{'enabled'}) {
                 my ($ok, $changed) = &try_function($feature, "disable_$feature", $d);
                 unless ($ok && $changed) {
                     push @failed, "Native component policy could not disable $feature";
+                    delete $listed{$feature};
                     next;
                 }
             }

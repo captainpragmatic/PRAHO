@@ -273,3 +273,16 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
         self.assertEqual(self.domain_record()["disabled"], "ssl,web")
         self.assertTrue((self.root / "post-actions").exists())
+
+    def test_a_listed_feature_whose_disable_fails_is_no_longer_listed(self) -> None:
+        # A stopped enable reopened ssl and the owner while the record still lists both; both disables fail. The saved
+        # record names only what is disabled now: web.
+        self.write_domain(disabled="ssl,unix,web", ssl="1")
+        self.vhost_disabled("80")
+        (self.root / "disable-fail-ssl").write_text("")
+        (self.root / "disable-fail-unix").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
+        self.assertEqual(self.domain_record()["disabled"], "web")
+        self.assertTrue((self.root / "post-actions").exists())
