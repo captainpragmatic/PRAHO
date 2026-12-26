@@ -29,7 +29,33 @@
     owner: root
     group: root
     mode: '0700'
-  loop: [praho_usage.py, praho-usage-metadata.pl, praho-usage-hook]
+  loop: [praho_usage.py, praho-usage-metadata.pl]
+
+# The tenant baseline program pins the dispatcher's bytes (ADR-0078), so a tenant node gets a new dispatcher only with
+# its matching program, through the tenant baseline import. A standalone usage run (virtualmin_usage.yml, a
+# virtualmin.yml re-run) keeps a tenant node's installed, qualified dispatcher; it installs one only where there is no
+# tenant program, or no dispatcher at all (Virtualmin's post-change command would otherwise name a missing file).
+- name: Read whether the tenant baseline program is installed
+  ansible.builtin.stat:
+    path: /usr/local/libexec/praho-tenant-policy
+  register: usage_tenant_policy
+
+- name: Read whether a usage dispatcher is installed
+  ansible.builtin.stat:
+    path: /usr/local/libexec/praho-usage-hook
+  register: usage_dispatcher
+
+- name: Install the usage dispatcher
+  ansible.builtin.copy:
+    src: files/praho-usage-hook
+    dest: /usr/local/libexec/praho-usage-hook
+    owner: root
+    group: root
+    mode: '0700'
+  when: >-
+    praho_usage_dispatcher_with_tenant_policy | default(false) | bool
+    or not usage_tenant_policy.stat.exists
+    or not usage_dispatcher.stat.exists
 
 - name: Initialize node installation identity
   ansible.builtin.command:

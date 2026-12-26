@@ -48,7 +48,7 @@ my $owner_shell = '/bin/false';
 # A disabled account's live shell must still refuse logins; native disable uses the configured no-login shell.
 my %no_login_shells = map { $_ => 1 } ('/bin/false', '/dev/null', '/usr/sbin/nologin', '/sbin/nologin');
 # The exact dispatcher this program ships with (files/praho-usage-hook); tests bind the two.
-my $dispatcher_sha256 = 'b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc';
+my $dispatcher_sha256 = '15b46937e4f3ef4e5859652fb4036f70a049b5fb8dc50fd4d4585821ed8989c1';
 my $repair_trigger = 'praho-tenant-repair.path';
 # Both triggers must run: the path unit for native changes, the timer for retries and recreated logs.
 my @repair_units = ('praho-tenant-repair.path', 'praho-tenant-retry.timer');
