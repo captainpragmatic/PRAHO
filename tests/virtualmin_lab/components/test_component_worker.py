@@ -437,7 +437,11 @@ def test_real_component_worker_uses_consumed_approval_and_preserves_imported_mai
     }
     original_settings = {
         name: SettingsService.get_setting(name)
-        for name in ("provisioning.migration_enabled", "provisioning.migration_spool_dir")
+        for name in (
+            "provisioning.migration_enabled",
+            "provisioning.migration_spool_dir",
+            "provisioning.component_auto_converge_enabled",
+        )
     }
     migration = None
     actor = None
@@ -510,6 +514,8 @@ def test_real_component_worker_uses_consumed_approval_and_preserves_imported_mai
             for name, value in (
                 ("provisioning.migration_enabled", True),
                 ("provisioning.migration_spool_dir", str(Path(temporary).resolve())),
+                # This lifecycle proves the converge path (ADR-0078 section 5); the setting is off by default.
+                ("provisioning.component_auto_converge_enabled", True),
             ):
                 changed = SettingsService.update_setting(name, value)
                 assert changed.is_ok(), changed

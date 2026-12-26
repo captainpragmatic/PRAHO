@@ -25,6 +25,10 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         # A clean target passes the tenant check; it answers for the pinned native account (the target's domain id).
         self.pinned = {"domain_id": "987654321", "owner": self.account.virtualmin_username, "sites": ["987654321"]}
         self.tenant_node = answer_tenant_verification(self, **self.pinned)
+        # These tests cover the converge path; the setting's own default (off) is covered on its own below.
+        self.auto_converge = self.enterContext(
+            patch("apps.provisioning.component_migration_worker.component_auto_converge_enabled", return_value=True)
+        )
         self.migration = self.start(self.approve(self.review()))
         self.token = uuid4()
         self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
@@ -698,6 +702,71 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertTrue(state["component_target_activation_complete"])
         self.account.refresh_from_db()
         self.assertEqual(self.account.tenant_hold_reason, "")
+
+    def test_with_auto_converge_off_drift_goes_to_containment_and_review_without_a_converge(self):
+        self.auto_converge.return_value = False
+        self._activating()
+        order, calls = [], []
+        drift = {"verified": False, "drift": ["987654321:htaccess"]}
+        with (
+            self._recording(order),
+            self._node_in_turn([drift], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        # Only the read-only check: never a converge.
+        self.assertEqual(calls, ["check"])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_auto_converge"], False)
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_with_auto_converge_off_a_clean_target_completes(self):
+        self.auto_converge.return_value = False
+        self._activating()
+        order, calls = [], []
+        with self._recording(order), self._node_in_turn([], calls):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "check"])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True)])
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "bridging")
+
+    def test_with_auto_converge_on_drift_converges_and_the_decision_is_recorded(self):
+        self._activating()
+        order, calls = [], []
+        with self._recording(order), self._node_in_turn([{"verified": False, "drift": ["987654321:htaccess"]}], calls):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "converge", "check"])
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_auto_converge"], True)
+
+    def test_a_resumed_activation_keeps_the_auto_converge_decision_it_recorded(self):
+        # Recorded off when the activation was issued; the setting turned on since: the resume still never converges.
+        self._activating()
+        self.phase(
+            "activating",
+            barrier_state={
+                **self.migration.barrier_state,
+                "component_target_activation_issued": True,
+                "component_target_activation_enabled": False,
+                "component_target_activation_intended": True,
+                "component_target_activation_native_complete": True,
+                "component_target_auto_converge": False,
+            },
+        )
+        order, calls = [], []
+        drift = {"verified": False, "drift": ["987654321:htaccess"]}
+        with (
+            self._recording(order),
+            self._node_in_turn([drift], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check"])
 
     def test_a_converge_that_leaves_drift_is_contained_and_held_for_review(self):
         self._activating()
