@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('provisioning', '0051_sftp_allowlist'),
+        ('provisioning', '0052_sftp_allowlist'),
     ]
 
     operations = [

@@ -10,7 +10,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('provisioning', '0050_virtualminaccount_tenant_hold_generation'),
+        ('provisioning', '0051_nodesecurityreview_etc_attribution'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 
@@ -31,7 +31,7 @@ class Migration(migrations.Migration):
             options={
                 'verbose_name': 'SFTP Allowed Network',
                 'verbose_name_plural': 'SFTP Allowed Networks',
-                'db_table': 'provisioning_sftp_allowed_networks',
+                'db_table': 'provisioning_sftp_allowed_networks', 'db_table_comment': 'Customer SFTP allowlist: the networks one hosting account may connect from, each expiring (#787)',
                 'ordering': ['account', 'network'],
                 'base_manager_name': 'objects',
                 'constraints': [models.UniqueConstraint(fields=('account', 'network'), name='unique_sftp_network_per_account'), models.CheckConstraint(condition=models.Q(('family__in', [4, 6])), name='sftp_network_family')],
@@ -61,7 +61,7 @@ class Migration(migrations.Migration):
             options={
                 'verbose_name': 'SFTP Node State',
                 'verbose_name_plural': 'SFTP Node States',
-                'db_table': 'provisioning_sftp_node_states',
+                'db_table': 'provisioning_sftp_node_states', 'db_table_comment': 'Per-node SFTP allowlist push state: generations, revisions, acknowledgement and failures (#787)',
                 'constraints': [models.CheckConstraint(condition=models.Q(('applied_generation__lte', models.F('generation'))), name='sftp_applied_le'), models.CheckConstraint(condition=models.Q(('acked_revision__lte', models.F('desired_revision'))), name='sftp_acked_le')],
             },
         ),

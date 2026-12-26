@@ -62,6 +62,9 @@ class SftpAllowedNetwork(models.Model):
 
     class Meta:
         db_table = "provisioning_sftp_allowed_networks"
+        db_table_comment = (
+            "Customer SFTP allowlist: the networks one hosting account may connect from, each expiring (#787)"
+        )
         base_manager_name = "objects"
         verbose_name = _("SFTP Allowed Network")
         verbose_name_plural = _("SFTP Allowed Networks")
@@ -115,6 +118,9 @@ class SftpNodeState(models.Model):
 
     class Meta:
         db_table = "provisioning_sftp_node_states"
+        db_table_comment = (
+            "Per-node SFTP allowlist push state: generations, revisions, acknowledgement and failures (#787)"
+        )
         verbose_name = _("SFTP Node State")
         verbose_name_plural = _("SFTP Node States")
         constraints: ClassVar[list[models.BaseConstraint]] = [

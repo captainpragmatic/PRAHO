@@ -64,6 +64,59 @@
         {% endif %}
       {% endfor %}
     </details>
+    {# Drift attribution (#777): file names and commit subjects only, re-validated by Platform; never decision input. #}
+    <details><summary>{% trans "Configuration changes since the last clean observation" %}</summary>
+      {% with attribution=review.etc_attribution %}
+        {% if not attribution and review.pk == server.verified_security_review_id %}
+          <p>{% trans "This review is a policy verification, which records no /etc history." %}</p>
+        {% elif not attribution %}
+          <p>{% trans "No /etc history was recorded with this inspection." %}</p>
+        {% elif attribution.absent %}
+          <p>{% trans "This node keeps no /etc history." %}</p>
+        {% elif attribution.error %}
+          <p>{% trans "The /etc history could not be read." %}</p>
+        {% else %}
+          <p>
+            {% if attribution.boundary.kind == "review" %}
+              {% blocktrans with head=attribution.boundary.head|slice:":12" at=attribution.boundary.at %}Since the last clean observation: commit {{ head }}, {{ at }}.{% endblocktrans %}
+            {% elif attribution.boundary.kind == "journal" %}
+              {% blocktrans with head=attribution.boundary.head|slice:":12" at=attribution.boundary.at %}Since the last completed hardening run: commit {{ head }}, {{ at }}. This is approximate: a completed run does not prove the node was clean.{% endblocktrans %}
+            {% else %}
+              {% trans "No clean observation to compare with: the most recent commits are shown." %}
+            {% endif %}
+          </p>
+          {% if not attribution.stable %}
+            <p>{% trans "The /etc history moved during this inspection, so it will not be used as a clean boundary." %}</p>
+          {% endif %}
+          {% if attribution.files %}
+            <ul class="list-disc pl-6">
+              {% for file in attribution.files %}
+                <li>
+                  <code>{{ file.path }}</code>{% if file.account %} ({% blocktrans with account=file.account %}account {{ account }}{% endblocktrans %}){% endif %}
+                  <ul class="pl-6">
+                    {% if file.uncommitted %}<li>{% trans "changed, not yet committed" %}</li>{% endif %}
+                    {% for commit in file.commits %}<li>{{ commit.at }} {{ commit.subject }}</li>{% endfor %}
+                    {% if not file.uncommitted and not file.commits %}<li>{% trans "changed since the boundary" %}</li>{% endif %}
+                  </ul>
+                </li>
+              {% endfor %}
+            </ul>
+          {% elif attribution.omitted %}
+            <p>{% trans "No changed file name can be listed." %}</p>
+          {% elif attribution.truncated and attribution.boundary.kind != "none" %}
+            <p>{% trans "No file was found in the commits read." %}</p>
+          {% else %}
+            <p>{% trans "No /etc file changed." %}</p>
+          {% endif %}
+          {% if attribution.omitted %}
+            <p>{% blocktrans count counter=attribution.omitted %}{{ counter }} more file is not listed.{% plural %}{{ counter }} more files are not listed.{% endblocktrans %}</p>
+          {% endif %}
+          {% if attribution.truncated and attribution.boundary.kind != "none" %}
+            <p>{% trans "The history scan stopped early, so older changes may be missing." %}</p>
+          {% endif %}
+        {% endif %}
+      {% endwith %}
+    </details>
     {% if can_decide %}
       {% if network_ready %}
       {# nosemgrep: django-no-csrf-token — literal csrf_token immediately inside; Django middleware rejects tokenless POST #}

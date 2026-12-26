@@ -30,6 +30,8 @@ RUN_ID = (
 )
 AFTER = "Record this run's configuration changes"
 HELPER = "/usr/local/sbin/praho-etckeeper-commit"
+# The read-only drift explainer (#777) is shipped with the run; it never records and never runs from the node.
+EXPLAINER = "files/praho-etckeeper-explain.py"
 FIRST = "first task"
 BLOCK = "first in the existing block, last in its always"
 ROLES = "pre_tasks/post_tasks around the shared role"
@@ -80,6 +82,11 @@ def closing(playbook: str, tasks: list[dict[str, Any]]) -> str | None:
         assert set(tasks[-1]) <= {"name", "ansible.builtin.debug"}, playbook
         return tasks[-2].get("name")
     return tasks[-1].get("name")
+
+
+def records_etc(text: str) -> bool:
+    """Whether a playbook names a PRAHO etckeeper program other than the shipped read-only explainer."""
+    return "praho-etckeeper" in text.replace(EXPLAINER, "")
 
 
 def names(tasks: list[dict[str, Any]]) -> list[str | None]:
@@ -182,7 +189,15 @@ class PlaybookBracketTests(SimpleTestCase):
     def test_read_only_playbooks_never_commit(self) -> None:
         for playbook in READ_ONLY:
             with self.subTest(playbook=playbook):
-                self.assertNotIn("praho-etckeeper", (PLAYBOOKS / playbook).read_text())
+                self.assertFalse(records_etc((PLAYBOOKS / playbook).read_text()))
+        # Only the security inspection reads the /etc history, and only through the shipped explainer.
+        readers = {playbook for playbook in READ_ONLY if EXPLAINER in (PLAYBOOKS / playbook).read_text()}
+        self.assertEqual(readers, {"virtualmin_security_read.yml"})
+
+    def test_the_read_only_check_still_refuses_a_recorder_or_a_node_copy_beside_the_explainer(self) -> None:
+        self.assertFalse(records_etc(f"cmd: {EXPLAINER} explain"))
+        self.assertTrue(records_etc(f"cmd: {EXPLAINER} explain\nargv: [{HELPER}, after]"))
+        self.assertTrue(records_etc("cmd: /usr/local/sbin/praho-etckeeper-explain explain"))
 
     def test_common_base_installs_etckeeper_inside_its_own_bracket(self) -> None:
         tasks = load("common_base.yml")[0]["tasks"]
