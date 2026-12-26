@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Customer SFTP on Virtualmin nodes (#787, [ADR-0073](docs/ADRs/ADR-0073-customer-sftp.md)), on the new `virtualmin-web-only-v4` profiles. Nothing changes on a node until an operator selects v4 and runs the reviewed hardening.
+  - A second sshd on port 2222 serves SFTP only: password logins checked by sshd without PAM, every owner chrooted to `/home` and started in its own home, and no shell, forwarding or tunnel.
+  - Access is two layers from one list: an nftables table that rejects every source not on the allowlist, and an `AllowUsers` entry per owner and network. Each account may list up to ten networks, and each expires after at most 90 days.
+  - Platform owns the list and pushes all of it through a root helper on a pinned key, from Platform's egress networks only. Every change that affects access (status, holds, moves, restores, deletes) requests a push. A reconcile every five minutes retries and revokes, and the node drops an expired network within a minute on its own, also across reboots.
+  - Migrations, restores and component moves take the account's SFTP access away and end its sessions before they touch its files. The migration write barrier refuses to hold while the owner is still allowed. A move from a node with SFTP to one without it is refused (disaster recovery is exempt).
+  - Staff see and remove an account's networks on its SFTP access page. Push failures, revocations unconfirmed after five minutes and accounts the node left out show as errors.
+  - New settings: `infrastructure.platform_egress_cidrs`, and the `PRAHO_SFTP_ALLOW_SSH_{PUBLIC,PRIVATE}_KEY_PATH` key pair. The customer pages, the owner email and Platform-mediated database export follow in a second change. The real-host acceptance tier (`make test-virtualmin-sftp-tier`) has not run yet.
+
 - Tenant isolation on Virtualmin nodes (#771, [ADR-0078](docs/ADRs/ADR-0078-tenant-isolation-on-virtualmin-nodes.md)): hardening installs a node program that keeps every hosting account apart from the others and repairs it after any Virtualmin change.
   - Owners get no login shell and a neutral GECOS; recovery seeds move to a root-only custom field.
   - CGI is gone, and `.htaccess` can no longer switch on `ExecCGI` or `Includes` (`Indexes` stays allowed, since `DirectoryIndex` needs it).
