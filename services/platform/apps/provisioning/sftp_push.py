@@ -52,8 +52,8 @@ CONFIRM_EVERY = timedelta(hours=1)
 PUSH_TASK = "apps.provisioning.sftp_push.push_node_task"
 BIND_TASK = "apps.provisioning.sftp_push.bind_identity_task"
 BINDS_PER_PASS = 20
-# Until the listener is turned on (commit 4 of #787) a node reports it disabled; afterwards only `active` is a push.
-ACCEPTED_LISTENER = frozenset({"active", "disabled"})
+# The listener is on (the migration fence guards it): a push counts only while it is active; stopped or disabled fails.
+ACCEPTED_LISTENER = frozenset({"active"})
 # A migration away from the node excludes the account from `quiescing` on, until it commits or ends.
 _TERMINAL_MIGRATION = ("completed", "failed", "rolled_back")
 _BEFORE_FENCE = ("pending", "lowering_ttl")

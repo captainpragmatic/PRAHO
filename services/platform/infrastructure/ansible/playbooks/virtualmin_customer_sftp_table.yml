@@ -21,11 +21,11 @@
     mode: '0700'
   loop: [/var/lib/praho/sftp, /etc/praho-sftp, /usr/local/lib/praho/sftp]
 
-# The listener stays off until the migration write barrier fences it (ADR-0073): the helper never starts it while
-# this says false. Private networks are accepted only on a container lab node.
+# The listener is on (the migration write barrier fences it, ADR-0073); the helper never starts it while this says
+# false. Private networks are accepted only on a container lab node.
 - name: Write the SFTP allowlist policy
   ansible.builtin.copy:
-    content: "{{ {'allow_private': security_policy_version | default('') in praho_profiles_lab, 'listener': praho_sftp_listener_enabled | default(false) | bool} | to_json }}\n"
+    content: "{{ {'allow_private': security_policy_version | default('') in praho_profiles_lab, 'listener': praho_sftp_listener_enabled | default(true) | bool} | to_json }}\n"
     dest: /etc/praho-sftp/policy.json
     owner: root
     group: root

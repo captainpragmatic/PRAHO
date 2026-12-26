@@ -158,10 +158,13 @@ class HelperKeyPlaybookTests(SimpleTestCase):
         self.assertLess(table, names.index("Converge the reviewed host firewall"))
         self.assertIn("praho_profiles_customer_sftp", tasks[table]["when"])
 
-    def test_the_listener_is_off_until_the_barrier_turns_it_on(self) -> None:
+    def test_the_listener_is_on_by_default_now_that_the_barrier_fences_it(self) -> None:
         table = yaml.safe_load((PLAYBOOKS / "virtualmin_customer_sftp_table.yml").read_text())
         (policy,) = [task for task in table if task.get("name") == "Write the SFTP allowlist policy"]
-        self.assertIn("praho_sftp_listener_enabled | default(false)", policy["ansible.builtin.copy"]["content"])
+        self.assertIn("praho_sftp_listener_enabled | default(true)", policy["ansible.builtin.copy"]["content"])
+        role = yaml.safe_load((PLAYBOOKS / "virtualmin_customer_sftp.yml").read_text())
+        (unit,) = [task for task in role if task.get("name") == "Enable the listener"]
+        self.assertIn("default(true)", unit["ansible.builtin.systemd_service"]["enabled"])
 
 
 @override_settings(PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH="")

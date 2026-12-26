@@ -801,9 +801,12 @@ def listener_state(enabled: bool) -> str:
 
 def read() -> dict[str, Any]:
     state = applied_state()
+    live = live_union()
     return {
         **receipt(state),
-        "live_union": {str(version): members for version, members in live_union().items()},
+        "live_union": {str(version): members for version, members in live.items()},
+        # The migration barrier's question: do the loaded sets hold exactly what the applied users grant?
+        "union_matches": live == union(state["accounts"]),
         "include_digest": hashlib.sha256(INCLUDE.read_bytes() if INCLUDE.exists() else b"").hexdigest(),
         "listener": listener_state(policy()["listener"]),
     }

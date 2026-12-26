@@ -8,10 +8,13 @@ from unittest.mock import patch
 from apps.common.types import Err, Ok, Retriability, retriability_of
 from apps.provisioning import sftp_allowlist, sftp_push
 from apps.provisioning.sftp_allowlist_models import SftpNodeState
+from apps.provisioning.virtualmin_migration_models import VirtualminMigration
+from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService
 from apps.provisioning.virtualmin_node_capability import sftp_destination_refusal
 from apps.provisioning.virtualmin_restore_policy import restore_destination_refusal
 from tests.provisioning.sftp_fixtures import make_account, make_server
 from tests.provisioning.test_sftp_push import SftpCase, bind, receipt
+from tests.provisioning.test_virtualmin_migration_barrier_wiring import RECORD, BarrierCase, _ok
 
 
 class FenceTests(SftpCase):
@@ -108,3 +111,62 @@ class MoveRefusalTests(SftpCase):
     def test_a_restore_elsewhere_is_refused_onto_a_node_without_sftp(self) -> None:
         refusal = restore_destination_refusal(self.account, make_server("virtualmin-web-only-v3"), force=False)
         self.assertIn("SFTP", str(refusal))
+
+
+class MigrationFenceTests(BarrierCase):
+    """Both migration contracts take customer SFTP off the account before the barrier or the disable (plan 4.1)."""
+
+    def quiesce(self, migration: Any, token: Any, fence: Any, run: Any = None) -> list[str]:
+        order: list[str] = []
+
+        def fenced(account: Any, server: Any) -> Any:
+            order.append("fence")
+            self.assertEqual((account.pk, server.pk), (migration.account_id, migration.source_server_id))
+            return fence
+
+        def barrier(_server: Any, variables: dict[str, Any]) -> Any:
+            action = variables["barrier_action"]
+            order.append(action)
+            return Ok(_ok(action, "ok", RECORD if action == "record" else None))
+
+        with (
+            patch.object(sftp_push, "fence_account_sftp", side_effect=fenced),
+            patch("apps.provisioning.virtualmin_migration_service.run_barrier", side_effect=run or barrier),
+        ):
+            VirtualminMigrationService()._quiesce(migration, token)
+        return order
+
+    def test_a_cutover_fences_sftp_before_recording_the_barrier(self) -> None:
+        migration, token = self._cutover()
+        self.assertEqual(self.quiesce(migration, token, Ok(None)), ["fence", "record", "apply", "verify"])
+        migration.refresh_from_db()
+        self.assertEqual(migration.status, "backing_up")
+
+    def test_a_legacy_move_fences_sftp_before_the_disable(self) -> None:
+        migration, token = self._held("quiescing", contract="legacy")
+
+        def fenced(_account: Any, _server: Any) -> Any:
+            self.assertNotIn("disable-domain", self._programs("source"))
+            return Ok(None)
+
+        with patch.object(sftp_push, "fence_account_sftp", side_effect=fenced) as fence:
+            VirtualminMigrationService()._quiesce(migration, token)
+        fence.assert_called_once()
+        self.assertIn("disable-domain", self._programs("source"))
+        migration.refresh_from_db()
+        self.assertEqual(migration.status, "backing_up")
+
+    def test_a_failed_fence_aborts_before_anything_is_disabled(self) -> None:
+        for answer in (
+            Err("refused", retriability=Retriability.NOT_RETRIABLE),
+            Err("unknown", retriability=Retriability.UNKNOWN),
+        ):
+            with self.subTest(answer=answer.unwrap_err()):
+                VirtualminMigration.objects.all().delete()
+                migration, token = self._cutover()
+                self.assertEqual(self.quiesce(migration, token, answer), ["fence"])
+                migration.refresh_from_db()
+                self.assertEqual(migration.status, "rolled_back")
+                self.assertIn("SFTP fence", migration.error_detail)
+                self.assertIsNone(migration.source_disabled_at)
+                self.assertNotIn("disable-domain", self._programs("source"))

@@ -54,12 +54,14 @@ SHIPPED_FILES = {
     "/usr/local/sbin/praho-sftp-allow": "praho-sftp-allow.py",
     "/usr/local/lib/praho/sftp/table.nft": "praho-sftp-table.nft",
 }
-# Until the migration fence turns it on (commit 4), the listener is installed disabled and stopped.
+# The listener is enabled; praho-sftp-allow starts it only after a clean apply, so a node hardened before its first
+# push reports it inactive (LISTENER_STATES). Drift that stopped it fails the allowlist state instead.
 UNIT_STATES = {
-    "sshd-sftp.service": ["disabled", "inactive"],
+    "sshd-sftp.service": ["enabled", "active"],
     "praho-sftp-firewall.service": ["enabled", "active"],
     "praho-sftp-check.timer": ["enabled", "active"],
 }
+LISTENER_STATES = (["enabled", "active"], ["enabled", "inactive"])
 # `sshd -T` of the listener's static configuration (its include replaced by an empty file).
 STATIC_LISTENER = {
     "allowagentforwarding": ["no"],
@@ -193,6 +195,9 @@ def _verify_static(services: list[str]) -> None:
     if _single(services, FILES_TAG) != shipped_digests():
         _fail("an SFTP listener file differs from the shipped one")
     units = _single(services, UNITS_TAG)
+    listener_units = units.get("sshd-sftp.service") if isinstance(units, dict) else None
+    if listener_units in LISTENER_STATES:
+        units = {**units, "sshd-sftp.service": UNIT_STATES["sshd-sftp.service"]}
     if units != UNIT_STATES:
         _fail("the SFTP units are not in their reviewed states: " + json.dumps(units, sort_keys=True))
     state = _single(services, STATE_TAG)

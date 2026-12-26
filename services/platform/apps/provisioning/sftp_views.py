@@ -59,11 +59,12 @@ def sftp_access(request: HttpRequest, account_id: str) -> HttpResponse:
 def sftp_access_remove(request: HttpRequest, account_id: str, entry_id: str) -> HttpResponse:
     result = remove_network(account_id, entry_id, user=cast("User", request.user))  # staff_required_strict: signed in
     if result.is_ok():
-        messages.success(
-            request,
-            _("%(network)s removed. The node is being updated; this page shows when it confirms.")
-            % {"network": result.unwrap()},
-        )
+        account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
+        if account is not None and not node_takes_sftp(account.server):
+            text = _("%(network)s removed. This node has no customer SFTP, so nothing changes on it.")
+        else:
+            text = _("%(network)s removed. The node is being updated; this page shows when it confirms.")
+        messages.success(request, text % {"network": result.unwrap()})
     else:
         messages.error(request, result.unwrap_err())
     return redirect("provisioning:sftp_access", account_id=account_id)

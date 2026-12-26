@@ -1,5 +1,5 @@
-# Customer SFTP listener on 2222 (#787, ADR-0073). Installed disabled; praho-sftp-allow starts it only
-# when /etc/praho-sftp/policy.json enables it and an allowlist has been applied cleanly.
+# Customer SFTP listener on 2222 (#787, ADR-0073). Enabled; praho-sftp-allow starts it only when
+# /etc/praho-sftp/policy.json enables it and an allowlist has been applied cleanly.
 [Unit]
 Description=PRAHO customer SFTP listener
 Requires=praho-sftp-firewall.service

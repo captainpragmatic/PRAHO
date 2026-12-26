@@ -465,6 +465,13 @@ class ApplyTests(HelperTestCase):
         _, result = self.request({"mode": "read", "schema": 1})
         self.assertEqual(result["applied_generation"], 1)
         self.assertEqual(result["live_union"], {"4": ["86.120.14.7/32"], "6": []})
+        self.assertTrue(result["union_matches"])  # the loaded sets equal the applied users' grants
+
+    def test_read_reports_sets_that_differ_from_the_applied_grants(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        (self.node.root / "nft.json").write_text(json.dumps({"table": True, "allowed4": ["86.120.15.0/24"], "allowed6": []}))
+        _, result = self.request({"mode": "read", "schema": 1})
+        self.assertFalse(result["union_matches"])
 
 
 class SessionTests(HelperTestCase):

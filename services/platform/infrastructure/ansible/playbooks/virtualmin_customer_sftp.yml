@@ -65,13 +65,13 @@
     state: started
     daemon_reload: true
 
-# Off until the migration write barrier fences it (commit 4 turns praho_sftp_listener_enabled on). Enabled, it is
-# still started only by praho-sftp-allow, after a clean apply.
-- name: Keep the listener disabled until it is turned on
+# On now that the migration write barrier fences it (ADR-0073). Enabled, it is still started only by praho-sftp-allow,
+# after a clean apply. praho_sftp_listener_enabled=false keeps it off (a test and recovery knob).
+- name: Enable the listener
   ansible.builtin.systemd_service:
     name: sshd-sftp.service
-    enabled: "{{ praho_sftp_listener_enabled | default(false) | bool }}"
-    state: "{{ omit if praho_sftp_listener_enabled | default(false) | bool else 'stopped' }}"
+    enabled: "{{ praho_sftp_listener_enabled | default(true) | bool }}"
+    state: "{{ omit if praho_sftp_listener_enabled | default(true) | bool else 'stopped' }}"
 
 # The helper key is pinned only by a reviewed hardening, which supplies the exact record (sftp_keys.py). Any other run
 # leaves root's key files alone.

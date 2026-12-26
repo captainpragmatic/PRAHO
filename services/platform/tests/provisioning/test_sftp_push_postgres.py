@@ -75,7 +75,7 @@ class SftpPushPostgreSQLTests(TransactionTestCase):
                     "status": "ok",
                     "applied_generation": newer.generation,
                     "digest": sftp_push._helper_digest(newer.generation, newer.accounts),
-                    "listener": "disabled",
+                    "listener": "active",
                 }
             )
 

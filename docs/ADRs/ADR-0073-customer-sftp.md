@@ -61,6 +61,11 @@ Every start and reload first runs `praho-sftp-allow check --include`: the includ
 canonical one-token lines, and no drift may be recorded. The unit stops with the default control-group kill, so a
 stop ends every session. `Type=notify`: a start returns once sshd listens.
 
+Hardening enables the unit (`praho_sftp_listener_enabled`, on by default since the migration fence below exists) and
+writes `listener: true` to `/etc/praho-sftp/policy.json`; the helper starts it at the first clean apply, so a node
+hardened before its first push reports it enabled and inactive. Platform accepts a push only when the helper reports
+the listener active: stopped or disabled is a push failure the reconcile retries and the staff page shows.
+
 **The shared `/home` chroot.** Every owner is chrooted to the same `/home` and starts in its own home. Isolation comes
 from the modes ADR-0078 already keeps: `/home` is 0711 root:root and every home is 0750 owned by its account, so an
 owner can't list `/` or open another home. The node check stops the listener when any entry under `/home` gains
@@ -129,8 +134,10 @@ empty list: access fails closed and the reconcile retries.
 
 - **Migrations (both contracts):** after the migration state commits and before the write barrier or the legacy
   disable, Platform pushes the source without the account and ends its sessions; it accepts only "applied ≥ mine, and
-  the account absent". The node barrier records a fenced marker and refuses to report itself held while the owner is
-  still allowed or a session survives.
+  the account absent". The node barrier records a durable fenced marker before `disable-domain` and ends the owner's
+  listener sessions through the helper's `drop-user`; it refuses to report itself held without the marker, while the
+  helper's applied list still names the owner, while the loaded sets differ from what the remaining users grant, or
+  while any process of the owner survives. A node without the helper keeps the earlier barrier.
 - **Restores:** the same synchronous fence runs before the destructive dispatch; a refusal fails the job, an uncertain
   outcome parks it.
 - **Component moves:** the source is fenced the same way before the read-only bind.

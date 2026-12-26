@@ -4,7 +4,7 @@
 Uploaded and run by provider_vm.py's sftp-tier action on a node already hardened with a v4 profile through the
 reviewed flow. Each phase prints one JSON object; the caller reboots between "initial" and "reboot".
 
-  initial   the hardened state; then, with the listener on for this phase only, real password logins from the VM's
+  initial   the hardened state (the listener enabled); then real password logins from the VM's
             own public addresses: the UsePAM-no matrix (correct, wrong, disabled, expired and removed accounts, each
             refusal a password refusal), no user@UID.service or `systemd --user` and no planted user unit (with a
             positive control under a real user manager), a delayed pre-authentication login drained by a restrictive
@@ -17,7 +17,10 @@ reviewed flow. Each phase prints one JSON object; the caller reboots between "in
             simulated exactly when the node is, and its decision when enforcing, then revoked); then 12 failed 2222
             logins, each refused at authentication, raise no alert and no decision.
 
-The listener runs only inside a phase and is stopped after it, with the policy as hardening wrote it. Test domains
+The listener is on, as hardening leaves a v4 node; a phase never changes the policy. The tier pushes its own
+generations through the helper, so nothing else may push meanwhile: run no Platform qcluster (the SFTP reconcile)
+against this node during the tier. A generation that moves under the tier is reported as INCONCLUSIVE, not as a
+pass or a failure. Test domains
 are registered before they exist and removed strictly after a successful phase (best-effort after a failed one,
 when the operator destroys the VM anyway). Nothing here installs a package.
 """
@@ -89,6 +92,10 @@ def public_addresses() -> tuple[str, str | None]:
     return v4, v6
 
 
+class InconclusiveError(AssertionError):
+    """Another writer moved the helper's generation during the tier: the run proves nothing either way."""
+
+
 def apply(generation: int, *accounts: dict[str, Any]) -> dict[str, Any]:
     payload = json.dumps({"mode": "apply", "schema": 1, "generation": generation, "accounts": list(accounts)})
     completed = run(HELPER, stdin=payload, check=False)
@@ -96,6 +103,8 @@ def apply(generation: int, *accounts: dict[str, Any]) -> dict[str, Any]:
     if completed.returncode or len(lines) != 1:
         raise AssertionError(f"helper apply uncertain: {completed.stderr.strip()}")
     receipt = json.loads(base64.b64decode(lines[0].split("=", 1)[1]))
+    if receipt.get("status") in {"stale_generation", "generation_conflict"}:
+        raise InconclusiveError(f"INCONCLUSIVE: the helper's generation moved under the tier (a Platform push?): {receipt}")
     if (receipt.get("status"), receipt.get("applied_generation")) != ("ok", generation):
         raise AssertionError(f"helper apply refused: {receipt}")
     return receipt
@@ -267,30 +276,24 @@ def processes_of(uid: int) -> list[str]:
 
 @contextmanager
 def listener_on() -> Iterator[None]:
-    """The listener for this phase only; afterwards the policy is hardening's again and the unit is down."""
-    saved = POLICY.read_text()
-    POLICY.write_text(json.dumps({**json.loads(saved), "listener": True}) + "\n")
-    try:
-        yield
-    finally:
-        try:
-            POLICY.write_text(saved)
-        finally:
-            run("systemctl", "stop", "sshd-sftp.service", check=False)
-            if unit("sshd-sftp.service")[1] not in {"inactive", "failed"} or listening():
-                raise AssertionError("the listener is still running after the phase")
+    """The listener as hardening left it: on. A phase checks that and leaves the policy alone."""
+    if json.loads(POLICY.read_text()).get("listener") is not True:
+        raise AssertionError("hardening left the listener off: a v4 node has it on")
+    yield
 
 
 def hardened_state() -> dict[str, object]:
     states = {name: unit(name) for name in ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")}
-    if states != {
-        "sshd-sftp.service": ("disabled", "inactive"),
+    # Enabled; praho-sftp-allow starts it at the first clean apply, so before any push it is still inactive.
+    if states["sshd-sftp.service"] not in {("enabled", "active"), ("enabled", "inactive")} or {
+        name: state for name, state in states.items() if name != "sshd-sftp.service"
+    } != {
         "praho-sftp-firewall.service": ("enabled", "active"),
         "praho-sftp-check.timer": ("enabled", "active"),
     }:
         raise AssertionError(f"SFTP units are not in their hardened states: {states}")
-    if listening():
-        raise AssertionError("something listens on 2222 before the listener is turned on")
+    if states["sshd-sftp.service"][1] == "inactive" and listening():
+        raise AssertionError("something other than the listener listens on 2222")
     run(HELPER, "check", "--table")
     config = dict(line.split("=", 1) for line in Path("/etc/webmin/virtual-server/config").read_text().splitlines() if "=" in line)
     home = os.stat("/home")
@@ -593,8 +596,8 @@ def reboot() -> dict[str, object]:
         evidence["boot_order"] = {"praho_sftp_firewall_active": firewall, "ufw_starting": ufw, "before": sorted(before)}
         if not firewall or not ufw or firewall > ufw or not {"ufw.service", "sshd-sftp.service"} <= set(before):
             raise AssertionError(f"the SFTP table did not load before UFW and the listener: {evidence['boot_order']}")
-        if unit("sshd-sftp.service") != ("disabled", "inactive"):
-            raise AssertionError("the listener came back by itself after the reboot")
+        if unit("sshd-sftp.service") != ("enabled", "active") or not listening():
+            raise AssertionError("the listener did not come back after the reboot, behind the table")
         if unit("praho-sftp-check.timer")[1] != "active":
             raise AssertionError("the minute check did not come back after the reboot")
         run(HELPER, "check", "--table")

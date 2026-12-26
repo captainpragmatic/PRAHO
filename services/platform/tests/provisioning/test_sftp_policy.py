@@ -100,7 +100,7 @@ class NodeTests(SimpleTestCase):
 
     def test_each_part_of_the_state_is_checked(self) -> None:
         files = dict(sftp_policy.shipped_digests(), **{"/etc/ssh/sshd_config_sftp": "0" * 64})
-        units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": ["enabled", "active"]})
+        units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": ["disabled", "inactive"]})
         listener = dict(sftp_policy.STATIC_LISTENER, usepam=["yes"])
         other = {"fingerprint": sftp_keys.fingerprint(OTHER), "helper": False, "options_sha256": ""}
         cases: list[tuple[str, dict[str, Any], str]] = [
@@ -209,3 +209,18 @@ class FirewallGateTests(SimpleTestCase):
             )
         network.assert_called_once_with([], V4, required=True)
         node.assert_called_once_with([], V4, required=True, expected_helper_line=LINE)
+
+
+class ListenerOnTests(SimpleTestCase):
+    """Commit 4 turns the listener on: v4 nodes must report it enabled (#787, plan 4.3)."""
+
+    def test_the_listener_is_enabled_active_after_a_push_or_inactive_before_the_first(self) -> None:
+        for state in (["enabled", "active"], ["enabled", "inactive"]):
+            with self.subTest(state=state):
+                units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": state})
+                sftp_policy.verify_sftp_node(node_rows(**{sftp_policy.UNITS_TAG: units}), V4, required=False)
+        for state in (["disabled", "inactive"], ["disabled", "active"], ["enabled", "failed"]):
+            with self.subTest(state=state):
+                units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": state})
+                with self.assertRaisesMessage(ValidationError, "reviewed states"):
+                    sftp_policy.verify_sftp_node(node_rows(**{sftp_policy.UNITS_TAG: units}), V4, required=False)

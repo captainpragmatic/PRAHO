@@ -12308,15 +12308,19 @@ msgstr "Nodul a aplicat lista %(generation)s la %(applied)s."
 msgid "The node has not confirmed a list yet."
 msgstr "Nodul nu a confirmat încă nicio listă."
 
-msgid "Remove this network? The account's open SFTP sessions end once the node applies the change."
-msgstr "Eliminați această rețea? Sesiunile SFTP deschise ale contului se încheie după ce nodul aplică modificarea."
+msgid "Remove this network? If the node already applied it, the account's open SFTP sessions end when the node applies the change."
+msgstr "Eliminați această rețea? Dacă nodul a aplicat-o deja, sesiunile SFTP deschise ale contului se încheie când nodul aplică modificarea."
+
+#, python-format
+msgid "%(network)s removed. This node has no customer SFTP, so nothing changes on it."
+msgstr "%(network)s a fost eliminată. Acest nod nu are SFTP pentru clienți, deci nimic nu se schimbă pe el."
 
 msgid "The node left this account out of its list"
 msgstr "Nodul a lăsat acest cont în afara listei sale"
 
 #, python-format
-msgid "The node did not accept this account (reason: %(reason)s). Its networks have no effect until a tenant check records the account's owner again."
-msgstr "Nodul nu a acceptat acest cont (motiv: %(reason)s). Rețelele sale nu au efect până când o verificare a izolării înregistrează din nou proprietarul contului."
+msgid "The node did not accept this account (reason: %(reason)s). Its networks have no effect until a later push is accepted."
+msgstr "Nodul nu a acceptat acest cont (motiv: %(reason)s). Rețelele sale nu au efect până când o trimitere ulterioară este acceptată."
 
 msgid "No networks are allowed for SFTP."
 msgstr "Nicio rețea nu este permisă pentru SFTP."

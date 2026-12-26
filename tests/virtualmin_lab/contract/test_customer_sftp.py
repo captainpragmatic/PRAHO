@@ -1,7 +1,7 @@
 """Customer SFTP on a real Virtualmin node (#787, ADR-0073): the node parts of the first change.
 
-The node is hardened with `virtualmin-web-only-v4+lab-v1`. The listener stays installed disabled outside the one
-test that starts it, which turns it off again whatever happens (the migration fence turns it on for good). Clients
+The node is hardened with `virtualmin-web-only-v4+lab-v1`, which leaves the listener enabled (the migration fence
+guards it); the helper starts it at the first clean apply, behind a table that rejects every unlisted source. Clients
 are the other lab node and the node itself; every claim about who may log in is a real password login.
 """
 
@@ -167,28 +167,21 @@ def login(
 
 @contextmanager
 def listener_on(lab: Lab) -> Iterator[None]:
-    """The listener for one test only: the policy turns it on, and both go back off afterwards."""
-    saved = lab.exec("cat", POLICY)
-    lab.exec("sh", "-c", f"""printf '%s\\n' '{json.dumps({"allow_private": True, "listener": True})}' > {POLICY}""")
-    try:
-        yield
-    finally:
-        try:
-            lab.exec("sh", "-c", f"printf '%s' '{saved}' > {POLICY}")
-        finally:
-            lab.exec("systemctl", "stop", "sshd-sftp.service")
-            assert unit_state(lab, "sshd-sftp.service")[1] in {"inactive", "failed"}
-            assert not listening_on_2222(lab)
+    """The listener as hardening leaves it: on. A test checks that and leaves the policy alone."""
+    assert json.loads(lab.exec("cat", POLICY)) == {"allow_private": True, "listener": True}
+    yield
 
 
-def test_v4_hardening_installs_the_listener_disabled_behind_a_rejecting_table(lab: Lab) -> None:
+def test_v4_hardening_enables_the_listener_behind_a_rejecting_table(lab: Lab) -> None:
     harden_v4(lab)
-    assert unit_state(lab, "sshd-sftp.service") == ("disabled", "inactive")
-    assert not listening_on_2222(lab)
+    # Enabled; started by the helper at the first clean apply, so inactive until then.
+    enabled, active = unit_state(lab, "sshd-sftp.service")
+    assert (enabled, active in {"active", "inactive"}) == ("enabled", True)
+    assert active == "active" or not listening_on_2222(lab)
     assert unit_state(lab, "praho-sftp-firewall.service") == ("enabled", "active")
     assert unit_state(lab, "praho-sftp-check.timer") == ("enabled", "active")
     lab.exec(HELPER, "check", "--table")  # exits 0 only for the exact reviewed table and the applied members
-    assert json.loads(lab.exec("cat", POLICY)) == {"allow_private": True, "listener": False}
+    assert json.loads(lab.exec("cat", POLICY)) == {"allow_private": True, "listener": True}
     # A repeat hardening changes nothing it owns.
     digest = lab.exec("sha256sum", "/etc/ssh/sshd_config_sftp", "/usr/local/lib/praho/sftp/table.nft")
     harden_v4(lab)

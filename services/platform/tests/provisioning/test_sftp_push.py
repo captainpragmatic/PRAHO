@@ -222,7 +222,7 @@ def receipt(plan_accounts: list[dict[str, Any]], generation: int, **fields: Any)
         "generation": generation,
         "applied_generation": generation,
         "digest": sftp_push._helper_digest(generation, plan_accounts),
-        "listener": "disabled",
+        "listener": "active",
         "omitted": [],
         **fields,
     }

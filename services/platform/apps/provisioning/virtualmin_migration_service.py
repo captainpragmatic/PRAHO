@@ -835,6 +835,22 @@ class VirtualminMigrationService:
             return Err(variables.unwrap_err(), retriability=retriability_of(variables))
         return run_barrier(server or migration.source_server, variables.unwrap())
 
+    def _sftp_fence(self, migration: VirtualminMigration, token: UUID) -> bool:
+        """Customer SFTP off the account on the source, confirmed, before the barrier or the disable (#787, 4.1).
+
+        The quiescing migration already keeps the account off every list built for its source, so a resync
+        during the fence keeps it out. The node must confirm a list without the account (its own generation or
+        a later one) and that the owner's sessions ended; anything else aborts before anything is disabled. A
+        source without customer SFTP has nothing to fence.
+        """
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(migration.account, migration.source_server)
+        if fenced.is_err():
+            self._abort(migration, token, DefiniteMigrationFailureError(f"SFTP fence: {fenced.unwrap_err()}"))
+            return False
+        return True
+
     def _barrier_quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
         """Contract step 2 on a cutover: persist the record, apply the fence, verify it holds."""
         state = migration.barrier_state or {}
@@ -916,6 +932,8 @@ class VirtualminMigrationService:
         self._store_barrier_state(migration, token, {**state, "release": result.payload})
 
     def _quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
+        if not self._sftp_fence(migration, token):
+            return
         if migration.contract == VirtualminMigration.Contract.CUTOVER:
             self._barrier_quiesce(migration, token)
             return

@@ -23,7 +23,7 @@
 
   {% if omitted_reason %}
     {% trans "The node left this account out of its list" as omitted_title %}
-    {% blocktrans asvar omitted_text with reason=omitted_reason %}The node did not accept this account (reason: {{ reason }}). Its networks have no effect until a tenant check records the account's owner again.{% endblocktrans %}
+    {% blocktrans asvar omitted_text with reason=omitted_reason %}The node did not accept this account (reason: {{ reason }}). Its networks have no effect until a later push is accepted.{% endblocktrans %}
     {% alert omitted_text variant="error" title=omitted_title %}
   {% endif %}
 
@@ -60,7 +60,7 @@
               {% if entry.expires_at <= now %}{% trans "Expired" as expired_label %}{% badge expired_label variant="secondary" %}{% elif not node_has_sftp %}{% trans "Inactive" as inactive_label %}{% badge inactive_label variant="secondary" %}{% endif %}
             </td>
             <td class="py-2 text-right">
-              <form method="post" action="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-post="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-target="body" hx-confirm="{% trans "Remove this network? The account's open SFTP sessions end once the node applies the change." %}">
+              <form method="post" action="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-post="{% url 'provisioning:sftp_access_remove' account.pk entry.pk %}" hx-target="body" hx-confirm="{% trans "Remove this network? If the node already applied it, the account's open SFTP sessions end when the node applies the change." %}">
                 {% csrf_token %}
                 {% trans "Remove" as remove_label %}{% button remove_label type="submit" variant="danger" size="sm" %}
               </form>
