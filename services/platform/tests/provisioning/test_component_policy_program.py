@@ -23,7 +23,9 @@ sub called { open(my $l, '>>', "$root/calls") or die; print $l "@_\n"; close $l;
 sub lock_domain {}
 sub unlock_domain {}
 sub get_domain { return read_kv("$root/domain"); }
-sub save_domain { write_kv("$root/domain", $_[0]); return 1; }
+# save-fail-<n>: the n-th save is lost (returns false); every save is also kept as saved-<n>.
+our $saves = 0;
+sub save_domain { $saves++; return 0 if -e "$root/save-fail-$saves"; write_kv("$root/domain", $_[0]); write_kv("$root/saved-$saves", $_[0]); return 1; }
 our $usermodule = 'useradmin';
 sub require_useradmin {}
 sub foreign_call { return ({ user => 'customer', pass => (-e "$root/owner-locked" ? '!$6$live' : '$6$live') }); }
@@ -286,3 +288,15 @@ class ComponentPolicyProgramTests(SimpleTestCase):
         self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
         self.assertEqual(self.domain_record()["disabled"], "web")
         self.assertTrue((self.root / "post-actions").exists())
+
+    def test_the_owner_checkpoint_never_lists_a_vhost_that_still_serves(self) -> None:
+        # A stopped enable reopened ssl and the owner while the record lists everything. The owner locks and its
+        # checkpoint is saved; ssl then fails and the final save is lost. The record left behind must not claim ssl.
+        self.write_domain(disabled="ssl,unix,web", ssl="1")
+        self.vhost_disabled("80")
+        (self.root / "disable-fail-ssl").write_text("")
+        (self.root / "save-fail-2").write_text("")
+        result = self.disable()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), ["disable_unix", "disable_ssl"])
+        self.assertEqual(self.domain_record()["disabled"], "unix,web")

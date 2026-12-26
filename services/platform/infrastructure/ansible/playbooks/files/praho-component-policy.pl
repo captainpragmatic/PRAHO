@@ -62,6 +62,9 @@ if ($p->{'enabled'}) {
         # A feature whose disable fails is never listed; the others are still disabled, and the failure is reported
         # after their progress is saved and applied.
         my @failed;
+        # A vhost that serves is not disabled, whatever the record lists: no save, the owner's checkpoint included,
+        # names it until its disable succeeds.
+        delete $listed{$_} for grep { $serving{$_} } keys %serving;
         if ($d->{'unix'}) {
             my $locked = !$open;
             if ($open) {
