@@ -158,6 +158,14 @@ class HelperKeyPlaybookTests(SimpleTestCase):
         self.assertLess(table, names.index("Converge the reviewed host firewall"))
         self.assertIn("praho_profiles_customer_sftp", tasks[table]["when"])
 
+    def test_the_tunnel_identity_home_is_closed_before_the_listener_can_start(self) -> None:
+        role = yaml.safe_load((PLAYBOOKS / "virtualmin_customer_sftp.yml").read_text())
+        names = [task.get("name") for task in role]
+        closing = names.index("Close the Webmin tunnel identity's home to the owners sharing the /home chroot")
+        task = role[closing]["ansible.builtin.file"]
+        self.assertEqual((task["path"], task["mode"]), ("/home/praho-webmin-tunnel", "0700"))
+        self.assertLess(closing, names.index("Enable the listener"))
+
     def test_the_listener_is_on_by_default_now_that_the_barrier_fences_it(self) -> None:
         table = yaml.safe_load((PLAYBOOKS / "virtualmin_customer_sftp_table.yml").read_text())
         (policy,) = [task for task in table if task.get("name") == "Write the SFTP allowlist policy"]
