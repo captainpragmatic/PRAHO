@@ -2,6 +2,7 @@
 # Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
 #
 #   praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
+#   praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>
 #
 # --generated says the playbook made the id up (no praho_run_id was given); --explicit (the default) says it was given.
 # before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
@@ -12,6 +13,12 @@
 #            and the call exits 0 with the record left open for later commits to name.
 # baseline   commits the etckeeper role's own changes on a host with no bracketing playbook.
 # bootstrap  on the run that installs etckeeper: commits the run's changes so far, then opens the record.
+# panel      one Virtualmin post-change hook, recorded later by the panel runner: commits the whole tree as
+#            "virtualmin: after <action> <domain> (every /etc change since <previous commit>)". It names what triggered
+#            the commit, never what is in it: another writer may have committed the hook's change already. <action>
+#            and <domain> are the hook's raw VIRTUALSERVER_ACTION and VIRTUALSERVER_DOM, checked here; anything else
+#            is "unknown". "captured" means this event was already recorded (its trailer is in a commit). Every
+#            result but "deferred" leaves a completion record, panel/done/<event id>, for the runner.
 #
 # Every call appends a boundary (HEAD and result) to the journal, committed or not, so a run's change set is
 # <before head>..<after head> even when apt hooks or the daily timer made the commits in between. Other open runs are
@@ -58,13 +65,43 @@ while :; do
 	esac
 	shift
 done
-[ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>"
-mode=$1
-playbook=$2
-run=$3
+if [ "${1:-}" = panel ]; then
+	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>"
+	mode=panel
+	playbook=virtualmin
+	run=$4
+	panel_epoch=$5
+	case "$panel_epoch" in
+	'' | *[!0-9]*) die "invalid event time" ;;
+	esac
+	[ "${#panel_epoch}" -le 12 ] || die "invalid event time"
+	# Virtualmin's action (CREATE_DOMAIN, SSL_DOMAIN, ...) in its command-line form.
+	panel_action=unknown
+	case "$2" in
+	'' | [!A-Z]* | *[!A-Z_]*) ;;
+	*) [ "${#2}" -gt 32 ] || panel_action=$(printf '%s' "$2" | tr 'A-Z_' 'a-z-') ;;
+	esac
+	# The domain rule Platform validates with: lowercase labels of up to 63 bytes, 253 bytes in all. The characters are
+	# checked first, so grep's line matching never sees a newline.
+	panel_domain=unknown
+	case "$3" in
+	'' | *[!a-z0-9.-]*) ;;
+	*)
+		if [ "${#3}" -le 253 ] &&
+			printf '%s\n' "$3" | grep -Eqx '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*'; then
+			panel_domain=$3
+		fi
+		;;
+	esac
+else
+	[ "$#" -eq 3 ] || die "usage: praho-etckeeper-commit [--generated|--explicit] before|after|baseline|bootstrap <playbook> <run id>"
+	mode=$1
+	playbook=$2
+	run=$3
+fi
 
 case "$mode" in
-before | after | baseline | bootstrap) ;;
+before | after | baseline | bootstrap | panel) ;;
 *) die "unknown mode" ;;
 esac
 case "$playbook" in
@@ -208,6 +245,45 @@ commit() {
 	fi
 }
 
+utc() {
+	perl -MPOSIX -e 'print POSIX::strftime(shift, gmtime(shift))' "$1" "$2"
+}
+
+# This event is already in a commit: the runner died after recording it, before retiring its claim. Timestamps never
+# decide this: a writer can stage before the hook and commit after it.
+panel_captured() {
+	[ -n "$(git -C "$ETC" log -n 200 -E --grep="^PRAHO-Panel-Event: ${run}\$" --format=%H 2>/dev/null)" ]
+}
+
+panel_done() {
+	mkdir -p "$STATE/panel/done"
+	printf '%s %s\n' "$now" "$1" >"$STATE/panel/done/$run.tmp"
+	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run"
+}
+
+# The subject never exceeds the 100 characters the drift explainer shows, and its qualifier always survives: a long
+# domain is shortened here, and stays whole in the body.
+panel_message() {
+	since="the start of this history"
+	head_time=$(git -C "$ETC" log -1 --format=%ct 2>/dev/null) || head_time=""
+	[ -z "$head_time" ] || since=$(utc '%Y-%m-%dT%H:%MZ' "$head_time")
+	qualifier="(every /etc change since $since)"
+	subject="virtualmin: after $panel_action $panel_domain $qualifier"
+	if [ "${#subject}" -gt 100 ]; then
+		room=$((100 - ${#subject} + ${#panel_domain} - 3))
+		[ "$room" -ge 1 ] || room=1
+		subject="virtualmin: after $panel_action $(printf '%s' "$panel_domain" | cut -c "1-$room")... $qualifier"
+	fi
+	earlier=""
+	if [ -n "$head_time" ] && [ "$head_time" -ge "$panel_epoch" ]; then
+		earlier=" A commit made after the hook may already hold its change."
+	fi
+	printf '%s\n\n%s\n%s\n\n%s\n' "$subject" \
+		"Virtualmin's post-change hook ran for $panel_action $panel_domain at $(utc '%Y-%m-%dT%H:%M:%SZ' "$panel_epoch")." \
+		"This commit holds every /etc change since $since, not only Virtualmin's.$earlier Work Virtualmin did after its hook lands in a later commit." \
+		"PRAHO-Panel-Event: $run"
+}
+
 open_record() {
 	printf 'playbook=%s\nrun=%s\nstarted=%s\nhead=%s\n' "$playbook" "$run" "$now" "$(head_sha)" >"$record.tmp"
 	mv -f "$record.tmp" "$record"
@@ -264,6 +340,18 @@ baseline)
 	elif dirty; then
 		result=$(commit "praho: $playbook $run")
 	fi
+	;;
+panel)
+	if panel_captured; then
+		result=captured
+	elif writer_busy; then
+		result=deferred
+	elif dirty; then
+		result=$(commit "$(panel_message)")
+	else
+		close_deferred
+	fi
+	[ "$result" = deferred ] || panel_done "$result"
 	;;
 bootstrap)
 	if [ -e "$record" ]; then
