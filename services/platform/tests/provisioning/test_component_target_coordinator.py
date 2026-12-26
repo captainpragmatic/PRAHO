@@ -710,6 +710,49 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         self.assertEqual([call.kwargs["enabled"] for call in sql.reconcile_policy.call_args_list], [True, False])
         self.assertIs(target.journal.read()["enabled"], False)
 
+    def test_containment_disables_a_target_whose_enable_stopped_after_unlocking_the_owner(self):
+        # Virtualmin's enable-domain died after enable_unix restored the owner's password and shell but before it
+        # saved the domain record, which still says unix,web: the containment must still run the native disable, and
+        # the target counts as contained only once its owner is locked again.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        self.enterContext(patch.object(target, "_sql"))
+
+        def native_policy(_state, enabled):
+            if enabled:
+                self.shadow.return_value = "customer:$6$restored:19000:0:99999:7:::\n"
+                raise ValueError("Current native component policy is uncertain; preserve its exact identity")
+            self.shadow.return_value = "customer:!$6$restored:19000:0:99999:7:::\n"
+            self.command("disable-domain", [])
+
+        policy = self.enterContext(patch.object(target, "_policy_native", side_effect=native_policy))
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            target.reconcile_policy(enabled=True)
+        self.assertEqual(self.fields["disabled"], "unix,web")
+        self.assertEqual(target.reconcile_policy(enabled=False)["phase"], "active")
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [True, False])
+        self.assertTrue(self.shadow.return_value.split(":")[1].startswith("!"))
+
+    def test_a_contained_target_whose_owner_is_still_unlocked_is_never_reported_contained(self):
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=True)
+            target.journal.write(state)
+        self.fields["disabled"] = ""
+        self.enterContext(patch.object(target, "_sql"))
+        # A disable that leaves the owner's login open (the record says disabled, the shadow does not).
+        self.enterContext(
+            patch.object(target, "_policy_native", side_effect=lambda _state, enabled: self.command("disable-domain", []))
+        )
+        self.shadow.return_value = "customer:$6$restored:19000:0:99999:7:::\n"
+        with self.assertRaisesRegex(ValueError, "owner login"):
+            target.reconcile_policy(enabled=False)
+
     def test_an_interrupted_disable_is_finished_before_any_enable(self):
         target = self.activation_target()
         with target.journal.locked():

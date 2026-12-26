@@ -565,10 +565,17 @@ class TargetCoordinator:
         self._web(state).release_after_native_change(state["activation_web_sha256"])
         self._pair("release", state)
 
+    def _owner_locked(self) -> bool:
+        shadow = archives.source.inspection._command(["/usr/bin/getent", "shadow", self.owner]).strip().split(":")
+        return len(shadow) > 1 and shadow[1].startswith(("!", "*"))
+
     def _active(self, state: dict[str, Any], private: dict[str, Any]) -> dict[str, Any]:
         fields = self._domain(state, held=not state["enabled"])
         if bool(fields.get("disabled")) is state["enabled"]:
             raise ValueError("The active component target policy changed")
+        if not state["enabled"] and not self._owner_locked():
+            # Contained means the owner cannot log in, whatever the domain record says.
+            raise ValueError("The contained component target's owner login is not locked")
         if self.manifest["databases"]:
             self._sql(state, private).verify(active=True)
         return {"operation_id": self.operation, "target_domain_id": state["target_domain_id"], "phase": "active"}
@@ -678,7 +685,10 @@ class TargetCoordinator:
             private = archives.read_component_archive(self.archive, self.checksum, self.operation, self.manifest)
             state.update(phase="policy_changing", policy_enabled=enabled)
             self.journal.write(state)
-            if bool(fields.get("disabled")) is enabled:
+            # A disable also runs when the record already says disabled but the owner's login is open: an enable that
+            # stopped after enable_unix restored the password and shell, before it saved the record. A still-locked
+            # owner is never disabled again (that would save the lock string as the password to restore).
+            if bool(fields.get("disabled")) is enabled or (not enabled and not self._owner_locked()):
                 self._policy_native(state, enabled=enabled)
             if self.manifest["databases"]:
                 self._sql(state, private).reconcile_policy(enabled=enabled)
