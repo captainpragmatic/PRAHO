@@ -314,3 +314,71 @@ def test_the_explainer_names_a_bracketed_runs_commits_and_its_journal_boundary(s
     sh(container, f"echo guard > /etc/{probe}")
     assert sh(container, "git -C /etc status --porcelain") == status
     assert sh(container, "test -e /etc/.git/index.lock && echo held || true").strip() == ""
+
+
+DISPATCHER = ROOT / "services/platform/infrastructure/ansible/playbooks/files/praho-usage-hook"
+
+
+def hook(container: str, action: str, domain: str) -> None:
+    """Virtualmin's post-change call: the shipped dispatcher with the hook's environment, as made_changes() runs it."""
+    ran = docker(
+        "exec", "-e", f"VIRTUALSERVER_ACTION={action}", "-e", f"VIRTUALSERVER_DOM={domain}", container,
+        "/bin/sh", "-c", "(/usr/local/libexec/praho-usage-hook) 2>&1 </dev/null", check=False,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def settled(container: str, count: int) -> list[str]:
+    """Waits until the unit has recorded `count` panel events and its queue is empty; returns their journal lines."""
+    script = (
+        "for i in $(seq 1 60); do"
+        f" [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/journal 2>/dev/null)\" -ge {count} ]"
+        " && [ -z \"$(ls -A /var/lib/praho-etckeeper/panel/pending /var/lib/praho-etckeeper/panel/processing)\" ]"
+        " && ! systemctl is-active -q praho-etckeeper-panel.service && break; sleep 1; done"
+    )
+    sh(container, script)
+    return [line for line in sh(container, "cat /var/lib/praho-etckeeper/journal").splitlines() if " panel virtualmin " in line]
+
+
+def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_target: str) -> None:
+    container = ssh_target
+    prepare(container)
+    assert play(container, role(), "r1").returncode == 0
+    for unit in ("praho-etckeeper-panel.path", "praho-etckeeper-panel.timer"):
+        assert sh(container, f"systemctl is-enabled {unit}").strip() == "enabled", unit
+        assert sh(container, f"systemctl is-active {unit}").strip() == "active", unit
+    sh(container, "mkdir -p /usr/local/libexec")
+    docker("cp", str(DISPATCHER), f"{container}:/usr/local/libexec/praho-usage-hook")
+    sh(container, "chmod 0700 /usr/local/libexec/praho-usage-hook")
+
+    # One change, one hook: the path unit wakes the runner, which records it under the hook's name.
+    sh(container, "echo 'written by Virtualmin' > /etc/praho-panel-probe.conf")
+    hook(container, "CREATE_DOMAIN", "example.com")
+    [line] = settled(container, 1)
+    assert line.endswith("result=committed"), line
+    subject = subjects(container)[0]
+    assert subject.startswith("virtualmin: after create-domain example.com (every /etc change since "), subject
+    assert "praho-panel-probe.conf" in sh(container, "git -C /etc show --name-only --format= HEAD").split()
+    assert sh(container, "git -C /etc status --porcelain") == ""
+
+    # An open PRAHO run is named in the panel commit, as in every other commit made while it is open.
+    sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit before virtualmin_harden.yml open1")
+    sh(container, "echo 'second change' >> /etc/praho-panel-probe.conf")
+    hook(container, "MODIFY_DOMAIN", "example.com")
+    settled(container, 2)
+    body = sh(container, "git -C /etc log -1 --format=%B")
+    assert "Open PRAHO runs, whose changes may be in this commit:\nopen1 virtualmin_harden.yml since " in body, body
+    sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit after virtualmin_harden.yml open1")
+
+    # A burst of separate hooks never trips a start limit: every one is recorded, oldest first, and the unit is not
+    # left failed.
+    for number in range(1, 9):
+        sh(container, f"echo {number} > /etc/praho-burst-{number}.conf")
+        hook(container, "CREATE_DOMAIN", f"burst{number}.example")
+    lines = settled(container, 10)
+    assert len(lines) == 10
+    assert all(line.split("result=")[1] in {"committed", "clean"} for line in lines[2:]), lines
+    assert sh(container, "systemctl is-failed praho-etckeeper-panel.service", check=False).strip() != "failed"
+    assert sh(container, "git -C /etc status --porcelain") == ""
+    assert sh(container, "find /var/lib/praho-etckeeper/panel/deferred /var/lib/praho-etckeeper/panel/failed -mindepth 1") == ""
+    assert sh(container, "find /var/lib/praho-etckeeper/panel -perm /077") == ""
