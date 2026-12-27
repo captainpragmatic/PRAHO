@@ -159,12 +159,20 @@ head_sha() {
 	git -C "$ETC" rev-parse --verify -q HEAD || echo none
 }
 
+trim() {
+	count=$(wc -l <"$1")
+	if [ "$count" -gt "$JOURNAL_LINES" ]; then
+		tail -n "$JOURNAL_LINES" "$1" >"$1.tmp"
+		mv -f "$1.tmp" "$1"
+	fi
+}
+
 journal() {
 	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file"
-	count=$(wc -l <"$journal_file")
-	if [ "$count" -gt "$JOURNAL_LINES" ]; then
-		tail -n "$JOURNAL_LINES" "$journal_file" >"$journal_file.tmp"
-		mv -f "$journal_file.tmp" "$journal_file"
+	trim "$journal_file"
+	# A panel recording may have closed deferred runs in the run journal.
+	if [ "$journal_file" != "$STATE/journal" ] && [ -f "$STATE/journal" ]; then
+		trim "$STATE/journal"
 	fi
 }
 

@@ -391,6 +391,22 @@ def test_panel_events_never_push_a_hardening_run_out_of_the_run_journal(node: No
     assert (boundary["kind"], boundary["head"]) == ("journal", after_head)
 
 
+def test_a_panel_recording_that_closes_a_deferred_run_keeps_the_run_journal_within_its_cap(node: Node) -> None:
+    cap = {"PRAHO_ETCKEEPER_JOURNAL_LINES": "2"}
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1", **cap).returncode == 0
+    (node.etc / "managed.conf").write_text("hardened\n")
+    deferred = node.record("after", playbook="virtualmin_harden.yml", run="h1", FAKE_DAILY_STATE="active", **cap)
+    assert deferred.stdout.startswith("praho-etckeeper: deferred after"), deferred.stdout
+    git(node.etc, "add", "-A")
+    git(node.etc, "commit", "-q", "-m", "daily autocommit")
+    # The tree is clean, so the panel recording closes the deferred run in the run journal.
+    assert panel(node, **cap).stdout.startswith("praho-etckeeper: clean panel")
+    lines = node.journal()
+    assert len(lines) == 2
+    assert lines[-1].split()[1:4] == ["closed", "virtualmin_harden.yml", "h1"]
+    assert lines[-1].endswith("result=deferred-closed")
+
+
 def test_a_panel_change_is_committed_with_its_action_domain_and_the_time_of_the_previous_commit(node: Node) -> None:
     since = head_minute_utc(node)
     after_head = str(int(git(node.etc, "log", "-1", "--format=%ct").strip()) + 1)
