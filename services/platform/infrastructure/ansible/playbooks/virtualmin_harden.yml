@@ -489,9 +489,17 @@
       timeout: 15
       when: ansible_check_mode
 
+    # Only a read that returned 0 printed attribution. Over SSH the script's stderr arrives in its stdout, so a crash,
+    # a timeout or a lost connection may leave output that is not attribution: those print "unavailable".
     - name: Report the /etc commits behind the drift
       ansible.builtin.debug:
-        msg: "Drift attribution: {{ (etc_drift_attribution.stdout | default('') | trim) or 'unavailable' }}"
+        msg: >-
+          Drift attribution: {{ (etc_drift_attribution.stdout | default('') | trim)
+          if (etc_drift_attribution.rc | default(1)) == 0
+          and not (etc_drift_attribution.failed | default(false))
+          and not (etc_drift_attribution.unreachable | default(false))
+          and (etc_drift_attribution.stdout | default('') | trim)
+          else 'unavailable' }}
       when: ansible_check_mode
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.
