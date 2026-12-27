@@ -14,9 +14,13 @@ from django.utils import timezone
 from apps.infrastructure.dns_agreement import Agreement
 from apps.provisioning.virtualmin_migration_models import MigrationBridge, VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService, resolve_migration
+from apps.settings.services import SettingsService
 from tests.factories.node_security_factories import answer_tenant_verification, tenant_node
 from tests.provisioning.acme_fakes import issue_chain
 from tests.provisioning.test_component_migration_admission import ComponentAdmissionTestBase
+
+# Captured before any test patches it: the real settings read, for the test that drives a setting end to end.
+REAL_GET_SETTING = SettingsService.get_setting
 
 
 class ComponentWorkerTests(ComponentAdmissionTestBase):
@@ -1368,3 +1372,47 @@ class ComponentContractApprovedUnderEarlierWebminTests(ComponentAdmissionTestBas
         self.assertTrue(result.is_ok(), result)
         self.migration.refresh_from_db()
         self.assertEqual(self.migration.status, "completed", self.migration.error_detail)
+
+
+class ComponentAutoConvergeSettingTests(ComponentAdmissionTestBase):
+    """The setting itself, written through SettingsService, decides what a new activation records (default off)."""
+
+    KEY = "provisioning.component_auto_converge_enabled"
+
+    def setUp(self):
+        super().setUp()
+        # The migration base answers settings from a dict; this key alone is read through the real SettingsService.
+        real_get_setting = SettingsService.get_setting.side_effect
+        self.enterContext(
+            patch(
+                "apps.settings.services.SettingsService.get_setting",
+                side_effect=lambda key, default=None: (
+                    REAL_GET_SETTING(key, default) if key == self.KEY else real_get_setting(key, default)
+                ),
+            )
+        )
+        self.migration = self.start(self.approve(self.review()))
+        self.token = uuid4()
+        self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
+
+    def record_decision(self) -> object:
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        ComponentMigrationWorker()._record_activation_decision(self.migration, self.token)
+        self.migration.refresh_from_db()
+        return self.migration.barrier_state["component_target_auto_converge"]
+
+    def test_an_activation_records_auto_converge_off_by_default(self):
+        self.assertIs(self.record_decision(), False)
+
+    def test_an_activation_records_auto_converge_on_when_the_setting_is_enabled(self):
+        result = SettingsService.update_setting(
+            key="provisioning.component_auto_converge_enabled", value=True, reason="effect test"
+        )
+        self.assertTrue(result.is_ok(), result)
+        self.assertIs(self.record_decision(), True)
+
+    def test_turning_the_setting_off_again_is_what_a_new_activation_records(self):
+        SettingsService.update_setting(key="provisioning.component_auto_converge_enabled", value=True, reason="on")
+        SettingsService.update_setting(key="provisioning.component_auto_converge_enabled", value=False, reason="off")
+        self.assertIs(self.record_decision(), False)
