@@ -321,7 +321,7 @@ def test_the_runner_parses_under_python_3_10() -> None:
 def test_the_helper_is_called_with_the_event_and_its_time(panel: Panel) -> None:
     name = panel.drop(epoch=1798300000, pid=9)
     panel.run()
-    line = panel.node.journal()[-1]
+    line = panel.node.panel_journal()[-1]
     assert line.split()[1:4] == ["panel", "virtualmin", name]
     assert git(panel.node.etc, "log", "-1", "--format=%s").strip() == "Initial commit"
 

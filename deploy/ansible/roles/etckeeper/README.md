@@ -76,7 +76,8 @@ with a notice. A newer playbook therefore never aborts on an older installed hel
   committing.
 - **Open runs:** commits made while other runs are open list them in the body as possibly included.
 - **The journal:** every call appends `head=<sha> result=…` to `/var/lib/praho-etckeeper/journal`, so a run's change
-  set is `<before head>..<after head>`, including the apt and daily commits made during it.
+  set is `<before head>..<after head>`, including the apt and daily commits made during it. It keeps the newest 5,000
+  lines. Panel recordings write to `panel-journal` instead, so a busy panel never pushes a run's lines out.
 - **Other writers:** while a package run or the daily autocommit is in progress, the helper records `deferred` and
   doesn't commit. It never waits. A deferred `after` keeps its record, and the next commit made here names it, then
   closes it. When another writer commits the same changes first, the result is `raced`, not an error.
@@ -121,7 +122,7 @@ that queue exists, and never waits (ADR-0077 §7).
 ```
 ls /var/lib/praho-etckeeper/panel/{pending,processing,deferred,failed}
 journalctl -u praho-etckeeper-panel.service
-grep ' panel virtualmin ' /var/lib/praho-etckeeper/journal
+cat /var/lib/praho-etckeeper/panel-journal
 ```
 
 ## Reading the history on a host

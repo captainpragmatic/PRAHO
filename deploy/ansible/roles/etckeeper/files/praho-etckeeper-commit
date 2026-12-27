@@ -46,7 +46,11 @@ ETC=${PRAHO_ETCKEEPER_ETC:-/etc}
 STATE=${PRAHO_ETCKEEPER_STATE:-/var/lib/praho-etckeeper}
 PKGLOCK=${PRAHO_ETCKEEPER_PKGLOCK:-/var/cache/etckeeper/packagelist.pre-install}
 INDEX_WAIT=${PRAHO_ETCKEEPER_INDEX_WAIT:-10}
-JOURNAL_LINES=5000
+# Each journal keeps its newest lines. PRAHO_ETCKEEPER_JOURNAL_LINES exists for the tests.
+JOURNAL_LINES=${PRAHO_ETCKEEPER_JOURNAL_LINES:-5000}
+# Panel events keep their own journal: on a busy panel they would otherwise push the PRAHO runs' lines, which the drift
+# explainer reads as its boundary, out of the run journal.
+journal_file=$STATE/journal
 
 die() {
 	printf 'praho-etckeeper: error: %s\n' "$*" >&2
@@ -69,6 +73,7 @@ if [ "${1:-}" = panel ]; then
 	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>"
 	mode=panel
 	playbook=virtualmin
+	journal_file=$STATE/panel-journal
 	run=$4
 	panel_epoch=$5
 	case "$panel_epoch" in
@@ -155,11 +160,11 @@ head_sha() {
 }
 
 journal() {
-	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$STATE/journal"
-	count=$(wc -l <"$STATE/journal")
+	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file"
+	count=$(wc -l <"$journal_file")
 	if [ "$count" -gt "$JOURNAL_LINES" ]; then
-		tail -n "$JOURNAL_LINES" "$STATE/journal" >"$STATE/journal.tmp"
-		mv -f "$STATE/journal.tmp" "$STATE/journal"
+		tail -n "$JOURNAL_LINES" "$journal_file" >"$journal_file.tmp"
+		mv -f "$journal_file.tmp" "$journal_file"
 	fi
 }
 

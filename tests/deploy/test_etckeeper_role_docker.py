@@ -254,8 +254,9 @@ def test_the_fast_helper_tests_hold_on_ubuntu_with_the_real_tools_installed(ssh_
     for name in ("test_etckeeper_role.py", "etckeeper_1_18_23_gitignore_section.txt"):
         docker("cp", str(ROOT / "tests/deploy" / name), f"{container}:/work/repo/tests/deploy/{name}")
     playbooks = "services/platform/infrastructure/ansible/playbooks"
-    sh(container, f"mkdir -p /work/repo/{playbooks}")
-    docker("cp", str(ROOT / playbooks / "virtualmin_quota.yml"), f"{container}:/work/repo/{playbooks}/virtualmin_quota.yml")
+    sh(container, f"mkdir -p /work/repo/{playbooks}/files")
+    for name in ("virtualmin_quota.yml", "files/praho-etckeeper-explain.py"):
+        docker("cp", str(ROOT / playbooks / name), f"{container}:/work/repo/{playbooks}/{name}")
     sh(container, "/opt/controller/bin/pip install -q 'pytest==9.0.2'")
     result = docker(
         "exec", "-w", "/work/repo", container, "/opt/controller/bin/python", "-m", "pytest", "-q", "-p",
@@ -333,14 +334,14 @@ def settled(container: str, count: int) -> list[str]:
     queue = "/var/lib/praho-etckeeper/panel"
     script = (
         "for i in $(seq 1 60); do"
-        f" if [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/journal 2>/dev/null)\" -ge {count} ]"
+        f" if [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/panel-journal 2>/dev/null)\" -ge {count} ]"
         f" && [ -z \"$(find {queue}/pending {queue}/processing -mindepth 1)\" ]"
         " && [ \"$(systemctl is-active praho-etckeeper-panel.service)\" = inactive ]; then exit 0; fi; sleep 1; done;"
-        f" echo unsettled; find {queue} -mindepth 1; cat /var/lib/praho-etckeeper/journal;"
+        f" echo unsettled; find {queue} -mindepth 1; cat /var/lib/praho-etckeeper/panel-journal;"
         " systemctl status praho-etckeeper-panel.service --no-pager; exit 1"
     )
     sh(container, script)
-    return [line for line in sh(container, "cat /var/lib/praho-etckeeper/journal").splitlines() if " panel virtualmin " in line]
+    return sh(container, "cat /var/lib/praho-etckeeper/panel-journal").splitlines()
 
 
 def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_target: str) -> None:

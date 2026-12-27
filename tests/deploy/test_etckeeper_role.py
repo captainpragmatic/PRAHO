@@ -22,6 +22,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROOT / "deploy/ansible/roles/etckeeper"
 HELPER = ROLE / "files/praho-etckeeper-commit"
+EXPLAINER = ROOT / "services/platform/infrastructure/ansible/playbooks/files/praho-etckeeper-explain.py"
 CHECK = ROLE / "files/praho-etckeeper-check"
 GUARD = ROLE / "files/40praho-private-key-guard"
 SECTION = Path(__file__).with_name("etckeeper_1_18_23_gitignore_section.txt")
@@ -122,6 +123,9 @@ class Node:
 
     def journal(self) -> list[str]:
         return (self.state / "journal").read_text().splitlines()
+
+    def panel_journal(self) -> list[str]:
+        return (self.state / "panel-journal").read_text().splitlines()
 
 
 @pytest.fixture
@@ -365,6 +369,28 @@ def head_minute_utc(node: Node) -> str:
     return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(stamp))
 
 
+def test_panel_events_never_push_a_hardening_run_out_of_the_run_journal(node: Node) -> None:
+    """A busy panel must never cost the drift explainer its boundary: panel events keep their own journal."""
+    cap = {"PRAHO_ETCKEEPER_JOURNAL_LINES": "20"}
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1", **cap).returncode == 0
+    (node.etc / "managed.conf").write_text("hardened\n")
+    assert node.record("after", playbook="virtualmin_harden.yml", run="h1", **cap).returncode == 0
+    after_head = git(node.etc, "rev-parse", "HEAD").strip()
+    run_lines = node.journal()
+    # More panel events than either journal keeps.
+    for number in range(25):
+        assert panel(node, event=f"1798300000-{number}", **cap).returncode == 0
+    assert node.journal() == run_lines
+    assert len(node.panel_journal()) == 20
+    assert node.panel_journal()[-1].split()[1:4] == ["panel", "virtualmin", "1798300000-24"]
+    explained = execute(
+        [sys.executable, str(EXPLAINER), "explain", "--journal-playbook", "virtualmin_harden.yml"],
+        env={**os.environ, "PRAHO_EXPLAIN_ETC": str(node.etc), "PRAHO_EXPLAIN_JOURNAL": str(node.state / "journal")},
+    )
+    boundary = json.loads(explained.stdout)["boundary"]
+    assert (boundary["kind"], boundary["head"]) == ("journal", after_head)
+
+
 def test_a_panel_change_is_committed_with_its_action_domain_and_the_time_of_the_previous_commit(node: Node) -> None:
     since = head_minute_utc(node)
     after_head = str(int(git(node.etc, "log", "-1", "--format=%ct").strip()) + 1)
@@ -379,7 +405,7 @@ def test_a_panel_change_is_committed_with_its_action_domain_and_the_time_of_the_
     assert "Work Virtualmin did after its hook lands in a later commit." in body
     assert "may already hold" not in body
     assert f"PRAHO-Panel-Event: {EVENT}" in body
-    line = node.journal()[-1]
+    line = node.panel_journal()[-1]
     assert line.split()[1:4] == ["panel", "virtualmin", EVENT]
     assert line.endswith(f"head={git(node.etc, 'rev-parse', 'HEAD').strip()} result=committed")
     assert (node.state / "panel" / "done" / EVENT).read_text().split()[1] == "committed"
@@ -502,7 +528,7 @@ def test_a_panel_event_replayed_after_its_own_commit_is_captured(node: Node) -> 
     replay = panel(node, epoch=when)
     assert replay.stdout.startswith("praho-etckeeper: captured panel"), replay.stdout
     assert len(node.subjects()) == 2
-    assert node.journal()[-1].endswith("result=captured")
+    assert node.panel_journal()[-1].endswith("result=captured")
     assert (node.state / "panel" / "done" / EVENT).read_text().split()[1] == "captured"
 
 

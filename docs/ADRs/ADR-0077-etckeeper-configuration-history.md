@@ -253,6 +253,9 @@ else's label.
   - work Virtualmin did after its hook lands in a later commit.
 
   Open runs are named, as in every commit. The last paragraph is the trailer `PRAHO-Panel-Event: <event id>`.
+  Each recording appends a line to its own journal, `/var/lib/praho-etckeeper/panel-journal`, never to the run journal.
+  On a busy panel it would otherwise push the PRAHO runs' lines, which the drift explainer reads as its boundary, out
+  of the run journal's newest 5,000.
 - **Never held up (ADR-0078's no-hold-and-wait rule).**
   - The helper defers during a package run or etckeeper's daily commit. A deferred claim leaves the watched
     directories, and a five-minute timer queues it again. After a day it moves to `panel/failed`.
