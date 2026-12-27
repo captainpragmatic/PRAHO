@@ -257,6 +257,22 @@ class ExplainerTests(SimpleTestCase):
         self.assertEqual(_paths(result), ["hand.conf"])
         self.assertEqual(_subjects(result, "hand.conf"), ["praho: before virtualmin_harden.yml run3"])
 
+    def test_a_run_rolled_back_before_a_later_clean_run_leaves_nothing_behind(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("managed.conf", "run2\n")
+        run2 = self.node.commit("praho: virtualmin_harden.yml run2")
+        # The operator rolled the history back to the clean observation; the next run found nothing to change.
+        self.node.git("reset", "-q", "--hard", clean)
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run2} result=committed",
+            f"2026-12-25T11:59:00Z before virtualmin_harden.yml run3 head={clean} result=clean",
+            f"2026-12-25T12:00:00Z after virtualmin_harden.yml run3 head={clean} result=clean",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertEqual(_paths(result), [])
+
     def test_an_earlier_run_whose_span_overlaps_a_later_runs_span_keeps_its_own_commit_listed(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         self.node.write("first.conf", "run2\n")

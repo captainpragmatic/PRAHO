@@ -218,17 +218,22 @@ def journal_boundary(playbook: str, tip: str, review: str | None = None) -> tupl
         at, mode, name, _, sha, result = parsed[index]
         if name != playbook or result not in COMPLETED.get(mode, frozenset()) or not SHA.fullmatch(sha):
             continue
+        in_history = is_ancestor(sha, tip)
         if found is None:
-            if not is_ancestor(sha, tip):
+            if not in_history:
                 tried += 1
                 if tried >= MAX_JOURNAL_CANDIDATES:
                     break
                 continue
             found = (sha, at)
-        # Runs ending at or before the review (or in a history it is not part of) were observed by it: stop there.
-        if review is None or read >= MAX_LEFT_OUT_RUNS or not is_ancestor(review, sha):
+        # Runs ending at or before the review were observed by it: stop there.
+        if review is None or read >= MAX_LEFT_OUT_RUNS or (in_history and not is_ancestor(review, sha)):
             break
         read += 1
+        # A run rolled back since (its after head is no longer in the history) has no commit left to leave out, and
+        # its span would bring back the files the rollback discarded.
+        if not in_history:
+            continue
         span = own_span(parsed, index)
         if span is not None:
             spans.append(span)

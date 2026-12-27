@@ -180,7 +180,10 @@ the security inspector, so Platform never runs a copy left on a node.
   For each hardening run completed after the clean observation (the newest 20), only that run's own commit is left
   out: the commit `praho: virtualmin_harden.yml <run>` between the head its before-step journalled as captured and
   its after head. Every such run counts, not only the last: a later run that changed nothing has no commit of its own,
-  and an earlier run's changes stay left out. A run whose span overlaps a later run's span is not left out.
+  and an earlier run's changes stay left out. A run whose span overlaps a later run's span, or whose after head a
+  rollback removed from the history, is not left out. Inside a left-out span only the commit walk reads changes: a
+  merge made by hand during that run, whose resolution removes a file, is not listed (etckeeper and PRAHO never
+  merge).
   Every other commit in that span (a daily autocommit, an apt commit, a hand commit) stays listed. Its before-commit
   (`praho: before virtualmin_harden.yml <run>`) stays listed, so a hand edit it captured is still shown, attributed to
   the moment it was captured. Only the run's nearest opening line in the journal counts. The run hides nothing when
