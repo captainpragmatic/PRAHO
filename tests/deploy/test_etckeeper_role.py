@@ -446,6 +446,31 @@ def test_a_panel_recording_waits_while_a_praho_run_is_in_progress(node: Node) ->
     assert git(node.etc, "show", "--name-only", "--format=", "HEAD").split() == ["apache2.conf"]
 
 
+def test_a_run_record_whose_age_cannot_be_read_holds_the_panel_recording_back(node: Node) -> None:
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    failing_find = node.state.parent / "bin" / "find"
+    failing_find.write_text("#!/bin/sh\nexit 1\n")
+    failing_find.chmod(0o755)
+    (node.etc / "managed.conf").write_text("half applied by the run\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: deferred panel")
+
+
+def test_a_record_an_interrupted_retry_left_superseded_holds_no_panel_recording_back(node: Node) -> None:
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    # The same id again, interrupted by a held index lock after it set the old record aside.
+    lock = node.etc / ".git" / "index.lock"
+    lock.write_text("")
+    (node.etc / "managed.conf").write_text("x\n")
+    failed = node.record("before", playbook="virtualmin_harden.yml", run="h1", PRAHO_ETCKEEPER_INDEX_WAIT="1")
+    assert failed.returncode != 0
+    lock.unlink()
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    assert node.record("after", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    assert [path.name for path in (node.state / "runs").iterdir()] == ["h1--virtualmin_harden.yml.superseded"]
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
+
+
 def test_a_run_open_for_more_than_six_hours_died_and_holds_no_panel_recording_back(node: Node) -> None:
     assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
     old = time.time() - 7 * 3600

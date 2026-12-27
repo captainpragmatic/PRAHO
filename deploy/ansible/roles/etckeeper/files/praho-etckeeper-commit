@@ -229,15 +229,17 @@ open_runs() {
 
 # A PRAHO run in progress: its record is open, its after-commit was not deferred, and it opened in the last six hours.
 # A panel recording waits for it, so the run's half-applied changes are never committed under Virtualmin's name. A
-# deferred run's changes are complete and wait for any commit; a record older than six hours belongs to a run that
-# died. Neither holds a panel recording back.
+# deferred run's changes are complete and wait for any commit; a record a retry superseded belongs to an attempt that
+# was replaced; a record older than six hours belongs to a run that died. None of them holds a panel recording back. A
+# record whose age cannot be read counts as in progress.
 run_in_progress() {
 	for other in "$STATE"/runs/*; do
 		[ -f "$other" ] || continue
-		if grep -q '^deferred=' "$other"; then
+		if grep -q -e '^deferred=' -e '^superseded=' "$other"; then
 			continue
 		fi
-		[ -z "$(find "$other" -mmin -360 2>/dev/null)" ] || return 0
+		recent=$(find "$other" -mmin -360 2>/dev/null) || return 0
+		[ -z "$recent" ] || return 0
 	done
 	return 1
 }
