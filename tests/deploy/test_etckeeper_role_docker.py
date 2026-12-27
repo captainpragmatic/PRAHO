@@ -385,4 +385,18 @@ def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_ta
     assert sh(container, "git -C /etc status --porcelain") == ""
     queue = "/var/lib/praho-etckeeper/panel"
     assert sh(container, f"find {queue}/pending {queue}/processing {queue}/deferred {queue}/failed -mindepth 1") == ""
+
+    # The operator's previous hook runs before the change is queued: a hook that writes in two steps lands whole in
+    # the panel commit, never split across two labels.
+    sh(container, "mkdir -p /var/lib/praho/usage")
+    sh(
+        container,
+        "printf '%s' 'echo one > /etc/praho-two-step.conf; sleep 3; echo two >> /etc/praho-two-step.conf'"
+        " > /var/lib/praho/usage/previous-hook",
+    )
+    hook(container, "MODIFY_DOMAIN", "two-step.example")
+    settled(container, 11)
+    assert subjects(container)[0].startswith("virtualmin: after modify-domain two-step.example "), subjects(container)[:2]
+    assert sh(container, "git -C /etc show HEAD:praho-two-step.conf") == "one\ntwo\n"
+    assert sh(container, "git -C /etc status --porcelain") == ""
     assert sh(container, "find /var/lib/praho-etckeeper/panel -perm /077") == ""

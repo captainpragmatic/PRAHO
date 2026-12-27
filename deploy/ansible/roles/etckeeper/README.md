@@ -95,9 +95,9 @@ the record left open. `before` waits up to 10 seconds for a held `index.lock`, t
 
 ## Recording Virtualmin changes
 
-Virtualmin's post-change dispatcher (`praho-usage-hook`) writes the hook's action and domain to
-`/var/lib/praho-etckeeper/panel/pending/<epoch>-<pid>` and returns. It does this only when that queue exists, and never
-waits (ADR-0077 §7).
+Virtualmin's post-change dispatcher (`praho-usage-hook`) runs the operator's previous hook first. Then it writes the
+hook's action and domain to `/var/lib/praho-etckeeper/panel/pending/<epoch>-<pid>` and returns. It does this only when
+that queue exists, and never waits (ADR-0077 §7).
 - **The units:**
   - `praho-etckeeper-panel.path` watches `pending` and `processing`, and starts `praho-etckeeper-panel.service`
     (oneshot, no start limit, 300-second timeout).

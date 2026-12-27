@@ -236,8 +236,9 @@ else's label.
 - **The dispatcher only queues.** Virtualmin waits for its `post_command`, so the dispatcher (`praho-usage-hook`,
   extended, never replaced, ADR-0078) only writes the hook's raw action and domain to
   `/var/lib/praho-etckeeper/panel/pending/<epoch>-<pid>` and returns. It writes a temporary file, then renames it, with
-  umask 077 in a subshell. It does this only when that queue exists. It takes no lock, never waits, never changes the
-  hook's result, and always runs the operator's previous hook.
+  umask 077 in a subshell. It does this only when that queue exists. It takes no lock, never waits, and never changes the
+  hook's result. It runs the operator's previous hook first, and its exit status stays the dispatcher's, so a change
+  that hook makes lands whole in the panel commit and is never split across two labels.
 - **A root unit commits.** `praho-etckeeper-panel.path` starts the oneshot `praho-etckeeper-panel.service`, which runs
   `/usr/local/sbin/praho-etckeeper-panel`. It hands each marker to
   `praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>`, oldest first, one helper call per marker,

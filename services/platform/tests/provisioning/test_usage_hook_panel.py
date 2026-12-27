@@ -134,10 +134,28 @@ class DispatcherPanelLineTests(SimpleTestCase):
         self.assertEqual([path.name for path in self.queue.iterdir()], ["pending"])
         self.assertTrue(ran.exists())
 
-    def test_the_line_comes_after_the_tenant_line_and_before_the_previous_hook(self) -> None:
+    def test_the_change_is_queued_only_after_the_previous_hook_finished_writing(self) -> None:
+        # The runner commits as soon as a marker appears: a marker queued while the operator's hook still writes /etc
+        # would split that change across two commits.
+        seen = self.root / "seen-by-previous-hook"
+        (self.root / "usage/previous-hook").write_text(
+            f"ls -A {shlex.quote(str(self.queue / 'pending'))} > {shlex.quote(str(seen))}"
+        )
+        result = self.run_hook(VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(seen.read_text(), "")
+        self.assertEqual(len(self.markers()), 1)
+
+    def test_a_failing_previous_hook_keeps_its_exit_status_and_the_change_is_still_queued(self) -> None:
+        (self.root / "usage/previous-hook").write_text("exit 7")
+        result = self.run_hook(VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(len(self.markers()), 1)
+
+    def test_the_line_comes_after_the_tenant_line_and_the_previous_hook(self) -> None:
         text = HOOK.read_text()
         self.assertLess(text.index("mark-dirty"), text.index(QUEUE))
-        self.assertLess(text.index(QUEUE), text.index("previous-hook"))
+        self.assertLess(text.index("previous-hook"), text.index(QUEUE))
 
 
 class DispatcherPinTests(SimpleTestCase):

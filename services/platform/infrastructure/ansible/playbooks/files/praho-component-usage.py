@@ -19,7 +19,7 @@ from types import TracebackType
 from uuid import UUID
 
 METADATA_SHA256 = "e83a8dd5d4bdc9b30e81a498eb1f98c9c84965b89750c6faba160e60c2534901"
-WRAPPER_SHA256 = "19cb0ea21b8012a9e3e870a546c3ae6854defccbfe43b0b9cd3f727d016349c6"
+WRAPPER_SHA256 = "6f5ba23323354470879560e5dc145bae16198f03f02ccb913253fcad7538603c"
 # The dispatchers before the /etc history line (ADR-0077) and before the tenant baseline (ADR-0078) queued usage
 # repairs identically; nodes not yet re-hardened still run them, and their usage writes stay qualified.
 TENANT_BASELINE_WRAPPER_SHA256 = "b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc"
