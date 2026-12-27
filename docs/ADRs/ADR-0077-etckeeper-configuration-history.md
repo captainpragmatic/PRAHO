@@ -257,7 +257,11 @@ else's label.
   On a busy panel it would otherwise push the PRAHO runs' lines, which the drift explainer reads as its boundary, out
   of the run journal's newest 5,000.
 - **Never held up (ADR-0078's no-hold-and-wait rule).**
-  - The helper defers during a package run or etckeeper's daily commit. A deferred claim leaves the watched
+  - The helper defers during a package run or etckeeper's daily commit. It also defers while a PRAHO run is in
+    progress (its record open, its after-commit not deferred, opened in the last six hours), so a hook during a
+    hardening run never commits that run's half-applied changes under Virtualmin's name. A Virtualmin change made
+    while the run is open lands in the run's own commit, which the drift explainer leaves out with the run. A run
+    open longer than six hours died, and holds nothing back. A deferred claim leaves the watched
     directories, and a five-minute timer queues it again. After a day it moves to `panel/failed`.
   - The runner stops a slow helper itself after 270 seconds, inside the unit's 300-second timeout. It sends SIGTERM to
     the helper's whole process group first, then SIGKILL, and keeps the claim. It starts no claim after 180 seconds.

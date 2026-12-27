@@ -365,23 +365,33 @@ def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_ta
     assert "praho-panel-probe.conf" in sh(container, "git -C /etc show --name-only --format= HEAD").split()
     assert sh(container, "git -C /etc status --porcelain") == ""
 
-    # An open PRAHO run is named in the panel commit, as in every other commit made while it is open.
+    # A PRAHO run in progress holds the recording back, so the run's half-applied changes are never labelled as
+    # Virtualmin's. The deferred claim is recorded once the run has closed.
     sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit before virtualmin_harden.yml open1")
-    sh(container, "echo 'second change' >> /etc/praho-panel-probe.conf")
+    sh(container, "echo 'run change' >> /etc/praho-panel-probe.conf")
     hook(container, "MODIFY_DOMAIN", "example.com")
-    settled(container, 2)
-    body = sh(container, "git -C /etc log -1 --format=%B")
-    assert "Open PRAHO runs, whose changes may be in this commit:\nopen1 virtualmin_harden.yml since " in body, body
+    lines = settled(container, 2)
+    assert lines[-1].endswith("result=deferred"), lines[-1]
+    assert subjects(container)[0] == subject
     sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit after virtualmin_harden.yml open1")
+    assert subjects(container)[0] == "praho: virtualmin_harden.yml open1"
+    sh(container, "echo 'written by Virtualmin' > /etc/praho-panel-late.conf")
+    # The timer queues a deferred claim again after five minutes: age the claim instead of waiting.
+    sh(container, "touch -d '10 minutes ago' /var/lib/praho-etckeeper/panel/deferred/*")
+    sh(container, "systemctl start praho-etckeeper-panel.service")
+    lines = settled(container, 3)
+    assert lines[-1].endswith("result=committed"), lines[-1]
+    changed = sh(container, "git -C /etc show --name-only --format= HEAD").split()
+    assert "praho-panel-late.conf" in changed and "praho-panel-probe.conf" not in changed, changed
 
     # A burst of separate hooks never trips a start limit: every one is recorded, oldest first, and the unit is not
     # left failed.
     for number in range(1, 9):
         sh(container, f"echo {number} > /etc/praho-burst-{number}.conf")
         hook(container, "CREATE_DOMAIN", f"burst{number}.example")
-    lines = settled(container, 10)
-    assert len(lines) == 10
-    assert all(line.split("result=")[1] in {"committed", "clean"} for line in lines[2:]), lines
+    lines = settled(container, 11)
+    assert len(lines) == 11
+    assert all(line.split("result=")[1] in {"committed", "clean"} for line in lines[-8:]), lines
     assert sh(container, "systemctl is-failed praho-etckeeper-panel.service", check=False).strip() != "failed"
     assert sh(container, "git -C /etc status --porcelain") == ""
     queue = "/var/lib/praho-etckeeper/panel"
@@ -396,7 +406,7 @@ def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_ta
         " > /var/lib/praho/usage/previous-hook",
     )
     hook(container, "MODIFY_DOMAIN", "two-step.example")
-    settled(container, 11)
+    settled(container, 12)
     assert subjects(container)[0].startswith("virtualmin: after modify-domain two-step.example "), subjects(container)[:2]
     assert sh(container, "git -C /etc show HEAD:praho-two-step.conf") == "one\ntwo\n"
     assert sh(container, "git -C /etc status --porcelain") == ""

@@ -110,8 +110,8 @@ that queue exists, and never waits (ADR-0077 §7).
   `virtualmin: after <action> <domain> (every /etc change since <time>)` and the trailer is
   `PRAHO-Panel-Event: <event id>`. Results:
   - `committed`, `clean`, `raced`, or `captured` (the event is already recorded) retire the marker;
-  - `deferred` (a package run or the daily commit) or an error moves it to `deferred`, which the timer queues again
-    after five minutes;
+  - `deferred` (a package run, the daily commit, or a PRAHO run in progress that opened in the last six hours) or an
+    error moves it to `deferred`, which the timer queues again after five minutes;
   - a marker a day old moves to `failed`, and so does anything in the queue that is not a marker.
 - **Recorded once:** the helper writes `panel/done/<event id>` right after its commit, under the lock. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between

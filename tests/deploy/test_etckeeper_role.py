@@ -427,8 +427,39 @@ def test_a_panel_change_is_committed_with_its_action_domain_and_the_time_of_the_
     assert (node.state / "panel" / "done" / EVENT).read_text().split()[1] == "committed"
 
 
+def test_a_panel_recording_waits_while_a_praho_run_is_in_progress(node: Node) -> None:
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    (node.etc / "managed.conf").write_text("half applied by the run\n")
+    commits = len(node.subjects())
+    deferred = panel(node)
+    # The run's half-applied changes are never committed under Virtualmin's name.
+    assert deferred.stdout.startswith("praho-etckeeper: deferred panel"), deferred.stdout
+    assert len(node.subjects()) == commits
+    assert not (node.state / "panel" / "done" / EVENT).exists()
+    assert node.record("after", playbook="virtualmin_harden.yml", run="h1").stdout.startswith(
+        "praho-etckeeper: committed after"
+    )
+    # Once the run has closed, the retry commits only the change made after it.
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    retried = panel(node)
+    assert retried.stdout.startswith("praho-etckeeper: committed panel"), retried.stdout
+    assert git(node.etc, "show", "--name-only", "--format=", "HEAD").split() == ["apache2.conf"]
+
+
+def test_a_run_open_for_more_than_six_hours_died_and_holds_no_panel_recording_back(node: Node) -> None:
+    assert node.record("before", playbook="virtualmin_harden.yml", run="h1").returncode == 0
+    old = time.time() - 7 * 3600
+    os.utime(node.state / "runs" / "h1--virtualmin_harden.yml", (old, old))
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    assert panel(node).stdout.startswith("praho-etckeeper: committed panel")
+    assert "h1 virtualmin_harden.yml since " in git(node.etc, "log", "-1", "--format=%B")
+
+
 def test_a_panel_commit_names_open_runs_and_closes_deferred_ones(node: Node) -> None:
     assert node.record("before", playbook="virtualmin_harden.yml", run="feedc0de").returncode == 0
+    # A run that died hours ago: still open and named, but it no longer holds panel recordings back.
+    old = time.time() - 7 * 3600
+    os.utime(node.state / "runs" / "feedc0de--virtualmin_harden.yml", (old, old))
     node.pkglock.write_text("")
     assert node.record("before").stdout.startswith("praho-etckeeper: deferred before")
     assert node.record("after").stdout.startswith("praho-etckeeper: deferred after")

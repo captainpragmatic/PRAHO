@@ -227,6 +227,21 @@ open_runs() {
 	done
 }
 
+# A PRAHO run in progress: its record is open, its after-commit was not deferred, and it opened in the last six hours.
+# A panel recording waits for it, so the run's half-applied changes are never committed under Virtualmin's name. A
+# deferred run's changes are complete and wait for any commit; a record older than six hours belongs to a run that
+# died. Neither holds a panel recording back.
+run_in_progress() {
+	for other in "$STATE"/runs/*; do
+		[ -f "$other" ] || continue
+		if grep -q '^deferred=' "$other"; then
+			continue
+		fi
+		[ -z "$(find "$other" -mmin -360 2>/dev/null)" ] || return 0
+	done
+	return 1
+}
+
 # Deferred after-commits are named in the commit (or clean check) that follows them here, which ends their wait. Each
 # closes with its own journal line, so the deferred run's span ends at this HEAD.
 close_deferred() {
@@ -371,7 +386,7 @@ baseline)
 panel)
 	if panel_captured; then
 		result=captured
-	elif writer_busy; then
+	elif writer_busy || run_in_progress; then
 		result=deferred
 	elif dirty; then
 		result=$(commit "$(panel_message)" "PRAHO-Panel-Event: $run")
