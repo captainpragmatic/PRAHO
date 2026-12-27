@@ -127,6 +127,19 @@ def test_a_claim_a_day_old_moves_to_failed_from_any_queue_state_without_being_re
     assert git(panel.node.etc, "log", "-1", "--format=%s").strip() == "Initial commit"
 
 
+def test_an_old_claim_whose_commit_landed_before_its_record_is_retired_not_failed(panel: Panel) -> None:
+    # The helper committed, then the host stopped before the completion record, for more than a day.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="processing")
+    (panel.node.etc / "virtualmin.conf").write_text("recorded\n")
+    git(panel.node.etc, "add", "-A")
+    git(panel.node.etc, "commit", "-q", "-m", "virtualmin: after create-domain example.com", "-m", f"PRAHO-Panel-Event: {name}")
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} captured" in panel.run().stdout
+    assert panel.entries("failed") == panel.entries("processing") == []
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+
+
 def test_an_old_claim_already_recorded_is_retired_not_failed(panel: Panel) -> None:
     name = panel.drop(epoch=int(time.time()) - 86401, directory="processing")
     (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
@@ -333,7 +346,8 @@ def test_the_runner_parses_under_python_3_10() -> None:
 
 
 def test_the_helper_is_called_with_the_event_and_its_time(panel: Panel) -> None:
-    name = panel.drop(epoch=1798300000, pid=9)
+    epoch = int(time.time()) - 60
+    name = panel.drop(epoch=epoch, pid=9)
     panel.run()
     line = panel.node.panel_journal()[-1]
     assert line.split()[1:4] == ["panel", "virtualmin", name]

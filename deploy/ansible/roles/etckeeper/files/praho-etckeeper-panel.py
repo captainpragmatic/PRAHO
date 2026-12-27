@@ -19,8 +19,8 @@ recorded twice. processing/ is watched, so that recovery starts at once.
 The runner stops a slow helper itself, SIGTERM first (git removes its lock files on it), well before the unit's
 timeout, and keeps the claim for a later run.
 
-PRAHO_ETCKEEPER_PANEL_STATE, _HELPER and _STOP_AFTER exist for the tests; the unit runs with systemd's clean
-environment.
+PRAHO_ETCKEEPER_PANEL_STATE, _HELPER and _STOP_AFTER, and the helper's PRAHO_ETCKEEPER_ETC, exist for the tests; the
+unit runs with systemd's clean environment.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from pathlib import Path
 
 STATE = Path(os.environ.get("PRAHO_ETCKEEPER_PANEL_STATE", "/var/lib/praho-etckeeper"))
 HELPER = os.environ.get("PRAHO_ETCKEEPER_PANEL_HELPER", "/usr/local/sbin/praho-etckeeper-commit")
+ETC = Path(os.environ.get("PRAHO_ETCKEEPER_ETC", "/etc"))
+GIT = "/usr/bin/git"
 PANEL = STATE / "panel"
 PENDING, PROCESSING, DEFERRED, FAILED, DONE = (
     PANEL / name for name in ("pending", "processing", "deferred", "failed", "done")
@@ -168,6 +170,27 @@ def expired(name: str, now: float) -> bool:
     return now - int(epoch_of(name)) > GIVE_UP_AFTER
 
 
+def committed(name: str) -> bool:
+    """Whether the event's own commit is among the last 50, by its exact trailer, as the helper checks it.
+
+    Read-only: no git lock is taken. A history that cannot be read counts as not committed.
+    """
+    try:
+        completed = subprocess.run(  # noqa: S603 -- fixed git binary, fixed arguments
+            [GIT, "-C", str(ETC), "log", "-n", "50", "--format=%(trailers:key=PRAHO-Panel-Event,valueonly,unfold)"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and name in completed.stdout.split("\n")
+
+
 def handle(name: str) -> None:
     if (DONE / name).exists():
         log(f"{name} was already recorded; claim retired")
@@ -175,8 +198,13 @@ def handle(name: str) -> None:
         return
     # Pending and processing claims too: the units may have been stopped, or the host off, for more than a day.
     if expired(name, time.time()):
-        log(f"{name} was not recorded within a day; moved to failed")
-        os.replace(PROCESSING / name, FAILED / name)
+        # A helper stopped after its commit, before its completion record: its trailer says it was recorded.
+        if committed(name):
+            log(f"{name} captured")
+            retire(name)
+        else:
+            log(f"{name} was not recorded within a day; moved to failed")
+            os.replace(PROCESSING / name, FAILED / name)
         return
     try:
         result = record(name)
