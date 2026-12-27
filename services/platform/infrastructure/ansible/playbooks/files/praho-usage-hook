@@ -10,8 +10,12 @@ if [ -x /usr/local/libexec/praho-tenant-policy ] && ! /usr/bin/perl /usr/local/l
 fi
 status=0
 if [ -s /var/lib/praho/usage/previous-hook ]; then
-    previous_hook=$(cat /var/lib/praho/usage/previous-hook)
-    /bin/sh -c "$previous_hook" || status=$?
+    # A previous hook that cannot be read fails the dispatcher, as it always did, and runs nothing half read.
+    if previous_hook=$(cat /var/lib/praho/usage/previous-hook); then
+        /bin/sh -c "$previous_hook" || status=$?
+    else
+        status=$?
+    fi
 fi
 # /etc history (ADR-0077): only record which panel change ran, once the previous hook has made its own changes; a root
 # path unit commits it as soon as it is queued.

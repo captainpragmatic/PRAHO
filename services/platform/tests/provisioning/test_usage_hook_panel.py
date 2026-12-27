@@ -152,6 +152,16 @@ class DispatcherPanelLineTests(SimpleTestCase):
         self.assertEqual(result.returncode, 7)
         self.assertEqual(len(self.markers()), 1)
 
+    def test_an_unreadable_previous_hook_fails_the_hook_as_before_but_the_change_is_still_queued(self) -> None:
+        ran, _ = self.previous_hook()
+        result = self.run_hook(
+            VIRTUALSERVER_ACTION="CREATE_DOMAIN", VIRTUALSERVER_DOM="example.com", PATH=self.failing("cat")
+        )
+        # As before this change: the hook fails with the read's status, and no half-read command runs.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(ran.exists())
+        self.assertEqual(len(self.markers()), 1)
+
     def test_the_line_comes_after_the_tenant_line_and_the_previous_hook(self) -> None:
         text = HOOK.read_text()
         self.assertLess(text.index("mark-dirty"), text.index(QUEUE))
