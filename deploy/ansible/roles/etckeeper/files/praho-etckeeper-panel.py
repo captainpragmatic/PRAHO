@@ -163,10 +163,20 @@ def retire(name: str) -> None:
     (DONE / name).unlink(missing_ok=True)
 
 
+def expired(name: str, now: float) -> bool:
+    """A claim not recorded within a day never calls the helper: it would label today's changes with an old hook."""
+    return now - int(epoch_of(name)) > GIVE_UP_AFTER
+
+
 def handle(name: str) -> None:
     if (DONE / name).exists():
         log(f"{name} was already recorded; claim retired")
         retire(name)
+        return
+    # Pending and processing claims too: the units may have been stopped, or the host off, for more than a day.
+    if expired(name, time.time()):
+        log(f"{name} was not recorded within a day; moved to failed")
+        os.replace(PROCESSING / name, FAILED / name)
         return
     try:
         result = record(name)
@@ -186,7 +196,7 @@ def handle(name: str) -> None:
 def requeue_deferred(now: float) -> None:
     for name in markers(DEFERRED):
         path = DEFERRED / name
-        if now - int(epoch_of(name)) > GIVE_UP_AFTER:
+        if expired(name, now):
             log(f"{name} was not recorded within a day; moved to failed")
             os.replace(path, FAILED / name)
         elif now - path.stat().st_mtime >= RETRY_AFTER:

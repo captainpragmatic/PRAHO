@@ -111,13 +111,27 @@ def test_a_helper_error_defers_the_claim_and_never_loses_it(panel: Panel) -> Non
     assert panel.entries("done") == []
 
 
-def test_a_claim_a_day_old_moves_to_failed(panel: Panel) -> None:
-    name = panel.drop(epoch=int(time.time()) - 86401, directory="deferred")
+@pytest.mark.parametrize("directory", ["pending", "processing", "deferred"])
+def test_a_claim_a_day_old_moves_to_failed_from_any_queue_state_without_being_recorded(
+    panel: Panel, directory: str
+) -> None:
+    # After the units were stopped, or the host was off, for more than a day.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
     old = time.time() - 301
-    os.utime(panel.queue / "deferred" / name, (old, old))
+    os.utime(panel.queue / directory / name, (old, old))
+    # A change made today: an old hook must never label it.
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
     assert f"{name} was not recorded within a day" in panel.run().stdout
     assert panel.entries("failed") == [name]
-    assert panel.entries("pending") == panel.entries("deferred") == []
+    assert panel.entries("pending") == panel.entries("processing") == panel.entries("deferred") == []
+    assert git(panel.node.etc, "log", "-1", "--format=%s").strip() == "Initial commit"
+
+
+def test_an_old_claim_already_recorded_is_retired_not_failed(panel: Panel) -> None:
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
+    assert f"{name} was already recorded" in panel.run().stdout
+    assert panel.entries("failed") == panel.entries("processing") == panel.entries("done") == []
 
 
 def test_a_claim_left_by_a_killed_run_is_retired_by_its_completion_record(panel: Panel) -> None:
