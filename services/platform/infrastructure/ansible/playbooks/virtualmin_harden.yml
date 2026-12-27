@@ -20,7 +20,10 @@
     - name: Require qualified native callbacks before conversion
       ansible.builtin.assert:
         that:
-          - policy_webmin_version.content | b64decode | trim == '2.690'
+          # Node policy pairs (current and previous), kept equal to apps/provisioning/native_versions.py by a test.
+          - policy_webmin_version.content | b64decode | trim in ['2.690', '2.680']
+          # A generated node starts on the current Webmin, even when a retried deployment found an earlier panel.
+          - not (praho_generated_node | default(false) | bool) or (policy_webmin_version.content | b64decode | trim) == '2.690'
           - (policy_virtualmin_version.content | b64decode | regex_search('(?m)^version=8\\.3\\.0$')) is not none
         fail_msg: "This native version needs policy qualification. Import and source acknowledgment remain available."
     - name: Require an approved conversion or a newly generated node

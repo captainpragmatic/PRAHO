@@ -402,6 +402,19 @@ class NodePolicyProofTests(TestCase):
                     self.rejection(evidence), NAMED_POLICY_FAILURE.format(detail=f"unreviewed listener: {line!r}")
                 )
 
+    def test_a_node_on_an_earlier_qualified_webmin_still_verifies(self):
+        # Existing nodes keep the previous Webmin until an operator upgrades it; 2.670 left node policy at 2.680 (#902).
+        for webmin in ("2.690", "2.680"):
+            with self.subTest(webmin=webmin):
+                evidence = node_policy_evidence()
+                evidence["versions"] = {"webmin": webmin, "virtualmin": "8.3.0"}
+                self.verify(evidence)
+        for webmin, virtualmin in (("2.700", "8.3.0"), ("2.670", "8.3.0"), ("2.660", "8.3.0"), ("2.680", "8.4.0")):
+            with self.subTest(webmin=webmin, virtualmin=virtualmin):
+                evidence = node_policy_evidence()
+                evidence["versions"] = {"webmin": webmin, "virtualmin": virtualmin}
+                self.assertIn("unreviewed versions", self.rejection(evidence))
+
     def test_evidence_checks_name_what_they_rejected(self):
         services = node_policy_evidence()
         services["services"].append("usermin install ok installed 2.0")
