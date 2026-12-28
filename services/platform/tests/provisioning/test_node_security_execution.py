@@ -47,7 +47,7 @@ class SecurityExecutionTests(TestCase):
         self.evidence = {
             "schema": 1,
             "identity": connection_identity(self.server),
-            "versions": {"webmin": "2.680", "virtualmin": "8.3.0"},
+            "versions": {"webmin": "2.690", "virtualmin": "8.3.0"},
             "listeners": [],
             "principals": [{"name": "root", "access": "all"}],
             "services": [],
@@ -190,6 +190,20 @@ class SecurityExecutionTests(TestCase):
                 with self.assertRaises(ValidationError):
                     self.claim()
                 VirtualminServer.objects.filter(pk=self.server.pk).update(is_draining=False, status="active")
+
+    def test_a_node_on_an_earlier_qualified_webmin_can_be_hardened_again(self):
+        self.evidence["versions"]["webmin"] = "2.680"
+        self.review = record_inspection(self.server, self.evidence)
+        self.claim()
+        self.assertTrue(NodeSecurityExecution.objects.exists())
+
+    def test_a_node_two_webmin_releases_behind_cannot_be_hardened(self):
+        # 2.670 stays only for finishing approved component contracts, not for node policy.
+        self.evidence["versions"]["webmin"] = "2.670"
+        self.review = record_inspection(self.server, self.evidence)
+        with self.assertRaises(ValidationError):
+            self.claim()
+        self.assertFalse(NodeSecurityExecution.objects.exists())
 
     def test_unqualified_native_version_requires_preparation(self):
         self.evidence["versions"]["webmin"] = "2.671"
