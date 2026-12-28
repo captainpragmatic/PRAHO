@@ -26,9 +26,19 @@ FROM runtime AS controller
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rsync \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 RUN uv venv --python 3.13 /opt/controller \
-    && uv pip install --python /opt/controller/bin/python ansible-core==2.20.6 \
-    && /opt/controller/bin/ansible-galaxy collection install \
-       ansible.posix:2.2.0 community.general:12.6.1 community.postgresql:4.2.0
+    && uv pip install --python /opt/controller/bin/python ansible-core==2.20.6
+# Galaxy first, else GitHub at the pinned release commits (requirements-github.yml; community.postgresql is pinned
+# here only, and a test keeps every pin equal), then check the versions and that every file FILES.json lists is there.
+RUN { timeout -k 10 300 /opt/controller/bin/ansible-galaxy collection install --force -p /root/.ansible/collections \
+        --timeout 30 ansible.posix:2.2.0 community.general:12.6.1 community.postgresql:4.2.0 \
+      || { echo "⚠️ [Ansible] Galaxy unavailable, installing pinned commits from GitHub" \
+           && timeout -k 10 600 /opt/controller/bin/ansible-galaxy collection install --force --no-deps \
+              -p /root/.ansible/collections \
+              git+https://github.com/ansible-collections/ansible.posix.git,d9af430396cd12fce473d29182305b1617125da7 \
+              git+https://github.com/ansible-collections/community.general.git,1a7f01d0b2b10e9b31bb241b6dd01e7509cb101e \
+              git+https://github.com/ansible-collections/community.postgresql.git,015b88136d4ec5490ce91515b5def8b1f272afa3; }; } \
+    && /opt/controller/bin/python -c 'import json, os, sys; d = lambda p: "/root/.ansible/collections/ansible_collections/" + p.split("=")[0].replace(".", "/"); bad = [p for p in sys.argv[1:] if json.load(open(d(p) + "/MANIFEST.json"))["collection_info"]["version"] != p.split("=")[1] or not all(os.path.exists(os.path.join(d(p), f["name"])) for f in json.load(open(d(p) + "/FILES.json"))["files"])]; sys.exit("wrong or incomplete collections: %s" % bad if bad else 0)' \
+       ansible.posix=2.2.0 community.general=12.6.1 community.postgresql=4.2.0
 
 FROM runtime AS platform
 WORKDIR /fixture-dependencies
