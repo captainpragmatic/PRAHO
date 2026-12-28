@@ -18,6 +18,7 @@ from apps.infrastructure.ansible_service import AnsibleService, node_admin_allow
 from apps.infrastructure.permissions import can_deploy_nodes
 
 from .crowdsec_policy import gateway_public_key
+from .native_versions import native_versions_qualified
 from .node_security_profiles import has_crowdsec, has_customer_sftp
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import (
@@ -177,7 +178,7 @@ def claim_hardening(
     deployment = getattr(server, "node_deployment", None)
     if deployment is not None and deployment.status != "completed":
         raise ValidationError(_("Resolve the managed deployment operation before hardening."))
-    if evidence["versions"] != {"webmin": "2.680", "virtualmin": "8.3.0"}:
+    if not native_versions_qualified(evidence["versions"]):
         raise ValidationError(_("Qualify the installed native versions before applying this policy."))
     from .virtualmin_drain_service import server_has_active_migration  # noqa: PLC0415 -- avoids app cycle
 

@@ -116,10 +116,12 @@ def test_general_integration_installs_the_pinned_transport_collection_before_tes
     assert len(matching) == 1
     commands = [step.get("run", "") for step in matching[0]["steps"]]
     tests = next(index for index, command in enumerate(commands) if "make test-integration" in command)
+    # Nightly's staging leg runs staging's own Makefile, so nightly keeps its install inline.
     install = [
         index
         for index, command in enumerate(commands)
-        if "ansible-galaxy" in command and "ansible.posix:2.2.0" in command
+        if command.strip() == "make ansible-collections"
+        or ("ansible-galaxy" in command and "ansible.posix:2.2.0" in command)
     ]
     assert len(install) == 1 and install[0] < tests, "A fresh runner has ansible-core but no transport collection"
 

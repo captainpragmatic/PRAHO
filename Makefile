@@ -1508,7 +1508,7 @@ virtualmin-lab-up:
 # Start and register the lab only when it is not already usable: registering rotates every node credential.
 ansible-collections:
 	@echo "📦 [Ansible] Installing the collections the node playbooks load..."
-	@$(PWD)/$(VENV_DIR)/bin/ansible-galaxy collection install -r services/platform/infrastructure/ansible/requirements.yml
+	@scripts/install-ansible-collections.sh $(PWD)/$(VENV_DIR)/bin
 
 virtualmin-lab-ensure:
 	@if $(VIRTUALMIN_LAB_SH) healthy >/dev/null 2>&1 \

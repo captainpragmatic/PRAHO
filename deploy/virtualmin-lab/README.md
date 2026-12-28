@@ -73,7 +73,7 @@ The official `virtualmin-install.sh --minimal --bundle LAMP` runs in four phases
 2. **Packages (build time).**
    - The installer's own commands, with recommends: first `webmin`, then `virtualmin-core` and `virtualmin-lamp-stack-minimal`.
    - Pinned versions:
-     - `webmin=2.680`;
+     - `webmin=2.690`;
      - `webmin-virtual-server=8.3.0-1-gpl`;
      - `virtualmin-core=8.4.0-1`;
      - `virtualmin-config=8.3.0-1`;

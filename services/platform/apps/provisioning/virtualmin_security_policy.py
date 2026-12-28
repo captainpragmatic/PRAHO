@@ -21,6 +21,7 @@ from .crowdsec_policy import (
     verify_configuration,
     verify_owned_firewall,
 )
+from .native_versions import native_versions_qualified
 from .node_security_profiles import PROFILES, has_crowdsec, has_customer_sftp, has_tenant_baseline
 from .sftp_policy import INPUT_HOOK as SFTP_INPUT_HOOK
 from .sftp_policy import PORT as SFTP_PORT
@@ -870,7 +871,7 @@ def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and
     )
     if username == "root":
         _fail("the API identity is root")
-    if (versions := evidence["versions"]) != {"webmin": "2.680", "virtualmin": "8.3.0"}:
+    if not native_versions_qualified(versions := evidence["versions"]):
         found = cast("dict[str, str]", versions)
         _fail(f"unreviewed versions: webmin {found.get('webmin')!r}, virtualmin {found.get('virtualmin')!r}")
     _verify_principals(cast("list[dict[str, str]]", evidence["principals"]), username, cidrs)
