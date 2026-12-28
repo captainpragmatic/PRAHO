@@ -34,6 +34,7 @@ def test_runtime_images_and_native_units_provide_controller_paths() -> None:
         "community.general",
         "ansible.posix",
         "community.mysql",
+        "ansible.mysql",
     }
     assert all(item["version"][0].isdigit() for item in requirements["collections"])
 
