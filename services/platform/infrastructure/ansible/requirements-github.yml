@@ -1,0 +1,17 @@
+# The collections in requirements.yml, from GitHub at the commit of each pinned release tag.
+# scripts/install-ansible-collections.sh installs these only when Galaxy is unavailable, then checks the versions.
+# tests/deploy/test_ansible_collection_sources.py keeps this file, requirements.yml and every inline fallback equal.
+---
+collections:
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: 1a7f01d0b2b10e9b31bb241b6dd01e7509cb101e  # tag 12.6.1
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: d9af430396cd12fce473d29182305b1617125da7  # tag 2.2.0
+  - name: https://github.com/ansible-collections/community.mysql.git
+    type: git
+    version: 4cf7a3176fbd07be43459f1366e8066381df6d97  # tag 5.0.2
+  - name: https://github.com/ansible-collections/ansible.mysql.git
+    type: git
+    version: 86da141ecf82354a36515c82b624c2ab37a691b4  # tag 5.2.1

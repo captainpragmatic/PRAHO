@@ -196,8 +196,40 @@ jobs:
         sudo apt-get install -y gettext
 
     - name: Install the pinned native transport collection
-      # A staging checkout may predate new Make targets or controller dependencies.
-      run: uv tool run --from ansible-core==2.20.6 ansible-galaxy collection install ansible.posix:2.2.0
+      # A staging checkout may predate new Make targets or controller dependencies, so this stays inline.
+      # Already pinned on this host: neither source has to be reachable. Otherwise Galaxy first, else GitHub at the
+      # pinned release commit (requirements-github.yml), then check again. Pinned means the version and every file
+      # FILES.json lists: MANIFEST.json is written first, so a killed install has files missing.
+      run: |
+        set -euo pipefail
+        collections="$HOME/.ansible/collections"
+        pinned() {
+          python3 - "$collections/ansible_collections" ansible.posix=2.2.0 <<'PY'
+        import json, os, sys
+        root, *pins = sys.argv[1:]
+        for pin in pins:
+            name, version = pin.split("=")
+            folder = f"{root}/{name.replace('.', '/')}"
+            try:
+                found = json.load(open(f"{folder}/MANIFEST.json"))["collection_info"]["version"]
+                listed = [item["name"] for item in json.load(open(f"{folder}/FILES.json"))["files"]]
+                if not all(os.path.exists(f"{folder}/{entry}") for entry in listed):
+                    found = "incomplete"
+            except (OSError, ValueError, KeyError):
+                found = "no readable manifest"
+            if found != version:
+                sys.exit(f"📦 [Ansible] {name} in {root}: {found}, expected {version}")
+        PY
+        }
+        if ! pinned; then
+          galaxy=(uv tool run --from ansible-core==2.20.6 ansible-galaxy collection install --force -p "$collections")
+          timeout -k 10 300 "${galaxy[@]}" --timeout 30 ansible.posix:2.2.0 || {
+            echo "⚠️ [Ansible] Galaxy unavailable, installing pinned commits from GitHub"
+            timeout -k 10 300 "${galaxy[@]}" --no-deps \
+              git+https://github.com/ansible-collections/ansible.posix.git,d9af430396cd12fce473d29182305b1617125da7
+          }
+          pinned
+        fi
 
     # The merge queue runs the whole suite on SQLite only; this is where a PostgreSQL-only difference
     # anywhere in the suite shows up before a release candidate does.

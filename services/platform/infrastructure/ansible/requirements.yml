@@ -8,6 +8,10 @@ collections:
   # blesta.yml's database tasks (mysql_db, mysql_user).
   - name: community.mysql
     version: "5.0.2"
+  # community.mysql 5.0.2 redirects those modules here and declares ansible.mysql >=4.2.1. Pinned, because the
+  # GitHub fallback installs with --no-deps (scripts/install-ansible-collections.sh checks every dependency).
+  - name: ansible.mysql
+    version: "5.2.1"
 
 roles:
   # Firewall management (backup to cloud firewall)
