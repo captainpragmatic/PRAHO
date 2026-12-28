@@ -391,8 +391,9 @@ def test_the_runner_installs_the_ansible_collections_the_playbooks_load() -> Non
     A runner without them failed the node-deploy check with "No module named ansible_collections"; the
     Platform image installs them from the same requirements file (deploy/platform/Dockerfile).
     """
-    assert "ansible-galaxy collection install -r services/platform/infrastructure/ansible/requirements.yml" in (
-        recipe("ansible-collections")
-    )
+    assert "scripts/install-ansible-collections.sh $(PWD)/$(VENV_DIR)/bin" in recipe("ansible-collections")
+    installer = (REPO / "scripts/install-ansible-collections.sh").read_text()
+    assert '"$ansible_dir/requirements.yml"' in installer
+    assert 'ansible_dir="$root/services/platform/infrastructure/ansible"' in installer
     setup = (REPO / ".github/actions/virtualmin-lab-setup/action.yml").read_text()
     assert "make ansible-collections" in setup
