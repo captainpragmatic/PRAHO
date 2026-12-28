@@ -13,6 +13,8 @@ from uuid import UUID
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
+from .native_versions import COMPONENT_NATIVE_VERSIONS, CURRENT_NATIVE_VERSION
+
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_COMPONENTS = 100
 MAX_COMPONENT_BYTES = 2**63 - 1
@@ -23,10 +25,10 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,79}\Z")
 _DOMAIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
 _DATABASE = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
 _RESERVED = frozenset({"mail", "maildir", "homes", "domains", "logs", "etc", "tmp", "cgi-bin"})
-QUALIFIED_NATIVE_VERSION = ("2.680", "8.3.0")
+QUALIFIED_NATIVE_VERSION = CURRENT_NATIVE_VERSION
 # An approved contract keeps the version it was inspected under. Contracts approved under an earlier reviewed
 # version may still complete or compensate; new previews and approvals need the current one.
-APPROVED_NATIVE_VERSIONS = frozenset({("2.670", "8.3.0"), QUALIFIED_NATIVE_VERSION})
+APPROVED_NATIVE_VERSIONS = COMPONENT_NATIVE_VERSIONS
 
 
 def _refuse() -> None:
