@@ -1,67 +1,113 @@
 ---
-- name: Create read-only runtime Ansible collection directory
+# The Platform's jobs load their collections from /opt/praho-ansible/collections, a link to a root-owned release under
+# /opt/praho-ansible/releases. Root runs nothing the project user built or can change. As the project user, the release
+# says what it pins and installs that into the project user's cache; root, with a program from this controller, copies
+# the cache into a new release as new files, validates the copy and only then moves the link. A runtime that already
+# holds the pins is left alone, with no install, no network and no change.
+- name: Create the root-owned runtime Ansible directory
   file:
-    path: /opt/praho-ansible/collections
+    path: /opt/praho-ansible
     state: directory
     owner: root
     group: root
     mode: "0755"
 
-# Root runs only a root-owned copy of the installer: the deployed tree belongs to project_user. The installer and its
-# GitHub pins come from the release itself, or, for a release from before the installer (a rollback past it), from this
-# controller. The pins are always the release's own requirements.yml, which the installer's closing check holds the
-# collections to. copy compares checksums, so an unchanged rerun stages nothing.
-- name: Find the deployed release's collection installer
-  stat:
-    path: "{{ project_root }}/src/scripts/install-ansible-collections.sh"
-  register: release_collection_installer
-
-- name: Create the root-owned installer directories
+- name: Remove the installer copy an earlier release staged here as root
   file:
-    path: "/opt/praho-ansible/installer/{{ item }}"
+    path: /opt/praho-ansible/installer
+    state: absent
+
+- name: Create the root-owned directories for this controller's collection tools
+  file:
+    path: "/usr/local/lib/praho/collections/{{ item }}"
     state: directory
     owner: root
     group: root
     mode: "0755"
   loop: ["", scripts, services, services/platform, services/platform/infrastructure, services/platform/infrastructure/ansible]
 
-- name: Stage the collection installer and its GitHub pins
+# The publisher always; the installer and its GitHub pins only run for a release from before the installer (a
+# rollback past it), as the project user.
+- name: Install this controller's collection publisher, and the installer and GitHub pins for older releases
   copy:
-    src: >-
-      {{ (project_root ~ '/src') if release_collection_installer.stat.exists else (role_path ~ '/../../../..')
-      }}/{{ item.path }}
-    remote_src: "{{ release_collection_installer.stat.exists }}"
-    dest: "/opt/praho-ansible/installer/{{ item.path }}"
+    src: "{{ role_path }}/{{ item.src }}"
+    dest: "/usr/local/lib/praho/collections/{{ item.dest }}"
     owner: root
     group: root
     mode: "{{ item.mode }}"
   loop:
-    - {path: scripts/install-ansible-collections.sh, mode: "0755"}
-    - {path: services/platform/infrastructure/ansible/requirements-github.yml, mode: "0644"}
+    - {src: files/runtime_collections.py, dest: runtime_collections.py, mode: "0755"}
+    - {src: ../../../../scripts/install-ansible-collections.sh, dest: scripts/install-ansible-collections.sh, mode: "0755"}
+    - src: ../../../../services/platform/infrastructure/ansible/requirements-github.yml
+      dest: services/platform/infrastructure/ansible/requirements-github.yml
+      mode: "0644"
 
-- name: Stage the release's own pins
-  copy:
-    remote_src: true
+- name: Read the deployed release's collection pins
+  slurp:
     src: "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
-    dest: /opt/praho-ansible/installer/services/platform/infrastructure/ansible/requirements.yml
-    owner: root
-    group: root
-    mode: "0644"
+  become_user: "{{ project_user }}"
+  register: release_collection_requirements
 
-# Galaxy first, else GitHub at the pinned release commits, and the installed versions checked either way. With the pins
-# already in place it installs nothing and prints no "Installing", so a rerun reports no change.
-- name: Install pinned runtime Ansible collections
+# Parsed here on the controller: root gets JSON, never the release's YAML.
+- name: Note the release's collection pins
+  set_fact:
+    runtime_collection_pins: >-
+      {{ (release_collection_requirements.content | b64decode | from_yaml).collections
+         | items2dict(key_name='name', value_name='version') }}
+
+- name: Check the runtime collections against the release's pins
   command:
-    argv:
-      - /bin/bash
-      - /opt/praho-ansible/installer/scripts/install-ansible-collections.sh
-      - "{{ project_root }}/.venv-linux/bin"
-  environment:
-    ANSIBLE_LOCAL_TEMP: /tmp
-    # The installer installs into Ansible's own first collection path.
-    ANSIBLE_COLLECTIONS_PATH: /opt/praho-ansible/collections
+    argv: [/usr/bin/python3, -I, -B, /usr/local/lib/praho/collections/runtime_collections.py, check,
+           --base, /opt/praho-ansible, --pins, "{{ runtime_collection_pins | to_json }}"]
+    chdir: /
   register: runtime_collections
-  changed_when: "'Installing' in runtime_collections.stdout"
+  changed_when: false
+  failed_when: runtime_collections.rc not in [0, 1]
+
+- name: Rebuild the runtime collections from the release's pins
+  when: runtime_collections.rc == 1
+  block:
+    - name: Find the deployed release's collection installer
+      stat:
+        path: "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+      become_user: "{{ project_user }}"
+      register: release_collection_installer
+
+    # The project user read them: root writes this data, never reads the release.
+    - name: Give the controller's installer an older release's pins
+      copy:
+        content: "{{ release_collection_requirements.content | b64decode }}"
+        dest: /usr/local/lib/praho/collections/services/platform/infrastructure/ansible/requirements.yml
+        owner: root
+        group: root
+        mode: "0644"
+      when: not release_collection_installer.stat.exists
+
+    # Galaxy first, else GitHub at the pinned release commits, and the cached versions checked either way.
+    - name: Install the release's pins into the project user's collection cache
+      command:
+        argv:
+          - /bin/bash
+          - >-
+            {{ (project_root ~ '/src') if release_collection_installer.stat.exists
+               else '/usr/local/lib/praho/collections' }}/scripts/install-ansible-collections.sh
+          - "{{ project_root }}/.venv-linux/bin"
+        chdir: "{{ project_root }}"
+      become_user: "{{ project_user }}"
+      environment:
+        ANSIBLE_LOCAL_TEMP: /tmp
+        # The installer installs into Ansible's own first collection path.
+        ANSIBLE_COLLECTIONS_PATH: "{{ project_root }}/.cache/ansible-collections"
+      changed_when: false
+
+    - name: Publish the cached collections as a new root-owned runtime
+      command:
+        argv: [/usr/bin/python3, -I, -B, /usr/local/lib/praho/collections/runtime_collections.py, publish,
+               --base, /opt/praho-ansible, --pins, "{{ runtime_collection_pins | to_json }}",
+               --staging, "{{ project_root }}/.cache/ansible-collections/ansible_collections"]
+        chdir: /
+      register: published_collections
+      changed_when: "'published' in published_collections.stdout | from_json"
 
 - name: Install runtime OpenSSH client tools
   apt:
