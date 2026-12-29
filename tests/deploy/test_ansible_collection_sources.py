@@ -12,9 +12,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from ansible.parsing.dataloader import DataLoader
+from ansible.template import Templar, trust_as_template
 
 ROOT = Path(__file__).resolve().parents[2]
 ANSIBLE = ROOT / "services/platform/infrastructure/ansible"
@@ -294,18 +297,62 @@ OPERATOR_TASKS = ROOT / "deploy/ansible/roles/praho-native/tasks/platform-operat
 PLATFORM_IMAGE = ROOT / "deploy/platform/Dockerfile"
 
 
-def test_the_native_role_installs_the_runtime_collections_through_the_installer() -> None:
-    tasks = {task["name"]: task for task in yaml.safe_load(OPERATOR_TASKS.read_text())}
-    task = tasks["Install pinned runtime Ansible collections"]
-    # The deployed source tree's own copy, run by the venv that runs the node playbooks.
-    assert task["command"]["argv"] == [
-        "/bin/bash",
-        "{{ project_root }}/src/scripts/install-ansible-collections.sh",
-        "{{ project_root }}/.venv-linux/bin",
-    ]
+STAGED_INSTALLER = "/opt/praho-ansible/installer"
+
+
+def operator_tasks() -> dict[str, dict[str, Any]]:
+    return {task["name"]: task for task in yaml.safe_load(OPERATOR_TASKS.read_text())}
+
+
+def render(template: str, **variables: object) -> str:
+    return str(Templar(loader=DataLoader(), variables=variables).template(trust_as_template(template)))
+
+
+@pytest.mark.parametrize(("release_has_installer", "root"), [(True, "/srv/praho/src"), (False, STAGED_INSTALLER)])
+def test_the_native_role_installs_the_runtime_collections_through_the_installer(
+    *, release_has_installer: bool, root: str
+) -> None:
+    task = operator_tasks()["Install pinned runtime Ansible collections"]
+    # The deployed release's own installer, or the staged one for a release from before it; the venv that runs the
+    # node playbooks either way.
+    bash, installer, bin_dir = task["command"]["argv"]
+    variables = {"project_root": "/srv/praho", "release_collection_installer": {"stat": {"exists": release_has_installer}}}
+    assert bash == "/bin/bash"
+    assert render(installer, **variables) == f"{root}/scripts/install-ansible-collections.sh"
+    assert render(bin_dir, **variables) == "/srv/praho/.venv-linux/bin"
     # The installer reads its install path from Ansible's own first collection path.
     assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == RUNTIME_COLLECTIONS
     assert task["changed_when"] == "'Installing' in runtime_collections.stdout"
+
+
+def test_a_release_from_before_the_installer_gets_this_controllers_installer_with_its_own_pins() -> None:
+    # A rollback checks out a release without scripts/install-ansible-collections.sh. The role then stages this
+    # controller's installer and GitHub pins beside that release's requirements.yml; the installer's closing check
+    # holds the collections to that file.
+    tasks = operator_tasks()
+    found = tasks["Find the deployed release's collection installer"]["stat"]
+    assert found["path"] == "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+    stage = tasks["Stage this controller's collection installer for a release without one"]
+    assert stage["when"] == "not release_collection_installer.stat.exists"
+    steps = {step["name"]: step for step in stage["block"]}
+    role = ROOT / "deploy/ansible/roles/praho-native"
+    controller = steps["Copy this controller's installer and GitHub pins"]
+    copied = {
+        item["dest"]: Path(render(controller["copy"]["src"], role_path=str(role), item=item)).resolve()
+        for item in controller["loop"]
+    }
+    assert copied == {
+        "scripts/install-ansible-collections.sh": INSTALLER,
+        "services/platform/infrastructure/ansible/requirements-github.yml": ANSIBLE / "requirements-github.yml",
+    }
+    own = steps["Copy the release's own pins"]["copy"]
+    assert own["remote_src"] is True
+    assert own["src"] == "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
+    assert own["dest"] == f"{STAGED_INSTALLER}/services/platform/infrastructure/ansible/requirements.yml"
+    names = list(tasks)
+    assert names.index("Find the deployed release's collection installer") < names.index(
+        "Stage this controller's collection installer for a release without one"
+    ) < names.index("Install pinned runtime Ansible collections")
 
 
 def test_a_rerun_with_the_pins_in_place_reports_no_change(stub: Stub) -> None:

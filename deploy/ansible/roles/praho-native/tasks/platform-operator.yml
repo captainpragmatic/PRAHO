@@ -7,13 +7,55 @@
     group: root
     mode: "0755"
 
+# The deployed release's own installer, with its own pins. A release from before the installer (a rollback past it) gets
+# this controller's installer and GitHub pins, staged beside that release's requirements.yml: the installer's closing
+# check holds the collections to that file either way.
+- name: Find the deployed release's collection installer
+  stat:
+    path: "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+  register: release_collection_installer
+
+- name: Stage this controller's collection installer for a release without one
+  when: not release_collection_installer.stat.exists
+  block:
+    - name: Create the staged installer's directories
+      file:
+        path: "/opt/praho-ansible/installer/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [scripts, services/platform/infrastructure/ansible]
+
+    - name: Copy this controller's installer and GitHub pins
+      copy:
+        src: "{{ role_path }}/../../../../{{ item.dest }}"
+        dest: "/opt/praho-ansible/installer/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {dest: scripts/install-ansible-collections.sh, mode: "0755"}
+        - {dest: services/platform/infrastructure/ansible/requirements-github.yml, mode: "0644"}
+
+    - name: Copy the release's own pins
+      copy:
+        remote_src: true
+        src: "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
+        dest: /opt/praho-ansible/installer/services/platform/infrastructure/ansible/requirements.yml
+        owner: root
+        group: root
+        mode: "0644"
+
 # Galaxy first, else GitHub at the pinned release commits, and the installed versions checked either way. With the pins
 # already in place it installs nothing and prints no "Installing", so a rerun reports no change.
 - name: Install pinned runtime Ansible collections
   command:
     argv:
       - /bin/bash
-      - "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+      - >-
+        {{ (project_root ~ '/src') if release_collection_installer.stat.exists else '/opt/praho-ansible/installer'
+        }}/scripts/install-ansible-collections.sh
       - "{{ project_root }}/.venv-linux/bin"
   environment:
     ANSIBLE_LOCAL_TEMP: /tmp
