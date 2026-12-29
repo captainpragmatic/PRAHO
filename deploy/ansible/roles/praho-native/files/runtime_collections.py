@@ -89,7 +89,7 @@ def open_path(path: str) -> int:
         try:
             child = os.open(part, DIRECTORY, dir_fd=fd)
         except OSError as error:
-            raise RefusedError(f"{path}: {part} cannot be opened without following a link ({error.strerror})") from None
+            raise RefusedError(f"{path}: cannot open {part}, following no link ({error.strerror})") from None
         finally:
             os.close(fd)
         fd = child
@@ -454,7 +454,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--pins", required=True, help='JSON: {"namespace.name": "version", ...}')
     parser.add_argument("--staging", help="publish: the project user's ansible_collections directory")
     arguments = parser.parse_args(argv)
-    pins = json.loads(arguments.pins)
+    try:
+        pins = json.loads(arguments.pins)
+    except ValueError:
+        pins = None
     if not isinstance(pins, dict) or not pins:
         parser.error("--pins must be a non-empty JSON object")
     for collection, version in pins.items():
@@ -469,9 +472,8 @@ def main(argv: list[str]) -> int:
             result = publish(arguments.base, arguments.staging, pins)
     except (OSError, ValueError, KeyError, TypeError, RefusedError) as error:
         print(json.dumps({"refused": str(error)}))
-        print(
-            f"🔥 [Ansible] Runtime collections not published, the active runtime is unchanged: {error}", file=sys.stderr
-        )
+        outcome = "not checked" if arguments.action == "check" else "not published, the active runtime is unchanged"
+        print(f"🔥 [Ansible] Runtime collections {outcome}: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result))
     return 0 if result.get("valid", True) else 1

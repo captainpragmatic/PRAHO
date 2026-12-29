@@ -155,6 +155,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Native deploys no longer run the project user's build as root (#927 follow-up).** The pinned Ansible collections are installed as the project user into its own cache. Root copies them into a new root-owned release with a program from the deploying controller, refusing links that leave a collection, FIFOs, devices, extra hard links and files owned by anyone else. It validates the copy before switching `/opt/praho-ansible/collections` to it, and keeps the previous runtime on any failure. An unchanged rerun installs nothing and needs no network.
+
 - **Destructive actions on plain forms ask for confirmation again (#767).** htmx ignores `hx-confirm` on a form it does not submit, so applying or declining node hardening, destroying a VM, drain steps, restores, migration recovery, obligation release, review acceptance, e-Factura retries, deleting expired GDPR exports and publishing a legal document ran without the prompt. They now use the shared CSP-safe confirmation, and a template guardrail keeps it that way.
 
 - **A host PRAHO can no longer reach no longer blocks or falsely completes a revoke (#767).** Revoking a decision failed outright when one of its copies sat on a retired host after a key rotation, or on a host whose binding changed. Those copies are now marked unverifiable and the reachable hosts are revoked; the result stays Unverified until the copy's fixed expiry. A fully successful revoke no longer reports Partial because of an already expired copy.

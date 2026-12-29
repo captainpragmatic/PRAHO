@@ -209,8 +209,9 @@ def test_only_the_active_release_and_the_one_before_it_are_kept(host: Host) -> N
     assert first not in host.releases()
 
 
-@pytest.mark.parametrize("pins", [{"../etc.passwd": "1.0.0"}, {"community.general": "12.6"}, {}])
+@pytest.mark.parametrize("pins", [{"../etc.passwd": "1.0.0"}, {"community.general": "12.6"}, {}, []])
 def test_pins_must_name_collections_and_semantic_versions(host: Host, pins: dict[str, str]) -> None:
+    # Exit 2 fails the role's check task outright; 1 would send it on to rebuild.
     assert host.run("check", pins=pins).returncode == 2
 
 
