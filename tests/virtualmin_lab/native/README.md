@@ -207,3 +207,51 @@ again, the run verifies the new hold and repeats the tenant checks, and the noti
 reported. An account that is suspended, terminated or in error fails the run. Its evidence goes
 into the manifest's directory: `logs/overage-NN-<phase>.log`, `evidence/overage-acceptance.json` and, when the
 mode completes, `evidence/overage-acceptance-proof.json`, all private.
+
+## /etc history acceptance 3 (#777, opt-in)
+
+`make test-virtualmin-etc-history` proves ADR-0077's acceptance 3 as one chain on the owned VM. A hand edit to a
+tracked file that hardening owns (`/etc/apache2/conf-available/praho-home-symlinks.conf`, one comment line), then a
+`virtualmin_harden.yml` run, must give these:
+
+- a `praho: before virtualmin_harden.yml <run>` commit naming the edited file;
+- a `praho: virtualmin_harden.yml <run>` commit that puts it back, compared by blob id;
+- the drift explainer, given the pre-edit head and the hardening journal, naming the before-commit as the cause.
+
+It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It never creates a VM.
+
+- **An already hardened node:** it refuses unless the node keeps PRAHO history, has a completed hardening run and has
+  every /etc change committed, with no PRAHO run open.
+- **Hardening runs alone, directly:** a Security-page apply runs `virtualmin_security_enroll.yml` first, and that
+  run's own before-commit would take the edit. So `provider_vm.py` runs the playbook itself, on the manifest's host
+  and trust, under the run id `etchist-<hex>`.
+- **With the node's own values:** `PRAHO_NATIVE_ETC_HISTORY_VARS` names a private (0600) JSON file. Write it from
+  Platform's record of the node:
+  - `praho_api_user`: the dedicated API login;
+  - `security_policy_version`: the selected profile;
+  - `node_admin_allowed_cidrs`: Platform's list;
+  - `security_reviewed_firewall_hooks`: the current review's hooks, if any;
+  - `crowdsec_gateway_public_key` and `security_configuration_digest`, for a CrowdSec profile.
+
+  Nothing else is accepted: the run id, the recording id and the connection's proof are the harness's. Other values
+  would converge another policy. So before anything is edited:
+  - the API login must be the only Webmin login allowed in from those networks, and every other login must already
+    be loopback-only;
+  - the networks must be the ones the firewall lets reach SSH and Webmin;
+  - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
+  - a dry run (`--check`) with the values must report `changed=0`, or the check stops and names the changed tasks.
+
+  The dry run alone cannot tell: the firewall activation and the Webmin login update are commands, which `--check`
+  skips.
+- **Inconclusive, not failed:** another writer committed the edit first (an apt run, the daily commit, a panel
+  recording), or a step deferred.
+- **On a failure** the comment line stays in the file until the next hardening run.
+
+The node-side probe and the drift explainer go to the node on stdin, so nothing is left there. The verdict goes into
+the manifest as `etc_history_acceptance`, with subjects and file names only, and the ansible output goes to
+`<run>-etc-history-*.log` beside it.
+
+`make native-vm-etc-history-read` is read-only and runs beside any workflow, before teardown. It lists every
+`praho: before …` commit by subject and file names, never a diff, into `<run>-etc-history-before-commits.json`. A
+before-commit holds /etc changes made outside a recorded writer, so this names unknown writers, like the one sftp5 saw
+between Platform's register step and the v4 inspect.
