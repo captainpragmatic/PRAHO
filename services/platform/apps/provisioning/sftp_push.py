@@ -54,9 +54,11 @@ BIND_TASK = "apps.provisioning.sftp_push.bind_identity_task"
 BINDS_PER_PASS = 20
 # The listener is on (the migration fence guards it): a push counts only while it is active; stopped or disabled fails.
 ACCEPTED_LISTENER = frozenset({"active"})
-# A fence holds when the listener reloaded the new list or is confirmed down. "disabled" is neither: the helper writes
-# the include without stopping or reloading sshd, so a running daemon may still serve the previous list.
-FENCE_LISTENER = frozenset({"active", "drift", "stopped"})
+# A fence holds when the listener reloaded the new list (active) or this apply confirmed the stop (drift). "disabled" is
+# neither: the helper writes the include without stopping or reloading sshd, so a running daemon may still serve the
+# previous list. "stopped" comes only from a replay of the node's current generation, read from `systemctl is-active`,
+# where a failed query also reads as stopped; the next fence, at a higher generation, gets a fresh answer.
+FENCE_LISTENER = frozenset({"active", "drift"})
 # A migration away from the node excludes the account from `quiescing` on, until it commits or ends.
 _TERMINAL_MIGRATION = ("completed", "failed", "rolled_back")
 _BEFORE_FENCE = ("pending", "lowering_ttl")
@@ -394,9 +396,9 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
         _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
         return Err(result.unwrap_err(), retriability=retriability_of(result))
     receipt = result.unwrap()
-    # The fence needs the applied list without the account and a listener that reloaded it or is confirmed down, not
-    # a serving one: one tenant's home-mode drift stops the listener for everyone, and must not block every restore
-    # and migration away from the node.
+    # The fence needs the applied list without the account and a listener that reloaded it or that this apply confirmed
+    # stopped, not a serving one: one tenant's home-mode drift stops the listener for everyone, and must not block every
+    # restore and migration away from the node.
     if refusal := _receipt_mismatch(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
         definite = receipt.get("status") not in {"ok", "stale_generation"}
