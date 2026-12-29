@@ -118,7 +118,8 @@ that queue exists, and never waits (ADR-0077 §7).
   after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between
   its commit and its record, with 50 more commits before the replay, records an event twice (ADR-0077 §7).
 - **Journalled before done:** the record reads `<time> <result> unjournalled` until the event's line is in
-  `panel-journal`, then `<time> <result>`. Only the second retires a claim. A failed append is an error: the claim is
+  `panel-journal`, then `<time> <result>`. Only that whole second form retires a claim: an empty or cut-short record
+  counts as unjournalled, and the helper stops before it would install one. A failed append is an error: the claim is
   deferred, and the retry journals the stored outcome as `captured` without reading the tree again. A claim a day old
   with a record or a trailer is retired from any queue, without calling the helper; if its line never got written,
   only the runner's log names it.

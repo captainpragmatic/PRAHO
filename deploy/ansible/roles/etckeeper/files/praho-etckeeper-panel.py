@@ -49,6 +49,8 @@ PENDING, PROCESSING, DEFERRED, FAILED, DONE = (
 MARKER = re.compile(r"([0-9]{1,12})-([0-9]{1,10})")
 ANSWER = re.compile(r"praho-etckeeper: ([a-z]+) panel ")
 TERMINAL = frozenset({"committed", "clean", "captured", "raced"})
+# A journalled completion record, as the helper writes it. Until the journal line is in, it ends " unjournalled".
+JOURNALLED = re.compile(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z (?:committed|clean|captured|raced)\n")
 MAX_MARKER_BYTES = 1024
 RETRY_AFTER = 300
 GIVE_UP_AFTER = 86400
@@ -168,16 +170,21 @@ def retire(name: str, queue: Path = PROCESSING) -> None:
 
 
 def recorded(name: str) -> bool | None:
-    """The helper's completion record: True once journalled, False while its journal line is missing, None without one."""
+    """The helper's completion record: True once journalled, False while its journal line is missing, None without one.
+
+    Only a whole journalled record, exactly as the helper writes it ("<UTC time> <result>" and a newline, with a result
+    that retires a claim), is True. Anything else there (empty, cut short, unjournalled) is False: the helper is called
+    again, and journals it from the record.
+    """
     try:
         descriptor = os.open(DONE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     try:
-        words = os.read(descriptor, MAX_MARKER_BYTES).decode("utf-8", "replace").split()
+        content = os.read(descriptor, MAX_MARKER_BYTES)
     finally:
         os.close(descriptor)
-    return words[-1:] != ["unjournalled"]
+    return JOURNALLED.fullmatch(content) is not None
 
 
 def expired(name: str, now: float) -> bool:

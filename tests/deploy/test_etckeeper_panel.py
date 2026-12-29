@@ -168,6 +168,46 @@ def test_a_claim_whose_journal_line_failed_is_kept_and_a_later_run_journals_it_o
     assert all(panel.entries(directory) == [] for directory in ("pending", "processing", "deferred", "failed", "done"))
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Records that are not whole: never taken as journalled, whatever left them.
+        "",
+        "garbage\n",
+        "garbage clean\n",
+        "2026-12-26T10:00:00Z\n",
+        "2026-12-26T10:00:00Z committed extra\n",
+        # "<time> clean unjournalled\n", cut short right after its result.
+        "2026-12-26T10:00:00Z clean ",
+        "2026-12-26T10:00:00Z clean",
+    ],
+)
+def test_a_completion_record_that_does_not_read_as_journalled_is_journalled_on_retry(panel: Panel, content: str) -> None:
+    name = panel.drop(directory="processing")
+    (panel.queue / "done" / name).write_text(content)
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    assert f"{name} captured" in panel.run().stdout
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head, "the record says it was recorded: no commit for it"
+    lines = panel.node.panel_journal()
+    assert [line.split()[3] for line in lines] == [name]
+    assert lines[0].endswith("result=captured")
+    assert panel.entries("processing") == panel.entries("done") == []
+
+
+def test_a_completion_record_that_cannot_be_written_stops_the_helper_before_its_journal_line(panel: Panel) -> None:
+    # Each step that writes the record stops the helper with its reason, before any journal line.
+    node = panel.node
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    event, when = f"{int(time.time())}-4242", str(int(time.time()))
+    (panel.queue / "done" / f"{event}.tmp").mkdir()
+    result = execute([SH, str(HELPER), "panel", "CREATE_DOMAIN", "example.com", event, when], env=node.env)
+    assert result.returncode != 0
+    assert "could not write the completion record" in result.stderr
+    assert not (panel.queue / "done" / event).exists()
+    assert not (node.state / "panel-journal").exists()
+
+
 def test_a_clean_recording_whose_journal_line_failed_never_commits_a_later_edit_on_its_retry(panel: Panel) -> None:
     # Nothing to commit, so no trailer: only the stored outcome stops the retry from labelling a later edit with
     # this hook.

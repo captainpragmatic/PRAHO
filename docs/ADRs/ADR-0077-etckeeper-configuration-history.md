@@ -274,7 +274,8 @@ else's label.
   commit and its record, with 50 more commits landing before the replay, records the event twice. `panel/processing`
   is watched, so the replay starts at once.
 - **Journalled before done.** The record is marked `unjournalled` until the event's line is in `panel-journal`, and
-  only an unmarked record retires a claim. A failed append is an error. The claim is deferred, and its retry journals
+  only a whole unmarked record retires a claim. An empty or cut-short record counts as unjournalled, and the helper
+  stops before it would install one. A failed append is an error. The claim is deferred, and its retry journals
   the stored outcome as `captured` without reading the tree again, so a clean or raced event never labels a later
   edit. The journals are trimmed after the record is final, so a failed trim never journals an event twice. A claim a
   day old never calls the helper: with a record or its trailer it is retired from any queue, and only the runner's

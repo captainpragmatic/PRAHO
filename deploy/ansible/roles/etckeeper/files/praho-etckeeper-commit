@@ -307,11 +307,14 @@ panel_captured() {
 
 # The completion record, in two steps: "<time> <result> unjournalled" as soon as the outcome is known, then
 # "<time> <result>" once the journal line is written. The runner retires a claim only on the second. On the first it
-# calls again, and the helper journals the stored outcome without reading the tree again.
+# calls again, and the helper journals the stored outcome without reading the tree again. Each step stops the helper
+# itself, with its reason: a record cut short must never be installed.
 panel_done() {
-	mkdir -p "$STATE/panel/done"
-	printf '%s %s%s\n' "$now" "$1" "${2:+ $2}" >"$STATE/panel/done/$run.tmp"
-	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run"
+	mkdir -p "$STATE/panel/done" || die "could not write the completion record: no $STATE/panel/done"
+	printf '%s %s%s\n' "$now" "$1" "${2:+ $2}" >"$STATE/panel/done/$run.tmp" ||
+		die "could not write the completion record $STATE/panel/done/$run.tmp"
+	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run" ||
+		die "could not write the completion record $STATE/panel/done/$run"
 }
 
 # The subject never exceeds the 100 characters the drift explainer shows, and its qualifier always survives: a long
