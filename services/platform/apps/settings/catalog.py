@@ -2629,6 +2629,20 @@ CATALOG: tuple[SettingDef, ...] = (
         advanced=True,
     ),
     SettingDef(
+        key="provisioning.component_auto_converge_enabled",
+        data_type="boolean",
+        default=False,
+        group="advanced",
+        section=_("Provisioning"),
+        label=_("Converge moved websites automatically"),
+        help_text=_(
+            "When a moved website's restored configuration drifts from the tenant baseline, let the node repair it "
+            "and activate the website without staff review. Off: drift is contained and goes to staff review."
+        ),
+        input_kind="toggle",
+        advanced=True,
+    ),
+    SettingDef(
         key="provisioning.incremental_backups_enabled",
         data_type="boolean",
         default=False,

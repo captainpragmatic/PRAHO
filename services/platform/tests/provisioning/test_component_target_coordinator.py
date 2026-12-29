@@ -682,6 +682,216 @@ class ComponentTargetCoordinatorTests(SimpleTestCase):
         policy.assert_called_once()
         self.assertEqual(target.journal.read()["phase"], "active")
 
+    def test_containment_disables_a_target_whose_enable_lost_its_sql_reply(self):
+        # The native enable ran, the SQL step's reply was lost: the journal stays policy_changing toward enabled. The
+        # worker's containment (enabled=False) must still switch the target off, never be refused as a new decision.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        sql.reconcile_policy.side_effect = [TimeoutError("Lost SQL policy reply"), None]
+        policy = self.enterContext(
+            patch.object(
+                target,
+                "_policy_native",
+                side_effect=lambda _state, enabled: self.command("enable-domain" if enabled else "disable-domain", []),
+            )
+        )
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=True)
+        self.assertEqual(self.fields["disabled"], "")
+        receipt = target.reconcile_policy(enabled=False)
+        self.assertEqual(receipt["phase"], "active")
+        self.assertTrue(self.fields["disabled"])
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [True, False])
+        self.assertEqual([call.kwargs["enabled"] for call in sql.reconcile_policy.call_args_list], [True, False])
+        # Only the coordinator's own containment, after its native disable, may lock over the interrupted unlock.
+        self.assertEqual([call.kwargs["contain"] for call in sql.reconcile_policy.call_args_list], [False, True])
+        self.assertIs(target.journal.read()["enabled"], False)
+
+    def test_containment_disables_a_target_whose_enable_stopped_after_unlocking_the_owner(self):
+        # Virtualmin's enable-domain died after enable_unix restored the owner's password and shell but before it
+        # saved the domain record, which still says unix,web: the containment must still run the native disable, and
+        # the target counts as contained only once its owner is locked again.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        self.enterContext(patch.object(target, "_sql"))
+
+        def native_policy(_state, enabled):
+            if enabled:
+                self.shadow.return_value = "customer:$6$restored:19000:0:99999:7:::\n"
+                raise ValueError("Current native component policy is uncertain; preserve its exact identity")
+            self.shadow.return_value = "customer:!$6$restored:19000:0:99999:7:::\n"
+            self.command("disable-domain", [])
+
+        policy = self.enterContext(patch.object(target, "_policy_native", side_effect=native_policy))
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            target.reconcile_policy(enabled=True)
+        self.assertEqual(self.fields["disabled"], "unix,web")
+        self.assertEqual(target.reconcile_policy(enabled=False)["phase"], "active")
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [True, False])
+        self.assertTrue(self.shadow.return_value.split(":")[1].startswith("!"))
+
+    def test_a_contained_target_whose_owner_is_still_unlocked_is_never_reported_contained(self):
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=True)
+            target.journal.write(state)
+        self.fields["disabled"] = ""
+        self.enterContext(patch.object(target, "_sql"))
+        # A disable that leaves the owner's login open (the record says disabled, the shadow does not).
+        self.enterContext(
+            patch.object(target, "_policy_native", side_effect=lambda _state, enabled: self.command("disable-domain", []))
+        )
+        self.shadow.return_value = "customer:$6$restored:19000:0:99999:7:::\n"
+        with self.assertRaisesRegex(ValueError, "owner login"):
+            target.reconcile_policy(enabled=False)
+
+    def test_containment_is_reported_only_once_every_policy_feature_is_disabled(self):
+        # An earlier containment locked the owner, then failed on web: the record lists unix only.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=True, policy_enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix"
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        with self.assertRaisesRegex(ValueError, "contained"):
+            target.reconcile_policy(enabled=False)
+        # The callback ran again for the missing feature, but the record still does not list web: never contained.
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
+
+    def _sealed_with_ssl_turned_on(self):
+        target = self.activation_target()
+        target.seal("c" * 64)
+        # The restore turned ssl on without listing it as disabled.
+        self.fields.update(ssl="1", disabled="unix,web")
+        self.enterContext(patch.object(target, "_sql"))
+        return target
+
+    def test_a_disabled_activation_disables_a_feature_the_restore_left_on_inside_its_journalled_activation(self):
+        # The per-feature disable rewrites the native vhost, so it runs only once the journal says activating: the
+        # activation re-binds the vhost digest when it releases the web fence, and a sealed target is never changed
+        # behind its fence's back.
+        target = self._sealed_with_ssl_turned_on()
+        order = []
+
+        def native_policy(_state, enabled):
+            order.append(("policy", enabled, target.journal.read()["phase"]))
+            self.fields["disabled"] = "ssl,unix,web"
+
+        self.enterContext(patch.object(target, "_policy_native", side_effect=native_policy))
+        # The native activation's first step after the policy: stop there.
+        self.enterContext(patch.object(target, "_recovery", side_effect=RuntimeError("stop after the policy step")))
+        with self.assertRaisesRegex(RuntimeError, "stop after the policy step"):
+            target.activate("c" * 64, enabled=False)
+        self.assertEqual(order, [("policy", False, "activating")])
+
+    def test_a_death_during_the_activation_disable_leaves_both_guards_held_and_the_retry_refused(self):
+        target = self._sealed_with_ssl_turned_on()
+
+        def disabled_then_died(_state, enabled):
+            self.fields["disabled"] = "ssl,unix,web"
+            raise TimeoutError("Lost policy reply")
+
+        self.enterContext(patch.object(target, "_policy_native", side_effect=disabled_then_died))
+        web = self.enterContext(patch.object(target, "_web"))
+        pair = self.enterContext(patch.object(target, "_pair"))
+        with self.assertRaises(TimeoutError):
+            target.activate("c" * 64, enabled=False)
+        # An interrupted activation, as any other: never replayed, nothing released.
+        self.assertEqual(target.journal.read()["phase"], "activating")
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            target.activate("c" * 64, enabled=False)
+        web.return_value.release_after_native_change.assert_not_called()
+        pair.assert_not_called()
+
+    def test_a_disabled_activation_that_cannot_disable_every_feature_stops_before_any_guard_is_released(self):
+        target = self._sealed_with_ssl_turned_on()
+        self.enterContext(patch.object(target, "_policy_native"))
+        recovery = self.enterContext(patch.object(target, "_recovery"))
+        web = self.enterContext(patch.object(target, "_web"))
+        with self.assertRaisesRegex(ValueError, "every policy feature"):
+            target.activate("c" * 64, enabled=False)
+        recovery.assert_not_called()
+        web.return_value.release_after_native_change.assert_not_called()
+
+    def test_a_completed_disabled_activation_keeps_its_recorded_decision_on_retry(self):
+        # Recorded active before containment required every feature listed: its replay is unchanged.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=False)
+            target.journal.write(state)
+        self.fields.update(ssl="1", disabled="unix,web")
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        self.assertEqual(target.activate("c" * 64, enabled=False)["phase"], "active")
+        policy.assert_not_called()
+
+    def test_a_disable_always_asks_the_node_so_a_reopened_website_is_never_taken_as_contained(self):
+        # An interrupted enable reopened the owner and the website; a first containment relocked the owner and then
+        # failed before the website. The record lists everything and the owner is locked: only the node's live
+        # judgement of the vhost can tell the website still serves.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=True, policy_enabled=False)
+            target.journal.write(state)
+        self.fields["disabled"] = "unix,web"
+        self.enterContext(patch.object(target, "_sql"))
+        policy = self.enterContext(patch.object(target, "_policy_native"))
+        self.assertEqual(target.reconcile_policy(enabled=False)["phase"], "active")
+        self.assertEqual([call.kwargs["enabled"] for call in policy.call_args_list], [False])
+
+    def test_a_failed_native_containment_still_locks_the_sql_logins(self):
+        # An interrupted enable had unlocked SQL; the native disable now fails. The databases are contained anyway.
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="policy_changing", enabled=False, policy_enabled=True)
+            target.journal.write(state)
+        self.fields["disabled"] = ""
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        self.enterContext(
+            patch.object(target, "_policy_native", side_effect=ValueError("Current native component policy is uncertain"))
+        )
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            target.reconcile_policy(enabled=False)
+        self.assertEqual(
+            [(call.kwargs["enabled"], call.kwargs["contain"]) for call in sql.reconcile_policy.call_args_list],
+            [(False, True)],
+        )
+
+    def test_an_interrupted_disable_is_finished_before_any_enable(self):
+        target = self.activation_target()
+        with target.journal.locked():
+            state = target._state()
+            state.update(phase="active", enabled=True)
+            target.journal.write(state)
+        sql = self.enterContext(patch.object(target, "_sql")).return_value
+        sql.reconcile_policy.side_effect = [TimeoutError("Lost SQL policy reply")]
+        self.enterContext(
+            patch.object(
+                target,
+                "_policy_native",
+                side_effect=lambda _state, enabled: self.command("enable-domain" if enabled else "disable-domain", []),
+            )
+        )
+        with self.assertRaises(TimeoutError):
+            target.reconcile_policy(enabled=False)
+        with self.assertRaisesRegex(ValueError, "uncertain native policy"):
+            target.reconcile_policy(enabled=True)
+
     def test_terminal_artifact_retirement_removes_exact_archive_and_secrets_without_native_domain_mutation(self):
         archive = self.directory / ("migration_" + self.operation + ".tar.gz")
         archive.write_bytes(b"owned selected archive")

@@ -454,6 +454,20 @@
       ansible.builtin.import_tasks: virtualmin_customer_sftp.yml
       when: security_policy_version | default(praho_profile_tenant) in praho_profiles_customer_sftp
 
+    # The Virtualmin post-change commit (#777, ADR-0077): the runner the dispatcher's marker wakes, and the helper it
+    # calls, shipped in the same run as the dispatcher. Only where the etckeeper role keeps /etc history.
+    - name: Read whether this node keeps /etc history
+      ansible.builtin.stat:
+        path: /var/lib/praho-etckeeper/installed
+      register: etckeeper_installed
+      check_mode: false
+
+    - name: Install the Virtualmin post-change recording
+      ansible.builtin.import_role:
+        name: etckeeper
+        tasks_from: panel
+      when: etckeeper_installed.stat.exists
+
     - name: Apply all service changes before recording policy completion
       ansible.builtin.meta: flush_handlers
 
@@ -489,9 +503,17 @@
       timeout: 15
       when: ansible_check_mode
 
+    # Only a read that returned 0 printed attribution. Over SSH the script's stderr arrives in its stdout, so a crash,
+    # a timeout or a lost connection may leave output that is not attribution: those print "unavailable".
     - name: Report the /etc commits behind the drift
       ansible.builtin.debug:
-        msg: "Drift attribution: {{ (etc_drift_attribution.stdout | default('') | trim) or 'unavailable' }}"
+        msg: >-
+          Drift attribution: {{ (etc_drift_attribution.stdout | default('') | trim)
+          if (etc_drift_attribution.rc | default(1)) == 0
+          and not (etc_drift_attribution.failed | default(false))
+          and not (etc_drift_attribution.unreachable | default(false))
+          and (etc_drift_attribution.stdout | default('') | trim)
+          else 'unavailable' }}
       when: ansible_check_mode
 
     # etckeeper (#777, ADR-0077): record this run's /etc changes; the node journal keeps its boundaries.

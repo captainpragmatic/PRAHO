@@ -222,6 +222,74 @@ class ExplainerTests(SimpleTestCase):
         # The run's own change is not drift.
         self.assertNotIn("apache2/conf-available/praho-home-symlinks.conf", _paths(result))
 
+    def test_a_later_hardening_run_that_changed_nothing_never_brings_back_an_earlier_runs_own_changes(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("managed.conf", "run2\n")
+        run2 = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.write("later.conf", "hand edit\n")
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run2} result=committed",
+            # A repeat run with nothing to change: both its steps are clean, so it has no commit of its own.
+            f"2026-12-25T11:59:00Z before virtualmin_harden.yml run3 head={run2} result=clean",
+            f"2026-12-25T12:00:00Z after virtualmin_harden.yml run3 head={run2} result=clean",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertEqual(_paths(result), ["later.conf"])
+
+    def test_every_hardening_run_after_the_clean_observation_has_its_own_commit_left_out(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("first.conf", "run2\n")
+        run2 = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.write("hand.conf", "edited\n")
+        before3 = self.node.commit("praho: before virtualmin_harden.yml run3")
+        self.node.write("second.conf", "run3\n")
+        run3 = self.node.commit("praho: virtualmin_harden.yml run3")
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run2} result=committed",
+            f"2026-12-25T11:59:00Z before virtualmin_harden.yml run3 head={before3} result=committed",
+            f"2026-12-25T12:00:00Z after virtualmin_harden.yml run3 head={run3} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        # Both runs' own changes are left out; the hand edit run3's before-step captured stays.
+        self.assertEqual(_paths(result), ["hand.conf"])
+        self.assertEqual(_subjects(result, "hand.conf"), ["praho: before virtualmin_harden.yml run3"])
+
+    def test_a_run_rolled_back_before_a_later_clean_run_leaves_nothing_behind(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("managed.conf", "run2\n")
+        run2 = self.node.commit("praho: virtualmin_harden.yml run2")
+        # The operator rolled the history back to the clean observation; the next run found nothing to change.
+        self.node.git("reset", "-q", "--hard", clean)
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run2} result=committed",
+            f"2026-12-25T11:59:00Z before virtualmin_harden.yml run3 head={clean} result=clean",
+            f"2026-12-25T12:00:00Z after virtualmin_harden.yml run3 head={clean} result=clean",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(result["boundary"]["kind"], "review")
+        self.assertEqual(_paths(result), [])
+
+    def test_an_earlier_run_whose_span_overlaps_a_later_runs_span_keeps_its_own_commit_listed(self) -> None:
+        clean = self.node.commit("praho: virtualmin_harden.yml run1")
+        self.node.write("first.conf", "run2\n")
+        run2 = self.node.commit("praho: virtualmin_harden.yml run2")
+        self.node.write("second.conf", "run3\n")
+        run3 = self.node.commit("praho: virtualmin_harden.yml run3")
+        # run3 opened before run2 closed: its span holds run2's, so only run3's own commit can be left out.
+        self.node.journal_lines(
+            f"2026-12-25T09:59:00Z before virtualmin_harden.yml run2 head={clean} result=clean",
+            f"2026-12-25T09:59:30Z before virtualmin_harden.yml run3 head={clean} result=clean",
+            f"2026-12-25T10:00:00Z after virtualmin_harden.yml run2 head={run2} result=committed",
+            f"2026-12-25T10:01:00Z after virtualmin_harden.yml run3 head={run3} result=committed",
+        )
+        result = self.node.result("--since-head", clean, "--journal-playbook", "virtualmin_harden.yml")
+        self.assertEqual(_paths(result), ["first.conf"])
+        self.assertEqual(_subjects(result, "first.conf"), ["praho: virtualmin_harden.yml run2"])
+
     def test_a_commit_inside_a_later_runs_span_that_is_not_the_runs_own_stays_listed(self) -> None:
         clean = self.node.commit("praho: virtualmin_harden.yml run1")
         # While the run worked, the daily autocommit captured a hand edit.
@@ -703,7 +771,9 @@ class IncompleteHistoryTests(SimpleTestCase):
         self.assertTrue(line.endswith("history scan stopped early, after 2000 commits"), line[-80:])
         # Only whole entries are shown, and every file left out, by the listing or the text bound, is counted.
         visible = sum(1 for index in range(10) if f"{'p' * 150}{index} (" in line)
-        remainder = int(re.search(r"; \+(\d+) more", line).group(1))
+        more = re.search(r"; \+(\d+) more", line)
+        assert more is not None, line
+        remainder = int(more.group(1))
         self.assertGreater(visible, 0)
         self.assertEqual(visible + remainder, 17)
         self.assertNotIn("...", line)

@@ -524,6 +524,13 @@ class TargetCoordinator:
     def _activate_native(
         self, state: dict[str, Any], private: dict[str, Any], *, enabled: bool, billing_hold: dict[str, Any] | None
     ) -> None:
+        if not enabled and not self._policy_disabled(self._domain(state, held=True)):
+            # A restore can leave a configured feature (ssl) on without listing it. It is disabled here, per feature,
+            # first in the journalled activation: the vhost it rewrites is re-bound when the web fence is released
+            # below, and an interruption is an interrupted activation like any other, with both guards still held.
+            self._policy_native(state, enabled=False)
+            if not self._policy_disabled(self._domain(state, held=True)):
+                raise ValueError("A disabled activation needs every policy feature disabled on the held target")
         recovery = self._recovery()
         payload = self._activation_payload(private)
         # This callback stages the original Unix hash/aging while Unix remains
@@ -565,10 +572,23 @@ class TargetCoordinator:
         self._web(state).release_after_native_change(state["activation_web_sha256"])
         self._pair("release", state)
 
-    def _active(self, state: dict[str, Any], private: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _policy_disabled(fields: dict[str, str]) -> bool:
+        """The record lists every feature the policy callback disables (unix, web, and ssl when configured)."""
+        wanted = {"unix", "web"} | ({"ssl"} if fields.get("ssl") == "1" else set())
+        return wanted <= set(fields.get("disabled", "").split(","))
+
+    def _owner_locked(self) -> bool:
+        shadow = archives.source.inspection._command(["/usr/bin/getent", "shadow", self.owner]).strip().split(":")
+        return len(shadow) > 1 and shadow[1].startswith(("!", "*"))
+
+    def _active(self, state: dict[str, Any], private: dict[str, Any], *, every_feature: bool = True) -> dict[str, Any]:
         fields = self._domain(state, held=not state["enabled"])
         if bool(fields.get("disabled")) is state["enabled"]:
             raise ValueError("The active component target policy changed")
+        if not state["enabled"] and not (self._owner_locked() and (self._policy_disabled(fields) or not every_feature)):
+            # Contained means the owner cannot log in and every policy feature is disabled.
+            raise ValueError("The component target is not contained: its owner login is open or a feature is enabled")
         if self.manifest["databases"]:
             self._sql(state, private).verify(active=True)
         return {"operation_id": self.operation, "target_domain_id": state["target_domain_id"], "phase": "active"}
@@ -605,7 +625,9 @@ class TargetCoordinator:
             if state["phase"] == "active":
                 if state.get("enabled") is not enabled:
                     raise ValueError("Completed component activation policy changed")
-                return self._with_hold(state, self._active(state, private))
+                # A completed activation keeps the decision it recorded: the every-feature containment check is not
+                # applied to it retroactively.
+                return self._with_hold(state, self._active(state, private, every_feature=False))
             if state["phase"] != "sealed":
                 raise ValueError("Component activation requires a sealed target and no interrupted native work")
             if self._held(state, private)["target_receipt_sha256"] != expected_receipt:
@@ -670,16 +692,31 @@ class TargetCoordinator:
             state = self._state()
             if type(enabled) is not bool or state["phase"] not in {"active", "policy_changing"}:
                 raise ValueError("Current policy requires a completed owned component activation")
-            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled:
+            # A half-finished change is finished before another decision, except that a disable always wins over an
+            # interrupted enable: containment must switch off a target that may already serve.
+            if state["phase"] == "policy_changing" and state.get("policy_enabled") is not enabled and enabled:
                 raise ValueError("Reconcile the uncertain native policy before accepting another decision")
             fields = self._domain(state, held=False)
             private = archives.read_component_archive(self.archive, self.checksum, self.operation, self.manifest)
             state.update(phase="policy_changing", policy_enabled=enabled)
             self.journal.write(state)
-            if bool(fields.get("disabled")) is enabled:
-                self._policy_native(state, enabled=enabled)
+            # Every disable asks the node: only its live judgement (the owner's login, each vhost) can tell a target
+            # whose record already says disabled is in fact contained, e.g. after an enable that reopened the owner and
+            # the website before it saved the record. The callback disables only what still serves, and never a
+            # locked owner again. An enable runs only for a record that says disabled.
+            if not enabled or bool(fields.get("disabled")):
+                try:
+                    self._policy_native(state, enabled=enabled)
+                except Exception:
+                    # A containment whose native step failed still locks the SQL logins an interrupted enable may
+                    # have unlocked, then reports the native failure.
+                    if not enabled and self.manifest["databases"]:
+                        self._sql(state, private).reconcile_policy(enabled=False, contain=True)
+                    raise
             if self.manifest["databases"]:
-                self._sql(state, private).reconcile_policy(enabled=enabled)
+                # A disable here follows this coordinator's own native disable: the SQL lock may contain an
+                # interrupted unlock.
+                self._sql(state, private).reconcile_policy(enabled=enabled, contain=not enabled)
             state["enabled"] = enabled
             receipt = self._active(state, private)
             state["phase"] = "active"
