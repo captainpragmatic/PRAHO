@@ -19,7 +19,7 @@ import logging
 from typing import Any
 
 from django.db import transaction
-from django.db.models.signals import post_delete, post_save, pre_delete
+from django.db.models.signals import post_delete, post_init, post_save, pre_delete
 from django.dispatch import receiver
 from django.utils import timezone
 
@@ -963,32 +963,114 @@ def _trigger_automatic_virtualmin_provisioning(service: Service) -> None:
 # ===============================================================================
 
 
-def _sftp_policy_changed(service_ids: set[Any]) -> None:
-    """A Service, a bound Domain or a binding changed: its accounts' nodes push again (plan 3.5, v6 A1).
+_SFTP_SEEN = "_sftp_access_seen"
+_SERVICE_ACCESS = ("status",)
+_DOMAIN_ACCESS = ("status", "name")
+_BINDING_ACCESS = ("service_id", "domain_id")
+
+
+def _sftp_remember(instance: Any, fields: tuple[str, ...]) -> None:
+    """Keep the access-relevant values as loaded (or as last saved); a deferred field is simply not remembered."""
+    instance.__dict__[_SFTP_SEEN] = {name: instance.__dict__[name] for name in fields if name in instance.__dict__}
+
+
+def _sftp_change(
+    instance: Any, fields: tuple[str, ...], update_fields: Any
+) -> tuple[dict[str, Any], dict[str, Any], set[str]] | None:
+    """(seen, persisted, changed) for the access-relevant fields, or None when the save changed none of them.
+
+    `seen` holds the values last known to be in the database (a field never seen, deferred or set on an instance not
+    loaded from it, is absent: the caller assumes the worst). Only the fields this save wrote advance `persisted`; a
+    value assigned but left out of update_fields is still unsaved, and a later save that writes it is still a change.
+    """
+    names = None if update_fields is None else set(update_fields)
+    written = {name for name in fields if names is None or name in names or name.removesuffix("_id") in names}
+    seen = dict(instance.__dict__.get(_SFTP_SEEN) or {})
+    persisted = {**seen, **{name: instance.__dict__[name] for name in written if name in instance.__dict__}}
+    instance.__dict__[_SFTP_SEEN] = persisted
+    changed = {name for name in written if name not in seen or seen[name] != persisted.get(name)}
+    return (seen, persisted, changed) if changed else None
+
+
+def _sftp_policy_changed(service_ids: set[Any], *, revoke: bool) -> None:
+    """A Service, a bound Domain or a binding changed who may log in: its accounts' nodes push again (plan 3.5).
 
     Not behind DISABLE_AUDIT_SIGNALS: this is access, not auditing. A write through `.update()` skips the
-    receivers; the 5-minute reconcile recomputes every node anyway.
+    receivers; the 5-minute reconcile recomputes every node anyway. `revoke` only when access may have shrunk.
     """
     if not service_ids:
         return
     from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
 
     servers = VirtualminAccount.objects.filter(service_id__in=service_ids).values_list("server_id", flat=True)
-    sftp_access_changed(*set(servers))
+    sftp_access_changed(*set(servers), revoke=revoke)
+
+
+def _holds_hosting_off(domain_id: Any) -> bool:
+    from django.apps import apps  # noqa: PLC0415 -- the domains app is loaded by the time this runs
+
+    domain = apps.get_model("domains", "Domain")
+    return bool(domain.objects.filter(pk=domain_id, status__in=domain.HOSTING_DISABLING_STATUSES).exists())
+
+
+@receiver(post_init, sender=Service)
+def sftp_remember_service(sender: type[Service], instance: Service, **kwargs: Any) -> None:
+    _sftp_remember(instance, _SERVICE_ACCESS)
 
 
 @receiver(post_save, sender=Service)
+def sftp_on_service_save(sender: type[Service], instance: Service, created: bool = False, **kwargs: Any) -> None:
+    """Hosting is on only while the Service is active (ADR-0051): only crossing that line changes SFTP access."""
+    if kwargs.get("raw") or created:  # a new service has no hosting account yet
+        _sftp_remember(instance, _SERVICE_ACCESS)
+        return
+    change = _sftp_change(instance, _SERVICE_ACCESS, kwargs.get("update_fields"))
+    if change is None:
+        return
+    seen, persisted, _changed = change
+    active = persisted.get("status") == "active"
+    if "status" in seen and (seen["status"] == "active") == active:
+        return
+    _sftp_policy_changed({instance.pk}, revoke=not active)
+
+
 @receiver(post_delete, sender=Service)
-def sftp_on_service_change(sender: type[Service], instance: Service, **kwargs: Any) -> None:
-    if not kwargs.get("raw"):
-        _sftp_policy_changed({instance.pk})
+def sftp_on_service_delete(sender: type[Service], instance: Service, **kwargs: Any) -> None:
+    _sftp_policy_changed({instance.pk}, revoke=True)
+
+
+@receiver(post_init, sender=ServiceDomain)
+def sftp_remember_domain_binding(sender: type[ServiceDomain], instance: ServiceDomain, **kwargs: Any) -> None:
+    _sftp_remember(instance, _BINDING_ACCESS)
 
 
 @receiver(post_save, sender=ServiceDomain)
+def sftp_on_domain_binding_save(
+    sender: type[ServiceDomain], instance: ServiceDomain, created: bool = False, **kwargs: Any
+) -> None:
+    """A binding matters only to a domain that holds hosting off (domain_veto)."""
+    if kwargs.get("raw"):
+        return
+    if created:
+        _sftp_remember(instance, _BINDING_ACCESS)
+        if _holds_hosting_off(instance.domain_id):
+            _sftp_policy_changed({instance.service_id}, revoke=True)
+        return
+    change = _sftp_change(instance, _BINDING_ACCESS, kwargs.get("update_fields"))
+    if change is not None:  # a binding moved to another service or domain: rare, so both sides, revoke assumed
+        seen, persisted, _changed = change
+        services = {seen.get("service_id"), persisted.get("service_id"), instance.__dict__.get("service_id")}
+        _sftp_policy_changed(services - {None}, revoke=True)
+
+
 @receiver(post_delete, sender=ServiceDomain)
-def sftp_on_domain_binding_change(sender: type[ServiceDomain], instance: ServiceDomain, **kwargs: Any) -> None:
-    if not kwargs.get("raw"):
-        _sftp_policy_changed({instance.service_id})
+def sftp_on_domain_binding_delete(sender: type[ServiceDomain], instance: ServiceDomain, **kwargs: Any) -> None:
+    """The hold goes with the binding: a grant, never a revocation. Read only loaded fields: the row is gone."""
+    service_id, domain_id = instance.__dict__.get("service_id"), instance.__dict__.get("domain_id")
+    if kwargs.get("raw") or service_id is None:
+        return  # an unloaded service is left to the reconcile
+    if domain_id is None or _holds_hosting_off(domain_id):
+        _sftp_policy_changed({service_id}, revoke=False)
 
 
 @receiver(post_delete, sender=VirtualminAccount)
@@ -1000,17 +1082,40 @@ def sftp_on_account_delete(sender: type[VirtualminAccount], instance: Virtualmin
         sftp_access_changed(instance.server_id)
 
 
-def sftp_on_domain_change(sender: type[Any], instance: Any, **kwargs: Any) -> None:
-    """A domain's status can hold its services' hosting off (domain_veto)."""
-    if not kwargs.get("raw"):
-        bound = ServiceDomain.objects.filter(domain_id=instance.pk).values_list("service_id", flat=True)
-        _sftp_policy_changed(set(bound))
+def sftp_remember_domain(sender: type[Any], instance: Any, **kwargs: Any) -> None:
+    _sftp_remember(instance, _DOMAIN_ACCESS)
+
+
+def sftp_on_domain_change(sender: type[Any], instance: Any, created: bool = False, **kwargs: Any) -> None:
+    """A bound domain holds hosting off while its status is in HOSTING_DISABLING_STATUSES (domain_veto).
+
+    Only crossing into or out of that set, or renaming a domain that holds hosting off (the veto matches by name),
+    changes access. A new domain has no binding yet; a deleted one took its bindings, and their receivers, with it.
+    """
+    if kwargs.get("raw") or created or kwargs.get("signal") is post_delete:
+        _sftp_remember(instance, _DOMAIN_ACCESS)
+        return
+    change = _sftp_change(instance, _DOMAIN_ACCESS, kwargs.get("update_fields"))
+    if change is None:
+        return
+    seen, persisted, changed = change
+    holding_statuses = type(instance).HOSTING_DISABLING_STATUSES
+    holding = "status" not in persisted or persisted["status"] in holding_statuses  # unknown: assume it holds
+    if "status" in seen:
+        held = seen["status"] in holding_statuses
+        if not held and not holding:
+            return
+        if held == holding and "name" not in changed:
+            return
+    bound = ServiceDomain.objects.filter(domain_id=instance.pk).values_list("service_id", flat=True)
+    _sftp_policy_changed(set(bound), revoke=holding)
 
 
 def _connect_domain_receivers() -> None:
     from django.apps import apps  # noqa: PLC0415 -- the domains app is loaded by the time this module is
 
     domain = apps.get_model("domains", "Domain")
+    post_init.connect(sftp_remember_domain, sender=domain, dispatch_uid="provisioning_sftp_remember_domain")
     post_save.connect(sftp_on_domain_change, sender=domain, dispatch_uid="provisioning_sftp_on_domain_save")
     post_delete.connect(sftp_on_domain_change, sender=domain, dispatch_uid="provisioning_sftp_on_domain_delete")
 

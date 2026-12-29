@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.common.types import Err, Ok, Result
@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 RESULT_PREFIX = "SFTP_ALLOW_RESULT"
 PUSH_DEADLINE_SECONDS = 30.0
 RETRY_AFTER = timedelta(minutes=5)
+# One queued push per node: the next build takes the latest wish, so wishes made meanwhile ride on it. A queued push
+# that never ran (a lost task) is given up after this long; the 5-minute reconcile pushes the node meanwhile.
+QUEUED_PUSH_EXPIRES = timedelta(minutes=5)
 CONFIRM_EVERY = timedelta(hours=1)
 PUSH_TASK = "apps.provisioning.sftp_push.push_node_task"
 BIND_TASK = "apps.provisioning.sftp_push.bind_identity_task"
@@ -202,7 +205,8 @@ def build_push(server: VirtualminServer, *, above: int = 0, without: frozenset[A
         accounts = sftp_access_for(current, without=without)
         state.generation = max(state.generation, above) + 1
         state.in_flight_generation = state.generation
-        state.save(update_fields=["generation", "in_flight_generation", "updated_at"])
+        state.push_requested_at = None  # this build takes the queued push: a later wish queues another
+        state.save(update_fields=["generation", "in_flight_generation", "push_requested_at", "updated_at"])
         return PushPlan(state.generation, accounts, state.desired_revision, current)
 
 
@@ -265,7 +269,6 @@ def _settle(
         state.failed_digest = state.applied_digest if listener_error else ""
         state.applied_omitted = omitted or {}
         if state.acked_revision == state.desired_revision:
-            state.push_requested_at = None
             state.revoke_requested_at = None
         state.save()
         return True
@@ -460,7 +463,7 @@ def _enqueue(server_id: str) -> None:
 
 
 def _record_requests(server_ids: set[str], revoke: bool) -> None:
-    """After the caller's commit: a new desired revision per SFTP node, then its push queued.
+    """After the caller's commit: a new desired revision per SFTP node, then its push queued unless one already is.
 
     Done after the commit, not inside it, so a lifecycle transaction never takes a node's state lock between its
     own row locks (two lifecycle writes on one node would otherwise lock in opposite orders). A process that dies
@@ -475,14 +478,17 @@ def _record_requests(server_ids: set[str], revoke: bool) -> None:
         try:
             now = timezone.now()
             SftpNodeState.objects.get_or_create(server=server)
-            SftpNodeState.objects.filter(server=server).update(
-                desired_revision=F("desired_revision") + 1, push_requested_at=now, updated_at=now
-            )
+            rows = SftpNodeState.objects.filter(server=server)
+            rows.update(desired_revision=F("desired_revision") + 1, updated_at=now)
             if revoke:
-                SftpNodeState.objects.filter(server=server, revoke_requested_at__isnull=True).update(
-                    revoke_requested_at=now
-                )
-            _enqueue(str(server.pk))
+                rows.filter(revoke_requested_at__isnull=True).update(revoke_requested_at=now)
+            unqueued = Q(push_requested_at__isnull=True) | Q(push_requested_at__lte=now - QUEUED_PUSH_EXPIRES)
+            if rows.filter(unqueued).update(push_requested_at=now):
+                try:
+                    _enqueue(str(server.pk))
+                except Exception:
+                    rows.filter(push_requested_at=now).update(push_requested_at=None)  # the next wish queues again
+                    raise
         except Exception:  # one node's bookkeeping or queue failure must not cost the others theirs
             logger.exception("🔥 [SFTP] Could not request a push to %s", server.hostname)
 

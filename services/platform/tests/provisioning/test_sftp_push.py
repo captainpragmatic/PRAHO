@@ -508,8 +508,8 @@ class EnqueueAfterCommitTests(TransactionTestCase):
         account.refresh_from_db()
         self.assertEqual(account.status, "suspended")
         state = SftpNodeState.objects.get(server=server)
-        self.assertEqual(state.desired_revision, 1)
-        self.assertIsNotNone(state.push_requested_at)
+        self.assertEqual((state.desired_revision, state.acked_revision), (1, 0))  # the wish stands for the reconcile
+        self.assertIsNone(state.push_requested_at)  # nothing is queued, so the next wish queues a push again
 
 
 class ReconcileTests(SftpCase):

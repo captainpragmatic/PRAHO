@@ -66,7 +66,7 @@ class SftpPushPostgreSQLTests(TransactionTestCase):
         self.assertTrue(sftp_push._settle(self.server, plan))
         state.refresh_from_db()
         self.assertEqual((state.acked_revision, state.desired_revision), (0, 1))
-        self.assertIsNotNone(state.push_requested_at)
+        self.assertIsNone(state.push_requested_at)  # the lost enqueue left nothing queued: the reconcile pushes it
         self.assertIsNotNone(state.revoke_requested_at)
 
         def send(_server: object, newer: sftp_push.PushPlan) -> Ok[dict[str, object]]:

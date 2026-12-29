@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import patch
 
+from django.db.models import F
 from django.test import TestCase
 
 from apps.common.types import Ok
 from apps.provisioning import sftp_allowlist, sftp_push
 from apps.provisioning.migration_enabled_state import EnabledPolicy, _record_account_policy
+from apps.provisioning.models import Service
+from apps.provisioning.relationship_models import ServiceDomain
 from apps.provisioning.sftp_allowlist_models import SftpNodeState
 from apps.provisioning.tenant_verification import set_tenant_hold
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
@@ -26,7 +30,7 @@ class SiteCase(TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         enqueue = patch.object(sftp_push, "_enqueue")
-        enqueue.start()
+        self.enqueued = enqueue.start()
         self.addCleanup(enqueue.stop)
         self.server = make_server()
         self.account = bind(make_account(self.server))
@@ -163,27 +167,145 @@ class LifecycleServiceSiteTests(VirtualminServiceCoverageCase):
 
 
 class PolicyReceiverTests(SiteCase):
-    def test_a_service_save_requests_a_push(self) -> None:
-        before = self.revision()
+    """Only a write that can change who logs in asks for a push, a removal flags a revocation, and the pushes a node
+    is asked for coalesce until one is built (#787 final review)."""
+
+    def settled(self) -> SftpNodeState:
+        """The node as after a built and acknowledged push: nothing requested, nothing to revoke."""
+        SftpNodeState.objects.filter(server=self.server).update(
+            push_requested_at=None, revoke_requested_at=None, acked_revision=F("desired_revision")
+        )
+        self.enqueued.reset_mock()
+        return SftpNodeState.objects.get(server=self.server)
+
+    def bound_domain(self, status: str = "active", name: str = "") -> Any:
+        from apps.domains.models import TLD, Domain, Registrar  # noqa: PLC0415
+
+        tld, _created = TLD.objects.get_or_create(
+            extension="test",
+            defaults={
+                "description": ".test",
+                "registration_price_cents": 5000,
+                "renewal_price_cents": 5000,
+                "transfer_price_cents": 5000,
+                "min_registration_period": 1,
+                "max_registration_period": 10,
+                "is_active": True,
+            },
+        )
+        registrar, _created = Registrar.objects.get_or_create(
+            name="sftp-registrar", defaults={"display_name": "SFTP", "website_url": "https://x.test", "status": "active"}
+        )
+        return Domain.objects.create(
+            name=name or self.account.domain,
+            tld=tld,
+            registrar=registrar,
+            customer=self.account.service.customer,
+            status=status,
+        )
+
+    def test_saves_that_change_no_access_request_nothing(self) -> None:
+        domain = self.bound_domain()
+        binding = ServiceDomain.objects.create(service=self.account.service, domain=domain)
+        before = self.settled()
+        service = Service.objects.get(pk=self.account.service_id)
         with self.captureOnCommitCallbacks(execute=True):
-            self.account.service.save()
-        self.assertEqual(self.revision(), before + 1)
+            for _ in range(500):  # a billing pass touching every service
+                service.save()
+            service.save(update_fields=["service_name"])
+            domain.save()
+            binding.save()
+        after = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual((after.desired_revision, after.revoke_requested_at), (before.desired_revision, None))
+        self.enqueued.assert_not_called()
 
-    def test_a_binding_or_bound_domain_change_requests_a_push(self) -> None:
-        from types import SimpleNamespace  # noqa: PLC0415
-
-        from apps.provisioning import signals  # noqa: PLC0415
-
-        before = self.revision()
+    def test_real_changes_queue_one_push_until_it_is_built(self) -> None:
+        before = self.settled()
+        service = Service.objects.get(pk=self.account.service_id)
         with self.captureOnCommitCallbacks(execute=True):
-            signals.sftp_on_domain_binding_change(object, SimpleNamespace(service_id=self.account.service_id))
-        self.assertEqual(self.revision(), before + 1)
-        bound = patch.object(signals.ServiceDomain.objects, "filter")
-        with bound as rows, self.captureOnCommitCallbacks(execute=True):
-            rows.return_value.values_list.return_value = [self.account.service_id]
-            signals.sftp_on_domain_change(object, SimpleNamespace(pk=7))
-        rows.assert_called_with(domain_id=7)
-        self.assertEqual(self.revision(), before + 2)
+            for _ in range(10):
+                service.suspend()
+                service.save()
+                service.activate()
+                service.save()
+        self.assertEqual(self.revision(), before.desired_revision + 20)
+        self.assertEqual(self.enqueued.call_count, 1)
+        sftp_push.build_push(self.server)  # the queued push is built: the next change queues another
+        with self.captureOnCommitCallbacks(execute=True):
+            service.suspend()
+            service.save()
+        self.assertEqual(self.enqueued.call_count, 2)
+
+    def test_a_removal_flags_a_revocation_and_a_grant_does_not(self) -> None:
+        service = Service.objects.get(pk=self.account.service_id)
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            service.suspend()
+            service.save()
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual(state.desired_revision, before.desired_revision + 1)
+        self.assertIsNotNone(state.revoke_requested_at)
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            service.activate()
+            service.save()
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual((state.desired_revision, state.revoke_requested_at), (before.desired_revision + 1, None))
+
+    def test_a_bound_domain_or_binding_asks_only_when_it_holds_hosting_off(self) -> None:
+        domain = self.bound_domain()
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            binding = ServiceDomain.objects.create(service=self.account.service, domain=domain)
+        self.assertEqual(self.revision(), before.desired_revision)  # an active domain holds nothing off
+        with self.captureOnCommitCallbacks(execute=True):
+            domain.suspend()
+            domain.save()
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual(state.desired_revision, before.desired_revision + 1)
+        self.assertIsNotNone(state.revoke_requested_at)
+        self.assertFalse(self.listed())
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            binding.delete()  # the hold goes with it: a grant, not a revocation
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual((state.desired_revision, state.revoke_requested_at), (before.desired_revision + 1, None))
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            ServiceDomain.objects.create(service=self.account.service, domain=domain)  # a held-off binding again
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual(state.desired_revision, before.desired_revision + 1)
+        self.assertIsNotNone(state.revoke_requested_at)
+
+    def test_a_value_left_out_of_a_partial_save_is_a_change_when_a_later_save_writes_it(self) -> None:
+        domain = self.bound_domain(name="addon-" + self.account.domain)
+        ServiceDomain.objects.create(service=self.account.service, domain=domain)
+        before = self.settled()
+        domain.name = self.account.domain  # assigned, not yet saved
+        domain.suspend()
+        with self.captureOnCommitCallbacks(execute=True):
+            domain.save(update_fields=["status"])
+        self.assertEqual(self.revision(), before.desired_revision + 1)
+        before = self.settled()
+        with self.captureOnCommitCallbacks(execute=True):
+            domain.save(update_fields=["name"])  # the hold now matches the account's own domain
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual(state.desired_revision, before.desired_revision + 1)
+        self.assertIsNotNone(state.revoke_requested_at)
+
+    def test_a_binding_with_deferred_fields_moves_and_deletes_safely(self) -> None:
+        domain = self.bound_domain(status="suspended")
+        binding = ServiceDomain.objects.create(service=self.account.service, domain=domain)
+        other = bind(make_account(make_server()))
+        before = self.settled()
+        moved = ServiceDomain.objects.only("id", "service_id").get(pk=binding.pk)
+        moved.service = other.service
+        with self.captureOnCommitCallbacks(execute=True):
+            moved.save(update_fields=["service"])
+        self.assertEqual(self.revision(), before.desired_revision + 1)  # the service it left is pushed too
+        with self.captureOnCommitCallbacks(execute=True):
+            ServiceDomain.objects.only("id", "service_id").get(pk=binding.pk).delete()
+        self.assertFalse(ServiceDomain.objects.filter(pk=binding.pk).exists())
 
     def test_the_domain_receivers_are_connected(self) -> None:
         from django.apps import apps  # noqa: PLC0415
