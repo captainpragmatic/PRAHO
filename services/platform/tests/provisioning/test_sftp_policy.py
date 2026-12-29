@@ -145,6 +145,8 @@ class NodeTests(SimpleTestCase):
             ("listener drop-in", loaded("sshd-sftp.service", dropins=sftp_policy.fact_digest(override)), "sshd-sftp.service (dropins)"),
             ("listener kill mode", loaded("sshd-sftp.service", kill="process"), "sshd-sftp.service (kill)"),
             ("an edit awaiting a reload", loaded("sshd-sftp.service", reload="yes"), "sshd-sftp.service (reload)"),
+            ("a drop-in on disk, not yet loaded", loaded("sshd-sftp.service", dropin_files=1), "sshd-sftp.service (dropin_files)"),
+            ("a firewall unit drop-in on disk", loaded("praho-sftp-firewall.service", dropin_files=2), "praho-sftp-firewall.service (dropin_files)"),
             ("another fragment", loaded("sshd-sftp.service", fragment=sftp_policy.fact_digest("/run/systemd/transient/sshd-sftp.service")), "(fragment)"),
             ("a command dropped", loaded("sshd-sftp.service", exec=sftp_policy.fact_digest(commands)), "sshd-sftp.service (exec)"),
             ("check service drop-in", loaded("praho-sftp-check.service", dropins=sftp_policy.fact_digest("/run/x.conf")), "praho-sftp-check.service (dropins)"),
@@ -168,6 +170,7 @@ class NodeTests(SimpleTestCase):
             (listener["fragment"], listener["dropins"], listener["reload"]),
             (digest("/etc/systemd/system/sshd-sftp.service"), digest(""), "no"),
         )
+        self.assertEqual({facts["dropin_files"] for facts in units.values()}, {0})
         self.assertEqual(listener["kill"], "control-group")
         self.assertIn("\nKillMode=control-group\n", (HELPER.parent / "sshd-sftp.service").read_text())
         check = "path=/usr/local/sbin/praho-sftp-allow ; argv[]=/usr/local/sbin/praho-sftp-allow check --include ; ignore_errors=no"

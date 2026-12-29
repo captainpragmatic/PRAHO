@@ -595,14 +595,18 @@ class SftpInspectorTests(TestCase):
                 kill = "" if unit.endswith(".timer") else "KillMode=control-group\n"
                 return f"{kill}FragmentPath=/etc/systemd/system/{unit}\nDropInPaths=\nNeedDaemonReload=no\n"
 
-            with self.subTest(release=release), patch.object(self.module, "command", side_effect=command):
-                projected = {unit: self.module._sftp_loaded_unit(unit) for unit in self.module.SFTP_LOADED_UNITS}
+            with (
+                self.subTest(release=release),
+                patch.object(self.module, "command", side_effect=command),
+                tempfile.TemporaryDirectory() as empty,
+            ):
+                projected = {unit: self.module._sftp_loaded_unit(unit, [empty]) for unit in self.module.SFTP_LOADED_UNITS}
                 self.assertEqual(projected, sftp_policy.loaded_units())
         clean = sftp_policy.loaded_units()["sshd-sftp.service"]
 
         def listener_with(*lines: str) -> dict[str, object]:
-            with patch.object(self.module, "command", return_value="\n".join(lines)):
-                return self.module._sftp_loaded_unit("sshd-sftp.service")
+            with patch.object(self.module, "command", return_value="\n".join(lines)), tempfile.TemporaryDirectory() as empty:
+                return self.module._sftp_loaded_unit("sshd-sftp.service", [empty])
 
         # A planted KillMode=process drop-in, as both releases show it.
         override = "/etc/systemd/system/sshd-sftp.service.d/override.conf"
@@ -618,6 +622,45 @@ class SftpInspectorTests(TestCase):
         for record in ("ExecReload=garbage", "ExecReload=" + shown("x", check).split("=", 1)[1] + " " + shown("x", test).split("=", 1)[1]):
             with self.subTest(record=record[:40]):
                 self.assertNotEqual(listener_with(*releases["24.04"], record)["exec"], clean["exec"])
+
+    def test_drop_ins_are_counted_on_disk_wherever_systemd_reads_them_loaded_or_not(self):
+        self.assertEqual(
+            self.module._sftp_dropin_dirs("sshd-sftp.service"), ["sshd-sftp.service.d", "sshd-.service.d", "service.d"]
+        )
+        self.assertEqual(
+            self.module._sftp_dropin_dirs("praho-sftp-check.timer"),
+            ["praho-sftp-check.timer.d", "praho-sftp-.timer.d", "praho-.timer.d", "timer.d"],
+        )
+        with tempfile.TemporaryDirectory() as etc, tempfile.TemporaryDirectory() as run:
+            for base, directory, name in (
+                (etc, "sshd-.service.d", "a.conf"),
+                (run, "service.d", "b.conf"),
+                (etc, "sshd-sftp.service.d", "notes.txt"),  # systemd reads only .conf drop-ins
+                (etc, "praho-sftp-check.service.d", "c.conf"),  # another unit's
+            ):
+                Path(base, directory).mkdir(exist_ok=True)
+                Path(base, directory, name).write_text("[Service]\n")
+            self.assertEqual(self.module._sftp_dropin_files("sshd-sftp.service", [etc, run]), 2)
+            self.assertEqual(self.module._sftp_dropin_files("praho-sftp-check.timer", [etc, run]), 0)
+            Path(etc, "praho-.timer.d").write_text("a file, not a directory")
+            self.assertEqual(self.module._sftp_dropin_files("praho-sftp-check.timer", [etc, run]), 0)
+            # A directory that cannot be read is never a clean count: the inspection reports an error instead.
+            for error in (PermissionError(13, "denied"), OSError(5, "I/O error")):
+                with (
+                    self.subTest(error=error),
+                    patch.object(self.module.os, "scandir", side_effect=error),
+                    self.assertRaises(OSError),
+                ):
+                    self.module._sftp_dropin_files("sshd-sftp.service", [etc])
+        with patch.object(self.module, "command", return_value="UnitPath=/etc/systemd/system /run/systemd/system\n"):
+            self.assertEqual(self.module._sftp_unit_paths(), ["/etc/systemd/system", "/run/systemd/system"])
+        for shown in ("", "UnitPath=\n", "UnitPath=relative/path\n"):
+            with (
+                self.subTest(shown=shown),
+                patch.object(self.module, "command", return_value=shown),
+                self.assertRaises(ValueError),
+            ):
+                self.module._sftp_unit_paths()
 
     def test_a_profile_without_customer_sftp_reports_only_which_leftovers_exist(self):
         from django.core.exceptions import ValidationError  # noqa: PLC0415
@@ -667,6 +710,8 @@ class SftpInspectorTests(TestCase):
 
         def command(argv, timeout=20, limit=0):
             calls.append(argv)
+            if argv == ["systemctl", "show", "--property=UnitPath"]:
+                return f"UnitPath={units}\n"
             if argv[0] == "systemctl":
                 return "UnitFileState=disabled\nActiveState=inactive\n"
             if argv[:2] == ["/usr/sbin/sshd", "-T"] and "-C" in argv:
@@ -683,6 +728,7 @@ class SftpInspectorTests(TestCase):
             return b""
 
         with (
+            tempfile.TemporaryDirectory() as units,
             patch.object(self.module.Path, "exists", return_value=True),
             patch.object(self.module, "command", side_effect=command),
             patch.object(self.module, "_root_file", side_effect=root_file),

@@ -156,13 +156,19 @@ def listener_commands() -> dict[str, list[str]]:
 
 @cache
 def loaded_units() -> dict[str, dict[str, object]]:
-    """What systemd must run for each shipped unit: its file alone, with no drop-in and no edit awaiting a reload.
+    """What systemd must run for each shipped unit: its file alone, with no drop-in loaded or on disk and no edit
+    awaiting a reload.
 
     A drop-in changes no file's digest and no unit's state, yet changes what runs. The listener must also keep the
     control-group kill, so a stop for drift ends every session, and run exactly its shipped unit's commands.
     """
     units: dict[str, dict[str, object]] = {
-        node.removeprefix(UNIT_DIR): {"fragment": fact_digest(node), "dropins": fact_digest(""), "reload": "no"}
+        node.removeprefix(UNIT_DIR): {
+            "fragment": fact_digest(node),
+            "dropins": fact_digest(""),
+            "reload": "no",
+            "dropin_files": 0,
+        }
         for node in SHIPPED_FILES
         if node.startswith(UNIT_DIR)
     }

@@ -500,9 +500,44 @@ def _sftp_command(value: str) -> str | None:
     return match[1] if match and value.count("{ path=") == 1 else None
 
 
-def _sftp_loaded_unit(unit: str) -> dict[str, object]:
+def _sftp_unit_paths() -> list[str]:
+    """The manager's own unit search path (`systemctl show --property=UnitPath`)."""
+    shown = command(["systemctl", "show", "--property=UnitPath"])
+    properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    paths = properties.get("UnitPath", "").split()
+    if not paths or not all(path.startswith("/") for path in paths):
+        raise ValueError("The unit search path is unreported")
+    return paths
+
+
+def _sftp_dropin_dirs(unit: str) -> list[str]:
+    """Where systemd reads a unit's drop-ins (systemd.unit(5)): `<unit>.d`, each dash-truncated prefix
+    (`praho-sftp-.service.d`, `praho-.service.d`) and the unit's type (`service.d`)."""
+    name, _, kind = unit.rpartition(".")
+    parts = name.split("-")
+    prefixes = ["-".join(parts[:count]) + "-." + kind for count in range(len(parts) - 1, 0, -1)]
+    return [f"{entry}.d" for entry in (unit, *prefixes, kind)]
+
+
+def _sftp_dropin_files(unit: str, unit_paths: list[str]) -> int:
+    """Drop-ins on disk, loaded or not: a running unit keeps what it loaded until a reload (systemd 255 does not
+    even flag a new one as pending), and the next reload or reboot applies them. Only a missing directory counts as
+    none; a directory that cannot be read raises, so the node reports an error instead of a clean count."""
+    found = 0
+    for base in unit_paths:
+        for directory in _sftp_dropin_dirs(unit):
+            try:
+                with os.scandir(Path(base, directory)) as entries:
+                    found += sum(1 for entry in entries if entry.name.endswith(".conf"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    return found
+
+
+def _sftp_loaded_unit(unit: str, unit_paths: list[str]) -> dict[str, object]:
     """One unit as systemd runs it: its fragment, drop-ins and pending reload; for the listener, its kill mode and
-    commands too (systemctl prints one line per command). Paths and commands leave the node only as digests."""
+    commands too (systemctl prints one line per command). Paths and commands leave the node only as digests, and
+    drop-ins on disk only as a count."""
     properties = ("FragmentPath", "DropInPaths", "NeedDaemonReload", "KillMode", *SFTP_EXEC)
     found: dict[str, list[str]] = {}
     for line in command(["systemctl", "show", "--property=" + ",".join(properties), unit]).splitlines():
@@ -518,6 +553,7 @@ def _sftp_loaded_unit(unit: str) -> dict[str, object]:
         "fragment": _sftp_fact(single("FragmentPath")),
         "dropins": _sftp_fact(single("DropInPaths")),
         "reload": single("NeedDaemonReload"),
+        "dropin_files": _sftp_dropin_files(unit, unit_paths),
     }
     if unit == "sshd-sftp.service":
         loaded["kill"] = single("KillMode")
@@ -539,6 +575,7 @@ def inspect_sftp(*, full: bool = True) -> list[str]:
     if not full:
         return ["PRAHO_SFTP_V1", _network_row("PRAHO_SFTP_LEFTOVER", present)]
     try:
+        paths = _sftp_unit_paths()
         units = {}
         for unit in SFTP_UNITS:
             shown = command(["systemctl", "show", "--property=UnitFileState,ActiveState", unit])
@@ -549,7 +586,7 @@ def inspect_sftp(*, full: bool = True) -> list[str]:
                 "PRAHO_SFTP_FILES", {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES}
             ),
             _network_row("PRAHO_SFTP_UNITS", units),
-            _network_row("PRAHO_SFTP_LOADED", {unit: _sftp_loaded_unit(unit) for unit in SFTP_LOADED_UNITS}),
+            _network_row("PRAHO_SFTP_LOADED", {unit: _sftp_loaded_unit(unit, paths) for unit in SFTP_LOADED_UNITS}),
             _network_row("PRAHO_SFTP_LISTENER", _sftp_static_projection()),
             _network_row("PRAHO_SFTP_STATE", _sftp_state()),
             *[_network_row("PRAHO_SFTP_KEY", record) for record in _sftp_root_keys()],
