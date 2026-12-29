@@ -7,13 +7,59 @@
     group: root
     mode: "0755"
 
+# Root runs only a root-owned copy of the installer: the deployed tree belongs to project_user. The installer and its
+# GitHub pins come from the release itself, or, for a release from before the installer (a rollback past it), from this
+# controller. The pins are always the release's own requirements.yml, which the installer's closing check holds the
+# collections to. copy compares checksums, so an unchanged rerun stages nothing.
+- name: Find the deployed release's collection installer
+  stat:
+    path: "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+  register: release_collection_installer
+
+- name: Create the root-owned installer directories
+  file:
+    path: "/opt/praho-ansible/installer/{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: ["", scripts, services, services/platform, services/platform/infrastructure, services/platform/infrastructure/ansible]
+
+- name: Stage the collection installer and its GitHub pins
+  copy:
+    src: >-
+      {{ (project_root ~ '/src') if release_collection_installer.stat.exists else (role_path ~ '/../../../..')
+      }}/{{ item.path }}
+    remote_src: "{{ release_collection_installer.stat.exists }}"
+    dest: "/opt/praho-ansible/installer/{{ item.path }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: scripts/install-ansible-collections.sh, mode: "0755"}
+    - {path: services/platform/infrastructure/ansible/requirements-github.yml, mode: "0644"}
+
+- name: Stage the release's own pins
+  copy:
+    remote_src: true
+    src: "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
+    dest: /opt/praho-ansible/installer/services/platform/infrastructure/ansible/requirements.yml
+    owner: root
+    group: root
+    mode: "0644"
+
+# Galaxy first, else GitHub at the pinned release commits, and the installed versions checked either way. With the pins
+# already in place it installs nothing and prints no "Installing", so a rerun reports no change.
 - name: Install pinned runtime Ansible collections
-  command: >-
-    {{ project_root }}/.venv-linux/bin/ansible-galaxy collection install
-    -r {{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml
-    -p /opt/praho-ansible/collections
+  command:
+    argv:
+      - /bin/bash
+      - /opt/praho-ansible/installer/scripts/install-ansible-collections.sh
+      - "{{ project_root }}/.venv-linux/bin"
   environment:
     ANSIBLE_LOCAL_TEMP: /tmp
+    # The installer installs into Ansible's own first collection path.
+    ANSIBLE_COLLECTIONS_PATH: /opt/praho-ansible/collections
   register: runtime_collections
   changed_when: "'Installing' in runtime_collections.stdout"
 

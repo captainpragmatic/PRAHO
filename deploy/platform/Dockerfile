@@ -30,9 +30,12 @@ COPY services/platform/pyproject.toml ./services/platform/pyproject.toml
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv
 RUN uv sync --group platform --group prod --frozen --no-dev
 
-# Node provisioning runs inside Platform and qcluster, not on the deployment laptop.
-COPY services/platform/infrastructure/ansible/requirements.yml /build/runtime-ansible.yml
-RUN /app/.venv/bin/ansible-galaxy collection install -r /build/runtime-ansible.yml -p /opt/praho-ansible/collections
+# Node provisioning runs inside Platform and qcluster, not on the deployment laptop. Galaxy first, else GitHub at the
+# pinned release commits (git is installed above), and the installed versions checked either way. The installer finds
+# both requirements files where they sit in the repository, and installs into Ansible's first collection path.
+COPY scripts/install-ansible-collections.sh /build/scripts/
+COPY services/platform/infrastructure/ansible/requirements.yml services/platform/infrastructure/ansible/requirements-github.yml /build/services/platform/infrastructure/ansible/
+RUN ANSIBLE_COLLECTIONS_PATH=/opt/praho-ansible/collections /build/scripts/install-ansible-collections.sh /app/.venv/bin
 
 # ---------------------------------------------------------------------------
 # Development target for `make docker-dev` (--target dev). A build without a target ends at the

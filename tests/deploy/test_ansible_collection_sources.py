@@ -12,9 +12,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from ansible.parsing.dataloader import DataLoader
+from ansible.template import Templar, trust_as_template
 
 ROOT = Path(__file__).resolve().parents[2]
 ANSIBLE = ROOT / "services/platform/infrastructure/ansible"
@@ -285,3 +288,137 @@ def test_anything_but_the_pinned_versions_in_the_install_path_fails(stub: Stub, 
     run, _calls = install(stub, mode)
     assert run.returncode != 0
     assert "✅" not in run.stdout
+
+
+# --- The production paths: the native role and the Platform image ---------------------------------------------------
+
+RUNTIME_COLLECTIONS = "/opt/praho-ansible/collections"
+OPERATOR_TASKS = ROOT / "deploy/ansible/roles/praho-native/tasks/platform-operator.yml"
+PLATFORM_IMAGE = ROOT / "deploy/platform/Dockerfile"
+
+
+STAGED_INSTALLER = "/opt/praho-ansible/installer"
+
+
+def operator_tasks() -> dict[str, dict[str, Any]]:
+    return {task["name"]: task for task in yaml.safe_load(OPERATOR_TASKS.read_text())}
+
+
+def render(template: str, **variables: object) -> str:
+    return str(Templar(loader=DataLoader(), variables=variables).template(trust_as_template(template)))
+
+
+def staging(release_has_installer: bool) -> dict[str, object]:
+    return {
+        "project_root": "/srv/praho",
+        "role_path": str(ROOT / "deploy/ansible/roles/praho-native"),
+        "release_collection_installer": {"stat": {"exists": release_has_installer}},
+    }
+
+
+@pytest.mark.parametrize("release_has_installer", [True, False])
+def test_root_runs_only_the_root_owned_copy_of_the_installer(*, release_has_installer: bool) -> None:
+    # The deployed tree belongs to project_user: root never executes from it.
+    task = operator_tasks()["Install pinned runtime Ansible collections"]
+    bash, installer, bin_dir = task["command"]["argv"]
+    variables = staging(release_has_installer)
+    assert bash == "/bin/bash"
+    assert render(installer, **variables) == f"{STAGED_INSTALLER}/scripts/install-ansible-collections.sh"
+    assert not render(installer, **variables).startswith("/srv/praho")
+    assert render(bin_dir, **variables) == "/srv/praho/.venv-linux/bin"
+    # The installer reads its install path from Ansible's own first collection path.
+    assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == RUNTIME_COLLECTIONS
+    assert task["changed_when"] == "'Installing' in runtime_collections.stdout"
+
+
+@pytest.mark.parametrize("release_has_installer", [True, False])
+def test_the_installer_is_staged_as_root_from_the_release_or_for_an_older_release_from_this_controller(
+    *, release_has_installer: bool
+) -> None:
+    tasks = operator_tasks()
+    found = tasks["Find the deployed release's collection installer"]["stat"]
+    assert found["path"] == "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+    directories = tasks["Create the root-owned installer directories"]
+    assert "when" not in directories
+    assert (directories["file"]["owner"], directories["file"]["group"], directories["file"]["mode"]) == (
+        "root",
+        "root",
+        "0755",
+    )
+    assert "" in directories["loop"] and "scripts" in directories["loop"]
+    stage = tasks["Stage the collection installer and its GitHub pins"]
+    assert "when" not in stage
+    variables = staging(release_has_installer)
+    remote = render(str(stage["copy"]["remote_src"]), **variables)
+    assert remote == str(release_has_installer)
+    staged = {}
+    for item in stage["loop"]:
+        source = render(stage["copy"]["src"], **variables, item=item)
+        assert render(stage["copy"]["dest"], **variables, item=item) == f"{STAGED_INSTALLER}/{item['path']}"
+        assert (stage["copy"]["owner"], stage["copy"]["group"]) == ("root", "root")
+        staged[item["path"]] = (source, render(stage["copy"]["mode"], **variables, item=item))
+    if release_has_installer:
+        # The release's own installer and GitHub pins, which match its requirements.yml.
+        expected = {path: f"/srv/praho/src/{path}" for path in staged}
+        assert {path: source for path, (source, _mode) in staged.items()} == expected
+    else:
+        # A release from before the installer (a rollback past it): this controller's copies.
+        assert {path: Path(source).resolve() for path, (source, _mode) in staged.items()} == {
+            "scripts/install-ansible-collections.sh": INSTALLER,
+            "services/platform/infrastructure/ansible/requirements-github.yml": ANSIBLE / "requirements-github.yml",
+        }
+    assert {path: mode for path, (_source, mode) in staged.items()} == {
+        "scripts/install-ansible-collections.sh": "0755",
+        "services/platform/infrastructure/ansible/requirements-github.yml": "0644",
+    }
+    own = tasks["Stage the release's own pins"]
+    assert "when" not in own
+    assert own["copy"]["remote_src"] is True
+    assert own["copy"]["src"] == "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
+    assert own["copy"]["dest"] == f"{STAGED_INSTALLER}/services/platform/infrastructure/ansible/requirements.yml"
+    assert (own["copy"]["owner"], own["copy"]["group"], own["copy"]["mode"]) == ("root", "root", "0644")
+    names = list(tasks)
+    assert (
+        names.index("Find the deployed release's collection installer")
+        < names.index("Create the root-owned installer directories")
+        < names.index("Stage the collection installer and its GitHub pins")
+        < names.index("Stage the release's own pins")
+        < names.index("Install pinned runtime Ansible collections")
+    )
+
+
+def test_a_rerun_with_the_pins_in_place_reports_no_change(stub: Stub) -> None:
+    # The role's changed_when reads stdout for ansible-galaxy's "Installing": the check-first exit never prints it.
+    write_manifests(stub[2], galaxy_pins(), dependencies=DEPENDENCIES)
+    run, calls = install(stub, "both-down")
+    assert run.returncode == 0, run.stderr
+    assert calls == []
+    assert "Installing" not in run.stdout
+
+
+def test_the_platform_image_installs_requirements_yml_through_the_installer() -> None:
+    builder = PLATFORM_IMAGE.read_text().split("\nFROM ")[1]
+    # The installer finds both requirements files where they sit in the repository, relative to itself.
+    assert "COPY scripts/install-ansible-collections.sh /build/scripts/" in builder
+    assert (
+        "COPY services/platform/infrastructure/ansible/requirements.yml"
+        " services/platform/infrastructure/ansible/requirements-github.yml"
+        " /build/services/platform/infrastructure/ansible/"
+    ) in builder
+    assert (
+        f"RUN ANSIBLE_COLLECTIONS_PATH={RUNTIME_COLLECTIONS} /build/scripts/install-ansible-collections.sh"
+        " /app/.venv/bin"
+    ) in builder
+    # The build context keeps them: .dockerignore drops no parent of these paths.
+    ignored = [line for line in (ROOT / ".dockerignore").read_text().splitlines() if line and line[0] not in "#!"]
+    assert not {"scripts", "services", "services/platform", "services/platform/infrastructure"} & set(ignored)
+
+
+def test_no_deploy_path_calls_ansible_galaxy_itself() -> None:
+    # Every production install goes through scripts/install-ansible-collections.sh, which owns the GitHub fallback.
+    raw = [
+        str(path.relative_to(ROOT))
+        for path in (ROOT / "deploy").rglob("*")
+        if path.is_file() and "ansible-galaxy collection install" in path.read_text(errors="replace")
+    ]
+    assert raw == []
