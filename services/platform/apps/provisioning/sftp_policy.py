@@ -31,6 +31,7 @@ UNITS_TAG = "PRAHO_SFTP_UNITS"
 LISTENER_TAG = "PRAHO_SFTP_LISTENER"
 STATE_TAG = "PRAHO_SFTP_STATE"
 KEY_TAG = "PRAHO_SFTP_KEY"
+LOADED_TAG = "PRAHO_SFTP_LOADED"
 # The include exists in its canonical form and equals the applied state, the live sets equal its union, and
 # nothing is drifted or half-applied.
 REQUIRED_STATE = {
@@ -120,10 +121,66 @@ def _fail(detail: str) -> NoReturn:
     )
 
 
+def _shipped(name: str) -> Path:
+    return Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files" / name
+
+
 @cache
 def shipped_digests() -> dict[str, str]:
-    root = Path(settings.BASE_DIR) / "infrastructure/ansible/playbooks/files"
-    return {node: hashlib.sha256((root / name).read_bytes()).hexdigest() for node, name in SHIPPED_FILES.items()}
+    return {node: hashlib.sha256(_shipped(name).read_bytes()).hexdigest() for node, name in SHIPPED_FILES.items()}
+
+
+UNIT_DIR = "/etc/systemd/system/"
+LISTENER_UNIT = "sshd-sftp.service"
+EXEC_KEYS = ("ExecStartPre", "ExecStart", "ExecReload")
+
+
+def fact_digest(value: object) -> str:
+    """The inspector's digest of a fact a drop-in could fill with anything (praho-node-security-inspect `_sftp_fact`)."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@cache
+def listener_commands() -> dict[str, list[str]]:
+    """The shipped listener unit's commands, each as `systemctl show` reports it (`path ; argv[] ; ignore_errors`)."""
+    lines = _shipped(SHIPPED_FILES[UNIT_DIR + LISTENER_UNIT]).read_text().splitlines()
+    return {
+        key: [
+            f"path={argv.split(maxsplit=1)[0]} ; argv[]={argv} ; ignore_errors=no"
+            for argv in (line.split("=", 1)[1] for line in lines if line.startswith(key + "="))
+        ]
+        for key in EXEC_KEYS
+    }
+
+
+@cache
+def loaded_units() -> dict[str, dict[str, object]]:
+    """What systemd must run for each shipped unit: its file alone, with no drop-in and no edit awaiting a reload.
+
+    A drop-in changes no file's digest and no unit's state, yet changes what runs. The listener must also keep the
+    control-group kill, so a stop for drift ends every session, and run exactly its shipped unit's commands.
+    """
+    units: dict[str, dict[str, object]] = {
+        node.removeprefix(UNIT_DIR): {"fragment": fact_digest(node), "dropins": fact_digest(""), "reload": "no"}
+        for node in SHIPPED_FILES
+        if node.startswith(UNIT_DIR)
+    }
+    units[LISTENER_UNIT] |= {"kill": "control-group", "exec": fact_digest(listener_commands())}
+    return units
+
+
+def _loaded_differences(loaded: dict[str, Any]) -> list[str]:
+    """Each unit systemd runs otherwise than shipped, with the facts that differ."""
+    expected = loaded_units()
+    differences = []
+    for unit in sorted(set(loaded) | set(expected)):
+        found, wanted = loaded.get(unit), expected.get(unit)
+        if not isinstance(found, dict) or wanted is None:
+            differences.append(unit)
+        elif found != wanted:
+            keys = sorted(key for key in set(found) | set(wanted) if found.get(key) != wanted.get(key))
+            differences.append(f"{unit} ({', '.join(keys)})")
+    return differences
 
 
 def _rows(lines: list[str], tag: str) -> list[Any]:
@@ -194,6 +251,8 @@ def verify_sftp_node(
 def _verify_static(services: list[str]) -> None:
     if _single(services, FILES_TAG) != shipped_digests():
         _fail("an SFTP listener file differs from the shipped one")
+    if differences := _loaded_differences(_single(services, LOADED_TAG)):
+        _fail("systemd does not run the shipped SFTP units: " + "; ".join(differences))
     units = _single(services, UNITS_TAG)
     listener_units = units.get("sshd-sftp.service") if isinstance(units, dict) else None
     if listener_units in LISTENER_STATES:

@@ -41,6 +41,7 @@ def node_rows(**changes: Any) -> list[str]:
     facts = {
         sftp_policy.FILES_TAG: dict(sftp_policy.shipped_digests()),
         sftp_policy.UNITS_TAG: copy.deepcopy(sftp_policy.UNIT_STATES),
+        sftp_policy.LOADED_TAG: copy.deepcopy(sftp_policy.loaded_units()),
         sftp_policy.LISTENER_TAG: copy.deepcopy(sftp_policy.STATIC_LISTENER),
         sftp_policy.STATE_TAG: dict(sftp_policy.REQUIRED_STATE),
     }
@@ -123,6 +124,63 @@ class NodeTests(SimpleTestCase):
         for label, changes, message in cases:
             with self.subTest(label), self.assertRaisesMessage(ValidationError, message):
                 sftp_policy.verify_sftp_node(node_rows(**changes), V4, required=True, expected_helper_line=LINE)
+
+    def test_systemd_must_run_each_shipped_unit_alone(self) -> None:
+        # A drop-in changes no shipped file's digest and no unit's state, yet changes what runs: KillMode=process lets
+        # a drift stop leave the sessions alive.
+        def loaded(unit: str, **changes: Any) -> dict[str, Any]:
+            units = copy.deepcopy(sftp_policy.loaded_units())
+            units[unit].update(changes)
+            return {sftp_policy.LOADED_TAG: units}
+
+        commands = copy.deepcopy(sftp_policy.listener_commands())
+        commands["ExecStartPre"] = commands["ExecStartPre"][1:]
+        unreported = {
+            sftp_policy.LOADED_TAG: {
+                unit: facts for unit, facts in sftp_policy.loaded_units().items() if unit != "praho-sftp-firewall.service"
+            }
+        }
+        override = "/etc/systemd/system/sshd-sftp.service.d/override.conf"
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("listener drop-in", loaded("sshd-sftp.service", dropins=sftp_policy.fact_digest(override)), "sshd-sftp.service (dropins)"),
+            ("listener kill mode", loaded("sshd-sftp.service", kill="process"), "sshd-sftp.service (kill)"),
+            ("an edit awaiting a reload", loaded("sshd-sftp.service", reload="yes"), "sshd-sftp.service (reload)"),
+            ("another fragment", loaded("sshd-sftp.service", fragment=sftp_policy.fact_digest("/run/systemd/transient/sshd-sftp.service")), "(fragment)"),
+            ("a command dropped", loaded("sshd-sftp.service", exec=sftp_policy.fact_digest(commands)), "sshd-sftp.service (exec)"),
+            ("check service drop-in", loaded("praho-sftp-check.service", dropins=sftp_policy.fact_digest("/run/x.conf")), "praho-sftp-check.service (dropins)"),
+            ("timer drop-in", loaded("praho-sftp-check.timer", dropins=sftp_policy.fact_digest("/etc/x.conf")), "praho-sftp-check.timer (dropins)"),
+            ("a unit unreported", unreported, "praho-sftp-firewall.service"),
+            ("missing", {sftp_policy.LOADED_TAG: None}, "missing or repeated"),
+        ]
+        for label, changes, message in cases:
+            with self.subTest(label), self.assertRaisesMessage(ValidationError, message):
+                sftp_policy.verify_sftp_node(node_rows(**changes), V4, required=True, expected_helper_line=LINE)
+
+    def test_the_listener_is_judged_against_its_shipped_unit(self) -> None:
+        units = sftp_policy.loaded_units()
+        self.assertEqual(
+            set(units),
+            {"sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.service", "praho-sftp-check.timer"},
+        )
+        listener = units["sshd-sftp.service"]
+        digest = sftp_policy.fact_digest
+        self.assertEqual(
+            (listener["fragment"], listener["dropins"], listener["reload"]),
+            (digest("/etc/systemd/system/sshd-sftp.service"), digest(""), "no"),
+        )
+        self.assertEqual(listener["kill"], "control-group")
+        self.assertIn("\nKillMode=control-group\n", (HELPER.parent / "sshd-sftp.service").read_text())
+        check = "path=/usr/local/sbin/praho-sftp-allow ; argv[]=/usr/local/sbin/praho-sftp-allow check --include ; ignore_errors=no"
+        test = "path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -t -f /etc/ssh/sshd_config_sftp ; ignore_errors=no"
+        self.assertEqual(
+            sftp_policy.listener_commands(),
+            {
+                "ExecStartPre": [check, test],
+                "ExecStart": ["path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D -f /etc/ssh/sshd_config_sftp ; ignore_errors=no"],
+                "ExecReload": [check, test, "path=/bin/kill ; argv[]=/bin/kill -HUP $MAINPID ; ignore_errors=no"],
+            },
+        )
+        self.assertEqual(listener["exec"], digest(sftp_policy.listener_commands()))
 
     def test_preflight_judges_whatever_a_node_already_reports(self) -> None:
         with self.assertRaisesMessage(ValidationError, "(drift)"):

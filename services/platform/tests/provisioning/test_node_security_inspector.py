@@ -509,6 +509,64 @@ class SftpInspectorTests(TestCase):
         with patch.object(self.module.Path, "exists", return_value=False):
             self.assertEqual(self.module.inspect_sftp(), [])
 
+    def test_the_loaded_units_are_projected_as_the_judge_expects_on_both_releases(self):
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        def shown(key: str, argv: str, pid: int = 0) -> str:
+            return (
+                f"{key}={{ path={argv.split(maxsplit=1)[0]} ; argv[]={argv} ; ignore_errors=no ; start_time=[n/a] ; "
+                f"stop_time=[n/a] ; pid={pid} ; code=(null) ; status=0/0 }}"
+            )
+
+        # `systemctl show` of the shipped listener as systemd 255 (24.04) and 259 (26.04) print it: one line per
+        # command, properties in each release's own order, and a pid and status the projection drops.
+        check, test = "/usr/local/sbin/praho-sftp-allow check --include", "/usr/sbin/sshd -t -f /etc/ssh/sshd_config_sftp"
+        commands = [
+            shown("ExecStartPre", check),
+            shown("ExecStartPre", test),
+            shown("ExecStart", "/usr/sbin/sshd -D -f /etc/ssh/sshd_config_sftp", pid=812),
+            shown("ExecReload", check),
+            shown("ExecReload", test),
+            shown("ExecReload", "/bin/kill -HUP $MAINPID"),
+        ]
+        loaded = ["FragmentPath=/etc/systemd/system/sshd-sftp.service", "DropInPaths=", "NeedDaemonReload=no"]
+        releases = {
+            "24.04": [*commands, "KillMode=control-group", *loaded],
+            "26.04": [*loaded, *commands, "KillMode=control-group"],
+        }
+        for release, listener in releases.items():
+
+            def command(argv, timeout=20, limit=0, listener=listener):
+                unit = argv[-1]
+                if unit == "sshd-sftp.service":
+                    return "\n".join(listener) + "\n"
+                kill = "" if unit.endswith(".timer") else "KillMode=control-group\n"
+                return f"{kill}FragmentPath=/etc/systemd/system/{unit}\nDropInPaths=\nNeedDaemonReload=no\n"
+
+            with self.subTest(release=release), patch.object(self.module, "command", side_effect=command):
+                projected = {unit: self.module._sftp_loaded_unit(unit) for unit in self.module.SFTP_LOADED_UNITS}
+                self.assertEqual(projected, sftp_policy.loaded_units())
+        clean = sftp_policy.loaded_units()["sshd-sftp.service"]
+
+        def listener_with(*lines: str) -> dict[str, object]:
+            with patch.object(self.module, "command", return_value="\n".join(lines)):
+                return self.module._sftp_loaded_unit("sshd-sftp.service")
+
+        # A planted KillMode=process drop-in, as both releases show it.
+        override = "/etc/systemd/system/sshd-sftp.service.d/override.conf"
+        planted = listener_with(loaded[0], f"DropInPaths={override}", loaded[2], *commands, "KillMode=process")
+        self.assertEqual((planted["dropins"], planted["kill"]), (sftp_policy.fact_digest(override), "process"))
+        # Whatever a drop-in runs leaves the node only as a digest: no username or network enters the evidence.
+        leaking = shown("ExecStartPre", "/bin/true AllowUsers=alice@203.0.113.0/24")
+        exposed = listener_with(*releases["26.04"], leaking, "DropInPaths=/etc/systemd/system/alice.conf")
+        self.assertNotIn("alice", json.dumps(exposed))
+        self.assertNotIn("203.0.113.0", json.dumps(exposed))
+        self.assertNotEqual(exposed["exec"], clean["exec"])
+        # A command record the projection cannot read is never dropped: it differs from the shipped commands.
+        for record in ("ExecReload=garbage", "ExecReload=" + shown("x", check).split("=", 1)[1] + " " + shown("x", test).split("=", 1)[1]):
+            with self.subTest(record=record[:40]):
+                self.assertNotEqual(listener_with(*releases["24.04"], record)["exec"], clean["exec"])
+
     def test_inspection_runs_only_read_only_tools_never_the_installed_helper(self):
         config = (
             Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-sshd-config-sftp"

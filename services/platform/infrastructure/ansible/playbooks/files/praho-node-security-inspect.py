@@ -273,6 +273,11 @@ SFTP_FILES = (
     "/usr/local/lib/praho/sftp/table.nft",
 )
 SFTP_UNITS = ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")
+# Every shipped unit as systemd runs it: a drop-in or an edit awaiting a reload changes neither a file's digest nor a
+# unit's state, yet changes what runs (KillMode=process would let a drift stop leave the sessions alive).
+SFTP_LOADED_UNITS = (*SFTP_UNITS, "praho-sftp-check.service")
+SFTP_EXEC = ("ExecStartPre", "ExecStart", "ExecReload")
+SFTP_COMMAND = re.compile(r"\{ (path=\S* ; argv\[\]=.*? ; ignore_errors=(?:yes|no)) ; start_time=\[.*\}")
 # The static listener settings the judge compares; runtime AllowUsers lines never leave the node.
 SFTP_SSHD_KEYS = (
     "port",
@@ -478,6 +483,42 @@ def _sftp_state() -> dict[str, object]:
             handle.close()
 
 
+def _sftp_fact(value: object) -> str:
+    """A digest of a fact that can carry anything a drop-in wrote, so no username or network leaves the node."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sftp_command(value: str) -> str | None:
+    """One command record as `path ; argv[] ; ignore_errors`, never its pid or status; anything else is unparsable."""
+    match = SFTP_COMMAND.fullmatch(value)
+    return match[1] if match and value.count("{ path=") == 1 else None
+
+
+def _sftp_loaded_unit(unit: str) -> dict[str, object]:
+    """One unit as systemd runs it: its fragment, drop-ins and pending reload; for the listener, its kill mode and
+    commands too (systemctl prints one line per command). Paths and commands leave the node only as digests."""
+    properties = ("FragmentPath", "DropInPaths", "NeedDaemonReload", "KillMode", *SFTP_EXEC)
+    found: dict[str, list[str]] = {}
+    for line in command(["systemctl", "show", "--property=" + ",".join(properties), unit]).splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            found.setdefault(key, []).append(value)
+
+    def single(key: str) -> str | None:
+        values = found.get(key, [])
+        return values[0] if len(values) == 1 else None
+
+    loaded: dict[str, object] = {
+        "fragment": _sftp_fact(single("FragmentPath")),
+        "dropins": _sftp_fact(single("DropInPaths")),
+        "reload": single("NeedDaemonReload"),
+    }
+    if unit == "sshd-sftp.service":
+        loaded["kill"] = single("KillMode")
+        loaded["exec"] = _sftp_fact({key: [_sftp_command(value) for value in found.get(key, [])] for key in SFTP_EXEC})
+    return loaded
+
+
 def inspect_sftp() -> list[str]:
     """Customer SFTP (#787): bounded rows of static facts and verdicts; never an allowlist entry or a username.
 
@@ -497,6 +538,7 @@ def inspect_sftp() -> list[str]:
                 "PRAHO_SFTP_FILES", {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES}
             ),
             _network_row("PRAHO_SFTP_UNITS", units),
+            _network_row("PRAHO_SFTP_LOADED", {unit: _sftp_loaded_unit(unit) for unit in SFTP_LOADED_UNITS}),
             _network_row("PRAHO_SFTP_LISTENER", _sftp_static_projection()),
             _network_row("PRAHO_SFTP_STATE", _sftp_state()),
             *[_network_row("PRAHO_SFTP_KEY", record) for record in _sftp_root_keys()],

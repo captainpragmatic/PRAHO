@@ -391,6 +391,19 @@ def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(nod
         verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
     run(node, "systemctl", "restart", "praho-sftp-firewall.service")
     verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    # A drop-in changes no shipped file and no unit state, but KillMode=process would let a drift stop leave the
+    # sessions alive: refused before and after a daemon-reload, accepted again once it is gone.
+    dropins = "/etc/systemd/system/sshd-sftp.service.d"
+    run(node, "mkdir", "-p", dropins)
+    run(node, "tee", f"{dropins}/override.conf", input_text="[Service]\nKillMode=process\n")
+    with pytest.raises(Exception, match=r"systemd does not run the shipped SFTP units: sshd-sftp\.service"):
+        verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    run(node, "systemctl", "daemon-reload")
+    with pytest.raises(Exception, match=r"sshd-sftp\.service \(dropins, kill\)"):
+        verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    run(node, "rm", "-rf", dropins)
+    run(node, "systemctl", "daemon-reload")
+    verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
     # A changed listener setting or a widened table is refused.
     run(node, "sh", "-c", "echo 'X11Forwarding yes' >> /etc/ssh/sshd_config_sftp")
     with pytest.raises(Exception, match="SFTP"):
