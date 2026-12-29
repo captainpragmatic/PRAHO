@@ -180,6 +180,16 @@ def snapshot_attributes(values: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if key in _SNAPSHOT_KEYS}
 
 
+def _row_label(item: object) -> str:
+    """A malformed listing row named by its domain and its key names, never its values (they hold passwords)."""
+    if not isinstance(item, dict):
+        return f"a {type(item).__name__}"
+    name = item.get("name")
+    label = name[:253] if isinstance(name, str) and name else "unnamed"
+    keys = ", ".join(sorted(str(key)[:40] for key in item)[:10])
+    return f"{label} (keys: {keys})"
+
+
 def list_migration_domains(
     gateway: VirtualminGateway, *, strict: bool = True, deadline: float | None = None
 ) -> Result[list[dict[str, Any]], str]:
@@ -206,7 +216,7 @@ def list_migration_domains(
         if not isinstance(item, dict) or not item.get("name") or not isinstance(item.get("values"), dict):
             if strict:
                 return Err("Incomplete Virtualmin multiline domain listing")
-            logger.warning("⚠️ [VirtualminMigration] Skipping malformed listing row: %r", item)
+            logger.warning("⚠️ [VirtualminMigration] Skipping malformed listing row: %s", _row_label(item))
             continue
         values = item["values"]
         rows.append(
