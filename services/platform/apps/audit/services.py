@@ -3368,7 +3368,8 @@ class ProvisioningAuditService:
         # Use default context if none provided
         context = _with_user(context, user)
 
-        # Build service-specific metadata
+        # Build service-specific metadata; the renewal is read once (it queries the subscription).
+        next_billing_date = service.get_next_billing_date()
         service_metadata = {
             "service_id": str(service.id),
             "service_name": service.service_name,
@@ -3401,9 +3402,7 @@ class ProvisioningAuditService:
             # Business context
             "is_overdue": service.is_overdue,
             "days_until_expiry": service.days_until_expiry,
-            "next_billing_date": service.get_next_billing_date().isoformat()
-            if service.get_next_billing_date()
-            else None,
+            "next_billing_date": next_billing_date.isoformat() if next_billing_date else None,
             # Romanian compliance context
             "romanian_business_service": service.customer.customer_type == "company",
             "has_cui": bool(service.customer.get_tax_profile() and service.customer.get_tax_profile().cui),

@@ -298,6 +298,9 @@ def settle_off(
             # A tenant hold, if any, lives in its own field and survives this message.
             account.status_message = "Receipt-bound creation recovery verified OFF"
             account.save(update_fields=["status", "status_message", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
             current.mark_completed(dict(data or {}))
         elif phase in ("uncertain", "refused") or (phase == "pending" and current.retry_count >= current.max_retries):
             current.mark_attention(

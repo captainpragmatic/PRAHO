@@ -111,6 +111,9 @@ def pair_restore_may_have_restored(parameters: Mapping[str, Any]) -> bool:
 
 def hold_half_restored(locked: VirtualminAccount, parameters: Mapping[str, Any], *, message: str = "") -> None:
     """Hold the (locked) account disabled after a pair restore that may have restored something."""
+    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+    sftp_account_changed(locked)
     VirtualminAccount.objects.filter(pk=locked.pk).update(
         restore_hold=HOLD_HALF_RESTORED,
         restore_hold_safety_backup_id=str(parameters.get("safety_backup_id", "")),
@@ -132,6 +135,10 @@ def release_restore_hold(account_id: Any, *, how: str, actor: str) -> bool:
             .exclude(restore_hold="")
             .update(restore_hold="", restore_hold_safety_backup_id="", status_message="", updated_at=timezone.now())
         )
+        if rows:
+            from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_access_changed(*VirtualminAccount.objects.filter(pk=account_id).values_list("server_id", flat=True))
     if not rows:
         return False
     logger.warning("⚠️ [PairRestore] Restore hold released: account=%s how=%s by=%s", account_id, how, actor)
@@ -557,6 +564,16 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             )
         if not service._owns_execution():
             return _superseded()  # The pushed names stay for the new owner (see the push loop).
+        # Customer SFTP off this account on the node, confirmed, before any dispatch evidence or anything destructive
+        # (#787, plan 3.6a): a fence that fails leaves no sign that a restore began.
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(account, target_server)
+        if fenced.is_err():
+            determinate = True  # nothing destructive ran; an uncertain fence parks the job for attention
+            return Err(f"SFTP fence before restore: {fenced.unwrap_err()}", retriability=retriability_of(fenced))
+        if not service._owns_execution():
+            return _superseded()  # the fence's RPCs outlasted this runner's claim
         readiness = server_transport_ready(target_server)
         if readiness.is_err():
             determinate = True
@@ -588,6 +605,10 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
             status="suspended", status_message="Pair restore in progress", updated_at=timezone.now()
         )
         status_changed = True
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        # A restore on the account's own node may bring back another native owner; one elsewhere leaves it be.
+        sftp_account_changed(account, identity_changed=target_server.pk == account.server_id)
 
         # ---- ONE locked node execution --------------------------------------------------------------
         service._update_restore_progress(restore_id, "restoring", 70)
@@ -714,6 +735,7 @@ def restore_pair(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915  # Distinct 
                 ).update(  # fsm-bypass: CharField account status
                     status=prior_status, status_message="", updated_at=timezone.now()
                 )
+                sftp_account_changed(account)
         elif pushed and service._owns_execution():
             # Kept on purpose for reconciliation: the job says exactly what is on the target.
             service._note_staged_left(note_sink, list(pushed))

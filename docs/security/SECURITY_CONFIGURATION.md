@@ -48,6 +48,10 @@ EMAIL_HOST_PASSWORD="your-email-password"
 EMAIL_USE_TLS="true"
 ```
 
+Managed nodes with customer SFTP (ADR-0073) also need the allowlist helper's own key pair,
+`PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH` and `PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH`, and the
+setting `infrastructure.platform_egress_cidrs` (see `docs/deployment/MANAGED_NODE_SSH_PLAN.md`).
+
 > See `.env.example.prod` for the full variable list.
 
 ---

@@ -1742,6 +1742,14 @@ test-virtualmin-quotas: native-vm-manifest
 test-virtualmin-kernel-tier: native-vm-manifest
 	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py kernel-tier --manifest "$$NATIVE_VM_MANIFEST"
 
+# #787 customer SFTP tier (ADR-0073) on the owned VM, already hardened with a v4 profile: the UsePAM-no login matrix,
+# no per-user systemd manager, drains, IPv6, reboot ordering and, with SFTP_TIER_PHASE=crowdsec on a
+# v4+crowdsec-v1 node, the no-ban proof. Never creates a VM. It destroys the VM on any failure, and after success
+# unless SFTP_TIER_KEEP=1; a poweroff timer and a local watchdog also fire at the manifest's expires_at.
+.PHONY: test-virtualmin-sftp-tier
+test-virtualmin-sftp-tier: native-vm-manifest
+	@$(NATIVE_WORKFLOW_ENV) $(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py sftp-tier --manifest "$$NATIVE_VM_MANIFEST"
+
 native-vm-destroy: native-vm-manifest
 	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py destroy --manifest "$$NATIVE_VM_MANIFEST"
 

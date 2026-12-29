@@ -105,6 +105,9 @@ def _publish(engine: VirtualminMigrationService, migration: VirtualminMigration,
         move_interval(account.pk, target.pk)
         account.server = target
         account.save(update_fields=["server", "updated_at"])
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account, previous_server_id=source.pk, identity_changed=True)
         if hostname is not None:
             hostname.target_server = target
             hostname.save(update_fields=["target_server", "updated_at"])

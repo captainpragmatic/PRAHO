@@ -37,6 +37,7 @@ providing a historical record of why the system is built the way it is.
 | # | Title | Status | Date |
 |---|-------|--------|------|
 | [ADR-0077](ADR-0077-etckeeper-configuration-history.md) | /etc configuration history with etckeeper | Accepted | 2026-12-18 |
+| [ADR-0073](ADR-0073-customer-sftp.md) | Customer SFTP on Virtualmin nodes | Accepted | 2026-12-25 |
 | [ADR-0078](ADR-0078-tenant-isolation-on-virtualmin-nodes.md) | Tenant isolation on Virtualmin nodes | Accepted | 2026-12-19 |
 | [ADR-0076](ADR-0076-one-node-lts.md) | One node LTS: Ubuntu 26.04 with the distribution PHP | Accepted | 2026-12-16 |
 | [ADR-0071](ADR-0071-utc-clocks-operator-fiscal-dates-viewer-display.md) | UTC clocks, operator fiscal dates, viewer display | Accepted | 2026-12-18 |
@@ -224,6 +225,7 @@ Billing Ownership
 - [ADR-0061](ADR-0061-account-hostnames-follow-the-account.md) — every hosting account gets an opaque provider hostname that follows it across nodes; customer domains point at it (our nameservers, ALIAS, or a www redirect), never at a node IP; mail follows the same name (proposed; phase 1 built behind a flag that stays off until phase 2)
 - [ADR-0076](ADR-0076-one-node-lts.md) — customer nodes run Ubuntu 26.04 with distribution PHP 8.5, chosen by panel before any provider call; Blesta panel hosts are the one exception (Ubuntu 24.04, PHP 8.3); legacy Terraform binds image to panel without blocking teardown
 - [ADR-0077](ADR-0077-etckeeper-configuration-history.md) — every PRAHO host keeps `/etc` in an etckeeper history; private-key files are ignored and any other key is kept out by a commit guard, passwords stay root-only; PRAHO runs bracket their changes with a run id and name uncertain attribution as uncertain
+- [ADR-0073](ADR-0073-customer-sftp.md) — customer SFTP on v4 nodes: a second sshd on 2222 without PAM, chrooted to `/home`; a per-account allowlist Platform pushes in full to a pinned root helper, enforced twice (an nftables set union and `AllowUsers user@cidr`); node-local expiry and drift stops; fences before migrations, restores and component moves; evidence judged exactly
 - [ADR-0078](ADR-0078-tenant-isolation-on-virtualmin-nodes.md) — one root node program converges each account's shell, GECOS, CGI, `.htaccess`, PHP pool and logs after every native change and reports one checked row that admission requires; files, SUID, the kernel tier (real hosts only) and apt-timer pausing complete the baseline
 - [ADR-0062](ADR-0062-deployment-branding-layer.md) — a deployment is env + settings + a brand folder: brand (`company.brand_name`, `BRAND_DIR`), public company identity, the env-only fiscal seller that production requires, and legal documents staff publish as immutable releases
 
@@ -245,8 +247,8 @@ Billing Ownership
 
 ## Statistics
 
-- **Total ADRs**: 74 (ADR-0001 through ADR-0068, ADR-0071, ADR-0074 to ADR-0078)
-- **Active**: 68 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
+- **Total ADRs**: 75 (ADR-0001 through ADR-0068, ADR-0071, ADR-0073 to ADR-0078)
+- **Active**: 69 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
 - **Partially Superseded**: 1
 - **Superseded / Historical**: 5
-- **Next available**: ADR-0079 (ADR-0069, ADR-0070, ADR-0072 and ADR-0073 are reserved by #784/#785, #786, #779 and #787)
+- **Next available**: ADR-0079 (ADR-0069, ADR-0070 and ADR-0072 are reserved by #784/#785, #786 and #779)

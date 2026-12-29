@@ -418,6 +418,23 @@ class VirtualminAccount(models.Model):
             "revision that was current when it began"
         ),
     )
+    sftp_native_identity = models.JSONField(
+        default=dict,
+        blank=True,
+        editable=False,
+        help_text=_(
+            "The native owner a passing tenant check on this node reported (#787): server, node identity, domain "
+            "id, owner, uid and home. The SFTP allowlist binds to it; empty when no check on the current node has passed"
+        ),
+    )
+    sftp_identity_generation = models.PositiveBigIntegerField(
+        default=0,
+        editable=False,
+        help_text=_(
+            "Advanced whenever the recorded SFTP owner is cleared or recorded: a tenant check records its owner only "
+            "if this has not moved since the check began (#787)"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )

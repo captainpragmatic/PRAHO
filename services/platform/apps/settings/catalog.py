@@ -1664,6 +1664,22 @@ CATALOG: tuple[SettingDef, ...] = (
         validation={"min_items": 0, "item_type": "string", "item_format": "ip_network", "unique_items": True},
     ),
     SettingDef(
+        key="infrastructure.platform_egress_cidrs",
+        data_type="list",
+        default=[],
+        group="node-deployment",
+        section=_("Infrastructure"),
+        label=_("Platform egress networks"),
+        help_text=_(
+            "Platform's own outbound addresses or networks (CIDR), and nothing else. Node helper keys accept "
+            "connections only from these, so the customer SFTP allowlist can be changed only by Platform. Every "
+            "entry must sit inside the node admin allowlist, and the list may not be empty while any node "
+            "offers customer SFTP (ADR-0073)."
+        ),
+        input_kind="chips",
+        validation={"min_items": 0, "item_type": "string", "item_format": "ip_network", "unique_items": True},
+    ),
+    SettingDef(
         key="infrastructure.drain_enabled",
         data_type="boolean",
         default=False,

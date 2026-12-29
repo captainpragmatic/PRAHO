@@ -41,7 +41,8 @@
       become: false
       ansible.builtin.command:
         argv: [/usr/bin/python3, /usr/local/sbin/praho-firewall, activate, "{{ firewall_token }}"]
-        stdin: "{{ {'cidrs': node_admin_allowed_cidrs, 'reviewed_hooks': security_reviewed_firewall_hooks | default({})} | to_json }}"
+        # 2222 from anywhere only on a customer SFTP node, where the praho_sftp table admits just the allowlist.
+        stdin: "{{ {'cidrs': node_admin_allowed_cidrs, 'reviewed_hooks': security_reviewed_firewall_hooks | default({}), 'sftp': praho_sftp_enabled | default(security_policy_version | default('') in (praho_profiles_customer_sftp | default([]))) | bool} | to_json }}"
       register: firewall_convergence
       changed_when: (firewall_convergence.stdout | from_json).changed
 

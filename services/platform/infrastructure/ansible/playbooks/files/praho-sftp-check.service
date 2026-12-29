@@ -1,0 +1,9 @@
+# The minute check (#787, ADR-0073): identities, expiry, homes, the table and the include. Drift stops
+# the listener and is recorded in /var/lib/praho/sftp/drift; only a clean Platform push restarts it.
+[Unit]
+Description=PRAHO customer SFTP allowlist check
+After=praho-sftp-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/praho-sftp-allow check

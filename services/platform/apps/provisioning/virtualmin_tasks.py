@@ -899,6 +899,20 @@ def _release_hold_after_safety_restore(job: VirtualminProvisioningJob, params: d
         release_restore_hold(job.account_id, how="safety_backup_restored", actor=str(params.get("initiated_by", "")))
 
 
+def _restore_changed_sftp(job: VirtualminProvisioningJob, *, identity_changed: bool = False) -> None:
+    """A restore job entered or left the active set: its account's SFTP access changed (#787)."""
+    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle
+
+    if job.account is None:
+        return
+    try:
+        # A restore onto another node leaves the account's own node, and its recorded owner, as they are.
+        here = job.server_id == job.account.server_id
+        sftp_account_changed(job.account, identity_changed=identity_changed and here)
+    except Exception:  # bookkeeping never costs the runner its claim or its terminal cleanup; reconcile catches up
+        logger.exception("🔥 [BackupJobs] SFTP bookkeeping failed for restore job %s", job.pk)
+
+
 def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # noqa: C901, PLR0911, PLR0912, PLR0915  # Cohesive claim→run→terminal pipeline
     """Shared token-claimed runner for backup/restore jobs. Never raises."""
     from uuid import uuid4  # noqa: PLC0415
@@ -938,6 +952,8 @@ def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # n
     job.execution_token = token
     # Audit the pending->running claim too, so the trail shows execution began.
     _audit_job(job.pk)
+    if operation == "restore_domain":
+        _restore_changed_sftp(job, identity_changed=True)  # a restore may bring back another native owner
 
     def owns() -> bool:
         return VirtualminProvisioningJob.owns_execution(job.pk, token)
@@ -1021,6 +1037,7 @@ def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # n
             )
             if rows:
                 _audit_job(job.pk)
+                _restore_changed_sftp(job)  # attention keeps the exclusion; the push says so
             logger.warning("⚠️ [BackupJobs] restore job %s parked for attention: %s", job_id, error)
             return {"status": "attention" if rows else "superseded", "job_id": job_id, "error": error}
         failed_result: dict[str, Any] = {"retriability": retriability_of(result).value}
@@ -1032,6 +1049,8 @@ def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # n
         rows = VirtualminProvisioningJob.finish_execution(job.pk, token, "failed", error, failed_result)
         if rows:
             _audit_job(job.pk)
+            if operation == "restore_domain":
+                _restore_changed_sftp(job)
             _queue_reconcile_after_pair(job, params)
             if chain_job:
                 note_chain_failure(job.pk)
@@ -1051,6 +1070,7 @@ def _run_backup_restore_job(job_id: str, operation: str) -> dict[str, Any]:  # n
         _audit_job(job.pk)
         _queue_reconcile_after_pair(job, params)
         if operation == "restore_domain":
+            _restore_changed_sftp(job)
             _release_hold_after_safety_restore(job, params)
         continue_after_completed_backup(job)
     logger.info("✅ [BackupJobs] %s job %s completed", operation, job_id)
@@ -1490,6 +1510,9 @@ def _converge_active_service(  # noqa: PLR0911 -- one outcome per hold, domain v
         VirtualminAccount.objects.filter(pk=account.pk, status="active").update(  # fsm-bypass: observed native state
             status="suspended", updated_at=timezone.now()
         )
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
         _reconcile_again_if_state_moved(service, expected_status="active", account=account, held_by_domain=False)
         return {"success": True, "action": "tenant_held"}
     # Snapshot before any gateway call, so a domain that changes mid-flight is caught below.
@@ -2428,6 +2451,18 @@ def setup_virtualmin_scheduled_tasks() -> dict[str, str]:
         tasks_created["retry_jobs"] = "created"
     else:
         tasks_created["retry_jobs"] = "already_exists"
+
+    # The customer SFTP allowlist (#787): one pass every 5 minutes sweeps expired entries and pushes each due node.
+    _, created = ScheduleModel.objects.update_or_create(
+        name="sftp-allowlist-reconcile",
+        defaults={
+            "func": "apps.provisioning.sftp_push.reconcile_task",
+            "schedule_type": "I",
+            "minutes": 5,
+            "cluster": "praho-cluster",
+        },
+    )
+    tasks_created["sftp_allowlist"] = "created" if created else "updated"
 
     logger.info(f"✅ [VirtualminTask] Scheduled tasks setup: {tasks_created}")
     return tasks_created

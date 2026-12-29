@@ -126,6 +126,77 @@ DigitalOcean, Linode and Vultr modules are unsupported for nodes (ADR-0076): eac
 refuses creating a server at plan time, whatever image or Vultr `os_id` it is
 given, and still destroys existing state.
 
+## Customer SFTP helper key (ADR-0073)
+
+A v4 node pins one more root key: the customer SFTP allowlist helper's, as
+`restrict,from="<Platform egress>",command="/usr/local/sbin/praho-sftp-allow"`.
+
+- Generate a dedicated ed25519 pair for it and point
+  `PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH` and `PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH`
+  at it. Native deployment refuses a key file others can read or replace, like
+  the CrowdSec key.
+  The native layout is root-owned, the Platform group, mode 0640, in parent
+  directories only root can change, and its key guard checks all of that.
+- Container operators add `deploy/docker-compose.sftp-allow.yml` after the
+  Platform base file, beside `docker-compose.node-ssh.yml`, before the first v4
+  hardening preview (the preview records the key's fingerprint). It reads both
+  host paths from the env file, mounts each file read-only into Platform and
+  Q-cluster (where the reconcile and queued pushes run), and points the two
+  settings at the mounts. The Portal does not receive it.
+- Platform reads the private key as the image's `django` user, so the container
+  layout differs from the native one: on the host, own the key by that uid, mode
+  0600, in parent directories only root can change, with no other user mapped to
+  that uid. Read the uid without starting the application (a plain `run` would
+  migrate the database first):
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.staging" \
+    docker compose --env-file .env.staging -f deploy/docker-compose.single-server.yml \
+    run --rm --no-deps --entrypoint id platform -u
+  ```
+
+  Then start with the overlays:
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.staging" \
+    docker compose --env-file .env.staging \
+    -f deploy/docker-compose.single-server.yml \
+    -f deploy/docker-compose.node-ssh.yml \
+    -f deploy/docker-compose.sftp-allow.yml up -d
+  ```
+
+  `deploy/scripts/deploy.sh` and `rollback.sh` run Compose with the base file
+  only, as for the node-SSH overlay. When they recreate Platform and Q-cluster,
+  the key mounts go and every allowlist push fails. Re-apply the overlays straight
+  after either script with the inputs it used, never the defaults:
+  - `VERSION=<the tag it deployed or rolled back to>` and `--no-build`. Without
+    them Compose takes `latest`, which undoes a rollback;
+  - the same base file and profile;
+  - for the bundled PostgreSQL (`platform-only --with-db` or `--full`),
+    `DB_HOST=db DB_SSLMODE=disable`, which `deploy.sh` exports for its own run.
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.prod" VERSION=v1.2.3 \
+    docker compose --env-file .env.prod \
+    -f deploy/docker-compose.single-server.yml \
+    -f deploy/docker-compose.node-ssh.yml \
+    -f deploy/docker-compose.sftp-allow.yml up -d --no-build
+  ```
+
+  After `rollback.sh database`, check that `docker inspect praho_platform` still
+  lists the `/etc/praho/sftp-allow/` mounts before re-applying anything.
+- Set `infrastructure.platform_egress_cidrs` to Platform's own outbound
+  addresses. It must stay inside `infrastructure.node_admin_allowed_cidrs`; the
+  settings chokepoint refuses either change that would break that, and refuses
+  emptying it while a v4 node exists.
+- The reviewed hardening pins the key: it refuses a key that is already another
+  record, removes an earlier helper record (a rotation included) with a timed
+  restore armed, and keeps the change only after a fresh controller connection
+  on 9876. The preview records the egress and the key fingerprint; final
+  verification refuses a node whose inputs changed since.
+- Platform reaches the helper on 9876 against the node's enrolled host key,
+  with one absolute deadline per request.
+
 ## Container operator keys
 
 Native deployment installs the approved public-key bundle automatically. Container

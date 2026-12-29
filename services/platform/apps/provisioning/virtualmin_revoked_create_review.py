@@ -140,6 +140,9 @@ def resolve_off_review(  # noqa: PLR0913  # Bind independent operator attestatio
         account.status = "suspended"
         account.status_message = _("Native OFF verified by an operator")
         account.save(update_fields=["status", "status_message", "updated_at"])
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
         VirtualminProvisioningJob.objects.filter(pk=off.pk, status="attention").update(
             status="failed",
             next_retry_at=None,

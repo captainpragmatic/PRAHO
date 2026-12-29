@@ -24,6 +24,12 @@
 #            then verified, with a probe write as the owner for an enabled domain
 #   idle     on the target: no restore-domain or backup-domain of the domain is running (bounded)
 #
+# Customer SFTP (#787), on a node with the praho-sftp-allow helper: apply writes a durable fenced
+# marker before disable-domain and ends the owner's listener sessions through the helper; the barrier
+# then also needs the marker, the owner absent from the helper's applied list, and the loaded sets
+# equal to what the remaining users grant. release removes the marker. A node without the helper
+# behaves as before.
+#
 # release and idle first write the cancel marker of PRAHO_PREVIOUS_TOKEN, then take the lock with a
 # bounded wait: holding it proves no earlier command of the migration still runs on this node.
 #
@@ -43,13 +49,15 @@ PROC_DIR=${PRAHO_PROC_DIR:-/proc}
 APACHE_SITES=${PRAHO_APACHE_SITES:-/etc/apache2/sites-enabled}
 NEUTRAL_HELPER=${PRAHO_NEUTRAL_HELPER:-/var/lib/praho/account-name-neutral/helper.py}
 APACHE_BINDINGS_HELPER=${PRAHO_APACHE_BINDINGS_HELPER:-/var/lib/praho/apache-bindings/library.py}
-readonly RUN_DIR STATE_DIR WEBMIN_VAR PROC_DIR APACHE_SITES NEUTRAL_HELPER APACHE_BINDINGS_HELPER
+SFTP_HELPER=${PRAHO_SFTP_HELPER:-/usr/local/sbin/praho-sftp-allow}
+readonly RUN_DIR STATE_DIR WEBMIN_VAR PROC_DIR APACHE_SITES NEUTRAL_HELPER APACHE_BINDINGS_HELPER SFTP_HELPER
 safe_dir='^/[A-Za-z0-9._/-]+$'
 for dir in "$RUN_DIR" "$STATE_DIR" "$WEBMIN_VAR" "$PROC_DIR" "$APACHE_SITES"; do
   [[ $dir =~ $safe_dir && $dir != *..* ]] || exit 64
 done
 [[ $NEUTRAL_HELPER =~ $safe_dir && $NEUTRAL_HELPER != *..* ]] || exit 64
 [[ $APACHE_BINDINGS_HELPER =~ $safe_dir && $APACHE_BINDINGS_HELPER != *..* ]] || exit 64
+[[ $SFTP_HELPER =~ $safe_dir && $SFTP_HELPER != *..* ]] || exit 64
 
 action=${PRAHO_BARRIER_ACTION:?}
 domain=${PRAHO_DOMAIN:?}
@@ -84,6 +92,7 @@ durable_cancel_marker="$STATE_DIR/migration-$domain_id.cancelled.$token"
 release_started="$STATE_DIR/migration-$domain_id.$saved.release-started"
 release_completed="$STATE_DIR/migration-$domain_id.$saved.release-completed"
 kept_crontab="$STATE_DIR/migration-$domain_id.$saved.crontab"
+sftp_fenced="$STATE_DIR/migration-$domain_id.$saved.fenced"
 account_ok='^[A-Za-z0-9._@-]{1,80}$'
 account_host_ok='^[A-Za-z0-9.%_:-]{1,255}$'
 database_ok='^[A-Za-z0-9_]{1,64}$'
@@ -398,6 +407,44 @@ sys.stdout.buffer.write(b"".join(chunks))
 }
 
 # barrier_broken : why the barrier does not hold, or nothing. Read-only.
+# ---- customer SFTP (#787) ---------------------------------------------------------------------------
+sftp_user_ok='^[a-z0-9_][a-z0-9_-]{0,31}$'   # the helper's USER bound: nobody else can be granted
+
+# sftp_result MODE_JSON : run the helper with one request; print its decoded result line, or fail.
+sftp_result() {
+  local out line
+  out=$(printf '%s' "$1" | "$SFTP_HELPER" 2>/dev/null) || return 1
+  line=$(grep -m1 '^SFTP_ALLOW_RESULT=' <<<"$out") || return 1
+  printf '%s\n' "${line#SFTP_ALLOW_RESULT=}"
+}
+
+# sftp_state : prints "listed|absent union|drift" for the owner, from the helper's read.
+sftp_state() {
+  local encoded
+  encoded=$(sftp_result '{"mode":"read","schema":1}') || return 1
+  # On stdin, not argv: a valid receipt for a full node can exceed the kernel's per-argument limit.
+  printf '%s' "$encoded" | SFTP_OWNER=$owner perl -MJSON::PP -MMIME::Base64 -e '
+    my $r = eval { local $/; decode_json(decode_base64(<STDIN>)) } or exit 1;
+    exit 1 unless ref $r eq "HASH" && ($r->{status} // "") eq "ok" && ref $r->{users} eq "HASH";
+    print exists $r->{users}{$ENV{SFTP_OWNER}} ? "listed" : "absent", " ", ($r->{union_matches} ? "union" : "drift"), "\n";
+  '
+}
+
+# sftp_drop_owner : end the owner's listener sessions, confirmed by the helper. An owner outside the
+# helper's bounds was never granted, so it has none.
+sftp_drop_owner() {
+  local uid encoded
+  [[ $owner =~ $sftp_user_ok ]] || return 0
+  uid=$(id -u -- "$owner" 2>/dev/null) || return 1
+  [[ $uid =~ ^[0-9]{1,10}$ ]] || return 1
+  ((uid >= 1000)) || return 0
+  encoded=$(sftp_result "$(printf '{"mode":"drop-user","schema":1,"user":"%s","uid":%s}' "$owner" "$uid")") || return 1
+  printf '%s' "$encoded" | perl -MJSON::PP -MMIME::Base64 -e '
+    my $r = eval { local $/; decode_json(decode_base64(<STDIN>)) } or exit 1;
+    exit((ref $r eq "HASH" && ($r->{status} // "") eq "ok" && $r->{dropped}) ? 0 : 1);
+  '
+}
+
 barrier_broken() {
   local name conf page page_sha body_sha response code user host locked live expected n now endpoints port address scheme
   read_disabled
@@ -453,6 +500,14 @@ barrier_broken() {
     [[ $comm =~ ^(php-fpm|fcgiwrap) ]] || { echo "user_process:$comm"; return 0; }
     ((etimes <= now - killed_at)) || { echo "user_process_survived:$comm"; return 0; }
   done <<<"$(ps -o etimes=,comm= -u "$owner" 2>/dev/null || true)"
+  if [[ -e $SFTP_HELPER ]]; then
+    local sftp
+    [[ -e $sftp_fenced ]] || { echo "sftp_unfenced"; return 0; }
+    sftp=$(sftp_state) || { echo "sftp_unreadable"; return 0; }
+    [[ $sftp != listed\ * ]] || { echo "sftp_allowed"; return 0; }
+    [[ $sftp == *\ union ]] || { echo "sftp_union"; return 0; }
+  fi
+  return 0
 }
 
 # ---- the lock, and the cancel marker ---------------------------------------------------------------
@@ -536,6 +591,11 @@ case $action in
       ((i < drain_wait)) || stop failed webmin_request_running
       sleep 1
     done
+    if [[ -e $SFTP_HELPER ]]; then
+      # Durable before anything is disabled: a node that sees the marker knows the fence was begun.
+      durable_marker "$sftp_fenced"
+      sftp_drop_owner || stop failed sftp_sessions_not_ended
+    fi
     virtualmin disable-domain --domain "$domain" --subservers >/dev/null 2>&1 || true
     pkill -KILL -u "$owner" 2>/dev/null || true
     killed=$(date +%s)
@@ -629,7 +689,7 @@ case $action in
       fi
     fi
     durable_marker "$release_completed"
-    rm -f -- "$kept_crontab"
+    rm -f -- "$kept_crontab" "$sftp_fenced"
     stop ok released
     ;;
 esac

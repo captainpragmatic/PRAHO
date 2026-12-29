@@ -91,6 +91,17 @@ def test_platform_deploys_run_the_guard_whenever_a_key_path_is_configured() -> N
     assert index < names.index("Run database migrations")
 
 
+def test_platform_deploys_guard_the_sftp_allowlist_key_the_same_way() -> None:
+    tasks = yaml.safe_load((ROOT / "deploy/ansible/roles/praho-native/tasks/platform.yml").read_text())
+    names = [task.get("name", "") for task in tasks]
+    index = names.index("Refuse an SFTP allowlist key that others could read or replace")
+    task = tasks[index]
+    assert task["ansible.builtin.script"]["cmd"].startswith("crowdsec_key_guard.py ")
+    assert "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH" in task["ansible.builtin.script"]["cmd"]
+    assert "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH" in task["when"]
+    assert index < names.index("Run database migrations")
+
+
 def _guard_module():
     import importlib.util  # noqa: PLC0415 -- the in-process cases only
 

@@ -1,0 +1,28 @@
+# Optional customer SFTP helper key pair (#787, ADR-0073). Add after a Platform Compose base file, beside
+# docker-compose.node-ssh.yml, before the first v4 hardening preview, and again after every deploy.sh or rollback.sh.
+# PRAHO_SFTP_ALLOW_SSH_{PUBLIC,PRIVATE}_KEY_PATH in the env file name existing absolute host files; the private key's
+# ownership is in docs/deployment/MANAGED_NODE_SSH_PLAN.md (Customer SFTP helper key).
+services:
+  platform:
+    environment:
+      PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH: /etc/praho/sftp-allow/id_ed25519.pub
+      PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH: /etc/praho/sftp-allow/id_ed25519
+    volumes: &sftp-allow-keys
+      - type: bind
+        source: ${PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH:?Set an absolute path to the SFTP helper's public key}
+        target: /etc/praho/sftp-allow/id_ed25519.pub
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH:?Set an absolute path to the SFTP helper's private key}
+        target: /etc/praho/sftp-allow/id_ed25519
+        read_only: true
+        bind:
+          create_host_path: false
+  # The 5-minute reconcile and every queued push run here.
+  qcluster:
+    environment:
+      PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH: /etc/praho/sftp-allow/id_ed25519.pub
+      PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH: /etc/praho/sftp-allow/id_ed25519
+    volumes: *sftp-allow-keys

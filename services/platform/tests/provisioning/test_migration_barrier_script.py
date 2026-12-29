@@ -275,6 +275,7 @@ class BarrierScriptCase(SimpleTestCase):
             "PRAHO_APACHE_SITES": str(self.sites),
             "PRAHO_NEUTRAL_HELPER": str(self.neutral_helper),
             "PRAHO_APACHE_BINDINGS_HELPER": str(self.binding_helper),
+            "PRAHO_SFTP_HELPER": str(self.bin / "no-sftp-helper"),  # a node without customer SFTP
             "FAKE_NATIVE_ADDRS": "10.0.0.1",
             "FAKE_STATE": str(self.state),
             "FAKE_DOMAIN": DOMAIN,
@@ -600,6 +601,107 @@ class ApplyTests(BarrierScriptCase):
 
         self.assertEqual((applied["outcome"], applied["reason"]), ("busy", "lock_busy"))
         self.assertEqual(self.calls(), [])
+
+
+_SFTP_HELPER = r"""#!/bin/bash
+# The praho-sftp-allow helper as the barrier sees it: one JSON request on stdin, one result line out.
+state=$FAKE_STATE
+request=$(cat)
+[[ ! -e $state/sftp_unreadable ]] || exit 75
+emit() { printf 'SFTP_ALLOW_RESULT=%s\n' "$(printf '%s' "$1" | base64 | tr -d '\n')"; }
+case $request in
+  *'"mode":"read"'*)
+    echo "sftp-allow read" >>"$state/calls"
+    union=true; [[ ! -e $state/sftp_drift ]] || union=false
+    emit "{\"status\":\"ok\",\"users\":$(cat "$state/sftp_users"),\"union_matches\":$union}" ;;
+  *'"mode":"drop-user"'*)
+    echo "sftp-allow $request" >>"$state/calls"
+    if [[ -e $state/sftp_drop_fails ]]; then emit '{"status":"refused","reason":"drop_identity"}'
+    else emit '{"status":"ok","dropped":true}'; fi ;;
+  *) exit 64 ;;
+esac
+"""
+
+
+class SftpBarrierTests(BarrierScriptCase):
+    """On a node with customer SFTP the barrier also fences the listener (#787, plan 4.2)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, body in {"praho-sftp-allow": _SFTP_HELPER, "id": "#!/bin/bash\necho 1001\n"}.items():
+            shim = self.bin / name
+            shim.write_text(body)
+            shim.chmod(0o700)
+        self.users({"other": ["198.51.100.0/24"]})
+        self.marker = self.state_dir / f"migration-{DOMAIN_ID}.{TOKEN}.fenced"
+
+    def users(self, users: dict[str, list[str]]) -> None:
+        (self.state / "sftp_users").write_text(json.dumps(users))
+
+    def step(self, action: str, **overrides: str) -> dict[str, Any]:
+        return super().step(action, **{"PRAHO_SFTP_HELPER": str(self.bin / "praho-sftp-allow"), **overrides})
+
+    def test_the_fence_marks_drops_the_owner_before_disabling_and_the_barrier_holds(self) -> None:
+        recorded = self.record()
+        applied = self.apply(recorded)
+        self.assertEqual((applied["outcome"], applied["reason"]), ("ok", "applied"), applied)
+        self.assertTrue(self.marker.exists())
+        calls = self.calls()
+        drop = next(i for i, call in enumerate(calls) if call.startswith("sftp-allow {"))
+        self.assertIn('"user":"shop","uid":1001', calls[drop])
+        self.assertLess(drop, next(i for i, call in enumerate(calls) if call.startswith("disable ")))
+        held = self.step("verify", **self.inputs(recorded), PRAHO_KILLED_AT=str(applied["killed_at"]))
+        self.assertEqual(held["outcome"], "ok", held)
+        released = self.step("release", **self.inputs(recorded))
+        self.assertEqual(released["outcome"], "ok", released)
+        self.assertFalse(self.marker.exists())
+
+    def test_a_listed_owner_drift_or_an_unreadable_helper_breaks_the_barrier(self) -> None:
+        recorded = self.record()
+        applied = self.apply(recorded)
+        self.assertEqual(applied["outcome"], "ok", applied)
+        inputs = {**self.inputs(recorded), "PRAHO_KILLED_AT": str(applied["killed_at"])}
+        cases = {
+            "sftp_allowed": lambda: self.users({OWNER: ["203.0.113.0/24"], "other": ["198.51.100.0/24"]}),
+            "sftp_union": (self.state / "sftp_drift").touch,
+            "sftp_unreadable": (self.state / "sftp_unreadable").touch,
+            "sftp_unfenced": self.marker.unlink,
+        }
+        for reason, breaks in cases.items():
+            with self.subTest(reason=reason):
+                breaks()
+                self.assertEqual(self.step("verify", **inputs)["reason"], reason)
+                self.users({"other": ["198.51.100.0/24"]})
+                for name in ("sftp_drift", "sftp_unreadable"):
+                    (self.state / name).unlink(missing_ok=True)
+                self.marker.touch()
+
+    def test_a_full_node_receipt_larger_than_one_argument_is_read(self) -> None:
+        # 3000 users with ten networks each: far beyond the kernel's 128 KiB per-argument limit once encoded.
+        self.users({f"u{n:04d}": [f"10.{n // 250}.{n % 250}.{k}/32" for k in range(10)] for n in range(3000)})
+        self.assertGreater((self.state / "sftp_users").stat().st_size, 131072)
+        recorded = self.record()
+        self.assertEqual(self.apply(recorded)["outcome"], "ok")
+
+    def test_a_network_shared_with_another_user_still_holds(self) -> None:
+        self.users({"other": ["203.0.113.0/24"], "third": ["203.0.113.0/24"]})
+        recorded = self.record()
+        self.assertEqual(self.apply(recorded)["outcome"], "ok")
+
+    def test_an_unconfirmed_session_drop_fails_before_anything_is_disabled(self) -> None:
+        (self.state / "sftp_drop_fails").touch()
+        recorded = self.record()
+        applied = self.apply(recorded)
+        self.assertEqual((applied["outcome"], applied["reason"]), ("failed", "sftp_sessions_not_ended"))
+        self.assertEqual(self.disabled(), set())
+        self.assertTrue(self.marker.exists(), "the marker is durable before anything is touched")
+
+    def test_a_surviving_sftp_process_of_the_owner_breaks_the_barrier(self) -> None:
+        recorded = self.record()
+        applied = self.apply(recorded)
+        (self.state / "ps_user").write_text("1 sshd-session\n")
+        verified = self.step("verify", **self.inputs(recorded), PRAHO_KILLED_AT=str(applied["killed_at"]))
+        self.assertEqual(verified["reason"], "user_process:sshd-session")
 
 
 class VerifyTests(BarrierScriptCase):

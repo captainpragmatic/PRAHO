@@ -52,12 +52,16 @@ def tenant_evidence(report: dict[str, object] | None = None) -> dict[str, object
 
 class ProfileCapabilityTests(UnitTestCase):
     def test_each_profile_selects_exactly_its_capabilities(self) -> None:
+        # (CrowdSec, tenant baseline, lab, customer SFTP)
         expected = {
-            profiles.BASE_PROFILE: (False, False, False),
-            profiles.CROWDSEC_PROFILE: (True, False, False),
-            profiles.TENANT_PROFILE: (False, True, False),
-            profiles.TENANT_CROWDSEC_PROFILE: (True, True, False),
-            profiles.LAB_PROFILE: (False, True, True),
+            profiles.BASE_PROFILE: (False, False, False, False),
+            profiles.CROWDSEC_PROFILE: (True, False, False, False),
+            profiles.TENANT_PROFILE: (False, True, False, False),
+            profiles.TENANT_CROWDSEC_PROFILE: (True, True, False, False),
+            profiles.LAB_PROFILE: (False, True, True, False),
+            profiles.SFTP_PROFILE: (False, True, False, True),
+            profiles.SFTP_CROWDSEC_PROFILE: (True, True, False, True),
+            profiles.SFTP_LAB_PROFILE: (False, True, True, True),
         }
         self.assertEqual(set(expected), profiles.PROFILES)
         for profile, capabilities in expected.items():
@@ -67,12 +71,23 @@ class ProfileCapabilityTests(UnitTestCase):
                         profiles.has_crowdsec(profile),
                         profiles.has_tenant_baseline(profile),
                         profiles.is_lab_profile(profile),
+                        profiles.has_customer_sftp(profile),
                     ),
                     capabilities,
                 )
-        for unknown in ("", "virtualmin-web-only-v3+crowdsec-v2", "virtualmin-web-only-v3+lab-v1 "):
+        for unknown in (
+            "",
+            "virtualmin-web-only-v3+crowdsec-v2",
+            "virtualmin-web-only-v3+lab-v1 ",
+            "virtualmin-web-only-v4+crowdsec-v2",
+            "virtualmin-web-only-v4 ",
+        ):
             with self.subTest(unknown=unknown):
-                self.assertFalse(profiles.has_crowdsec(unknown) or profiles.has_tenant_baseline(unknown))
+                self.assertFalse(
+                    profiles.has_crowdsec(unknown)
+                    or profiles.has_tenant_baseline(unknown)
+                    or profiles.has_customer_sftp(unknown)
+                )
 
     def test_every_profile_fits_the_stored_field(self) -> None:
         width = VirtualminServer._meta.get_field("security_policy_version").max_length
@@ -374,13 +389,20 @@ class InspectorTenantRowTests(UnitTestCase):
 
     def test_only_tenant_profiles_run_the_checker(self) -> None:
         # The firewall reload hooks are the host's own /etc/ufw files, root-only on an Ubuntu runner: absent here.
-        hooks = {name: MagicMock(spec=Path) for name in ("/etc/ufw/before.init", "/etc/ufw/after.init")}
-        for hook in hooks.values():
-            hook.exists.return_value = False
+        # So are the customer SFTP files (#787) a v4 profile looks for: a fresh node, nothing installed.
+        hooks: dict[str, MagicMock] = {}
+
+        def absent(name: object) -> MagicMock:
+            path = hooks.setdefault(str(name), MagicMock(spec=Path))
+            path.exists.return_value = False
+            path.__truediv__ = lambda own, other: absent(f"{own}/{other}")
+            path.__str__ = lambda own, name=str(name): name
+            return path
+
         for profile in sorted(profiles.PROFILES):
             with (
                 self.subTest(profile=profile),
-                patch.object(self.module, "Path", side_effect=hooks.__getitem__),
+                patch.object(self.module, "Path", side_effect=absent),
                 patch.object(self.module, "inspect_tenant", return_value=["PRAHO_TENANT_V1 {}"]) as tenant,
                 patch.object(self.module, "inspect_crowdsec", return_value=[]),
                 patch.object(self.module, "inspect_ssh", return_value=[]),
@@ -403,16 +425,15 @@ class InspectorTenantRowTests(UnitTestCase):
 
 
 class ReadPlaybookTests(UnitTestCase):
-    def test_both_crowdsec_profiles_pass_the_crowdsec_inspection_arguments(self) -> None:
+    def test_every_crowdsec_profile_passes_the_crowdsec_inspection_arguments(self) -> None:
         playbooks = Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks"
         for name in ("virtualmin_security_read.yml", "virtualmin_harden.yml"):
             text = (playbooks / name).read_text()
             with self.subTest(name=name):
-                self.assertIn(
-                    "in ['virtualmin-web-only-v2+crowdsec-v1', 'virtualmin-web-only-v3+crowdsec-v1']",
-                    text,
-                )
-                self.assertNotIn("== 'virtualmin-web-only-v2+crowdsec-v1'", text)
+                # The playbooks branch on the shared capability list, never on one profile string.
+                self.assertIn("in praho_profiles_crowdsec", text)
+                self.assertIn("vars/node_security_profiles.yml", text)
+                self.assertNotIn("== 'virtualmin-web-only-", text)
 
 
 class CrowdSecTransportTests(TestCase):

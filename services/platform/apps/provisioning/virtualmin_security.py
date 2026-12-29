@@ -24,6 +24,7 @@ from .node_security_profiles import (
     BASE_PROFILE,
     PROFILES,
     has_crowdsec,
+    has_customer_sftp,
     has_tenant_baseline,
     is_lab_profile,
     lab_qualification_enabled,
@@ -93,6 +94,28 @@ def _credential_identity(credential: EncryptedCredential | None) -> object:
 def connection_identity(server: VirtualminServer) -> str:
     """Bind evidence to endpoint, trust, credential incarnation and managed resource."""
     return _connection_identity(server, _vault_identity(server.hostname))
+
+
+def node_identity(server: VirtualminServer) -> str:
+    """The machine a node row names: the row, its hostname, its deployment and cloud resource, and its host keys.
+
+    Evidence about the machine's own accounts binds to this: the SFTP allowlist's recorded native owners (#787).
+    connection_identity also covers what Platform holds about reaching and governing the node (its credential and
+    vault entry, the administrative and egress networks, the operator and helper keys, the profile), so editing any
+    of those would unbind every owner on every node although no account on the machine changed. The node's helper
+    checks each listed owner against its own accounts and Virtualmin's domain file before granting it, whatever
+    Platform recorded.
+    """
+    deployment = getattr(server, "node_deployment", None)
+    return _digest(
+        {
+            "server": str(server.pk),
+            "hostname": server.hostname,
+            "deployment": str(deployment.pk) if deployment else None,
+            "resource": deployment.external_node_id if deployment else None,
+            "ssh_host_keys": deployment.ssh_host_keys if deployment else server.imported_ssh_host_keys or None,
+        }
+    )
 
 
 def connection_identities(servers: Iterable[VirtualminServer]) -> dict[UUID, str]:
@@ -176,6 +199,14 @@ def _connection_identity(
             crowdsec_artifact_lock=crowdsec_policy.EXPECTED_ARTIFACT_LOCK_SHA256,
             crowdsec_helper=crowdsec_policy.EXPECTED_HELPER_SHA256,
         )
+    if has_customer_sftp(profile):
+        # Bound only for v4, so every other profile keeps its exact serialization (ADR-0073).
+        from .sftp_keys import platform_egress_cidrs  # noqa: PLC0415 -- light module
+
+        inputs.update(
+            sftp_allow_public_key=_configured_file_identity("PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH"),
+            platform_egress=platform_egress_cidrs(),
+        )
     return _digest(inputs)
 
 
@@ -210,6 +241,11 @@ def select_security_profile(
     current = selected_profile(locked)
     if not _selectable(profile):
         raise ValidationError(_("The selected node security policy is unsupported."))
+    if has_customer_sftp(current) and not has_customer_sftp(profile):
+        raise ValidationError(_("Customer SFTP cannot automatically restore an earlier security policy."))
+    if has_customer_sftp(profile) and getattr(locked, "node_deployment", None) is None:
+        # The SFTP allowlist reaches a node only through a managed deployment's pinned transport (ADR-0073).
+        raise ValidationError(_("Customer SFTP needs a managed node deployment; an imported node cannot select it."))
     if has_crowdsec(current) and not has_crowdsec(profile):
         raise ValidationError(_("CrowdSec adoption cannot automatically restore an earlier security policy."))
     if has_tenant_baseline(current) and not has_tenant_baseline(profile):

@@ -23,7 +23,7 @@ from apps.common.types import Err, Ok, Result, Retriability
 
 from .node_security_profiles import has_tenant_baseline, is_lab_profile
 from .tenant_baseline_policy import TENANT_CONTROLS, VERDICTS
-from .virtualmin_security import connection_identity, selected_profile
+from .virtualmin_security import connection_identity, node_identity, selected_profile
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -67,6 +67,9 @@ def set_tenant_hold(account_id: UUID | str, refusal: str) -> None:
         VirtualminAccount.objects.filter(pk=account_id).update(
             tenant_hold_reason=reason, tenant_hold_generation=F("tenant_hold_generation") + 1, updated_at=timezone.now()
         )
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
         if previous == reason:
             return
         AuditService.log_simple_event(
@@ -109,6 +112,9 @@ def _clear_tenant_hold(server: VirtualminServer, domain: str, before: dict[Any, 
                 pk=account.pk, server=server, tenant_hold_generation=generation, tenant_hold_reason=reason
             ).update(tenant_hold_reason="", updated_at=timezone.now())
             if cleared:
+                from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                sftp_account_changed(account)
                 AuditService.log_simple_event(
                     "tenant_hold_cleared",
                     content_object=account,
@@ -175,6 +181,7 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
             return Ok({"verified": True, "skipped": "profile"})
         identity = connection_identity(current)
         holds = _holds_before(current, domain)
+        owners = _owner_generations(current, domain)
         request = {"domain": domain, "operation": operation, "identity": identity}
         # converge=False judges without writing or locking (a sealed component target); the receipt is the same.
         receipt = (
@@ -231,12 +238,74 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
             )
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE)
     # A passing receipt from this node is the only thing that releases a tenant hold, and only the one it answers for.
-    if not _clear_tenant_hold(current, domain, holds):
-        return Err(
-            _("The account's tenant hold changed while it was being checked; it is checked again."),
-            retriability=Retriability.RETRIABLE,
-        )
+    # The native owner it reports is recorded in the same transaction: the SFTP allowlist binds to nothing else.
+    with transaction.atomic():
+        if not _clear_tenant_hold(current, domain, holds):
+            return Err(
+                _("The account's tenant hold changed while it was being checked; it is checked again."),
+                retriability=Retriability.RETRIABLE,
+            )
+        record_sftp_identity(current, receipt, owners)
     return Ok(receipt)
+
+
+def _owner_generations(server: VirtualminServer, domain: str) -> dict[Any, int]:
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    return dict(
+        VirtualminAccount.objects.filter(domain=domain, server=server).values_list("pk", "sftp_identity_generation")
+    )
+
+
+def record_sftp_identity(server: VirtualminServer, receipt: dict[str, Any], owners: dict[Any, int]) -> None:
+    """Bind the account to the native owner this node's passing receipt names (#787, ADR-0073).
+
+    It is bound to the machine (node_identity), not to the connection identity the receipt was checked against: a
+    Platform-side change such as the egress networks or a credential rotation changes no owner on the machine.
+
+    Only accounts whose owner generation is the one read before the check: a restore, move or newer check since
+    then has newer evidence, and this receipt is not recorded over it.
+    """
+    from django.db.models import Q  # noqa: PLC0415
+
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    native = {
+        "server_id": str(server.pk),
+        "node_identity": node_identity(server),
+        "domain_id": str(receipt["domain_id"]),
+        "user": str(receipt["owner"]),
+        "uid": int(receipt["uid"]),
+        "home": str(receipt["home"]),
+    }
+    current = Q()
+    for pk, generation in owners.items():
+        current |= Q(pk=pk, sftp_identity_generation=generation)
+    if not owners:
+        return
+    # Every accepted pass advances the generation, a confirmation of the same owner included: an older check that saw
+    # something else can then never record over it. The accounts are locked first, as the account mutex every writer
+    # takes, so a check never waits on a restore or a create holding the account with a bare UPDATE outside that order.
+    locked = list(
+        VirtualminAccount.objects.select_for_update(no_key=True)
+        .filter(current, server=server)
+        .values_list("pk", flat=True)
+    )
+    if not locked:
+        return
+    accepted = VirtualminAccount.objects.filter(pk__in=locked)
+    newly_bound = accepted.exclude(sftp_native_identity=native).exists()
+    accepted.update(
+        sftp_native_identity=native,
+        sftp_identity_generation=F("sftp_identity_generation") + 1,
+        updated_at=timezone.now(),
+    )
+    if newly_bound:
+        # A move's target, a restore or a re-create is now bound here: its node gets the account's grants (D9: a
+        # failed push never blocks serving; the list stays without it and the reconcile retries).
+        from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle
+
+        sftp_access_changed(server.pk, revoke=False)
 
 
 # The node's own words for a state that passes: it waited out its bound for a lock, an idle account, or a component

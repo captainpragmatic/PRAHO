@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -471,8 +472,15 @@ def provision(  # noqa: PLR0913 -- Exact persisted deployment/credential binding
         write_manifest(path, manifest)
 
 
+EXPECT_RUN = "PRAHO_NATIVE_EXPECT_RUN"
+
+
 def destroy(path: Path) -> None:
     manifest = read_manifest(path)
+    expected = os.environ.get(EXPECT_RUN)
+    if expected and manifest["run"] != expected:
+        # A watchdog or tier teardown names the run it owns; a manifest now naming another run is left alone.
+        raise ValueError("The manifest names another run than the teardown expected; nothing was destroyed")
     if manifest.get("origin") == "platform_fresh":
         raise ValueError("Fresh Platform deployments require public teardown; use make native-vm-fresh-destroy")
     cloud = client()
@@ -611,6 +619,172 @@ def kernel_tier(path: Path) -> None:
     print("the SUID inventory and the apt-timer collision. Remaining SUID files:", ", ".join(initial["suid"]["remaining"]))
 
 
+SFTP_TIER_MIN_REMAINING = timedelta(minutes=60)
+TEARDOWN_RETRIES = 12
+TEARDOWN_RETRY_SECONDS = 300
+EXPIRY_UNIT = "praho-native-expiry"
+
+
+class RunChangedError(Exception):
+    """The manifest at this path now names another run: nothing of this run is left to destroy here."""
+
+
+def teardown_target(manifest: dict[str, Any]) -> str:
+    """The public teardown for this run: a fresh Platform deployment needs Platform's own cleanup."""
+    return "native-vm-fresh-destroy" if manifest.get("origin") == "platform_fresh" else "native-vm-destroy"
+
+
+def teardown(path: Path, run: str) -> bool:
+    """Destroy exactly `run` through its make target; True once the manifest records it destroyed.
+
+    It runs outside run_lock (the target's own action takes that lock), with the caller's environment,
+    which carries the provider token and, for a fresh deployment, Platform's native settings.
+    """
+    manifest = read_manifest(path)
+    if manifest["run"] != run:
+        raise RunChangedError(run)
+    if manifest.get("phase") == "destroyed":
+        return True
+    # The expected run travels into the locked destroy, which refuses a manifest replaced in the meantime.
+    environment = {**os.environ, "NATIVE_VM_MANIFEST": str(path), EXPECT_RUN: run}
+    subprocess.run(  # noqa: S603 -- the repository's own public teardown target, fixed argv
+        [shutil.which("make") or "/usr/bin/make", "-C", str(ROOT), "--no-print-directory", teardown_target(manifest)],
+        env=environment,
+        check=False,
+        timeout=1800,
+    )
+    after = read_manifest(path)
+    return after["run"] == run and after.get("phase") == "destroyed"
+
+
+def expiry_watchdog(path: Path, at: float, run: str) -> None:
+    """Detached: at the run's expiry, tear exactly that run down, retrying while another controller holds it."""
+    poll = Event()
+    poll.wait(max(0.0, at - datetime.now(UTC).timestamp()))
+    for _attempt in range(TEARDOWN_RETRIES):
+        try:
+            if teardown(path, run):
+                return
+        except RunChangedError:
+            print("The manifest now names another run; this watchdog stops", file=sys.stderr)
+            return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"Expiry teardown attempt failed: {type(error).__name__}", file=sys.stderr)
+        poll.wait(TEARDOWN_RETRY_SECONDS)
+    print("Expiry teardown did not complete; inspect the retained private manifest", file=sys.stderr)
+
+
+def start_watchdog(path: Path, run: str) -> None:
+    """The local trigger at `expires_at`, bound to this run; it needs no SSH, so it is armed before anything else."""
+    manifest = read_manifest(path)
+    if manifest["run"] != run:
+        raise RunChangedError(run)
+    expires = datetime.fromisoformat(manifest["expires_at"])
+    if expires - datetime.now(UTC) < SFTP_TIER_MIN_REMAINING:
+        raise ValueError("Less than an hour remains before this run expires; destroy it and start a fresh one")
+    log = path.with_name(path.stem + ".expiry-watchdog.log")
+    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        subprocess.Popen(  # noqa: S603 -- this file's own watchdog action, fixed argv
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "expiry-watchdog",
+                "--manifest",
+                str(path),
+                "--at",
+                str(expires.timestamp()),
+                "--run",
+                run,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=descriptor,
+            stderr=descriptor,
+            start_new_session=True,
+        )
+    finally:
+        os.close(descriptor)
+    print(f"Local teardown watchdog armed for {expires.isoformat()} ({log})")
+
+
+def expiry_units(expires: datetime) -> dict[str, str]:
+    calendar = expires.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return {
+        f"/etc/systemd/system/{EXPIRY_UNIT}.service": (
+            "[Unit]\nDescription=Power off this disposable test VM at its run's expiry\n\n"
+            "[Service]\nType=oneshot\nExecStart=/usr/bin/systemctl --no-block poweroff\n"
+        ),
+        # Persistent: a VM that boots after its expiry powers off at once.
+        f"/etc/systemd/system/{EXPIRY_UNIT}.timer": (
+            "[Unit]\nDescription=Disposable test VM expiry\n\n"
+            f"[Timer]\nOnCalendar={calendar}\nPersistent=true\nAccuracySec=1min\n\n"
+            "[Install]\nWantedBy=timers.target\n"
+        ),
+    }
+
+
+def vm_expiry_armed(path: Path) -> bool:
+    shown = remote(path, f"systemctl show --property=ActiveState,UnitFileState {EXPIRY_UNIT}.timer")
+    return {"ActiveState=active", "UnitFileState=enabled"} <= set(shown.split())
+
+
+def arm_vm_expiry(path: Path) -> None:
+    """The VM's own trigger at `expires_at`: an enabled, persistent poweroff timer that survives reboots."""
+    manifest, _server = owned_server(path)
+    for target, content in expiry_units(datetime.fromisoformat(manifest["expires_at"])).items():
+        remote(path, "umask 022 && cat > " + shlex.quote(target), payload=content)
+    remote(path, f"systemctl daemon-reload && systemctl enable --now {EXPIRY_UNIT}.timer")
+    if not vm_expiry_armed(path):
+        raise AssertionError("The VM's expiry poweroff timer is not enabled and active")
+
+
+def sftp_tier(path: Path, run: str | None = None) -> None:
+    """Customer SFTP acceptance (#787) on the owned VM, already hardened with a v4 profile through the reviewed flow.
+
+    SFTP_TIER_PHASE=base (default) runs the initial checks, a real reboot and the reboot checks;
+    SFTP_TIER_PHASE=crowdsec runs the no-ban proof on a v4+crowdsec-v1 node. Results go into the manifest.
+    """
+    manifest, _server = owned_server(path)
+    if run is not None and manifest["run"] != run:
+        raise RunChangedError(run)
+    if manifest["phase"] not in {"prepared", "verifying", "verified"}:
+        raise ValueError("Prepare and harden the exact owned Ubuntu VM with a v4 profile before SFTP acceptance")
+    phase = os.environ.get("SFTP_TIER_PHASE", "base")
+    if phase not in {"base", "crowdsec"}:
+        raise ValueError("SFTP_TIER_PHASE is base or crowdsec")
+    arm_vm_expiry(path)
+    connection = ssh(path)
+    try:
+        sftp = connection.open_sftp()
+        with sftp.open("/root/praho-sftp-tier.py", "w") as handle:
+            handle.write(Path(__file__).with_name("sftp_tier_acceptance.py").read_text())
+        sftp.chmod("/root/praho-sftp-tier.py", 0o700)
+        sftp.close()
+    finally:
+        connection.close()
+    results = dict(read_manifest(path).get("sftp_tier_acceptance") or {})
+    if phase == "crowdsec":
+        results["crowdsec"] = json.loads(remote(path, "/usr/bin/python3 /root/praho-sftp-tier.py crowdsec", timeout=1800))
+    else:
+        initial = json.loads(remote(path, "/usr/bin/python3 /root/praho-sftp-tier.py initial", timeout=3600))
+        results["initial"] = initial
+        manifest = read_manifest(path)
+        manifest["sftp_tier_acceptance"] = results
+        write_manifest(path, manifest)
+        # The exact provider resource is rechecked before the reboot that proves load order and expiry.
+        reboot_and_wait(path, initial["boot_id"])
+        if not vm_expiry_armed(path):
+            raise AssertionError("The VM's expiry poweroff timer did not survive the reboot")
+        after = json.loads(remote(path, "/usr/bin/python3 /root/praho-sftp-tier.py reboot", timeout=1800))
+        if after.get("verified") is not True or after.get("boot_id") == initial["boot_id"]:
+            raise AssertionError("SFTP acceptance did not publish its reboot proof after a real reboot")
+        results["reboot"] = after
+    manifest = read_manifest(path)
+    manifest["sftp_tier_acceptance"] = results
+    write_manifest(path, manifest)
+    print(f"Customer SFTP acceptance ({phase}) passed on the owned Ubuntu VM; evidence is in the private manifest")
+
+
 @contextmanager
 def run_lock(path: Path) -> Iterator[None]:
     """The per-run controller lock native_lab.native_run_lock takes (same file), without needing a live authority.
@@ -638,10 +812,31 @@ def run_lock(path: Path) -> Iterator[None]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("create", "fresh-intent", "prepare", "verify", "kernel-tier", "fresh-proof", "destroy")
+        "action",
+        choices=(
+            "create",
+            "fresh-intent",
+            "prepare",
+            "verify",
+            "kernel-tier",
+            "sftp-tier",
+            "expiry-watchdog",
+            "fresh-proof",
+            "destroy",
+        ),
     )
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--at", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--run", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
+    if arguments.action == "expiry-watchdog":
+        if arguments.at is None or arguments.run is None:
+            parser.error("expiry-watchdog is started by sftp-tier with the run and its expiry")
+        expiry_watchdog(arguments.manifest.absolute(), arguments.at, str(UUID(arguments.run)))
+        return
+    if arguments.action == "sftp-tier":
+        sftp_tier_with_teardown(arguments.manifest.absolute())
+        return
     if arguments.action == "prepare":
         parser.error("Use make native-vm-prepare to bind the exact Platform deployment and encrypted credential")
     action = {
@@ -649,22 +844,84 @@ def main() -> None:
         "fresh-intent": fresh_intent,
         "verify": verify,
         "kernel-tier": kernel_tier,
+        "sftp-tier": sftp_tier,
         "fresh-proof": fresh_deployment_proof,
         "destroy": destroy,
     }[arguments.action]
     path = arguments.manifest.absolute()
     if arguments.action in {"verify", "kernel-tier", "destroy"}:
-        with run_lock(path):
-            if arguments.action != "destroy":
-                # SSH actions refuse a key that is not a private, locally owned, parseable file (native_authority);
-                # destroy stays authority-free so an expired run can still be cleaned up.
-                sys.path.insert(0, str(ROOT / "services/platform"))
-                from apps.infrastructure.native_lab import native_authority  # noqa: PLC0415 -- CLI bootstrap
-
-                native_authority(path)
-            action(path)
+        locked_action(path, action, authority=arguments.action != "destroy")
     else:
         action(path)
+
+
+def locked_action(path: Path, action: Callable[[Path], None], *, authority: bool) -> None:
+    with run_lock(path):
+        if authority:
+            # SSH actions refuse a key that is not a private, locally owned, parseable file (native_authority);
+            # destroy stays authority-free so an expired run can still be cleaned up.
+            sys.path.insert(0, str(ROOT / "services/platform"))
+            from apps.infrastructure.native_lab import native_authority  # noqa: PLC0415 -- CLI bootstrap
+
+            native_authority(path)
+        action(path)
+
+
+def _terminate(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def sftp_tier_with_teardown(path: Path) -> None:
+    """sftp-tier, then teardown: on any failure (or SIGINT/SIGTERM/SIGHUP) always; after success unless
+    SFTP_TIER_KEEP=1 keeps the VM for the next phase. The teardown runs after run_lock is released."""
+    signals = (signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.getsignal(signum) for signum in (*signals, signal.SIGINT)}
+    for signum in signals:
+        signal.signal(signum, _terminate)
+    initial = read_manifest(path)
+    run, target = str(initial["run"]), teardown_target(initial)
+    watchdog = False
+    succeeded = False
+    try:
+        # The first run read stays the run: a manifest naming another one later is refused, never adopted.
+        start_watchdog(path, run)
+        watchdog = True
+        locked_action(path, lambda locked: sftp_tier(locked, run), authority=True)
+        succeeded = True
+    finally:
+        for signum in previous:
+            signal.signal(signum, signal.SIG_IGN)  # a second signal must not cut the teardown short
+        try:
+            if not succeeded or os.environ.get("SFTP_TIER_KEEP") != "1":
+                finish_teardown(path, run, target, watchdog=watchdog, succeeded=succeeded)
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+
+
+def finish_teardown(path: Path, run: str, target: str, *, watchdog: bool, succeeded: bool) -> None:
+    """Destroy the run now. A failure here is reported beside the tier's own failure, never in place of it."""
+    attempts = 1 if watchdog else 3
+    for attempt in range(attempts):
+        try:
+            if teardown(path, run):
+                return
+        except RunChangedError:
+            return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"Teardown attempt failed: {type(error).__name__}: {error}", file=sys.stderr)
+        if attempt + 1 < attempts:
+            Event().wait(60)
+    if watchdog:
+        print("Teardown did not complete now; the expiry watchdog retries it at expires_at", file=sys.stderr)
+    else:
+        print(
+            f"Teardown did not complete and no watchdog is armed: run make {target}"
+            " with NATIVE_VM_MANIFEST set to this manifest now",
+            file=sys.stderr,
+        )
+    if succeeded:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

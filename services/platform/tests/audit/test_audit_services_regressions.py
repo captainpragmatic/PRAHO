@@ -1808,6 +1808,10 @@ class TestProvisioningAuditService(TestCase):
 
         event = ProvisioningAuditService.log_service_event("service_activated", service)
         self.assertEqual(event.action, "service_activated")
+        # The renewal reads the subscription, so the snapshot asks for it exactly once.
+        service.get_next_billing_date.assert_called_once_with()
+        renewal = service.get_next_billing_date.return_value
+        self.assertEqual(event.metadata["next_billing_date"], renewal.isoformat())
 
     def test_log_service_relationship_event(self):
         rel = _make_mock_with_pk(self._user.pk)

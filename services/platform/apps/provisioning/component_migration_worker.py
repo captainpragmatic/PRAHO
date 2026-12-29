@@ -27,9 +27,10 @@ from .component_target_transport import run_target_operation
 from .migration_bridge_service import BridgePreparation
 from .migration_enabled_state import EnabledPolicy, activation_guard, current_policy, record_activation
 from .migration_routing import observe_frontends, prepare_frontend_snapshot
-from .virtualmin_migration_models import PRE_COMMIT_STATUSES, MigrationBridge, VirtualminMigration
+from .virtualmin_migration_models import _TERMINAL_STATUSES, PRE_COMMIT_STATUSES, MigrationBridge, VirtualminMigration
 from .virtualmin_migration_service import (
     TTL_POLL_SECONDS,
+    DefiniteMigrationFailureError,
     MigrationDeferredError,
     MigrationLeaseLostError,
     VirtualminMigrationService,
@@ -94,6 +95,19 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         ComponentManifest.parse(approval.review.manifest).assert_ready(approved=True)
 
     def _quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
+        # An SFTP session would hold website files the source fence must bind read-only: take the account off the
+        # source's SFTP list and end its sessions first (#787, plan 3.6).
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(migration.account, migration.source_server)
+        if fenced.is_err():
+            # Nothing is held yet: the compensation finishes rolled back, and the account returns to the source's list.
+            self._abort(
+                migration,
+                token,
+                DefiniteMigrationFailureError(f"SFTP fence before the component source hold: {fenced.unwrap_err()}"),
+            )
+            return
         self._state(migration, token, component_source_hold_issued=True)
         run_source_operation(migration, token, "source_hold")
         run_source_operation(migration, token, "source_verify")
@@ -367,6 +381,9 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         VirtualminAccount.objects.filter(pk=migration.account_id).update(  # fsm-bypass: observed native state
             status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
         )
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(migration.account)
         return True
 
     @staticmethod
@@ -547,7 +564,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                         self._move(migration, lease_token, "compensating", error_detail="Component migration cancelled")
                 phase = migration.status
                 handlers[phase](migration, lease_token)
-                if phase in PRE_COMMIT_STATUSES and migration.status != phase:
+                if phase in PRE_COMMIT_STATUSES and migration.status not in {phase, *_TERMINAL_STATUSES}:
                     raise MigrationDeferredError(
                         timezone.now() + timedelta(seconds=1), "Continue the component migration checkpoint"
                     )

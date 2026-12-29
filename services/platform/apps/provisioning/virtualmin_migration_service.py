@@ -48,7 +48,7 @@ from .virtualmin_migration_models import (
     account_has_active_operation,
 )
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
-from .virtualmin_node_capability import destination_refusal, new_destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal, sftp_destination_refusal
 
 if TYPE_CHECKING:
     from apps.infrastructure.ansible_service import AnsibleService as AnsibleRunner
@@ -295,6 +295,7 @@ class VirtualminMigrationService:
             and server.node_deployment is not None
             and server.can_host_domain()
             and new_destination_refusal(server) is None
+            and sftp_destination_refusal(account.server, server) is None
             and server.current_domains + VirtualminMigration.active_reservations(server) < server.max_domains
         ]
         return order_placement_candidates(candidates, preferred_region)
@@ -383,6 +384,10 @@ class VirtualminMigrationService:
 
                 invalidate_gauge(migration.account_id)
                 settle_after_migration(migration.pk, migration.account_id)
+                from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+
+                # The move no longer excludes the account from its source (or a rolled-back target).
+                sftp_access_changed(migration.source_server_id, migration.target_server_id)
             self._audit(migration, status, compensation_failure=compensation_failure, actor=actor)
             if status in _TERMINAL_STATUSES and migration.contract != VirtualminMigration.Contract.RECOVERY:
                 from .migration_artifact_cleanup import schedule_artifact_cleanup  # noqa: PLC0415
@@ -428,6 +433,10 @@ class VirtualminMigrationService:
             raise ValueError("An earlier move's bridge is still standing for this account")
         if account.server_id == target.pk:
             raise ValueError("Source and target must differ")
+        # Here, not in _admission_preflight: recovery inherits that one and is exempt (D10b). The callers hold both
+        # server rows locked in pk order (start_migration), so the profiles read here are the ones admitted.
+        if refusal := sftp_destination_refusal(account.server, target):
+            raise ValueError(str(refusal))
         if account.status not in {"active", "suspended"}:
             raise ValueError("Only active or suspended accounts can migrate")
         if account.domains not in ([], [account.domain]):
@@ -826,6 +835,39 @@ class VirtualminMigrationService:
             return Err(variables.unwrap_err(), retriability=retriability_of(variables))
         return run_barrier(server or migration.source_server, variables.unwrap())
 
+    def _sftp_fence(self, migration: VirtualminMigration, token: UUID) -> bool:
+        """Customer SFTP off the account on the source, confirmed, before the barrier or the disable (#787, 4.1).
+
+        The quiescing migration already keeps the account off every list built for its source, so a resync
+        during the fence keeps it out. The node must confirm a list without the account (its own generation or
+        a later one) and that the owner's sessions ended; anything else aborts before anything is disabled. A
+        source without customer SFTP has nothing to fence.
+        """
+        from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+        fenced = fence_account_sftp(migration.account, migration.source_server)
+        if fenced.is_err():
+            detail = f"SFTP fence: {fenced.unwrap_err()}"
+            if (
+                migration.contract != VirtualminMigration.Contract.CUTOVER
+                and migration.source_disabled_at is None
+                and migration.pre_migration_snapshot["status"] != "suspended"
+            ):
+                # A resumed legacy quiesce whose disable ran before its record was written: record it now, so the
+                # compensation re-enables the source instead of finishing rolled back with the site down. The fence
+                # often failed because the source is unreachable, and so is this read: it never stops the abort.
+                try:
+                    disabled = self._domain(migration.source_server, migration.account.domain)["enabled"] is False
+                except Exception as error:
+                    logger.warning("⚠️ [VirtualminMigration] migration=%s source state unread: %s", migration.pk, error)
+                    disabled = False
+                    detail += "; the source's enabled state could not be read, so check that its site is enabled"
+                if disabled:
+                    self._move(migration, token, migration.status, source_disabled_at=timezone.now())
+            self._abort(migration, token, DefiniteMigrationFailureError(detail))
+            return False
+        return True
+
     def _barrier_quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
         """Contract step 2 on a cutover: persist the record, apply the fence, verify it holds."""
         state = migration.barrier_state or {}
@@ -907,6 +949,8 @@ class VirtualminMigrationService:
         self._store_barrier_state(migration, token, {**state, "release": result.payload})
 
     def _quiesce(self, migration: VirtualminMigration, token: UUID) -> None:
+        if not self._sftp_fence(migration, token):
+            return
         if migration.contract == VirtualminMigration.Contract.CUTOVER:
             self._barrier_quiesce(migration, token)
             return
@@ -1179,6 +1223,9 @@ class VirtualminMigrationService:
 
             move_interval(account.pk, migration.target_server_id)
             account.save(update_fields=["server", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account, previous_server_id=migration.source_server_id, identity_changed=True)
             hostname.target_server = migration.target_server
             hostname.save(update_fields=["target_server", "updated_at"])
             from .managed_dns_service import advance_target_locked  # noqa: PLC0415  # Customer-zone ownership commit
@@ -1464,6 +1511,9 @@ class VirtualminMigrationService:
 
             move_interval(account.pk, migration.target_server_id)
             account.save(update_fields=["server", "updated_at"])
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account, previous_server_id=migration.source_server_id, identity_changed=True)
             if hostname is not None:
                 hostname.target_server = migration.target_server
                 hostname.save(update_fields=["target_server", "updated_at"])

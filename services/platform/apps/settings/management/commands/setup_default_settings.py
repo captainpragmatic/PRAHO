@@ -20,6 +20,7 @@ from apps.common.encryption import DecryptionError, EncryptionError, is_encrypte
 from apps.common.model_secrets import decrypt_model_secret
 from apps.settings.catalog import CATALOG, SettingDef
 from apps.settings.models import SettingActivation, SystemSetting
+from apps.settings.services import NETWORK_PAIR_KEYS, SettingsService
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,28 @@ def _reconcile(setting: SystemSetting, definition: SettingDef, force: bool, rewr
     return dirty_fields
 
 
+def _network_pair_reset_kept(
+    key: str, force: bool, kept: set[str] | None, category_filter: str | None, messages: list[str]
+) -> set[str] | None:
+    """--force resets the node admin allowlist and Platform's egress only together, and only if the result holds.
+
+    Judged once, when the key-ordered loop reaches the first of the pair."""
+    if not force or key not in NETWORK_PAIR_KEYS or kept is not None:
+        return kept
+    final = {
+        definition.key: definition.default
+        for definition in CATALOG
+        if definition.key in NETWORK_PAIR_KEYS and (not category_filter or definition.group == category_filter)
+    }
+    refusal = SettingsService.network_pair_refusal(final)
+    if refusal is None:
+        return set()
+    messages.append(
+        _("  ⚠️ Kept: %(keys)s (%(reason)s)") % {"keys": ", ".join(sorted(final)), "reason": refusal.message}
+    )
+    return set(final)
+
+
 def _activation_receipt(key: str, version: str = ACTIVATION_VERSION) -> SettingActivation:
     SettingActivation.objects.get_or_create(key=key, defaults={"version": version})
     return SettingActivation.objects.select_for_update().get(key=key)
@@ -301,6 +324,7 @@ class Command(BaseCommand):
         created = updated = unchanged = 0
         retained: dict[str, object] = {}
         enforced: dict[str, object] = {}
+        pair_kept: set[str] | None = None  # judged when the loop reaches the pair, keeping the key lock order
 
         with transaction.atomic():
             _retire_settings(category_filter, messages)
@@ -335,11 +359,13 @@ class Command(BaseCommand):
                     retained[definition.key] = "(hidden)" if definition.sensitive else setting.value
                     enforced[definition.key] = definition.default
 
+                pair_kept = _network_pair_reset_kept(definition.key, force, pair_kept, category_filter, messages)
+                row_force = force and definition.key not in (pair_kept or set())
                 if was_created:
                     created += 1
                     messages.append(_("  ✅ Created: %(key)s") % {"key": definition.key})
                 else:
-                    dirty_fields = _reconcile(setting, definition, force, rewrite)
+                    dirty_fields = _reconcile(setting, definition, row_force, rewrite)
                     if dirty_fields:
                         updated += 1
                         messages.append(

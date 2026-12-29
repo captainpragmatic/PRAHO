@@ -379,6 +379,12 @@ def run_workflow(path: Path, action: str, *, dns_zone: str = "") -> None:
         raise ValueError("Expired native authority may only run exact public teardown")
     authority = native_authority(path, cleanup=cleanup_only)
     with native_run_lock(authority):
+        expected = os.environ.get("PRAHO_NATIVE_EXPECT_RUN")
+        # Re-read under the lock: the authority was read before it, and the path may name a new run since.
+        current = json.loads(path.read_text()).get("run")
+        if current != authority.manifest["run"] or (expected and current != expected):
+            # An unattended teardown names the run it owns; a manifest replaced since then is never touched.
+            raise ValueError("The manifest names another run than the teardown expected; nothing was changed")
         if action in {"fresh-deploy", "fresh-proof", "fresh-destroy"}:
             from .native_fresh_workflow import deploy_fresh_vm, destroy_fresh_vm, verify_fresh_vm  # noqa: PLC0415
 

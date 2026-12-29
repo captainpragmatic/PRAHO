@@ -1,0 +1,230 @@
+---
+# Customer SFTP (#787, ADR-0073), imported by virtualmin_harden.yml for a profile with customer SFTP, after the tenant
+# baseline it relies on. Its allowlist table, helper and policy come first, from virtualmin_customer_sftp_table.yml. Everything here is idempotent. Runtime allowlist state lives under /var/lib/praho/sftp and is
+# written only by praho-sftp-allow; this play manages only the static parts.
+
+# The chroot is the shared /home: it holds only if Virtualmin keeps every home directly under it, named for its
+# owner, with hashed passwords sshd can check without PAM (ADR-0073).
+- name: Read the Virtualmin home and password settings
+  ansible.builtin.slurp:
+    src: /etc/webmin/virtual-server/config
+  register: sftp_virtualmin_config
+
+- name: Read /home
+  ansible.builtin.stat:
+    path: /home
+  register: sftp_home
+
+- name: Read whether nftables.service is enabled
+  ansible.builtin.command:
+    argv: [systemctl, is-enabled, nftables.service]
+  register: sftp_nftables_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a node the customer SFTP chroot cannot hold on
+  vars:
+    sftp_virtualmin: "{{ dict((sftp_virtualmin_config.content | b64decode) | regex_findall('(?m)^([a-z_]+)=(.*)$')) }}"
+  ansible.builtin.assert:
+    that:
+      - sftp_virtualmin.home_format | default('') == ''
+      - sftp_virtualmin.home_style | default('0') == '0'
+      - sftp_virtualmin.home_base | default('/home') == '/home'
+      - sftp_virtualmin.hashpass | default('') == '1'
+      - sftp_home.stat.isdir and sftp_home.stat.pw_name == 'root' and sftp_home.stat.gr_name == 'root'
+      - sftp_home.stat.mode == '0711'
+      # Its flush ruleset at a restart would drop the allowlist table; the check timer would catch it, too late.
+      - sftp_nftables_enabled.stdout | trim != 'enabled'
+      - security_policy_version | default('') not in praho_profiles_crowdsec or crowdsec_ssh_acquisition | default('journalctl') == 'journalctl'
+    fail_msg: "Customer SFTP needs Virtualmin homes under /home named for their owner, hashed passwords, /home 0711 root:root and nftables.service disabled."
+
+# The operator tunnel identity (ssh-hardening) keeps a home under /home. useradd leaves a system home world-readable,
+# which every chrooted owner could list; the helper refuses any home open to others and would stop the listener
+# (home_mode). Closed here, before the listener can run, to its own group only: the owner (root or the tunnel user)
+# is kept and the tunnel user still reaches its authorized_keys. useradd never reopens an existing home. The CrowdSec
+# gateway home is closed by its own role.
+- name: Read the Webmin tunnel identity's home
+  ansible.builtin.stat:
+    path: /home/praho-webmin-tunnel
+    follow: false
+  register: sftp_tunnel_home
+
+- name: Close the Webmin tunnel identity's home to the owners sharing the /home chroot
+  ansible.builtin.file:
+    path: /home/praho-webmin-tunnel
+    state: directory
+    group: praho-webmin-tunnel
+    mode: '0750'
+  when: sftp_tunnel_home.stat.exists and sftp_tunnel_home.stat.isdir and not sftp_tunnel_home.stat.islnk
+
+- name: Install the listener configuration and the minute check
+  ansible.builtin.copy:
+    src: "files/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - {src: praho-sshd-config-sftp, dest: /etc/ssh/sshd_config_sftp}
+    - {src: sshd-sftp.service, dest: /etc/systemd/system/sshd-sftp.service}
+    - {src: praho-sftp-check.service, dest: /etc/systemd/system/praho-sftp-check.service}
+    - {src: praho-sftp-check.timer, dest: /etc/systemd/system/praho-sftp-check.timer}
+
+- name: Validate the listener configuration
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -t, -f, /etc/ssh/sshd_config_sftp]
+  changed_when: false
+  check_mode: false
+
+- name: Run the minute check of the allowlist
+  ansible.builtin.systemd_service:
+    name: praho-sftp-check.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# On now that the migration write barrier fences it (ADR-0073). Enabled, it is still started only by praho-sftp-allow,
+# after a clean apply. praho_sftp_listener_enabled=false keeps it off (a test and recovery knob).
+- name: Enable the listener
+  ansible.builtin.systemd_service:
+    name: sshd-sftp.service
+    enabled: "{{ praho_sftp_listener_enabled | default(true) | bool }}"
+    state: "{{ omit if praho_sftp_listener_enabled | default(true) | bool else 'stopped' }}"
+
+# The helper key is pinned only by a reviewed hardening, which supplies the exact record (sftp_keys.py). Any other run
+# leaves root's key files alone.
+- name: Pin the SFTP allowlist helper key
+  when: sftp_allow_key_line | default('') | length > 0
+  block:
+    - name: Require the reviewed helper record and Platform's egress networks
+      ansible.builtin.assert:
+        that:
+          - platform_egress_cidrs | default([]) | length > 0
+          - sftp_allow_key_fingerprint is match('^SHA256:[A-Za-z0-9+/]{43}$')
+          - sftp_allow_key_line is match('^restrict,from="[0-9a-fA-F.:/,]+",command="/usr/local/sbin/praho-sftp-allow" ')
+        fail_msg: "Customer SFTP needs the Platform egress networks and the reviewed helper key."
+
+    - name: Read root's effective authorized keys files
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -T, -C, "user=root,host=localhost,addr=127.0.0.1"]
+      register: sftp_root_policy
+      changed_when: false
+      check_mode: false
+
+    - name: Choose root's key files
+      ansible.builtin.set_fact:
+        sftp_root_key_files: >-
+          {{ (sftp_root_policy.stdout_lines | select('match', '^authorizedkeysfile ') | first).split()[1:]
+             | map('regex_replace', '^(?!/)', '/root/') | list }}
+        sftp_keys_token: "{{ lookup('password', '/dev/null', length=16, chars=['hexdigits']) | lower }}"
+
+    - name: Require root's key files to be the reviewed ones
+      ansible.builtin.assert:
+        that:
+          - sftp_root_key_files in [['/root/.ssh/authorized_keys'], ['/root/.ssh/authorized_keys', '/root/.ssh/authorized_keys2']]
+        fail_msg: "Root's AuthorizedKeysFile differs from the reviewed policy."
+
+    - name: Install the key record checker
+      ansible.builtin.copy:
+        src: files/praho-sftp-keys.py
+        dest: /usr/local/libexec/praho-sftp-keys
+        owner: root
+        group: root
+        mode: '0700'
+
+    # authorized_key replaces a matching key's options, so a helper key that is also the controller's would turn the
+    # controller's own record into the forced-command one. Refused here, before anything is written.
+    - name: Refuse a helper key that is already some other record
+      ansible.builtin.command:
+        argv: "{{ ['/usr/local/libexec/praho-sftp-keys', 'inspect', sftp_allow_key_fingerprint, sftp_allow_key_line] + sftp_root_key_files }}"
+      register: sftp_keys_before
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        sftp_keys_before.rc != 0
+        or (sftp_keys_before.stdout | from_json).unparsable != 0
+        or (sftp_keys_before.stdout | from_json).conflict != 0
+
+    - name: Change root's key files only with a timed restore armed
+      when: not ansible_check_mode
+      block:
+        - name: Keep a copy of root's key files
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              backup=/var/lib/praho/sftp/keys-backup-{{ sftp_keys_token }}
+              install -d -m 0700 -o root -g root "$backup"
+              for file in {{ sftp_root_key_files | map('quote') | join(' ') }}; do
+                if [ -e "$file" ]; then cp -p -- "$file" "$backup/$(basename -- "$file")"; fi
+              done
+          changed_when: false
+
+        - name: Arm the timed restore of root's key files
+          ansible.builtin.command:
+            argv:
+              - systemd-run
+              - "--unit=praho-sftp-keys-{{ sftp_keys_token }}"
+              - --on-active=180s
+              - /bin/sh
+              - -c
+              - "for f in /var/lib/praho/sftp/keys-backup-{{ sftp_keys_token }}/*; do [ -e \"$f\" ] && cp -p -- \"$f\" /root/.ssh/; done"
+          changed_when: false
+
+        - name: Remove every stale helper record, a rotated key's included
+          ansible.builtin.command:
+            argv: "{{ ['/usr/local/libexec/praho-sftp-keys', 'remove-stale', sftp_allow_key_fingerprint, sftp_allow_key_line] + sftp_root_key_files }}"
+          register: sftp_keys_removed
+          changed_when: (sftp_keys_removed.stdout | from_json).changed
+
+        - name: Install the pinned helper record
+          ansible.posix.authorized_key:
+            user: root
+            key: "{{ sftp_allow_key_line.split(' ', 1)[1] }}"
+            key_options: "{{ sftp_allow_key_line.split(' ', 1)[0] }}"
+            exclusive: false
+            manage_dir: false
+            state: present
+
+        - name: Require exactly one exact record of the helper key
+          ansible.builtin.command:
+            argv: "{{ ['/usr/local/libexec/praho-sftp-keys', 'inspect', sftp_allow_key_fingerprint, sftp_allow_key_line] + sftp_root_key_files }}"
+          register: sftp_keys_after
+          changed_when: false
+          failed_when: >-
+            sftp_keys_after.rc != 0
+            or (sftp_keys_after.stdout | from_json).exact != 1
+            or (sftp_keys_after.stdout | from_json).stale != 0
+            or (sftp_keys_after.stdout | from_json).conflict != 0
+
+        - name: Prove a fresh controller connection after the key change
+          ansible.builtin.include_role:
+            name: ssh-hardening
+            tasks_from: prove.yml
+          vars:
+            ssh_proof_port: "{{ ansible_port | default(22) }}"
+
+      rescue:
+        - name: Restore root's key files now
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              for f in /var/lib/praho/sftp/keys-backup-{{ sftp_keys_token }}/*; do
+                if [ -e "$f" ]; then cp -p -- "$f" /root/.ssh/; fi
+              done
+          changed_when: true
+
+        - name: Stop after restoring root's key files
+          ansible.builtin.fail:
+            msg: "The SFTP helper key change was not proved; root's key files were restored."
+      always:
+        - name: Disarm the timed restore once the outcome is settled
+          ansible.builtin.command:
+            argv: [systemctl, stop, "praho-sftp-keys-{{ sftp_keys_token }}.timer"]
+          changed_when: false
+          failed_when: false
+
+        - name: Remove the key file copy
+          ansible.builtin.file:
+            path: "/var/lib/praho/sftp/keys-backup-{{ sftp_keys_token }}"
+            state: absent

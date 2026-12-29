@@ -1369,6 +1369,10 @@ ansible_python_interpreter=/usr/bin/python3
             if has_crowdsec(profile):
                 vars_dict["crowdsec_gateway_public_key"] = gateway_public_key()
                 vars_dict["security_configuration_digest"] = registered.security_configuration_digest
+            from apps.provisioning.node_security_profiles import has_customer_sftp  # noqa: PLC0415 -- profile boundary
+
+            # Only the flag: the helper key and egress are installed by the reviewed hardening alone (ADR-0073).
+            vars_dict["praho_sftp_enabled"] = has_customer_sftp(profile)
 
         return vars_dict
 

@@ -1077,6 +1077,18 @@ class VirtualminBackupService:
             except (ValidationError, ValueError, OSError, tarfile.TarError) as error:
                 determinate = True
                 return Err(str(error), retriability=Retriability.NOT_RETRIABLE)
+            # Customer SFTP off this account on the node, confirmed, before anything destructive (#787, plan 3.6a).
+            from .sftp_push import fence_account_sftp  # noqa: PLC0415 -- app cycle
+
+            fenced = fence_account_sftp(account, target_server)
+            if fenced.is_err():
+                determinate = True  # nothing destructive ran; an uncertain fence parks the job for attention
+                return Err(f"SFTP fence before restore: {fenced.unwrap_err()}", retriability=retriability_of(fenced))
+            if not self._owns_execution():  # the fence's RPCs outlasted this runner's claim
+                return Err(
+                    "Restore execution superseded; no destructive work performed",
+                    retriability=Retriability.NOT_RETRIABLE,
+                )
             self._update_restore_progress(restore_id, "restoring", 70)
             if not self._mark_restore_limits_issued():
                 determinate = True
@@ -1322,6 +1334,9 @@ class VirtualminBackupService:
             VirtualminAccount.objects.filter(pk=account.pk, server_id=target_server.pk).update(  # fsm-bypass: observed
                 status="suspended", status_message=tenant_hold_message(refusal), updated_at=timezone.now()
             )
+            from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+            sftp_account_changed(account)
         return contained
 
     def _cleanup_remote_archive(self, target_server: VirtualminServer, archive_name: str) -> bool:

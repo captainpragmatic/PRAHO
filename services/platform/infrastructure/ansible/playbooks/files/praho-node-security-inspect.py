@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -27,9 +29,16 @@ CROWDSEC_PROFILE = "virtualmin-web-only-v2+crowdsec-v1"
 TENANT_PROFILE = "virtualmin-web-only-v3"
 TENANT_CROWDSEC_PROFILE = "virtualmin-web-only-v3+crowdsec-v1"
 LAB_PROFILE = "virtualmin-web-only-v3+lab-v1"
-PROFILES = frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
-CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE})
-TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE})
+SFTP_PROFILE = "virtualmin-web-only-v4"
+SFTP_CROWDSEC_PROFILE = "virtualmin-web-only-v4+crowdsec-v1"
+SFTP_LAB_PROFILE = "virtualmin-web-only-v4+lab-v1"
+# The node copy of apps/provisioning/node_security_profiles.py; a Platform test keeps them equal.
+SFTP_PROFILES = frozenset({SFTP_PROFILE, SFTP_CROWDSEC_PROFILE, SFTP_LAB_PROFILE})
+PROFILES = (
+    frozenset({BASE_PROFILE, CROWDSEC_PROFILE, TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE}) | SFTP_PROFILES
+)
+CROWDSEC_PROFILES = frozenset({CROWDSEC_PROFILE, TENANT_CROWDSEC_PROFILE, SFTP_CROWDSEC_PROFILE})
+TENANT_PROFILES = frozenset({TENANT_PROFILE, TENANT_CROWDSEC_PROFILE, LAB_PROFILE}) | SFTP_PROFILES
 TENANT_POLICY = "/usr/local/libexec/praho-tenant-policy"
 # Well inside the 120-second budget Platform gives the whole inspection play.
 TENANT_CHECK_TIMEOUT = 45
@@ -127,7 +136,7 @@ print encode_json([sort { $a->{'name'} cmp $b->{'name'} } @result]);
 """
 
 
-def command(argv: list[str], timeout: int = 20) -> str:
+def command(argv: list[str], timeout: float = 20, limit: int = LIMIT) -> str:
     """Fixed read-only commands only. Missing tooling is an incomplete inspection."""
     if not argv or argv[0] not in {
         "perl",
@@ -151,7 +160,7 @@ def command(argv: list[str], timeout: int = 20) -> str:
     )
     if result.returncode and not (argv[0] == "dpkg-query" and result.returncode == 1):
         raise ValueError(f"Inspection command failed: {argv[0]}")
-    if len(result.stdout.encode()) > LIMIT:
+    if len(result.stdout.encode()) > limit:
         raise ValueError("Inspection command exceeded its output limit")
     return result.stdout
 
@@ -223,6 +232,8 @@ def inspect(
             + inspect_ssh(profile)
             + (inspect_crowdsec(helper_sha256, lock_sha256) if profile in CROWDSEC_PROFILES else [])
             + (inspect_tenant() if profile in TENANT_PROFILES else [])
+            # Every profile: customer SFTP left on a node without it is judged, not overlooked.
+            + inspect_sftp(full=profile in SFTP_PROFILES)
         ),
         "firewall": inspect_firewall(profile),
         "proposed_changes": proposed,
@@ -250,6 +261,378 @@ def _qualified_checker() -> bool:
     except (OSError, ValueError):
         return False
     return hashlib.sha256(content).hexdigest() == expected
+
+
+SFTP_HELPER_OPTION = 'command="/usr/local/sbin/praho-sftp-allow"'
+SFTP_FILES = (
+    "/etc/ssh/sshd_config_sftp",
+    "/etc/systemd/system/sshd-sftp.service",
+    "/etc/systemd/system/praho-sftp-firewall.service",
+    "/etc/systemd/system/praho-sftp-check.service",
+    "/etc/systemd/system/praho-sftp-check.timer",
+    "/usr/local/sbin/praho-sftp-allow",
+    "/usr/local/lib/praho/sftp/table.nft",
+)
+SFTP_UNITS = ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")
+# A unit mid-start, mid-stop or mid-reload is read again until it settles, for at most this long.
+SFTP_SETTLE_SECONDS = 20.0
+SFTP_SETTLE_POLL = 0.25
+SFTP_TRANSITIONAL = frozenset({"activating", "deactivating", "reloading", "refreshing"})
+# Every shipped unit as systemd runs it: a drop-in or an edit awaiting a reload changes neither a file's digest nor a
+# unit's state, yet changes what runs (KillMode=process would let a drift stop leave the sessions alive).
+SFTP_LOADED_UNITS = (*SFTP_UNITS, "praho-sftp-check.service")
+SFTP_EXEC = ("ExecStartPre", "ExecStart", "ExecReload")
+SFTP_COMMAND = re.compile(r"\{ (path=\S* ; argv\[\]=.*? ; ignore_errors=(?:yes|no)) ; start_time=\[.*\}")
+# The static listener settings the judge compares; runtime AllowUsers lines never leave the node.
+SFTP_SSHD_KEYS = (
+    "port",
+    "usepam",
+    "permitrootlogin",
+    "passwordauthentication",
+    "pubkeyauthentication",
+    "kbdinteractiveauthentication",
+    "authenticationmethods",
+    "permitemptypasswords",
+    "chrootdirectory",
+    "forcecommand",
+    "subsystem",
+    "allowtcpforwarding",
+    "allowstreamlocalforwarding",
+    "allowagentforwarding",
+    "x11forwarding",
+    "permittunnel",
+    "permittty",
+    "permituserrc",
+    "gatewayports",
+    "allowusers",
+    "denyusers",
+    "hostkey",
+    "maxauthtries",
+)
+
+
+# The reviewed listener principals; any other AllowUsers or DenyUsers value leaves the node only as a digest.
+SFTP_PRINCIPALS = frozenset({"praho-sftp-nobody@127.0.0.255/32", "root", "praho-*"})
+SFTP_INCLUDE_DIRECTIVE = "Include /var/lib/praho/sftp/allow-users.conf"
+SFTP_STATE = Path("/var/lib/praho/sftp")
+SFTP_INCLUDE_LINE = re.compile(r"AllowUsers [a-z0-9_][a-z0-9_-]{0,31}@[0-9a-f.:]{2,39}/[0-9]{1,3}")
+
+
+def _sftp_static_projection() -> dict[str, object]:
+    """sshd -T of a private copy whose include names an empty file, so no allowlist entry enters the output.
+
+    Only a configuration whose one Include is the managed one, with no Match block, is projected; anything
+    else could pull the live entries into the output and is reported unreviewed instead.
+    """
+    text = _root_file(Path("/etc/ssh/sshd_config_sftp")).decode()
+    directives = [
+        line.strip() for line in text.splitlines() if line.split() and line.split()[0].lower() in {"include", "match"}
+    ]
+    if directives != [SFTP_INCLUDE_DIRECTIVE] or text.count(SFTP_INCLUDE_DIRECTIVE) != 1:
+        return {"status": "unreviewed"}
+    work = Path("/run/praho-sftp-inspect-" + uuid4().hex)
+    work.mkdir(mode=0o700)
+    try:
+        empty = work / "empty.conf"
+        empty.write_text("")
+        copy = work / "sshd_config"
+        copy.write_text(text.replace(SFTP_INCLUDE_DIRECTIVE, f"Include {empty}"))
+        projection: dict[str, list[str]] = {}
+        for line in command(["/usr/sbin/sshd", "-T", "-f", str(copy)]).splitlines():
+            key, _, value = line.partition(" ")
+            if key in SFTP_SSHD_KEYS:
+                value = " ".join(value.split())  # 9.6 pads some values
+                if key in {"allowusers", "denyusers"} and value not in SFTP_PRINCIPALS:
+                    value = "sha256:" + hashlib.sha256(value.encode()).hexdigest()  # may name a customer
+                projection.setdefault(key, []).append(value)
+        return dict(projection)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# The deployment checker's set (praho-sftp-keys.py), hardware-backed keys included.
+SFTP_KEY_ALGORITHMS = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
+
+
+def _sftp_record_fingerprint(line: str) -> str:
+    """The deployment checker's reading of one record (praho-sftp-keys.py), hardware-backed keys included."""
+    try:
+        lexer = shlex.shlex(line, posix=True)
+        lexer.whitespace_split, lexer.commenters = True, ""
+        tokens = list(lexer)
+        for index, token in enumerate(tokens[:-1]):
+            if token in SFTP_KEY_ALGORITHMS:
+                blob = base64.b64decode(tokens[index + 1], validate=True)
+                return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    except ValueError:
+        pass
+    return "unparsable"
+
+
+def _sftp_root_keys() -> list[dict[str, object]]:
+    """Every record in root's effective key files: its fingerprint, and for one that runs the helper a digest
+    of its exact options (an egress list can be long). Public key fingerprints only; no key material."""
+    shown = command(["/usr/sbin/sshd", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1"])
+    files = next((line.split()[1:] for line in shown.splitlines() if line.startswith("authorizedkeysfile ")), [])
+    records: list[dict[str, object]] = []
+    for name in files:
+        path = Path(name if name.startswith("/") else "/root/" + name)
+        if not path.exists():
+            continue
+        for line in _root_file(path).decode().splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            helper = SFTP_HELPER_OPTION in line
+            fingerprint = _sftp_record_fingerprint(line)
+            prefix = line.strip().split(" ", 1)[0] if helper else ""
+            records.append(
+                {
+                    "fingerprint": fingerprint,
+                    "helper": helper,
+                    "options_sha256": hashlib.sha256(prefix.encode()).hexdigest() if helper else "",
+                }
+            )
+    return records
+
+
+SFTP_LOCK = Path("/run/praho/sftp-allow.lock")
+SFTP_RUNTIME = ("applied.json", "pending.json", "drift", "allow-users.conf")
+# The helper accepts up to 5,000 accounts of ten networks; their sets, listed in JSON, stay well inside this.
+SFTP_SET_LIMIT = 32 * 1024 * 1024
+
+
+def _sftp_snapshot_lock() -> object:
+    """A shared hold on the helper's lock, so every observation comes from one applied generation."""
+    handle = SFTP_LOCK.open("rb") if SFTP_LOCK.exists() else None
+    if handle is None:
+        return None
+    for _ in range(100):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            time.sleep(0.1)
+    handle.close()
+    raise ValueError("The SFTP helper is busy")
+
+
+def _sftp_live_union() -> dict[str, list[str]]:
+    live = {}
+    for name in ("allowed4", "allowed6"):
+        listed = json.loads(command(["nft", "-j", "list", "set", "inet", "praho_sftp", name], limit=SFTP_SET_LIMIT))
+        members = []
+        for entry in listed["nftables"]:
+            for element in entry.get("set", {}).get("elem", []):
+                if isinstance(element, str):
+                    members.append(ipaddress.ip_network(element))
+                elif set(element) == {"prefix"}:
+                    members.append(ipaddress.ip_network(f"{element['prefix']['addr']}/{element['prefix']['len']}"))
+                elif set(element) == {"range"}:
+                    first, last = (ipaddress.ip_address(item) for item in element["range"])
+                    members.extend(ipaddress.summarize_address_range(first, last))
+                else:
+                    raise ValueError("Unclassified SFTP set element")
+        live[name] = sorted(str(item) for item in ipaddress.collapse_addresses(members))
+    return live
+
+
+def _sftp_state() -> dict[str, object]:
+    """The include and the live sets against the applied state, compared here under the helper's lock with the
+    helper's own expiry rule; only the verdicts leave."""
+    handle = _sftp_snapshot_lock()
+    try:
+        now = time.time()
+        applied_file = SFTP_STATE / "applied.json"
+        applied = json.loads(_root_file(applied_file, limit=LIMIT * 64)) if applied_file.exists() else {"accounts": {}}
+        accounts = applied["accounts"]
+        expected_include = "".join(
+            f"AllowUsers {user}@{network['cidr']}\n"
+            for user in sorted(accounts)
+            for network in accounts[user]["networks"]
+        )
+        include = SFTP_STATE / "allow-users.conf"
+        present = include.exists()
+        text = _root_file(include, limit=LIMIT * 64).decode() if present else ""
+        current = [
+            ipaddress.ip_network(n["cidr"])
+            for entry in accounts.values()
+            for n in entry["networks"]
+            if n["expires_at"] > now
+        ]
+        union = {
+            name: sorted(str(item) for item in ipaddress.collapse_addresses(n for n in current if n.version == version))
+            for version, name in ((4, "allowed4"), (6, "allowed6"))
+        }
+        expired = any(n["expires_at"] <= now for entry in accounts.values() for n in entry["networks"])
+        helper = Path("/usr/local/sbin/praho-sftp-allow")
+        return {
+            "include_present": present,
+            "include_canonical": all(SFTP_INCLUDE_LINE.fullmatch(line) for line in text.splitlines()),
+            # Still granting an expired network is not clean, even before the minute check revokes it.
+            "include_matches": present and text == expected_include and not expired,
+            "sets_match": _sftp_live_union() == union,
+            "modes": present
+            and stat.S_IMODE(include.stat().st_mode) == 0o600  # noqa: PLR2004 -- the listener's own requirement
+            and stat.S_IMODE(helper.stat().st_mode) == 0o700  # noqa: PLR2004 -- run by root units only
+            and stat.S_IMODE(SFTP_STATE.stat().st_mode) == 0o700,  # noqa: PLR2004
+            "drift": (SFTP_STATE / "drift").exists(),
+            "pending": (SFTP_STATE / "pending.json").exists() or applied.get("cleanup", "done") != "done",
+        }
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _sftp_fact(value: object) -> str:
+    """A digest of a fact that can carry anything a drop-in wrote, so no username or network leaves the node."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sftp_command(value: str) -> str | None:
+    """One command record as `path ; argv[] ; ignore_errors`, never its pid or status; anything else is unparsable."""
+    match = SFTP_COMMAND.fullmatch(value)
+    return match[1] if match and value.count("{ path=") == 1 else None
+
+
+def _sftp_unit_snapshot(first: dict[str, str], deadline: float | None) -> dict[str, list[str]]:
+    """One read of every unit; a re-read never runs past `deadline`, and a crash is never reported as a state."""
+    units: dict[str, list[str]] = {}
+    for unit in SFTP_UNITS:
+        remaining = 20.0 if deadline is None else min(20.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise ValueError("The SFTP units did not settle within the inspection bound")
+        shown = command(
+            ["systemctl", "show", "--property=UnitFileState,ActiveState,SubState,NRestarts", unit], remaining
+        )
+        properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+        units[unit] = [properties.get("UnitFileState", ""), properties.get("ActiveState", "")]
+        # NRestarts counts systemd's own restarts after a failure, never a requested restart.
+        restarts = first.setdefault(unit, properties.get("NRestarts", ""))
+        if properties.get("SubState") == "auto-restart" or properties.get("NRestarts", "") != restarts:
+            raise ValueError(f"{unit} failed and was restarted during the inspection")
+    return units
+
+
+def _sftp_unit_states() -> dict[str, list[str]]:
+    """Each unit's [UnitFileState, ActiveState] once systemd has finished starting, stopping or reloading it.
+
+    A restart of the table unit returns before systemd restarts the listener after it (Requires=, After=), and a
+    push reloads the listener: read at that moment it is still activating. Such a transition is read again, for at
+    most SFTP_SETTLE_SECONDS in all, and is reported as it is when the bound passes. A crash is never waited out:
+    a unit waiting to restart, or one restarted by systemd since the first read (even if it is up again), fails the
+    inspection instead.
+    """
+    deadline = time.monotonic() + SFTP_SETTLE_SECONDS
+    first: dict[str, str] = {}
+    units = _sftp_unit_snapshot(first, None)
+    while any(state in SFTP_TRANSITIONAL for _, state in units.values()):
+        if time.monotonic() + SFTP_SETTLE_POLL >= deadline:
+            break
+        time.sleep(SFTP_SETTLE_POLL)
+        units = _sftp_unit_snapshot(first, deadline)
+    return units
+
+
+def _sftp_unit_paths() -> list[str]:
+    """The manager's own unit search path (`systemctl show --property=UnitPath`)."""
+    shown = command(["systemctl", "show", "--property=UnitPath"])
+    properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    paths = properties.get("UnitPath", "").split()
+    if not paths or not all(path.startswith("/") for path in paths):
+        raise ValueError("The unit search path is unreported")
+    return paths
+
+
+def _sftp_dropin_dirs(unit: str) -> list[str]:
+    """Where systemd reads a unit's drop-ins (systemd.unit(5)): `<unit>.d`, each dash-truncated prefix
+    (`praho-sftp-.service.d`, `praho-.service.d`) and the unit's type (`service.d`)."""
+    name, _, kind = unit.rpartition(".")
+    parts = name.split("-")
+    prefixes = ["-".join(parts[:count]) + "-." + kind for count in range(len(parts) - 1, 0, -1)]
+    return [f"{entry}.d" for entry in (unit, *prefixes, kind)]
+
+
+def _sftp_dropin_files(unit: str, unit_paths: list[str]) -> int:
+    """Drop-ins on disk, loaded or not: a running unit keeps what it loaded until a reload (systemd 255 does not
+    even flag a new one as pending), and the next reload or reboot applies them. Only a missing directory counts as
+    none; a directory that cannot be read raises, so the node reports an error instead of a clean count."""
+    found = 0
+    for base in unit_paths:
+        for directory in _sftp_dropin_dirs(unit):
+            try:
+                with os.scandir(Path(base, directory)) as entries:
+                    found += sum(1 for entry in entries if entry.name.endswith(".conf"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    return found
+
+
+def _sftp_loaded_unit(unit: str, unit_paths: list[str]) -> dict[str, object]:
+    """One unit as systemd runs it: its fragment, drop-ins and pending reload; for the listener, its kill mode and
+    commands too (systemctl prints one line per command). Paths and commands leave the node only as digests, and
+    drop-ins on disk only as a count."""
+    properties = ("FragmentPath", "DropInPaths", "NeedDaemonReload", "KillMode", *SFTP_EXEC)
+    found: dict[str, list[str]] = {}
+    for line in command(["systemctl", "show", "--property=" + ",".join(properties), unit]).splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            found.setdefault(key, []).append(value)
+
+    def single(key: str) -> str | None:
+        values = found.get(key, [])
+        return values[0] if len(values) == 1 else None
+
+    loaded: dict[str, object] = {
+        "fragment": _sftp_fact(single("FragmentPath")),
+        "dropins": _sftp_fact(single("DropInPaths")),
+        "reload": single("NeedDaemonReload"),
+        "dropin_files": _sftp_dropin_files(unit, unit_paths),
+    }
+    if unit == "sshd-sftp.service":
+        loaded["kill"] = single("KillMode")
+        loaded["exec"] = _sftp_fact({key: [_sftp_command(value) for value in found.get(key, [])] for key in SFTP_EXEC})
+    return loaded
+
+
+def inspect_sftp(*, full: bool = True) -> list[str]:
+    """Customer SFTP (#787): bounded rows of static facts and verdicts; never an allowlist entry or a username.
+
+    Nothing installed is a clean absence (no rows). It runs on every profile; on one without customer SFTP (not
+    `full`) a leftover is reported only by which managed paths exist, and nothing of it is read or run. Nothing on
+    the node is executed but sshd -T, systemctl and nft.
+    """
+    managed = [*SFTP_FILES, *(str(SFTP_STATE / name) for name in SFTP_RUNTIME), "/etc/praho-sftp/policy.json"]
+    present = sorted(name for name in managed if Path(name).exists())
+    if not present:
+        return []  # a fresh node; any leftover file is a partial installation and is judged in full
+    if not full:
+        return ["PRAHO_SFTP_V1", _network_row("PRAHO_SFTP_LEFTOVER", present)]
+    try:
+        paths = _sftp_unit_paths()
+        units = _sftp_unit_states()
+        rows = [
+            _network_row(
+                "PRAHO_SFTP_FILES", {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES}
+            ),
+            _network_row("PRAHO_SFTP_UNITS", units),
+            _network_row("PRAHO_SFTP_LOADED", {unit: _sftp_loaded_unit(unit, paths) for unit in SFTP_LOADED_UNITS}),
+            _network_row("PRAHO_SFTP_LISTENER", _sftp_static_projection()),
+            _network_row("PRAHO_SFTP_STATE", _sftp_state()),
+            *[_network_row("PRAHO_SFTP_KEY", record) for record in _sftp_root_keys()],
+        ]
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, subprocess.SubprocessError):
+        return ['PRAHO_SFTP_ERROR {"status":"unreviewed"}']
+    return ["PRAHO_SFTP_V1", *rows]
 
 
 def inspect_tenant() -> list[str]:
@@ -877,6 +1260,18 @@ def inspect_network(native: dict | None, profile: str = BASE_PROFILE) -> list[st
             rows += [f"PRAHO_{family}_NAT_BEGIN", *saved, f"PRAHO_{family}_NAT_END"]
         rows.append(_network_row("PRAHO_XTABLES_BACKEND", backends))
         for entry in native["nftables"]:
+            if len(entry) == 1:  # on every profile, so a leftover table is judged and its members never reported
+                kind, value = next(iter(entry.items()))
+                if (
+                    isinstance(value, dict)
+                    and value.get("family") == "inet"
+                    and value.get("name" if kind == "table" else "table") == "praho_sftp"
+                ):
+                    stable = _stable_native(entry)
+                    if kind == "set":
+                        stable["set"].pop("elem", None)  # the allowlist itself never enters evidence
+                    rows.append(_network_row("PRAHO_SFTP_NFT", stable))
+                    continue
             if profile in CROWDSEC_PROFILES and len(entry) == 1:
                 kind, value = next(iter(entry.items()))
                 if (
@@ -932,7 +1327,9 @@ def inspect_firewall(profile: str = BASE_PROFILE) -> list[str]:  # noqa: C901, P
     if shutil.which("nft"):
         try:
             native = json.loads(
-                command(["nft", "-j", *(["-t"] if profile in CROWDSEC_PROFILES else []), "list", "ruleset"])
+                command(
+                    ["nft", "-j", *(["-t"] if profile in CROWDSEC_PROFILES | SFTP_PROFILES else []), "list", "ruleset"]
+                )
             )
             if not isinstance(native, dict) or not isinstance(native.get("nftables"), list):
                 raise ValueError("Native ruleset is incomplete")

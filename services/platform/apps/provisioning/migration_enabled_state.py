@@ -15,13 +15,15 @@ from django.utils import timezone
 
 from apps.common.types import Result, Retriability
 
-from .domain_veto import blocking_domain_status
+from .domain_veto import blocking_domain_status, exclude_domain_disabled
 from .service_models import Service
 from .virtualmin_gateway import listing_attribute
 from .virtualmin_migration_models import ACTIVE_JOB_STATUSES, VirtualminMigration
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 
 if TYPE_CHECKING:
+    from django.db.models import QuerySet
+
     from .virtualmin_migration_service import VirtualminMigrationService
 
 _READY_PHASES = frozenset({"bridging", "repointing"})
@@ -55,6 +57,12 @@ def current_policy(account: VirtualminAccount) -> EnabledPolicy:
     return EnabledPolicy(
         status == "active" and hold is None, status, hold, str(service["suspension_reason"] or "") if service else ""
     )
+
+
+def enabled_accounts(accounts: QuerySet[VirtualminAccount]) -> QuerySet[VirtualminAccount]:
+    """`current_policy(account).enabled` for many accounts in one query: the Service is active and no domain bound
+    under the account's own name holds hosting off (domain_veto's same match)."""
+    return exclude_domain_disabled(accounts.filter(service__status="active"))
 
 
 @contextmanager
@@ -197,6 +205,9 @@ def _act_on_target_tenancy(
         account.status = "suspended"  # fsm-bypass: CharField; the observed native state.
         account.status_message = tenant_hold_message(tenancy.unwrap_err())
         account.save(update_fields=["status", "status_message", "updated_at"])
+        from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        sftp_account_changed(account)
     set_tenant_hold(account.pk, tenancy.unwrap_err())
     if not policy.enabled:
         # Held meanwhile: contained all the same, and the caller decides again from the current policy.
@@ -217,6 +228,9 @@ def _record_account_policy(account: VirtualminAccount, policy: EnabledPolicy) ->
     account.status = desired  # fsm-bypass: VirtualminAccount status is a CharField; reconciled native state.
     account.status_message = reason
     account.save(update_fields=["status", "status_message", "updated_at"])
+    from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
+
+    sftp_account_changed(account)
     return True
 
 
@@ -225,7 +239,7 @@ def record_activation(
 ) -> None:
     """Grant only enabled-policy convergence after all one-time native work and hold release."""
     account = migration.account
-    _record_account_policy(account, policy)
+    policy_changed = _record_account_policy(account, policy)  # a change already requests the target's push
     proof = {
         "complete": True,
         "server_id": str(migration.target_server_id),
@@ -236,6 +250,11 @@ def record_activation(
         "completed_at": timezone.now().isoformat(),
     }
     service._move(migration, token, phase, barrier_state={**migration.barrier_state, "target_activation": proof})
+    if not policy_changed:
+        from .sftp_push import sftp_access_changed  # noqa: PLC0415 -- app cycle (#787)
+
+        # A component target lists the account only once this proof exists (sftp_push._activated_here).
+        sftp_access_changed(migration.target_server_id, revoke=False)
     from .virtualmin_migration_service import _reconcile_after_migration  # noqa: PLC0415  # Post-commit seam
 
     transaction.on_commit(lambda: _reconcile_after_migration(str(account.service_id)), robust=True)

@@ -478,6 +478,29 @@ def test_every_deploy_inventory_notices_a_dead_ssh_connection() -> None:
             assert 60 <= noticed_after <= 300, with_context
 
 
+def test_sftp_allow_overlay_mounts_the_helper_key_pair_in_both_platform_processes() -> None:
+    """Compose runs the SFTP push and its reconcile in Platform and Q-cluster: both get the helper's key pair (#787).
+
+    The env file holds host paths, which do not exist in a container; the overlay mounts each file read-only and
+    points the setting Platform reads at the mount.
+    """
+    overlay = yaml.safe_load((PROJECT_ROOT / "deploy/docker-compose.sftp-allow.yml").read_text())
+    assert set(overlay["services"]) == {"platform", "qcluster"}
+    settings = (PROJECT_ROOT / "services/platform/config/settings/base.py").read_text()
+    for service in overlay["services"].values():
+        mounts = {mount["target"]: mount for mount in service["volumes"]}
+        assert len(mounts) == len(service["volumes"]) == 2
+        for kind in ("PUBLIC", "PRIVATE"):
+            name = f"PRAHO_SFTP_ALLOW_SSH_{kind}_KEY_PATH"
+            assert f'os.environ.get("{name}"' in settings
+            mount = mounts[service["environment"][name]]
+            assert mount["target"].startswith("/etc/praho/sftp-allow/")
+            assert mount["type"] == "bind"
+            assert mount["source"].startswith("${" + name + ":?")
+            assert mount["read_only"] is True
+            assert mount["bind"]["create_host_path"] is False
+
+
 def test_node_ssh_overlay_mounts_only_public_keys_in_both_platform_processes() -> None:
     overlay = yaml.safe_load((PROJECT_ROOT / "deploy/docker-compose.node-ssh.yml").read_text())
     assert set(overlay["services"]) == {"platform", "qcluster"}

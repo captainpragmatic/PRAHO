@@ -19,7 +19,7 @@ from apps.infrastructure.permissions import can_deploy_nodes
 
 from .crowdsec_policy import gateway_public_key
 from .native_versions import native_versions_qualified
-from .node_security_profiles import has_crowdsec
+from .node_security_profiles import has_crowdsec, has_customer_sftp
 from .virtualmin_models import VirtualminServer
 from .virtualmin_security import (
     MAX_REASON_LENGTH,
@@ -83,7 +83,22 @@ def reviewed_transport_policy(server: VirtualminServer, token: str) -> dict[str,
             crowdsec_gateway_public_key=gateway_public_key(),
             security_configuration_digest=server.security_configuration_digest,
         )
+    if has_customer_sftp(profile):
+        from .sftp_keys import reviewed_sftp_policy  # noqa: PLC0415 -- light module
+
+        policy.update(reviewed_sftp_policy(proposals, _deployment_public_key(server)))
     return policy
+
+
+def _deployment_public_key(server: VirtualminServer) -> str:
+    """The managed deployment's own key, compared with the SFTP helper key before anything is written."""
+    from apps.infrastructure.ssh_key_manager import get_ssh_key_manager  # noqa: PLC0415 -- avoids transport cycle
+
+    deployment = getattr(server, "node_deployment", None)
+    if deployment is None:
+        return ""
+    found = get_ssh_key_manager().get_public_key(deployment)
+    return found.unwrap() if found.is_ok() else ""
 
 
 def frozen_transport_policy() -> dict[str, object] | None:
@@ -198,6 +213,22 @@ def park_hardening(token: UUID) -> None:
     execution.save(update_fields=["status", "updated_at"])
 
 
+def _approved_inputs(server: VirtualminServer, proposals: list[str], profile: str) -> list[str]:
+    """The administrative networks, and on a customer SFTP profile its egress and helper key, still as approved."""
+    cidrs = sorted(node_admin_allowed_cidrs())
+    if [line for line in proposals if line.startswith("Administrative networks: ")] != [
+        "Administrative networks: " + ", ".join(cidrs)
+    ]:
+        raise ValidationError(_("Administrative networks differ from the approved preview."))
+    if has_customer_sftp(profile):
+        from .sftp_keys import reviewed_sftp_policy  # noqa: PLC0415 -- light module
+
+        # The egress and helper key the node was given were frozen from this preview; a change since then
+        # means the fresh inspection would judge the node against inputs it was never given.
+        reviewed_sftp_policy(proposals, _deployment_public_key(server))
+    return cidrs
+
+
 def complete_hardening(
     token: UUID,
     evidence: dict[str, object],
@@ -220,17 +251,13 @@ def complete_hardening(
     if server.security_operation != token or execution.status not in {"running", "needs_review"}:
         raise ValidationError(_("Hardening operation ownership changed."))
     proposals = cast("list[str]", execution.decision.review.evidence["proposed_changes"])
-    cidrs = sorted(node_admin_allowed_cidrs())
-    if [line for line in proposals if line.startswith("Administrative networks: ")] != [
-        "Administrative networks: " + ", ".join(cidrs)
-    ]:
-        raise ValidationError(_("Administrative networks differ from the approved preview."))
+    profile = selected_profile(server)
+    cidrs = _approved_inputs(server, proposals, profile)
     fingerprints = [
         line.removeprefix("Approved operator SSH key: ")
         for line in proposals
         if line.startswith("Approved operator SSH key: ")
     ]
-    profile = selected_profile(server)
     verify_evidence(
         evidence,
         server.api_username,

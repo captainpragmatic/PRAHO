@@ -68,6 +68,8 @@
       - PRAHO_CROWDSEC_LOCAL_SOURCE_ENABLED
       - PRAHO_CROWDSEC_SSH_PUBLIC_KEY_PATH
       - PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH
+      - PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH
+      - PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH
       - PRAHO_CROWDSEC_ACTIONS_ENABLED
       - PRAHO_CROWDSEC_REPLICATION_ENABLED
       - CROWDSEC_CUSTOMER_IP_OBSERVATIONS_ENABLED
@@ -118,6 +120,14 @@
     executable: /usr/bin/python3
   changed_when: false
   when: deployed_env.PRAHO_CROWDSEC_SSH_PRIVATE_KEY_PATH | default('') | length > 0
+
+# The SFTP allowlist key can change any customer's file access on every node (ADR-0073): the same guard.
+- name: Refuse an SFTP allowlist key that others could read or replace
+  ansible.builtin.script:
+    cmd: crowdsec_key_guard.py {{ deployed_env.PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH | quote }} {{ project_group | quote }} {{ portal_user | quote }}
+    executable: /usr/bin/python3
+  changed_when: false
+  when: deployed_env.PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH | default('') | length > 0
 
 - name: Install private Platform management environment
   copy:

@@ -1,5 +1,6 @@
 """The node inspector emits technical observations without leaking native passwords."""
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -157,7 +158,12 @@ class InspectorTests(TestCase):
                 with (
                     patch.object(self.module.shutil, "which", return_value="/usr/sbin/ufw"),
                     patch.object(self.module, "command", side_effect=command),
-                    patch.object(self.module, "Path", side_effect=hooks.__getitem__),
+                    # Any other path (the customer SFTP files every profile checks for) is absent.
+                    patch.object(
+                        self.module,
+                        "Path",
+                        side_effect=lambda name, hooks=hooks: hooks.get(name) or Mock(exists=lambda: False),
+                    ),
                     patch.object(self.module.os, "access", side_effect=access),
                     patch.object(self.module, "forwarding_flags", return_value={"ipv4": 0, "ipv6": {"all": 0}}),
                     patch.object(self.module, "versions", return_value={"webmin": "2.690", "virtualmin": "8.3.0"}),
@@ -434,3 +440,423 @@ class InspectionTransportTests(SimpleTestCase):
             self.assertEqual(transport.run_playbook(deployment, "virtualmin_security_read.yml").unwrap_err(), "Offline")
         recover.assert_not_called()
         transport._ensure_ssh_policy.assert_not_called()
+
+
+class SftpInspectorTests(TestCase):
+    """Customer SFTP (#787): the praho_sftp table is reported as owned rows, never with its members."""
+
+    def setUp(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "infrastructure/ansible/playbooks/files/praho-node-security-inspect.py"
+        )
+        spec = importlib.util.spec_from_file_location("node_inspector_sftp", path)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def rows(self, profile):
+        native = {
+            "nftables": [
+                {"table": {"family": "inet", "name": "praho_sftp", "handle": 7}},
+                {
+                    "set": {
+                        "family": "inet",
+                        "table": "praho_sftp",
+                        "name": "allowed4",
+                        "type": "ipv4_addr",
+                        "handle": 2,
+                        "flags": ["interval"],
+                        "elem": [{"prefix": {"addr": "203.0.113.0", "len": 24}}],
+                    }
+                },
+                {
+                    "chain": {
+                        "family": "inet",
+                        "table": "praho_sftp",
+                        "name": "input",
+                        "handle": 1,
+                        "type": "filter",
+                        "hook": "input",
+                        "prio": -5,
+                        "policy": "accept",
+                    }
+                },
+            ]
+        }
+
+        def command(argv):
+            if argv[-1] == "--version":
+                return "iptables-save v1.8.9 (nf_tables)"
+            if argv[0] == "ip":
+                return "[]"
+            return "*nat\nCOMMIT"
+
+        with (
+            patch.object(self.module.shutil, "which", return_value="/sbin/present"),
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module, "forwarding_flags", return_value={"ipv4": 0, "ipv6": {"all": 0}}),
+        ):
+            return self.module.inspect_network(native, profile)
+
+    def test_a_v4_node_reports_its_table_as_owned_rows_without_members(self):
+        rows = self.rows(self.module.SFTP_PROFILE)
+        owned = [row for row in rows if row.startswith("PRAHO_SFTP_NFT ")]
+        self.assertEqual(len(owned), 3)
+        self.assertFalse(any("203.0.113.0" in row for row in rows))
+        self.assertFalse(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+
+    def test_another_profile_reports_a_leftover_table_for_the_judge_to_refuse(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        rows = self.rows(self.module.TENANT_PROFILE)
+        self.assertEqual(len([row for row in rows if row.startswith("PRAHO_SFTP_NFT ")]), 3)
+        self.assertFalse(any("203.0.113.0" in row for row in rows))  # its members never enter evidence
+        self.assertFalse(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_network(rows, self.module.TENANT_PROFILE, required=False)
+        self.assertIn("without customer SFTP", str(refused.exception))
+
+    def test_every_profile_reports_its_sftp_state_so_leftovers_are_refused(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import node_security_profiles as profiles  # noqa: PLC0415
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        def command(argv, timeout=20):
+            if argv[0] == "perl":
+                return "[]"
+            if argv[:2] == ["virtualmin", "list-features"]:
+                return json.dumps({"data": []})
+            return ""
+
+        # A leftover helper or include without the rest is a partial installation: it reports an error row.
+        leftover = ['PRAHO_SFTP_ERROR {"status":"unreviewed"}']
+        for profile in sorted(self.module.PROFILES):
+            for reported in ([], leftover):
+                with (
+                    self.subTest(profile=profile, leftover=bool(reported)),
+                    patch.object(self.module, "Path", side_effect=lambda name: SimpleNamespace(exists=lambda: False)),
+                    patch.object(self.module, "inspect_sftp", return_value=reported) as sftp,
+                    patch.object(self.module, "inspect_tenant", return_value=[]),
+                    patch.object(self.module, "inspect_crowdsec", return_value=[]),
+                    patch.object(self.module, "inspect_ssh", return_value=[]),
+                    patch.object(self.module, "inspect_firewall", return_value=[]),
+                    patch.object(self.module, "versions", return_value={}),
+                    patch.object(self.module, "command", side_effect=command),
+                ):
+                    services = self.module.inspect("a" * 64, profile, "b" * 64, "c" * 64)["services"]
+                    sftp.assert_called_once_with(full=profiles.has_customer_sftp(profile))
+                    self.assertEqual(leftover[0] in services, bool(reported))
+                    if not reported:
+                        sftp_policy.verify_sftp_node(services, profile, required=False)  # a clean node passes
+                        continue
+                    expected = "could not report" if profiles.has_customer_sftp(profile) else "without customer SFTP"
+                    with self.assertRaises(ValidationError) as refused:
+                        sftp_policy.verify_sftp_node(services, profile, required=False)
+                    self.assertIn(expected, str(refused.exception))
+
+    def test_nothing_installed_is_a_clean_absence(self):
+        with patch.object(self.module.Path, "exists", return_value=False):
+            self.assertEqual(self.module.inspect_sftp(), [])
+
+    def test_the_loaded_units_are_projected_as_the_judge_expects_on_both_releases(self):
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        def shown(key: str, argv: str, pid: int = 0) -> str:
+            return (
+                f"{key}={{ path={argv.split(maxsplit=1)[0]} ; argv[]={argv} ; ignore_errors=no ; start_time=[n/a] ; "
+                f"stop_time=[n/a] ; pid={pid} ; code=(null) ; status=0/0 }}"
+            )
+
+        # `systemctl show` of the shipped listener as systemd 255 (24.04) and 259 (26.04) print it: one line per
+        # command, properties in each release's own order, and a pid and status the projection drops.
+        check, test = "/usr/local/sbin/praho-sftp-allow check --include", "/usr/sbin/sshd -t -f /etc/ssh/sshd_config_sftp"
+        commands = [
+            shown("ExecStartPre", check),
+            shown("ExecStartPre", test),
+            shown("ExecStart", "/usr/sbin/sshd -D -f /etc/ssh/sshd_config_sftp", pid=812),
+            shown("ExecReload", check),
+            shown("ExecReload", test),
+            shown("ExecReload", "/bin/kill -HUP $MAINPID"),
+        ]
+        loaded = ["FragmentPath=/etc/systemd/system/sshd-sftp.service", "DropInPaths=", "NeedDaemonReload=no"]
+        releases = {
+            "24.04": [*commands, "KillMode=control-group", *loaded],
+            "26.04": [*loaded, *commands, "KillMode=control-group"],
+        }
+        for release, listener in releases.items():
+
+            def command(argv, timeout=20, limit=0, listener=listener):
+                unit = argv[-1]
+                if unit == "sshd-sftp.service":
+                    return "\n".join(listener) + "\n"
+                kill = "" if unit.endswith(".timer") else "KillMode=control-group\n"
+                return f"{kill}FragmentPath=/etc/systemd/system/{unit}\nDropInPaths=\nNeedDaemonReload=no\n"
+
+            with (
+                self.subTest(release=release),
+                patch.object(self.module, "command", side_effect=command),
+                tempfile.TemporaryDirectory() as empty,
+            ):
+                projected = {unit: self.module._sftp_loaded_unit(unit, [empty]) for unit in self.module.SFTP_LOADED_UNITS}
+                self.assertEqual(projected, sftp_policy.loaded_units())
+        clean = sftp_policy.loaded_units()["sshd-sftp.service"]
+
+        def listener_with(*lines: str) -> dict[str, object]:
+            with patch.object(self.module, "command", return_value="\n".join(lines)), tempfile.TemporaryDirectory() as empty:
+                return self.module._sftp_loaded_unit("sshd-sftp.service", [empty])
+
+        # A planted KillMode=process drop-in, as both releases show it.
+        override = "/etc/systemd/system/sshd-sftp.service.d/override.conf"
+        planted = listener_with(loaded[0], f"DropInPaths={override}", loaded[2], *commands, "KillMode=process")
+        self.assertEqual((planted["dropins"], planted["kill"]), (sftp_policy.fact_digest(override), "process"))
+        # Whatever a drop-in runs leaves the node only as a digest: no username or network enters the evidence.
+        leaking = shown("ExecStartPre", "/bin/true AllowUsers=alice@203.0.113.0/24")
+        exposed = listener_with(*releases["26.04"], leaking, "DropInPaths=/etc/systemd/system/alice.conf")
+        self.assertNotIn("alice", json.dumps(exposed))
+        self.assertNotIn("203.0.113.0", json.dumps(exposed))
+        self.assertNotEqual(exposed["exec"], clean["exec"])
+        # A command record the projection cannot read is never dropped: it differs from the shipped commands.
+        for record in ("ExecReload=garbage", "ExecReload=" + shown("x", check).split("=", 1)[1] + " " + shown("x", test).split("=", 1)[1]):
+            with self.subTest(record=record[:40]):
+                self.assertNotEqual(listener_with(*releases["24.04"], record)["exec"], clean["exec"])
+
+    def settle(self, listener_states, took=0.0):
+        """The units as the inspector reports them while the listener goes through `listener_states` (one per read;
+        the last repeats), on a clock that only the inspector's sleeps and each systemctl read (`took`) advance."""
+        polls = []
+        clock = [0.0]
+
+        def command(argv, timeout=20, limit=0):
+            self.assertLessEqual(timeout, 20)
+            clock[0] += took
+            unit = argv[-1]
+            if unit != "sshd-sftp.service":
+                return "UnitFileState=enabled\nActiveState=active\nSubState=running\nNRestarts=0\n"
+            polls.append(clock[0])
+            active, sub, restarts = listener_states[min(len(polls), len(listener_states)) - 1]
+            return f"UnitFileState=enabled\nActiveState={active}\nSubState={sub}\nNRestarts={restarts}\n"
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.module.time, "sleep", side_effect=sleep),
+        ):
+            try:
+                return self.module._sftp_unit_states()["sshd-sftp.service"], polls
+            except ValueError as error:
+                return str(error), polls
+
+    def test_the_unit_states_are_read_once_systemd_has_settled_them_but_never_wait_out_a_crash(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+        from tests.provisioning.test_sftp_policy import node_rows  # noqa: PLC0415
+
+        bound = self.module.SFTP_SETTLE_SECONDS
+        # A restart of the table unit returns before systemd restarts the listener after it (Requires=, After=).
+        starting = [("activating", "start-pre", 0), ("activating", "start", 0), ("active", "running", 0)]
+        state, polls = self.settle(starting)
+        self.assertEqual((state, len(polls)), (["enabled", "active"], 3))
+        state, polls = self.settle([("reloading", "reload", 0), ("active", "running", 0)])  # a push reloading it
+        self.assertEqual(state, ["enabled", "active"])
+        # A crash fails the inspection at once: waiting to restart, restarting again, or already up again.
+        for crashed in (
+            [("activating", "auto-restart", 1)],
+            [("activating", "start-pre", 0), ("activating", "start-pre", 1)],
+            [("activating", "start-pre", 0), ("active", "running", 1)],
+        ):
+            with self.subTest(crashed=crashed):
+                state, polls = self.settle(crashed)
+                self.assertEqual(state, "sshd-sftp.service failed and was restarted during the inspection")
+                self.assertEqual(len(polls), len(crashed))
+        # A start that never ends is reported as it is, and nothing is read once the bound has passed.
+        state, polls = self.settle([("activating", "start", 0)])
+        self.assertEqual(state, ["enabled", "activating"])
+        self.assertLessEqual(polls[-1], bound)
+        # Slow reads count against the same bound: a re-read that would end past it fails instead of passing late.
+        late = [("activating", "start", 0), ("active", "running", 0)]
+        state, polls = self.settle(late, took=6.6)  # the first read ends at 19.8 s: no time for a second one
+        self.assertEqual((state, len(polls)), (["enabled", "activating"], 1))
+        state, polls = self.settle(late, took=5.0)  # the second read begins at 15.25 s and runs out of time
+        self.assertEqual(state, "The SFTP units did not settle within the inspection bound")
+        # Whatever is still in transition, the judge refuses.
+        units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": ["enabled", "activating"]})
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_node(node_rows(**{sftp_policy.UNITS_TAG: units}), self.module.SFTP_PROFILE, required=False)
+        self.assertIn('"sshd-sftp.service": ["enabled", "activating"]', str(refused.exception))
+        # A crash reported by the inspection is refused too.
+        with (
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "_sftp_unit_paths", return_value=["/nonexistent"]),
+            patch.object(self.module, "_sftp_unit_states", side_effect=ValueError("crashed")),
+        ):
+            rows = self.module.inspect_sftp()
+        self.assertEqual(rows, ['PRAHO_SFTP_ERROR {"status":"unreviewed"}'])
+
+    def test_drop_ins_are_counted_on_disk_wherever_systemd_reads_them_loaded_or_not(self):
+        self.assertEqual(
+            self.module._sftp_dropin_dirs("sshd-sftp.service"), ["sshd-sftp.service.d", "sshd-.service.d", "service.d"]
+        )
+        self.assertEqual(
+            self.module._sftp_dropin_dirs("praho-sftp-check.timer"),
+            ["praho-sftp-check.timer.d", "praho-sftp-.timer.d", "praho-.timer.d", "timer.d"],
+        )
+        with tempfile.TemporaryDirectory() as etc, tempfile.TemporaryDirectory() as run:
+            for base, directory, name in (
+                (etc, "sshd-.service.d", "a.conf"),
+                (run, "service.d", "b.conf"),
+                (etc, "sshd-sftp.service.d", "notes.txt"),  # systemd reads only .conf drop-ins
+                (etc, "praho-sftp-check.service.d", "c.conf"),  # another unit's
+            ):
+                Path(base, directory).mkdir(exist_ok=True)
+                Path(base, directory, name).write_text("[Service]\n")
+            self.assertEqual(self.module._sftp_dropin_files("sshd-sftp.service", [etc, run]), 2)
+            self.assertEqual(self.module._sftp_dropin_files("praho-sftp-check.timer", [etc, run]), 0)
+            Path(etc, "praho-.timer.d").write_text("a file, not a directory")
+            self.assertEqual(self.module._sftp_dropin_files("praho-sftp-check.timer", [etc, run]), 0)
+            # A directory that cannot be read is never a clean count: the inspection reports an error instead.
+            for error in (PermissionError(13, "denied"), OSError(5, "I/O error")):
+                with (
+                    self.subTest(error=error),
+                    patch.object(self.module.os, "scandir", side_effect=error),
+                    self.assertRaises(OSError),
+                ):
+                    self.module._sftp_dropin_files("sshd-sftp.service", [etc])
+        with patch.object(self.module, "command", return_value="UnitPath=/etc/systemd/system /run/systemd/system\n"):
+            self.assertEqual(self.module._sftp_unit_paths(), ["/etc/systemd/system", "/run/systemd/system"])
+        for shown in ("", "UnitPath=\n", "UnitPath=relative/path\n"):
+            with (
+                self.subTest(shown=shown),
+                patch.object(self.module, "command", return_value=shown),
+                self.assertRaises(ValueError),
+            ):
+                self.module._sftp_unit_paths()
+
+    def test_a_profile_without_customer_sftp_reports_only_which_leftovers_exist(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        # A leftover listener configuration may name customers (an explicit AllowUsers line); nothing of it is read.
+        present = {"/etc/ssh/sshd_config_sftp", "/usr/local/sbin/praho-sftp-allow"}
+        with (
+            patch.object(self.module.Path, "exists", lambda path: str(path) in present),
+            patch.object(self.module, "command", side_effect=AssertionError("nothing runs on a leftover")),
+            patch.object(self.module, "_root_file", side_effect=AssertionError("nothing is read on a leftover")),
+        ):
+            rows = self.module.inspect_sftp(full=False)
+        self.assertEqual(rows, ["PRAHO_SFTP_V1", 'PRAHO_SFTP_LEFTOVER ["/etc/ssh/sshd_config_sftp","/usr/local/sbin/praho-sftp-allow"]'])
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_node(rows, self.module.TENANT_PROFILE, required=False)
+        self.assertIn("without customer SFTP: /etc/ssh/sshd_config_sftp, /usr/local/sbin/praho-sftp-allow", str(refused.exception))
+
+    def test_unreviewed_listener_principals_leave_the_node_only_as_digests(self):
+        config = (
+            Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-sshd-config-sftp"
+        ).read_bytes() + b"AllowUsers alice@203.0.113.0/24\nDenyUsers bob\n"
+        shown = (
+            "port 2222\nallowusers praho-sftp-nobody@127.0.0.255/32\nallowusers alice@203.0.113.0/24\n"
+            "denyusers root\ndenyusers praho-*\ndenyusers bob\n"
+        )
+        with (
+            patch.object(self.module, "_root_file", return_value=config),
+            patch.object(self.module, "command", return_value=shown),
+            patch.object(self.module.Path, "mkdir"),
+            patch.object(self.module.Path, "write_text"),
+        ):
+            projection = self.module._sftp_static_projection()
+        self.assertNotIn("alice", json.dumps(projection))
+        self.assertNotIn("203.0.113.0", json.dumps(projection))
+        self.assertNotIn("bob", json.dumps(projection))
+        self.assertEqual(projection["allowusers"][0], "praho-sftp-nobody@127.0.0.255/32")
+        self.assertEqual(projection["denyusers"][:2], ["root", "praho-*"])
+        self.assertEqual(len(projection["allowusers"]) + len(projection["denyusers"]), 5)
+
+    def test_inspection_runs_only_read_only_tools_never_the_installed_helper(self):
+        config = (
+            Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-sshd-config-sftp"
+        ).read_bytes()
+        calls = []
+
+        def command(argv, timeout=20, limit=0):
+            calls.append(argv)
+            if argv == ["systemctl", "show", "--property=UnitPath"]:
+                return f"UnitPath={units}\n"
+            if argv[0] == "systemctl":
+                return "UnitFileState=disabled\nActiveState=inactive\n"
+            if argv[:2] == ["/usr/sbin/sshd", "-T"] and "-C" in argv:
+                return "authorizedkeysfile .ssh/authorized_keys\n"
+            if argv[:2] == ["/usr/sbin/sshd", "-T"]:
+                return "port 2222\nusepam no\n"
+            return '{"nftables": [{"set": {"elem": []}}]}'
+
+        def root_file(path, limit=0):
+            if str(path) == "/etc/ssh/sshd_config_sftp":
+                return config
+            if str(path).endswith("applied.json"):
+                return b'{"accounts": {}}'
+            return b""
+
+        with (
+            tempfile.TemporaryDirectory() as units,
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module, "_root_file", side_effect=root_file),
+            patch.object(self.module.subprocess, "run", side_effect=AssertionError("no process beyond command()")),
+            patch.object(self.module.Path, "mkdir"),
+            patch.object(self.module.Path, "write_text"),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
+        ):
+            rows = self.module.inspect_sftp()
+        self.assertEqual(rows[0], "PRAHO_SFTP_V1")
+        self.assertTrue(calls)
+        self.assertFalse(any("praho-sftp-allow" in " ".join(argv) for argv in calls))
+        self.assertEqual({argv[0] for argv in calls}, {"systemctl", "/usr/sbin/sshd", "nft"})
+
+    def test_leftover_runtime_state_is_a_partial_installation_not_an_absence(self):
+        with patch.object(self.module.Path, "exists", lambda path: str(path).endswith("applied.json")):
+            self.assertEqual(self.module.inspect_sftp(), ['PRAHO_SFTP_ERROR {"status":"unreviewed"}'])
+
+    def test_hardware_backed_root_keys_are_read_like_the_deployment_checker_reads_them(self):
+        blob = base64.b64encode(b"\x00\x00\x00\x1ask-ssh-ed25519@openssh.com" + b"K" * 40).decode()
+        self.assertNotEqual(
+            self.module._sftp_record_fingerprint(f"sk-ssh-ed25519@openssh.com {blob} yubikey"), "unparsable"
+        )
+
+    def test_an_expired_grant_still_in_the_include_is_not_clean(self):
+        applied = {"accounts": {"alice": {"networks": [{"cidr": "203.0.113.0/24", "expires_at": 1}]}}, "cleanup": "done"}
+
+        def root_file(path, limit=0):
+            if str(path).endswith("applied.json"):
+                return json.dumps(applied).encode()
+            return b"AllowUsers alice@203.0.113.0/24\n"
+
+        live = {"allowed4": [], "allowed6": []}
+        with (
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module, "_root_file", side_effect=root_file),
+            patch.object(self.module, "_sftp_live_union", return_value=live),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
+        ):
+            state = self.module._sftp_state()
+        self.assertFalse(state["include_matches"])
+        self.assertTrue(state["sets_match"])  # the live sets already dropped it; the include did not
+
+    def test_an_unfinished_cleanup_is_reported_pending(self):
+        applied = {"accounts": {}, "cleanup": "pending"}
+        with (
+            patch.object(self.module.Path, "exists", lambda path: not str(path).endswith("pending.json")),
+            patch.object(self.module, "_sftp_snapshot_lock", return_value=None),
+            patch.object(self.module, "_root_file", side_effect=lambda path, limit=0: json.dumps(applied).encode() if str(path).endswith("applied.json") else b""),
+            patch.object(self.module, "_sftp_live_union", return_value={"allowed4": [], "allowed6": []}),
+            patch.object(self.module.Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)),
+        ):
+            self.assertTrue(self.module._sftp_state()["pending"])

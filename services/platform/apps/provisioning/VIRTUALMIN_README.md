@@ -79,6 +79,18 @@ virtualmin_tasks.py       # Async operations
 - Correlation IDs for request tracking
 - Exponential backoff for retries
 
+### Customer SFTP (v4 profiles, ADR-0073)
+
+- A second sshd on 2222 (`sshd-sftp.service`): passwords checked by sshd without PAM, chrooted to `/home`,
+  `internal-sftp` only, no root or `praho-*` logins.
+- Access is a per-account address allowlist Platform owns and pushes as a full list to
+  `/usr/local/sbin/praho-sftp-allow` over a pinned root key. The node enforces it twice: the `inet praho_sftp`
+  nftables set union and one `AllowUsers user@cidr` line per network.
+- `praho-sftp-check.timer` revokes expired grants and changed owners every minute and stops the listener on any drift;
+  only a clean Platform push starts it again.
+- Final hardening verification judges the node's SFTP evidence exactly (`sftp_policy.py`); no allowlist entry leaves
+  the node.
+
 ## 📊 Models
 
 ### VirtualminServer

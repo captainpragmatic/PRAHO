@@ -22,7 +22,10 @@ from .crowdsec_policy import (
     verify_owned_firewall,
 )
 from .native_versions import native_versions_qualified
-from .node_security_profiles import PROFILES, has_crowdsec, has_tenant_baseline
+from .node_security_profiles import PROFILES, has_crowdsec, has_customer_sftp, has_tenant_baseline
+from .sftp_policy import INPUT_HOOK as SFTP_INPUT_HOOK
+from .sftp_policy import PORT as SFTP_PORT
+from .sftp_policy import verify_sftp_network, verify_sftp_node
 from .tenant_baseline_policy import verify_tenant_baseline
 from .virtualmin_security import _evidence_digest
 from .virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
@@ -121,7 +124,7 @@ def _options(rule: list[str]) -> dict[str, str]:
     return options
 
 
-def _accept(rule: list[str], networks: set[str], ipv6: bool) -> tuple[str, str] | None:
+def _accept(rule: list[str], networks: set[str], ipv6: bool, *, sftp: bool = False) -> tuple[str, str] | None:
     options = _options(rule)
     if options == {"-i": "lo"}:
         return None
@@ -135,7 +138,8 @@ def _accept(rule: list[str], networks: set[str], ipv6: bool) -> tuple[str, str] 
     if options.get("-p") == "tcp" and set(options) <= {"-p", "--dport", "-s"}:
         port = options.get("--dport", "")
         source = str(ipaddress.ip_network(options["-s"], strict=False)) if "-s" in options else "any"
-        if (port in {"80", "443"} and source == "any") or (port in {"9876", "10000"} and source in networks):
+        public = {"80", "443", SFTP_PORT} if sftp else {"80", "443"}
+        if (port in public and source == "any") or (port in {"9876", "10000"} and source in networks):
             return port, source
     if options == {"-p": "udp", "--sport": "547" if ipv6 else "67", "--dport": "546" if ipv6 else "68"}:
         return None
@@ -204,8 +208,11 @@ def _jump(rule: list[str]) -> tuple[str, list[str]]:
     return rule[jump + 1], rule[:jump] + rule[jump + 2 :]
 
 
-def verify_filter(saved: str, cidrs: list[str], *, ipv6: bool) -> None:
-    """Follow every INPUT jump. Require exact web/admin grants in both address families."""
+def verify_filter(saved: str, cidrs: list[str], *, ipv6: bool, sftp: bool = False) -> None:
+    """Follow every INPUT jump. Require exact web/admin grants in both address families.
+
+    On a customer SFTP node 2222 is also public; its own nftables table admits only the allowlist.
+    """
     networks = {str(ipaddress.ip_network(value, strict=True)) for value in cidrs if (":" in value) == ipv6}
     if any(ipaddress.ip_network(value).prefixlen == 0 for value in networks):
         _fail()
@@ -213,6 +220,8 @@ def verify_filter(saved: str, cidrs: list[str], *, ipv6: bool) -> None:
         _fail()
     chains = _chains(saved)
     required = {("80", "any"), ("443", "any")} | {(port, source) for port in ("9876", "10000") for source in networks}
+    if sftp:
+        required.add((SFTP_PORT, "any"))
     grants = set()
     visited = set()
     pending = ["INPUT"]
@@ -224,7 +233,7 @@ def verify_filter(saved: str, cidrs: list[str], *, ipv6: bool) -> None:
         for rule in chains[chain]:
             target, conditions = _jump(rule)
             if target == "ACCEPT":
-                grant = _accept(conditions, networks, ipv6)
+                grant = _accept(conditions, networks, ipv6, sftp=sftp)
                 # Grants in a conditional subchain don't prove public/admin reachability.
                 if grant and chain == ("ufw6-user-input" if ipv6 else "ufw-user-input"):
                     grants.add(grant)
@@ -530,6 +539,7 @@ def verify_network_ingress(
     protected_cidrs: list[str] | None = None,
 ) -> None:
     """Qualify ingress without changing or blanket-rejecting unrelated NAT/routing policy."""
+    verify_sftp_network(firewall, policy_version, required=False)
     try:
         owned = _network_json(firewall, "PRAHO_CROWDSEC_NFT")
         if has_crowdsec(policy_version):
@@ -594,6 +604,8 @@ def verify_selected_network(
     verify_network_ingress(
         cast("list[str]", evidence["firewall"]), policy_version=policy_version, protected_cidrs=protected
     )
+    # Before any change: a clean absence passes, and whatever SFTP state the node already reports must be sound.
+    verify_sftp_node(cast("list[str]", evidence["services"]), policy_version, required=False)
 
 
 def selected_network_preparation(
@@ -654,6 +666,8 @@ def _verify_listeners(listeners: list[str], policy_version: str = BASE_PROFILE) 
             _fail(f"unparsed listener: {line!r}")
         if has_crowdsec(policy_version) and fields[0] == "tcp" and address == "127.0.0.1" and port == "8080":
             continue
+        if has_customer_sftp(policy_version) and fields[0] == "tcp" and port == SFTP_PORT:
+            continue
         if fields[0] == "tcp" and (port in {"80", "443", "9876", "10000"} or (loopback and port in LOOPBACK_TCP_PORTS)):
             continue
         if fields[0] == "udp" and ((loopback and port in LOOPBACK_UDP_PORTS) or port in {"68", "546"}):
@@ -672,6 +686,8 @@ def _verify_firewall(firewall: list[str], cidrs: list[str], policy_version: str 
     allowed_input = {"NFT input chain: ip:filter:INPUT", "NFT input chain: ip6:filter:INPUT"}
     if has_crowdsec(policy_version):
         allowed_input |= {"NFT input chain: ip:praho_crowdsec4:input", "NFT input chain: ip6:praho_crowdsec6:input"}
+    if has_customer_sftp(policy_version):
+        allowed_input.add(SFTP_INPUT_HOOK)
     for line in firewall:
         if line.startswith("NFT input chain: ") and line not in allowed_input:
             _fail(f"unreviewed input hook: {line!r}")
@@ -679,7 +695,12 @@ def _verify_firewall(firewall: list[str], cidrs: list[str], policy_version: str 
         start, end = f"PRAHO_{family}_FILTER_BEGIN", f"PRAHO_{family}_FILTER_END"
         if firewall.count(start) != 1 or firewall.count(end) != 1 or firewall.index(start) >= firewall.index(end):
             _fail(f"{family} filter section is missing or malformed")
-        verify_filter("\n".join(firewall[firewall.index(start) + 1 : firewall.index(end)]), cidrs, ipv6=ipv6)
+        verify_filter(
+            "\n".join(firewall[firewall.index(start) + 1 : firewall.index(end)]),
+            cidrs,
+            ipv6=ipv6,
+            sftp=has_customer_sftp(policy_version),
+        )
 
 
 def _ssh_fail() -> NoReturn:
@@ -820,6 +841,15 @@ def _verify_gateway_ssh(rows: dict[str, list[object]], key_files: list[str], fin
         _ssh_fail()
 
 
+def _expected_helper_line(policy_version: str) -> str:
+    """The reviewed helper record, from the same inputs the hardening froze (final verification rechecks them)."""
+    if not has_customer_sftp(policy_version):
+        return ""
+    from .sftp_keys import helper_key_line, platform_egress_cidrs, sftp_allow_public_key  # noqa: PLC0415
+
+    return helper_key_line(sftp_allow_public_key(), platform_egress_cidrs())
+
+
 def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and gateway identities remain explicit
     evidence: dict[str, object],
     username: str,
@@ -850,6 +880,10 @@ def verify_evidence(  # noqa: PLR0913 -- independent operator, configuration and
     _verify_firewall(cast("list[str]", evidence["firewall"]), cidrs, policy_version)
     if has_tenant_baseline(policy_version):
         verify_tenant_baseline(services, policy_version)
+    verify_sftp_network(cast("list[str]", evidence["firewall"]), policy_version, required=True)
+    verify_sftp_node(
+        services, policy_version, required=True, expected_helper_line=_expected_helper_line(policy_version)
+    )
     verify_ssh_policy(
         services,
         expected_operator_fingerprints,

@@ -1,0 +1,22 @@
+# The customer SFTP allowlist table (#787, ADR-0073): 2222 is rejected from every source until the last
+# applied allowlist is loaded, before the listener can start. Enabled whether or not the listener is.
+[Unit]
+Description=PRAHO customer SFTP allowlist table
+# Before the host firewall restores its 2222 allowance at boot, and before the listener.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target ufw.service sshd-sftp.service
+After=local-fs.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/praho-sftp-allow boot
+# boot validates the listener configuration with sshd -t, which needs the privilege separation directory.
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

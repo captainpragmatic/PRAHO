@@ -170,6 +170,24 @@ class DockerRepositoryLayoutTests(SimpleTestCase):
                     "bind": {"create_host_path": False},
                 }],
             },
+            "docker-compose.sftp-allow.yml": {
+                "platform": [
+                    {
+                        "type": "bind",
+                        "source": "${PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH:?Set an absolute path to the SFTP helper's public key}",
+                        "target": "/etc/praho/sftp-allow/id_ed25519.pub",
+                        "read_only": True,
+                        "bind": {"create_host_path": False},
+                    },
+                    {
+                        "type": "bind",
+                        "source": "${PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH:?Set an absolute path to the SFTP helper's private key}",
+                        "target": "/etc/praho/sftp-allow/id_ed25519",
+                        "read_only": True,
+                        "bind": {"create_host_path": False},
+                    },
+                ],
+            },
             "docker-compose.container-service.yml": {
                 "platform": [],
                 "portal": ["portal_sessions:/app/data"],
@@ -216,4 +234,4 @@ class DockerRepositoryLayoutTests(SimpleTestCase):
                         self.assertEqual(volumes, expected_volumes[path.name][service])
                         self.assertNotIn("entrypoint", config)
                         self.assertNotIn("command", config)
-        self.assertEqual(checked, 9)
+        self.assertEqual(checked, 10)

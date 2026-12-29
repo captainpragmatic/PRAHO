@@ -961,3 +961,25 @@ def test_effective_service_changes_refuse_snapshots(
     monkeypatch.setattr(gateway, "_command", altered)
     with pytest.raises(gateway.GatewayError):
         gateway.handle(request())
+
+
+def test_the_gateway_home_is_closed_to_everyone_but_the_gateway_principal() -> None:
+    """On a customer SFTP node every owner is chrooted to /home; the helper refuses a home others can read (#787)."""
+    import yaml  # noqa: PLC0415
+
+    tasks = yaml.safe_load((ROOT / "deploy/ansible/roles/crowdsec/tasks/install.yml").read_text())
+    names = [task.get("name") for task in tasks]
+    principal = names.index("Create the restricted working-shell gateway principal without a key")
+    home = names.index("Create the gateway home, traversable but not listable by others")
+    spec = tasks[home]["ansible.builtin.file"]
+    # root:root, as gateway.py requires of every parent of a managed file; others may only traverse.
+    assert (spec["path"], spec["owner"], spec["group"], spec["mode"]) == (
+        "/home/praho-crowdsec",
+        "root",
+        "root",
+        "0711",
+    )
+    assert principal < home
+    for task in tasks:
+        for item in task.get("loop") or []:
+            assert not (isinstance(item, dict) and item.get("path") == "/home/praho-crowdsec"), "reopened by a loop"

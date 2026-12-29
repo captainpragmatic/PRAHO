@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Iterable
+from datetime import date
 from decimal import Decimal
 from typing import Any, ClassVar
 
-from dateutil.relativedelta import relativedelta
+from django.core.exceptions import ObjectDoesNotExist
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
@@ -472,23 +473,18 @@ class Service(ConcurrentTransitionMixin, models.Model):
         remember_price(instance)
         return instance
 
-    def get_next_billing_date(self) -> Any | None:
-        """Calculate next billing date based on cycle"""
-        if not self.activated_at:
+    def get_next_billing_date(self) -> date | None:
+        """The operator-local day of the subscription's next billing date (ADR-0039), or None without one.
+
+        PRAHO owns recurring billing through the service's one-to-one Subscription, whose
+        next_billing_date advances each period. A service without a subscription has no scheduled
+        renewal: it returns None rather than an invented activation-plus-one-cycle date.
+        """
+        try:
+            subscription = self.subscription
+        except ObjectDoesNotExist:
             return None
-
-        base_date = operator_local_date(self.activated_at)  # the operator's day, not the UTC one
-
-        if self.billing_cycle == "monthly":
-            return base_date + relativedelta(months=1)
-        elif self.billing_cycle == "quarterly":
-            return base_date + relativedelta(months=3)
-        elif self.billing_cycle == "semi_annual":
-            return base_date + relativedelta(months=6)
-        elif self.billing_cycle == "annual":
-            return base_date + relativedelta(years=1)
-
-        return None
+        return operator_local_date(subscription.next_billing_date)
 
     @property
     def is_overdue(self) -> bool:

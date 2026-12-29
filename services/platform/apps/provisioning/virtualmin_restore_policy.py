@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
 from .virtualmin_models import VirtualminAccount, VirtualminServer
-from .virtualmin_node_capability import destination_refusal, new_destination_refusal
+from .virtualmin_node_capability import destination_refusal, new_destination_refusal, sftp_destination_refusal
 from .virtualmin_validators import WEB_ONLY_VIRTUALMIN_FEATURES
 
 if TYPE_CHECKING:
@@ -141,6 +141,8 @@ def inplace_source_rollback_candidate(account: VirtualminAccount, server: Virtua
 
 def restore_destination_refusal(account: VirtualminAccount, server: VirtualminServer, *, force: bool) -> str | None:
     current = VirtualminServer.objects.get(pk=server.pk)
+    if account.server_id != current.pk and (sftp := sftp_destination_refusal(account.server, current)):
+        return str(sftp)
     refusal = new_destination_refusal(current)
     if refusal and inplace_source_rollback_candidate(account, current, force=force):
         return None

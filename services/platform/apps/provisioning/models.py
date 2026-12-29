@@ -31,6 +31,7 @@ from .hosting_warning_models import (
 from .relationship_models import ServiceDomain, ServiceGroup, ServiceGroupMember, ServiceRelationship
 from .service_models import ProvisioningTask, Server, Service, ServicePlan, ServicePlanPrice
 from .service_request_models import ServiceRequest
+from .sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
 from .virtualmin_migration_models import MigrationBridge, NodeDrain, VirtualminMigration
 from .virtualmin_models import (
     VirtualminAccount,
@@ -80,6 +81,8 @@ __all__ = [
     "ServicePlanPrice",
     "ServiceRelationship",
     "ServiceRequest",
+    "SftpAllowedNetwork",
+    "SftpNodeState",
     "SourceServiceObligation",
     "SourceServiceRelease",
     "UsageInterval",
