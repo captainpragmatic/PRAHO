@@ -107,7 +107,10 @@ def harden_v4(lab: Lab) -> None:
     )
     assert result.is_ok(), "hardening transport failed"
     assert result.unwrap().success, "native v4 hardening did not complete"
-    assert lab.exec("test", "-x", HELPER) == ""  # the v4 tasks really ran
+    # The v4 tasks really ran: virtualmin_customer_sftp_table.yml installs the helper and loads the table before UFW,
+    # then virtualmin_customer_sftp.yml installs the listener and the minute check (the helper key only on a reviewed
+    # hardening, which supplies its record; the tier checks that one).
+    assert lab.exec("test", "-x", HELPER) == ""
 
 
 def address(container: str) -> str:

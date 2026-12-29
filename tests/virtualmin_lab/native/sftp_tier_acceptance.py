@@ -291,7 +291,9 @@ def listener_on() -> Iterator[None]:
 
 def hardened_state() -> dict[str, object]:
     states = {name: unit(name) for name in ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")}
-    # Enabled; praho-sftp-allow starts it at the first clean apply, so before any push it is still inactive.
+    # virtualmin_customer_sftp_table.yml enables and starts the table unit; virtualmin_customer_sftp.yml enables the
+    # minute check and the listener. praho-sftp-allow starts the listener at the first clean apply, so before any
+    # push it is still inactive.
     if states["sshd-sftp.service"] not in {("enabled", "active"), ("enabled", "inactive")} or {
         name: state for name, state in states.items() if name != "sshd-sftp.service"
     } != {
