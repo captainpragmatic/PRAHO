@@ -387,6 +387,141 @@ class SftpTierAcceptanceShapeTests(SimpleTestCase):
                 acceptance.decisions_for("192.0.2.1")
 
 
+class SftpTierProbingControlTests(SimpleTestCase):
+    """The CrowdSec positive control must land in a Virtualmin domain's own access log (#787 VM run sftp3).
+
+    A request for the bare IP is answered by the node's neutral default site, whose lines go to Apache's global log,
+    which CrowdSec does not read: sftp3 sent 60 such probes, got 60 404s, and never saw an alert.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tier = load("hosting_native_sftp_tier_probe", "sftp_tier_acceptance.py")
+
+    def curls(self, run: Mock) -> list[list[str]]:
+        return [list(call.args) for call in run.call_args_list if call.args and call.args[0] == "curl"]
+
+    def assert_domain_request(self, argv: list[str], domain: str, v4: str) -> None:
+        self.assertIn("--resolve", argv)
+        self.assertEqual(argv[argv.index("--resolve") + 1], f"{domain}:80:{v4}")
+        url = argv[-1]
+        self.assertTrue(url.startswith(f"http://{domain}/"), url)
+        self.assertFalse(any(f"//{v4}" in part for part in argv), argv)
+
+    def test_the_burst_names_the_domain_and_resolves_it_to_the_vm_never_the_bare_ip(self):
+        tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"
+        alert = {"id": 9, "scenario": "crowdsecurity/http-probing", "simulated": True}
+        alerts = iter([[], [alert], [alert], [alert]])
+        with (
+            patch.object(tier, "run", return_value=Mock(stdout="404", returncode=0)) as run,
+            patch.object(tier, "wait_until_acquired") as acquired,
+            patch.object(tier, "alerts_for", side_effect=lambda _address: next(alerts)),
+            patch.object(tier, "decisions_for", return_value=[]),
+            patch.object(tier, "kernel_banned") as banned,
+        ):
+            control, _seen = tier.probing_control(v4, True, domain)
+        acquired.assert_called_once_with(domain, v4)
+        burst = self.curls(run)
+        self.assertEqual(len(burst), 60)
+        for argv in burst:
+            self.assert_domain_request(argv, domain, v4)
+        self.assertEqual(len({argv[-1] for argv in burst}), 60, "http-probing counts distinct paths")
+        self.assertEqual(control, {"scenario": "crowdsecurity/http-probing", "simulated": True})
+        banned.assert_not_called()  # a simulated control bans nothing
+
+    def test_an_enforcing_control_waits_until_the_bouncer_drops_the_revoked_ban(self):
+        # The bouncer removes the kernel entry on its next stream update; the SFTP checks must not start before.
+        tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"
+        alert = {"id": 9, "scenario": "crowdsecurity/http-probing", "simulated": False}
+        alerts = iter([[], [alert], [alert], [alert]])
+        ban = {"alert_id": 9, "type": "ban", "value": v4, "simulated": False}
+        with (
+            patch.object(tier, "run", return_value=Mock(stdout="404", returncode=0)),
+            patch.object(tier, "wait_until_acquired"),
+            patch.object(tier, "alerts_for", side_effect=lambda _address: next(alerts)),
+            patch.object(tier, "decisions_for", side_effect=[[ban], []]),
+            patch.object(tier, "kernel_banned", side_effect=[True, True, False]) as banned,
+            patch.object(tier.time, "sleep"),
+        ):
+            control, _seen = tier.probing_control(v4, False, domain)
+        self.assertEqual(control["ban"], True)
+        self.assertEqual(banned.call_count, 3)
+
+    def proc(self, root: Path, pid: int, log: Path, pos: int) -> None:
+        (root / str(pid) / "fd").mkdir(parents=True)
+        (root / str(pid) / "fdinfo").mkdir()
+        (root / str(pid) / "fd" / "3").symlink_to("/dev/null")
+        (root / str(pid) / "fd" / "7").symlink_to(log)
+        (root / str(pid) / "fdinfo" / "7").write_text(f"pos:\t{pos}\nflags:\t0100000\nmnt_id:\t28\n")
+
+    def test_the_agent_offset_is_read_from_its_open_descriptor_of_the_log(self):
+        # Metrics need Prometheus, which the node role turns off: the agent's own read offset is the signal.
+        tier = self.tier
+        with TemporaryDirectory() as directory:
+            root, log = Path(directory, "proc"), Path(directory, "x.test_access_log")
+            log.write_text("line\n")
+            self.proc(root, 4242, log, 5)
+            with (
+                patch.object(tier, "PROC", root),
+                patch.object(tier, "run", return_value=Mock(stdout="4242\n", returncode=0)),
+            ):
+                self.assertEqual(tier.crowdsec_offset(str(log)), 5)
+                self.assertIsNone(tier.crowdsec_offset(str(Path(directory, "other_access_log"))))
+            with (
+                patch.object(tier, "PROC", root),
+                patch.object(tier, "run", return_value=Mock(stdout="0\n", returncode=0)),
+                self.assertRaises(AssertionError),
+            ):
+                tier.crowdsec_offset(str(log))
+
+    def test_the_burst_waits_until_crowdsec_has_read_the_domain_log_to_its_end(self):
+        # CrowdSec tails a log it discovers from its end, so lines written before it does are never read: warm-up
+        # requests, all for one path, go on until the agent's offset reaches the log's size.
+        tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"
+        with TemporaryDirectory() as directory:
+            logs = Path(directory)
+            (logs / f"{domain}_access_log").write_text("x" * 120)
+            with (
+                patch.object(tier, "VIRTUALMIN_LOGS", logs),
+                patch.object(tier, "run", return_value=Mock(stdout="404", returncode=0)) as run,
+                patch.object(tier, "crowdsec_offset", side_effect=[None, 60, 120]) as offset,
+                patch.object(tier.time, "sleep"),
+            ):
+                tier.wait_until_acquired(domain, v4)
+        offset.assert_called_with(str(logs / f"{domain}_access_log"))
+        warmups = self.curls(run)
+        self.assertEqual(len(warmups), 3)
+        for argv in warmups:
+            self.assert_domain_request(argv, domain, v4)
+        self.assertEqual(len({argv[-1] for argv in warmups}), 1, "one path: a warm-up must not look like probing")
+
+    def test_a_domain_log_crowdsec_never_opens_fails_naming_the_log(self):
+        tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"
+        clock = iter(range(0, 10_000, 30))
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(tier, "VIRTUALMIN_LOGS", Path(directory)),
+            patch.object(tier, "run", return_value=Mock(stdout="404", returncode=0)),
+            patch.object(tier, "crowdsec_offset", return_value=None),
+            patch.object(tier.time, "sleep"),
+            patch.object(tier.time, "monotonic", side_effect=lambda: next(clock)),
+            self.assertRaises(AssertionError) as caught,
+        ):
+            tier.wait_until_acquired(domain, v4)
+        self.assertIn(f"{domain}_access_log", str(caught.exception))
+        self.assertIn("not open", str(caught.exception))
+
+    def test_kernel_ban_membership_comes_from_the_bouncer_set(self):
+        tier = self.tier
+        for code, expected in ((0, True), (1, False)):
+            with patch.object(tier, "run", return_value=Mock(returncode=code, stdout="", stderr="")) as run:
+                self.assertIs(tier.kernel_banned("95.216.10.20"), expected)
+            self.assertEqual(
+                run.call_args.args, ("nft", "get", "element", "ip", "praho_crowdsec4", "bans", "{ 95.216.10.20 }")
+            )
+
+
 class SftpTierAddressTests(SimpleTestCase):
     """The tier reads the VM's public addresses from `ip -j` as Ubuntu 26.04 prints it (#787 VM run sftp1)."""
 

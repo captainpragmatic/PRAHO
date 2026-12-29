@@ -14,8 +14,9 @@ reviewed flow. Each phase prints one JSON object; the caller reboots between "in
   reboot    after a real reboot, before anything reconciles: the expired grant gone and the other kept, then the
             table loaded before UFW and declared before the listener, and the sets back.
   crowdsec  on a v4+crowdsec-v1 node: a positive control (a fresh http-probing alert for this unprotected source,
-            simulated exactly when the node is, and its decision when enforcing, then revoked); then 12 failed 2222
-            logins, each refused at authentication, raise no alert and no decision.
+            simulated exactly when the node is, and its decision when enforcing, then revoked), aimed at a test
+            domain's own site once CrowdSec reads its access log; then 12 failed 2222 logins, each refused at
+            authentication, raise no alert and no decision.
 
 The listener is on, as hardening leaves a v4 node; a phase never changes the policy. The tier pushes its own
 generations through the helper, so nothing else may push meanwhile: run no Platform qcluster (the SFTP reconcile)
@@ -47,6 +48,9 @@ HELPER = "/usr/local/sbin/praho-sftp-allow"
 POLICY = Path("/etc/praho-sftp/policy.json")
 INCLUDE = Path("/var/lib/praho/sftp/allow-users.conf")
 PERSISTED = Path("/root/praho-sftp-tier.json")
+PROC = Path("/proc")
+# Virtualmin's per-domain logs: the only web logs a node's CrowdSec reads (roles/crowdsec acquis.yaml.j2).
+VIRTUALMIN_LOGS = Path("/var/log/virtualmin")
 PORT = 2222
 FAILED_LOGINS = 12
 # OpenSSH's own password-failure line, `user@host: Permission denied (password).`, not a transport error.
@@ -646,14 +650,55 @@ def alerts_for(address: str) -> list[dict[str, Any]]:
     return cscli("alerts", "list", "--ip", address, "--since", "1h")
 
 
-def probing_control(v4: str, simulation: bool) -> tuple[dict[str, object], set[object]]:
+def domain_request(domain: str, v4: str, path: str) -> list[str]:
+    """curl for one request to the domain's own site on this VM. Never the bare IP: the node's neutral default site
+    answers that, and its lines go to Apache's global log, which CrowdSec does not read (#787 VM run sftp3)."""
+    return ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--resolve", f"{domain}:80:{v4}", f"http://{domain}{path}"]
+
+
+def crowdsec_offset(log: str) -> int | None:
+    """How far the CrowdSec agent has read the log, from its open descriptor; None when it does not hold it open.
+    (cscli metrics would need Prometheus, which the node role turns off.)"""
+    pid = run("systemctl", "show", "-p", "MainPID", "--value", "crowdsec").stdout.strip()
+    if not pid.isdigit() or pid == "0":
+        raise AssertionError(f"the CrowdSec agent is not running (MainPID {pid!r})")
+    offsets = []
+    for descriptor in (PROC / pid / "fd").iterdir():
+        with suppress(OSError):
+            if os.readlink(descriptor) == log:
+                info = (PROC / pid / "fdinfo" / descriptor.name).read_text()
+                offsets.append(int(re.search(r"^pos:\s+(\d+)$", info, re.M)[1]))
+    return max(offsets) if offsets else None
+
+
+def wait_until_acquired(domain: str, v4: str, timeout: float = 180) -> None:
+    """CrowdSec tails a log it discovers from its end, so lines written before it does are never read: warm-up
+    requests, all for one path (one path is no probing), go on until the agent has read the domain's log to its end."""
+    log = VIRTUALMIN_LOGS / f"{domain}_access_log"
+    deadline = time.monotonic() + timeout
+    while True:
+        run(*domain_request(domain, v4, "/praho-acquisition-check"), check=False, timeout=15)
+        size = log.stat().st_size if log.exists() else 0
+        offset = crowdsec_offset(str(log))
+        if size and offset is not None and offset >= size:
+            return
+        if time.monotonic() >= deadline:
+            state = "not open" if offset is None else f"read to {offset} of {size} bytes"
+            raise AssertionError(f"CrowdSec has not read {log} after {timeout:.0f} s: {state}")
+        time.sleep(5)
+
+
+def kernel_banned(address: str) -> bool:
+    """Whether the bouncer's kernel set still drops this IPv4 source."""
+    return run("nft", "get", "element", "ip", "praho_crowdsec4", "bans", f"{{ {address} }}", check=False).returncode == 0
+
+
+def probing_control(v4: str, simulation: bool, domain: str) -> tuple[dict[str, object], set[object]]:
     """A fresh http-probing alert for exactly this source, simulated exactly when the node is in simulation."""
+    wait_until_acquired(domain, v4)
     watermark = {alert["id"] for alert in alerts_for(v4)}
     codes = [
-        run(
-            "curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}",
-            f"https://{v4}/praho-probe-{index}-{secrets.token_hex(3)}", check=False, timeout=15,
-        ).stdout
+        run(*domain_request(domain, v4, f"/praho-probe-{index}-{secrets.token_hex(3)}"), check=False, timeout=15).stdout
         for index in range(60)
     ]
     if codes.count("404") < 50:  # the burst must really reach the web server
@@ -666,7 +711,11 @@ def probing_control(v4: str, simulation: bool) -> tuple[dict[str, object], set[o
             if alert["id"] not in watermark and "http-probing" in str(alert.get("scenario"))
         ]
 
-    wait_for(lambda: bool(fresh()), "a fresh http-probing alert", timeout=180)
+    try:
+        wait_for(lambda: bool(fresh()), "a fresh http-probing alert", timeout=180)
+    except AssertionError as error:  # how far CrowdSec read, so the next failure explains itself
+        log = VIRTUALMIN_LOGS / f"{domain}_access_log"
+        raise AssertionError(f"{error}; CrowdSec offset {crowdsec_offset(str(log))} of {log.stat().st_size}") from error
     alert = fresh()[0]
     if alert.get("simulated") is not simulation:
         raise AssertionError(f"the control alert's simulation state is not the node's: {alert.get('simulated')}")
@@ -687,6 +736,8 @@ def probing_control(v4: str, simulation: bool) -> tuple[dict[str, object], set[o
     run("cscli", "decisions", "delete", "--ip", v4)
     if decisions_for(v4):
         raise AssertionError("the control decision could not be removed")
+    if not simulation:  # the bouncer drops the kernel entry on its next stream update
+        wait_for(lambda: not kernel_banned(v4), "the bouncer to drop the revoked ban", timeout=60)
     return control, watermark | {item["id"] for item in alerts_for(v4)}
 
 
@@ -720,23 +771,25 @@ def crowdsec() -> dict[str, object]:
         raise AssertionError("the node's CrowdSec simulation state is unknown")
     evidence: dict[str, object] = {"simulation": config["simulation"]}
     try:
-        evidence["positive_control"], seen = probing_control(v4, config["simulation"])
-        with owned_domains() as domains, listener_on():
+        with owned_domains() as domains:
+            # The control's requests must be logged in a per-domain Virtualmin log, the only web log CrowdSec reads.
             a = Account("crowdsec", domains)
-            apply(generation(), a.account(*grant(f"{v4}/32")))
-            if login(a.user, a.password, v4).returncode != 0:
-                raise AssertionError("the listener refused a correct password before the failure burst")
-            evidence["burst"] = failure_burst(a, v4)
-            time.sleep(90)
-            new = [alert for alert in alerts_for(v4) if alert["id"] not in seen]
-            evidence["sftp_failures"] = FAILED_LOGINS
-            evidence["alerts_after_sftp_failures"] = sorted({str(alert.get("scenario")) for alert in new})
-            evidence["decisions_after_sftp_failures"] = decisions_for(v4)
-            if new or evidence["decisions_after_sftp_failures"]:
-                raise AssertionError(f"failed 2222 logins produced CrowdSec alerts or decisions: {evidence}")
-            # And the account still logs in: nothing blocked the address.
-            if login(a.user, a.password, v4).returncode != 0:
-                raise AssertionError("a correct password was refused after the failure burst")
+            evidence["positive_control"], seen = probing_control(v4, config["simulation"], a.domain)
+            with listener_on():
+                apply(generation(), a.account(*grant(f"{v4}/32")))
+                if login(a.user, a.password, v4).returncode != 0:
+                    raise AssertionError("the listener refused a correct password before the failure burst")
+                evidence["burst"] = failure_burst(a, v4)
+                time.sleep(90)
+                new = [alert for alert in alerts_for(v4) if alert["id"] not in seen]
+                evidence["sftp_failures"] = FAILED_LOGINS
+                evidence["alerts_after_sftp_failures"] = sorted({str(alert.get("scenario")) for alert in new})
+                evidence["decisions_after_sftp_failures"] = decisions_for(v4)
+                if new or evidence["decisions_after_sftp_failures"]:
+                    raise AssertionError(f"failed 2222 logins produced CrowdSec alerts or decisions: {evidence}")
+                # And the account still logs in: nothing blocked the address.
+                if login(a.user, a.password, v4).returncode != 0:
+                    raise AssertionError("a correct password was refused after the failure burst")
     finally:
         run("cscli", "decisions", "delete", "--ip", v4, check=False)
     evidence["verified"] = True
