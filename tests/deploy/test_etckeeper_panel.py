@@ -1,0 +1,427 @@
+"""The Virtualmin panel runner: one /etc commit per post-change hook, recorded after the hook returned (#777).
+
+The runner drains the markers the dispatcher drops, one at a time, through the shipped recording helper, here with
+the fake etckeeper of test_etckeeper_role.py. The real package and systemd run in test_etckeeper_role_docker.py.
+"""
+
+from __future__ import annotations
+
+import ast
+import fcntl
+import importlib.util
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from tests.deploy.test_etckeeper_role import HELPER, ROLE, ROOT, Node, execute, git
+
+RUNNER = ROLE / "files/praho-etckeeper-panel.py"
+
+
+class Panel:
+    """A node with the panel queue the role installs."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.node = Node(tmp_path)
+        self.queue = self.node.state / "panel"
+        for name in ("pending", "processing", "deferred", "failed", "done"):
+            (self.queue / name).mkdir(parents=True)
+        self.env = {
+            **self.node.env,
+            "PRAHO_ETCKEEPER_PANEL_STATE": str(self.node.state),
+            "PRAHO_ETCKEEPER_PANEL_HELPER": str(HELPER),
+        }
+
+    def drop(self, action: str = "CREATE_DOMAIN", domain: str = "example.com", epoch: int | None = None,
+             pid: int = 4242, directory: str = "pending") -> str:
+        """A marker as the dispatcher writes it: <epoch>-<pid>, holding the hook's action and domain."""
+        name = f"{int(time.time()) if epoch is None else epoch}-{pid}"
+        (self.queue / directory / name).write_text(f"{action}\n{domain}\n")
+        return name
+
+    def run(self, **env: str):
+        result = execute([sys.executable, str(RUNNER)], env={**self.env, **env})
+        assert result.returncode == 0, result.stderr
+        return result
+
+    def entries(self, directory: str) -> list[str]:
+        return sorted(os.listdir(self.queue / directory))
+
+    def subjects(self) -> list[str]:
+        return self.node.subjects()
+
+
+@pytest.fixture
+def panel(tmp_path: Path) -> Panel:
+    return Panel(tmp_path)
+
+
+def test_a_marker_becomes_one_commit_and_its_claim_is_retired(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop(epoch=int(time.time()) + 1)
+    result = panel.run()
+    assert f"{name} committed" in result.stdout
+    assert panel.subjects()[0].startswith("virtualmin: after create-domain example.com (every /etc change since ")
+    assert all(panel.entries(directory) == [] for directory in ("pending", "processing", "deferred", "done"))
+
+
+def test_markers_are_recorded_one_at_a_time_oldest_first(panel: Panel) -> None:
+    now = int(time.time()) + 1
+    (panel.node.etc / "first.conf").write_text("1\n")
+    second = panel.drop("MODIFY_DOMAIN", "second.example", epoch=now, pid=2)
+    first = panel.drop("CREATE_DOMAIN", "first.example", epoch=now, pid=1)
+    result = panel.run()
+    # The first commit holds the tree as it is; the second event finds nothing left and is done without a commit.
+    assert result.stdout.index(f"{first} committed") < result.stdout.index(f"{second} clean")
+    assert [subject.split(" (")[0] for subject in panel.subjects()[:1]] == ["virtualmin: after create-domain first.example"]
+    assert len(panel.subjects()) == 2
+    assert panel.entries("pending") == panel.entries("processing") == []
+
+
+def test_a_busy_writer_defers_a_claim_out_of_the_watched_queue_and_a_later_run_records_it(panel: Panel) -> None:
+    panel.node.pkglock.write_text("")
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop(epoch=int(time.time()) + 1)
+    assert f"{name} deferred" in panel.run().stdout
+    assert panel.entries("deferred") == [name]
+    assert panel.entries("pending") == panel.entries("processing") == []
+    panel.node.pkglock.unlink()
+    # Within five minutes nothing is queued again.
+    panel.run()
+    assert panel.entries("deferred") == [name]
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    assert f"{name} committed" in panel.run().stdout
+    assert panel.entries("deferred") == []
+    assert panel.subjects()[0].startswith("virtualmin: after create-domain example.com")
+
+
+def test_a_helper_error_defers_the_claim_and_never_loses_it(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop()
+    result = panel.run(FAKE_ETCKEEPER_REFUSE="1")
+    assert f"{name} error" in result.stdout
+    assert panel.entries("deferred") == [name]
+    assert panel.entries("done") == []
+
+
+@pytest.mark.parametrize("directory", ["pending", "processing", "deferred"])
+def test_a_claim_a_day_old_moves_to_failed_from_any_queue_state_without_being_recorded(
+    panel: Panel, directory: str
+) -> None:
+    # After the units were stopped, or the host was off, for more than a day.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
+    old = time.time() - 301
+    os.utime(panel.queue / directory / name, (old, old))
+    # A change made today: an old hook must never label it.
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} was not recorded within a day" in panel.run().stdout
+    assert panel.entries("failed") == [name]
+    assert panel.entries("pending") == panel.entries("processing") == panel.entries("deferred") == []
+    assert git(panel.node.etc, "log", "-1", "--format=%s").strip() == "Initial commit"
+
+
+def test_an_old_claim_whose_commit_landed_before_its_record_is_retired_not_failed(panel: Panel) -> None:
+    # The helper committed, then the host stopped before the completion record, for more than a day.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="processing")
+    (panel.node.etc / "virtualmin.conf").write_text("recorded\n")
+    git(panel.node.etc, "add", "-A")
+    git(panel.node.etc, "commit", "-q", "-m", "virtualmin: after create-domain example.com", "-m", f"PRAHO-Panel-Event: {name}")
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} captured" in panel.run().stdout
+    assert panel.entries("failed") == panel.entries("processing") == []
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+
+
+def test_an_old_claim_already_recorded_is_retired_not_failed(panel: Panel) -> None:
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
+    assert f"{name} was already recorded" in panel.run().stdout
+    assert panel.entries("failed") == panel.entries("processing") == panel.entries("done") == []
+
+
+def test_a_claim_left_by_a_killed_run_is_retired_by_its_completion_record(panel: Panel) -> None:
+    name = panel.drop(directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
+    (panel.node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    result = panel.run()
+    assert f"{name} was already recorded" in result.stdout
+    assert panel.subjects() == ["Initial commit"], "a recorded event never labels a later change"
+    assert panel.entries("processing") == panel.entries("done") == []
+
+
+def test_a_claim_left_after_its_commit_but_before_its_record_is_captured(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop(epoch=int(time.time()) + 1)
+    panel.run()
+    # Put the claim back and lose its completion record, as a run killed between the two would.
+    (panel.queue / "processing" / name).write_text("CREATE_DOMAIN\nexample.com\n")
+    (panel.node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    assert f"{name} captured" in panel.run().stdout
+    assert len(panel.subjects()) == 2
+
+
+def test_anything_but_a_marker_in_the_queue_is_moved_aside_never_looped_on(panel: Panel) -> None:
+    (panel.queue / "pending" / "notes.txt").write_text("x\n")
+    (panel.queue / "processing" / "17983-x").write_text("x\n")
+    panel.run()
+    assert panel.entries("pending") == panel.entries("processing") == []
+    assert len(panel.entries("failed")) == 2
+
+
+def test_an_oversized_or_malformed_marker_is_read_bounded_and_still_recorded(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = f"{int(time.time()) + 1}-7"
+    (panel.queue / "pending" / name).write_bytes(b"CREATE_DOMAIN\n" + b"a" * 5000 + b"\n\xff\xfe")
+    assert f"{name} committed" in panel.run().stdout
+    assert panel.subjects()[0].startswith("virtualmin: after create-domain unknown (every /etc change since ")
+
+
+def test_a_nul_in_a_marker_is_recorded_as_unknown_and_later_work_still_runs(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    now = int(time.time()) + 1
+    (panel.queue / "pending" / f"{now}-1").write_bytes(b"CREATE_\x00DOMAIN\nexam\x00ple.com\n")
+    later = panel.drop("MODIFY_DOMAIN", "later.example", epoch=now, pid=2)
+    result = panel.run()
+    assert f"{now}-1 committed" in result.stdout
+    assert f"{later} clean" in result.stdout
+    assert panel.subjects()[0].startswith("virtualmin: after unknown unknown (every /etc change since ")
+    assert panel.entries("processing") == panel.entries("pending") == []
+
+
+def test_a_queue_entry_that_is_not_a_regular_file_is_moved_aside_and_work_continues(panel: Panel) -> None:
+    now = int(time.time()) + 1
+    os.mkfifo(panel.queue / "pending" / f"{now}-1")
+    (panel.queue / "processing" / f"{now}-2").symlink_to(panel.queue / "nowhere")
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    valid = panel.drop(epoch=now, pid=3)
+    started = time.monotonic()
+    result = panel.run()
+    assert time.monotonic() - started < 30, "a FIFO must never block the runner"
+    assert f"{valid} committed" in result.stdout
+    assert panel.entries("pending") == panel.entries("processing") == []
+    assert len(panel.entries("failed")) == 2
+
+
+def test_a_stalled_helper_is_stopped_before_the_units_timeout_and_its_claim_is_kept(panel: Panel, tmp_path: Path) -> None:
+    stalled = tmp_path / "stalled-helper"
+    stalled.write_text("#!/bin/sh\nsleep 60\n")
+    stalled.chmod(0o755)
+    name = panel.drop()
+    second = panel.drop(pid=4343, directory="processing")
+    started = time.monotonic()
+    result = panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stalled), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="3")
+    assert time.monotonic() - started < 20
+    assert "error" in result.stdout
+    # Whatever was claimed is kept for a later run; nothing is lost and nothing loops.
+    assert sorted(panel.entries("deferred") + panel.entries("processing") + panel.entries("pending")) == sorted(
+        [name, second]
+    )
+
+
+def test_a_descendant_holding_the_helpers_output_never_keeps_the_runner_waiting(panel: Panel, tmp_path: Path) -> None:
+    # A commit hook that started its own session and kept stderr open survives both signals to the helper's group.
+    escaping = tmp_path / "escaping-helper"
+    escaping.write_text(
+        f"#!{sys.executable}\nimport signal, subprocess, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "subprocess.Popen(['sleep', '45'], start_new_session=True)\ntime.sleep(60)\n"
+    )
+    escaping.chmod(0o755)
+    name = panel.drop()
+    started = time.monotonic()
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(escaping), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="2")
+    assert time.monotonic() - started < 30
+    assert panel.entries("deferred") == [name]
+
+
+def test_a_child_that_ignores_sigterm_is_killed_even_after_the_helper_itself_stopped(
+    panel: Panel, tmp_path: Path
+) -> None:
+    lock = tmp_path / "child.lock"
+    started_file = tmp_path / "child.started"
+    stubborn = tmp_path / "stubborn-child"
+    # It holds a lock while it lives: a dead process holds none, even before its new parent reaps it.
+    stubborn.write_text(
+        f"#!{sys.executable}\nimport fcntl, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"held = open({str(lock)!r}, 'w')\nfcntl.flock(held, fcntl.LOCK_EX)\n"
+        f"open({str(started_file)!r}, 'w').close()\ntime.sleep(45)\n"
+    )
+    stubborn.chmod(0o755)
+    helper = tmp_path / "helper-with-stubborn-hook"
+    helper.write_text(f"#!/bin/sh\n{stubborn} &\nsleep 60\n")
+    helper.chmod(0o755)
+    panel.drop()
+    started = time.monotonic()
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(helper), PRAHO_ETCKEEPER_PANEL_STOP_AFTER="2")
+    assert time.monotonic() - started < 30
+    assert started_file.exists()
+    with lock.open("w") as probe:
+        for _ in range(50):
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("the child that ignores SIGTERM is still alive")
+
+
+def load_runner(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("PRAHO_ETCKEEPER_PANEL_STATE", str(panel.node.state))
+    spec = importlib.util.spec_from_file_location("praho_etckeeper_panel_under_test", RUNNER)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def test_no_pending_claim_starts_once_a_slow_scan_has_used_up_the_start_window(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop()
+    scan = runner.markers
+
+    def slow_scan(directory: Path) -> list[str]:
+        names = scan(directory)
+        if directory == runner.PENDING:
+            runner.STARTED = time.monotonic() - runner.LAST_START - 1
+        return names
+
+    monkeypatch.setattr(runner, "markers", slow_scan)
+    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("a claim started after the start window"))
+    assert runner.main() == 0
+    assert panel.entries("pending") == [name]
+
+
+def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel: Panel, monkeypatch) -> None:
+    # A run killed right after moving a claim to deferred must not leave the old time on it: the next run would queue
+    # it again at once.
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop(directory="processing")
+    old = time.time() - 3600
+    os.utime(panel.queue / "processing" / name, (old, old))
+    real = os.replace
+
+    def killed_after_the_move(source, target):
+        real(source, target)
+        raise SystemExit("killed")
+
+    monkeypatch.setattr(runner.os, "replace", killed_after_the_move)
+    monkeypatch.setattr(runner, "record", lambda _name: "deferred")
+    with pytest.raises(SystemExit):
+        runner.handle(name)
+    assert time.time() - (panel.queue / "deferred" / name).stat().st_mtime < 60
+
+
+def test_a_host_without_the_queue_does_nothing(tmp_path: Path) -> None:
+    node = Node(tmp_path)
+    result = execute(
+        [sys.executable, str(RUNNER)],
+        env={**node.env, "PRAHO_ETCKEEPER_PANEL_STATE": str(node.state), "PRAHO_ETCKEEPER_PANEL_HELPER": str(HELPER)},
+    )
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert not (node.state / "panel").exists()
+
+
+def test_stale_completion_records_are_cleaned(panel: Panel) -> None:
+    stale = panel.drop(directory="done")
+    old = time.time() - 86401
+    os.utime(panel.queue / "done" / stale, (old, old))
+    fresh = panel.drop(pid=5, directory="done")
+    panel.run()
+    assert panel.entries("done") == [fresh]
+
+
+def test_the_runner_parses_under_python_3_10() -> None:
+    ast.parse(RUNNER.read_text(), feature_version=(3, 10))
+
+
+def test_the_helper_is_called_with_the_event_and_its_time(panel: Panel) -> None:
+    epoch = int(time.time()) - 60
+    name = panel.drop(epoch=epoch, pid=9)
+    panel.run()
+    line = panel.node.panel_journal()[-1]
+    assert line.split()[1:4] == ["panel", "virtualmin", name]
+    assert git(panel.node.etc, "log", "-1", "--format=%s").strip() == "Initial commit"
+
+
+# --- what installs it ---------------------------------------------------------------------------------------------
+
+PANEL_TASKS = ROLE / "tasks/panel.yml"
+HARDEN = ROOT / "services/platform/infrastructure/ansible/playbooks/virtualmin_harden.yml"
+
+
+def tasks_named(tasks: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {task["name"]: task for task in tasks}
+
+
+def test_the_role_installs_the_runner_its_queue_and_its_units() -> None:
+    tasks = tasks_named(yaml.safe_load(PANEL_TASKS.read_text()))
+    runner = tasks["Install the panel recording runner"]["ansible.builtin.copy"]
+    # Beside the role's other helpers: /usr/local/sbin exists on every Ubuntu host, so even a check-mode run on a
+    # fresh Platform or Portal host (no /usr/local/libexec) can plan the copy.
+    assert (runner["dest"], runner["mode"]) == ("/usr/local/sbin/praho-etckeeper-panel", "0700")
+    assert "/usr/local/libexec" not in yaml.safe_dump(yaml.safe_load(PANEL_TASKS.read_text()))
+    queue = tasks["Create the panel recording queue"]
+    assert queue["ansible.builtin.file"]["mode"] == "0700"
+    assert set(queue["loop"]) == {"", "/pending", "/processing", "/deferred", "/failed", "/done"}
+    service = tasks["Install the panel recording service"]["ansible.builtin.copy"]["content"]
+    assert "StartLimitIntervalSec=0" in service
+    assert "ExecStart=/usr/bin/python3 /usr/local/sbin/praho-etckeeper-panel" in service
+    trigger = tasks["Install the panel recording trigger"]["ansible.builtin.copy"]["content"]
+    assert "DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/pending" in trigger
+    assert "DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/processing" in trigger
+    assert "deferred" not in trigger, "a deferred claim must never re-trigger the runner"
+    assert "OnUnitActiveSec=5min" in tasks["Install the panel recording timer"]["ansible.builtin.copy"]["content"]
+    started = tasks["Run the panel recording trigger and timer"]
+    assert started["loop"] == ["praho-etckeeper-panel.path", "praho-etckeeper-panel.timer"]
+    assert started["when"] == "not ansible_check_mode"
+    main = tasks_named(yaml.safe_load((ROLE / "tasks/main.yml").read_text()))
+    assert main["Record Virtualmin post-change hooks"]["ansible.builtin.import_tasks"] == "panel.yml"
+
+
+def test_the_runner_stops_its_helper_itself_before_the_units_timeout() -> None:
+    source = RUNNER.read_text()
+    stop = int(re.search(r'"PRAHO_ETCKEEPER_PANEL_STOP_AFTER", "([0-9]+)"', source).group(1))
+    grace = int(re.search(r"^STOP_GRACE = ([0-9]+)$", source, re.MULTILINE).group(1))
+    assert re.search(r"^LAST_START = STOP_AFTER \* 2 // 3$", source, re.MULTILINE)
+    starts = stop - stop * 2 // 3
+    helper = HELPER.read_text()
+    lock = int(re.search(r"flock -w ([0-9]+) 9", helper).group(1))
+    index = int(re.search(r"INDEX_WAIT=\$\{PRAHO_ETCKEEPER_INDEX_WAIT:-([0-9]+)\}", helper).group(1))
+    service = tasks_named(yaml.safe_load(PANEL_TASKS.read_text()))["Install the panel recording service"]
+    timeout = int(re.search(r"TimeoutStartSec=([0-9]+)", service["ansible.builtin.copy"]["content"]).group(1))
+    # The runner, not systemd, ends a slow helper, with SIGTERM first (git removes its lock files on it).
+    assert stop + grace < timeout
+    # A claim started at the last moment still has room for the helper's own lock and index waits.
+    assert starts > lock + 2 * index
+
+
+def test_hardening_ships_the_recording_only_where_the_role_keeps_history() -> None:
+    tasks = yaml.safe_load(HARDEN.read_text())[0]["tasks"]
+    names = [task["name"] for task in tasks]
+    probe = tasks_named(tasks)["Read whether this node keeps /etc history"]
+    assert probe["ansible.builtin.stat"]["path"] == "/var/lib/praho-etckeeper/installed"
+    assert probe["check_mode"] is False
+    install = tasks_named(tasks)["Install the Virtualmin post-change recording"]
+    assert install["ansible.builtin.import_role"] == {"name": "etckeeper", "tasks_from": "panel"}
+    assert install["when"] == "etckeeper_installed.stat.exists"
+    assert names.index("Install the Virtualmin post-change recording") < names.index(
+        "Record this run's configuration changes"
+    ), "the run's after-commit records the units it installed"
+
+
+def test_the_panel_tasks_never_touch_the_dispatcher_or_the_hook_configuration() -> None:
+    # A base-profile node keeps its old dispatcher through a re-harden and makes no panel commits (ADR-0077).
+    text = yaml.safe_dump(yaml.safe_load(PANEL_TASKS.read_text()))
+    for forbidden in ("praho-usage-hook", "post_command", "virtual-server/config", "praho-tenant-policy"):
+        assert forbidden not in text

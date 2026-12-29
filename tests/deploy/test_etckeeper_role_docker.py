@@ -254,8 +254,9 @@ def test_the_fast_helper_tests_hold_on_ubuntu_with_the_real_tools_installed(ssh_
     for name in ("test_etckeeper_role.py", "etckeeper_1_18_23_gitignore_section.txt"):
         docker("cp", str(ROOT / "tests/deploy" / name), f"{container}:/work/repo/tests/deploy/{name}")
     playbooks = "services/platform/infrastructure/ansible/playbooks"
-    sh(container, f"mkdir -p /work/repo/{playbooks}")
-    docker("cp", str(ROOT / playbooks / "virtualmin_quota.yml"), f"{container}:/work/repo/{playbooks}/virtualmin_quota.yml")
+    sh(container, f"mkdir -p /work/repo/{playbooks}/files")
+    for name in ("virtualmin_quota.yml", "files/praho-etckeeper-explain.py"):
+        docker("cp", str(ROOT / playbooks / name), f"{container}:/work/repo/{playbooks}/{name}")
     sh(container, "/opt/controller/bin/pip install -q 'pytest==9.0.2'")
     result = docker(
         "exec", "-w", "/work/repo", container, "/opt/controller/bin/python", "-m", "pytest", "-q", "-p",
@@ -314,3 +315,99 @@ def test_the_explainer_names_a_bracketed_runs_commits_and_its_journal_boundary(s
     sh(container, f"echo guard > /etc/{probe}")
     assert sh(container, "git -C /etc status --porcelain") == status
     assert sh(container, "test -e /etc/.git/index.lock && echo held || true").strip() == ""
+
+
+DISPATCHER = ROOT / "services/platform/infrastructure/ansible/playbooks/files/praho-usage-hook"
+
+
+def hook(container: str, action: str, domain: str) -> None:
+    """Virtualmin's post-change call: the shipped dispatcher with the hook's environment, as made_changes() runs it."""
+    ran = docker(
+        "exec", "-e", f"VIRTUALSERVER_ACTION={action}", "-e", f"VIRTUALSERVER_DOM={domain}", container,
+        "/bin/sh", "-c", "(/usr/local/libexec/praho-usage-hook) 2>&1 </dev/null", check=False,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def settled(container: str, count: int) -> list[str]:
+    """Waits until the unit has recorded `count` panel events and its queue is empty; returns their journal lines."""
+    queue = "/var/lib/praho-etckeeper/panel"
+    script = (
+        "for i in $(seq 1 60); do"
+        f" if [ \"$(grep -c ' panel virtualmin ' /var/lib/praho-etckeeper/panel-journal 2>/dev/null)\" -ge {count} ]"
+        f" && [ -z \"$(find {queue}/pending {queue}/processing -mindepth 1)\" ]"
+        " && [ \"$(systemctl is-active praho-etckeeper-panel.service)\" = inactive ]; then exit 0; fi; sleep 1; done;"
+        f" echo unsettled; find {queue} -mindepth 1; cat /var/lib/praho-etckeeper/panel-journal;"
+        " systemctl status praho-etckeeper-panel.service --no-pager; exit 1"
+    )
+    sh(container, script)
+    return sh(container, "cat /var/lib/praho-etckeeper/panel-journal").splitlines()
+
+
+def test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units(ssh_target: str) -> None:
+    container = ssh_target
+    prepare(container)
+    assert play(container, role(), "r1").returncode == 0
+    for unit in ("praho-etckeeper-panel.path", "praho-etckeeper-panel.timer"):
+        assert sh(container, f"systemctl is-enabled {unit}").strip() == "enabled", unit
+        assert sh(container, f"systemctl is-active {unit}").strip() == "active", unit
+    sh(container, "mkdir -p /usr/local/libexec")
+    docker("cp", str(DISPATCHER), f"{container}:/usr/local/libexec/praho-usage-hook")
+    sh(container, "chmod 0700 /usr/local/libexec/praho-usage-hook")
+
+    # One change, one hook: the path unit wakes the runner, which records it under the hook's name.
+    sh(container, "echo 'written by Virtualmin' > /etc/praho-panel-probe.conf")
+    hook(container, "CREATE_DOMAIN", "example.com")
+    [line] = settled(container, 1)
+    assert line.endswith("result=committed"), line
+    subject = subjects(container)[0]
+    assert subject.startswith("virtualmin: after create-domain example.com (every /etc change since "), subject
+    assert "praho-panel-probe.conf" in sh(container, "git -C /etc show --name-only --format= HEAD").split()
+    assert sh(container, "git -C /etc status --porcelain") == ""
+
+    # A PRAHO run in progress holds the recording back, so the run's half-applied changes are never labelled as
+    # Virtualmin's. The deferred claim is recorded once the run has closed.
+    sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit before virtualmin_harden.yml open1")
+    sh(container, "echo 'run change' >> /etc/praho-panel-probe.conf")
+    hook(container, "MODIFY_DOMAIN", "example.com")
+    lines = settled(container, 2)
+    assert lines[-1].endswith("result=deferred"), lines[-1]
+    assert subjects(container)[0] == subject
+    sh(container, "/usr/local/sbin/praho-etckeeper-commit --explicit after virtualmin_harden.yml open1")
+    assert subjects(container)[0] == "praho: virtualmin_harden.yml open1"
+    sh(container, "echo 'written by Virtualmin' > /etc/praho-panel-late.conf")
+    # The timer queues a deferred claim again after five minutes: age the claim instead of waiting.
+    sh(container, "touch -d '10 minutes ago' /var/lib/praho-etckeeper/panel/deferred/*")
+    sh(container, "systemctl start praho-etckeeper-panel.service")
+    lines = settled(container, 3)
+    assert lines[-1].endswith("result=committed"), lines[-1]
+    changed = sh(container, "git -C /etc show --name-only --format= HEAD").split()
+    assert "praho-panel-late.conf" in changed and "praho-panel-probe.conf" not in changed, changed
+
+    # A burst of separate hooks never trips a start limit: every one is recorded, oldest first, and the unit is not
+    # left failed.
+    for number in range(1, 9):
+        sh(container, f"echo {number} > /etc/praho-burst-{number}.conf")
+        hook(container, "CREATE_DOMAIN", f"burst{number}.example")
+    lines = settled(container, 11)
+    assert len(lines) == 11
+    assert all(line.split("result=")[1] in {"committed", "clean"} for line in lines[-8:]), lines
+    assert sh(container, "systemctl is-failed praho-etckeeper-panel.service", check=False).strip() != "failed"
+    assert sh(container, "git -C /etc status --porcelain") == ""
+    queue = "/var/lib/praho-etckeeper/panel"
+    assert sh(container, f"find {queue}/pending {queue}/processing {queue}/deferred {queue}/failed -mindepth 1") == ""
+
+    # The operator's previous hook runs before the change is queued: a hook that writes in two steps lands whole in
+    # the panel commit, never split across two labels.
+    sh(container, "mkdir -p /var/lib/praho/usage")
+    sh(
+        container,
+        "printf '%s' 'echo one > /etc/praho-two-step.conf; sleep 3; echo two >> /etc/praho-two-step.conf'"
+        " > /var/lib/praho/usage/previous-hook",
+    )
+    hook(container, "MODIFY_DOMAIN", "two-step.example")
+    settled(container, 12)
+    assert subjects(container)[0].startswith("virtualmin: after modify-domain two-step.example "), subjects(container)[:2]
+    assert sh(container, "git -C /etc show HEAD:praho-two-step.conf") == "one\ntwo\n"
+    assert sh(container, "git -C /etc status --porcelain") == ""
+    assert sh(container, "find /var/lib/praho-etckeeper/panel -perm /077") == ""

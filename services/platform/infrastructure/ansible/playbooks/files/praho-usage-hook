@@ -8,7 +8,25 @@ fi
 if [ -x /usr/local/libexec/praho-tenant-policy ] && ! /usr/bin/perl /usr/local/libexec/praho-tenant-policy mark-dirty; then
     printf '%s\n' 'PRAHO tenant repair could not be queued' >&2
 fi
+status=0
 if [ -s /var/lib/praho/usage/previous-hook ]; then
-    previous_hook=$(cat /var/lib/praho/usage/previous-hook)
-    /bin/sh -c "$previous_hook"
+    # A previous hook that cannot be read fails the dispatcher, as it always did, and runs nothing half read.
+    if previous_hook=$(cat /var/lib/praho/usage/previous-hook); then
+        /bin/sh -c "$previous_hook" || status=$?
+    else
+        status=$?
+    fi
 fi
+# /etc history (ADR-0077): only record which panel change ran, once the previous hook has made its own changes; a root
+# path unit commits it as soon as it is queued.
+if [ -d /var/lib/praho-etckeeper/panel/pending ] && ! (
+    umask 077
+    stamp=$(date +%s) && [ -n "$stamp" ] &&
+        printf '%s\n%s\n' "${VIRTUALSERVER_ACTION:-}" "${VIRTUALSERVER_DOM:-}" >"/var/lib/praho-etckeeper/panel/incoming.$$" &&
+        mv -f "/var/lib/praho-etckeeper/panel/incoming.$$" "/var/lib/praho-etckeeper/panel/pending/$stamp-$$"
+); then
+    rm -f "/var/lib/praho-etckeeper/panel/incoming.$$" 2>/dev/null || :
+    printf '%s\n' 'PRAHO /etc history commit could not be queued' >&2 || :
+fi
+# The previous hook's result is the dispatcher's.
+exit "$status"

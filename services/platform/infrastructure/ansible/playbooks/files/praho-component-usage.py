@@ -19,9 +19,10 @@ from types import TracebackType
 from uuid import UUID
 
 METADATA_SHA256 = "e83a8dd5d4bdc9b30e81a498eb1f98c9c84965b89750c6faba160e60c2534901"
-WRAPPER_SHA256 = "b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc"
-# The dispatcher before the tenant baseline (ADR-0078) queued usage repairs identically; nodes not yet
-# re-hardened still run it, and their usage writes stay qualified.
+WRAPPER_SHA256 = "ec032e01f602dee46a6d6ff763d93d106bff8975a810784169be65833f71477b"
+# The dispatchers before the /etc history line (ADR-0077) and before the tenant baseline (ADR-0078) queued usage
+# repairs identically; nodes not yet re-hardened still run them, and their usage writes stay qualified.
+TENANT_BASELINE_WRAPPER_SHA256 = "b8039ccd39e3dc431dd8f3285aa9c4664506816cdc3e19e76a06844cf9e88bcc"
 PREVIOUS_WRAPPER_SHA256 = "008d8f3108ceb0b1f1ad33ad1a10b61cadee0ddec8044984ff498a56440145d0"
 COLLECTOR_SHA256 = "9d11f39f2db9e7d01e6193f675ec356492f92a3ad4c33dc651569f68cadc7398"
 HOOK = "/usr/local/libexec/praho-usage-hook"
@@ -99,7 +100,9 @@ class UsageWriterGuard:
         self.config = root / "etc/webmin/virtual-server/config"
         self.programs = {
             root / "usr/local/libexec/praho-usage-metadata.pl": frozenset({METADATA_SHA256}),
-            root / "usr/local/libexec/praho-usage-hook": frozenset({WRAPPER_SHA256, PREVIOUS_WRAPPER_SHA256}),
+            root / "usr/local/libexec/praho-usage-hook": frozenset(
+                {WRAPPER_SHA256, TENANT_BASELINE_WRAPPER_SHA256, PREVIOUS_WRAPPER_SHA256}
+            ),
             root / "usr/local/libexec/praho_usage.py": frozenset({COLLECTOR_SHA256}),
         }
         self.installed = False

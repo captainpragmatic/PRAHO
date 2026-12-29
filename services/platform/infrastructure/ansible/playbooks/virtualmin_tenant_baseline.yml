@@ -5,6 +5,9 @@
 # An imported node may never have run virtualmin.yml; the dispatcher that queues tenant repairs comes from here too.
 - name: Install and verify the usage dispatcher
   ansible.builtin.import_tasks: virtualmin_usage_tasks.yml
+  vars:
+    # The dispatcher and the tenant baseline program that pins it are installed together, in this run.
+    praho_usage_dispatcher_with_tenant_policy: true
 
 - name: Create the private tenant baseline state
   ansible.builtin.file:

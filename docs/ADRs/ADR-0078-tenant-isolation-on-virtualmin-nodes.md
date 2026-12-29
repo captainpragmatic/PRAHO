@@ -45,7 +45,9 @@ changes, so a one-time hardening run decays.
 - `mark-dirty` only records an account id.
 
 Virtualmin's `post_command` dispatcher (`praho-usage-hook`, extended, never replaced) calls `mark-dirty` on every
-native change. A systemd path unit converges dirty accounts within seconds. A 15-minute timer re-queues failed accounts
+native change. It also queues one /etc history marker for the etckeeper role (ADR-0077 §7). Both lines only record and
+return. The tenant program pins the dispatcher's bytes, so a new dispatcher ships only through the tenant baseline,
+with the program that pins it. A standalone usage run keeps a tenant node's installed dispatcher. A systemd path unit converges dirty accounts within seconds. A 15-minute timer re-queues failed accounts
 and accounts whose logs Apache or logrotate recreated, since those fire no event. Failures are durable state, never
 silent drift.
 

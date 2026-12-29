@@ -74,12 +74,22 @@ class HardeningCheckModeAttributionTests(SimpleTestCase):
         message = self.report["ansible.builtin.debug"]["msg"]
         self.assertTrue(message.startswith("Drift attribution: "))
         self.assertEqual(
-            render(message, etc_drift_attribution={"stdout": "since x: a.conf (uncommitted)\n"}),
+            render(message, etc_drift_attribution={"stdout": "since x: a.conf (uncommitted)\n", "rc": 0}),
             "Drift attribution: since x: a.conf (uncommitted)",
         )
         self.assertEqual(render(message), "Drift attribution: unavailable")
-        # A failed or timed-out explainer leaves empty output, or none.
-        for failed in ({"stdout": "", "rc": 1}, {"msg": "The task exceeded the timeout", "failed": True}):
+        # Only a run that returned 0 printed attribution. Over SSH the script's stderr arrives in its stdout, so a
+        # crash, a timeout or a lost connection may leave output that is not attribution.
+        failures = (
+            {"stdout": "", "rc": 1},
+            {"stdout": "Traceback (most recent call last):\n  File \"explain.py\"\n", "rc": 1},
+            {"stdout": "since x: a.conf", "msg": "The task exceeded the timeout", "failed": True},
+            {"stdout": "since x: a.conf", "rc": 0, "failed": True},
+            {"stdout": "since x: a.conf", "rc": 0, "msg": "Failed to connect", "unreachable": True},
+            {"stdout": "since x: a.conf"},
+            {"stdout": "   \n", "rc": 0},
+        )
+        for failed in failures:
             with self.subTest(failed=failed):
                 self.assertEqual(render(message, etc_drift_attribution=failed), "Drift attribution: unavailable")
 

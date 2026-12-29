@@ -1,0 +1,95 @@
+---
+# The Virtualmin post-change commit (#777, ADR-0077). Virtualmin waits for its post-change dispatcher
+# (praho-usage-hook), which only drops a marker in panel/pending and returns. This root unit then records each marker
+# as one commit through `praho-etckeeper-commit panel`, under the recording lock the PRAHO run brackets use. It takes
+# no Virtualmin lock. It idles on a host with no Virtualmin dispatcher. main.yml imports this file, and
+# virtualmin_harden.yml imports it where this role is installed, so one re-harden ships the runner with the
+# dispatcher. Nothing here touches the dispatcher or Virtualmin's hook configuration.
+
+- name: Install the etckeeper recording helper the panel runner calls
+  ansible.builtin.copy:
+    src: praho-etckeeper-commit
+    dest: /usr/local/sbin/praho-etckeeper-commit
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Create the panel recording queue
+  ansible.builtin.file:
+    path: "/var/lib/praho-etckeeper/panel{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop: ["", /pending, /processing, /deferred, /failed, /done]
+
+- name: Install the panel recording runner
+  ansible.builtin.copy:
+    src: praho-etckeeper-panel.py
+    dest: /usr/local/sbin/praho-etckeeper-panel
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the panel recording service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-etckeeper-panel.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Record Virtualmin post-change hooks in the /etc history
+      # A burst of separate hooks must never trip a start limit and leave the queue without a consumer.
+      StartLimitIntervalSec=0
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/python3 /usr/local/sbin/praho-etckeeper-panel
+      TimeoutStartSec=300
+      UMask=0077
+      Nice=10
+  register: etckeeper_panel_service
+
+- name: Install the panel recording trigger
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-etckeeper-panel.path
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Record the Virtualmin post-change hooks the dispatcher queued
+      [Path]
+      DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/pending
+      # A claim an interrupted run left behind is redone after a restart.
+      DirectoryNotEmpty=/var/lib/praho-etckeeper/panel/processing
+      [Install]
+      WantedBy=paths.target
+  register: etckeeper_panel_path
+
+# The same service every five minutes: it queues deferred recordings again, and drains the queue even if the trigger
+# has stopped.
+- name: Install the panel recording timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/praho-etckeeper-panel.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Retry deferred Virtualmin post-change recordings every five minutes
+      [Timer]
+      OnBootSec=5min
+      OnUnitActiveSec=5min
+      [Install]
+      WantedBy=timers.target
+  register: etckeeper_panel_timer
+
+- name: Run the panel recording trigger and timer
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: "{{ etckeeper_panel_service.changed or etckeeper_panel_path.changed or etckeeper_panel_timer.changed }}"
+  loop: [praho-etckeeper-panel.path, praho-etckeeper-panel.timer]
+  when: not ansible_check_mode
