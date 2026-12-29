@@ -494,8 +494,11 @@ def settle(base: int, releases: int, release: str) -> None:
     link, legacy = f".collections-{release}", f"legacy-{release}"
     try:
         committed = os.readlink("collections", dir_fd=base) == f"releases/{release}"
-    except OSError:  # missing, or #927's real directory
-        committed = False
+    except OSError as error:
+        if error.errno not in {errno.ENOENT, errno.EINVAL}:  # unreadable: whether it committed is unknown
+            print(f"⚠️ [Ansible] {link} and release {release} kept: collections unreadable ({error})", file=sys.stderr)
+            return
+        committed = False  # missing, or #927's real directory
     if committed:
         with contextlib.suppress(OSError):
             if stat.S_ISDIR(os.stat(link, dir_fd=base, follow_symlinks=False).st_mode):

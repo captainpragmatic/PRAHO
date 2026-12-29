@@ -5,6 +5,7 @@ The program runs here as the test user, who stands in for root: the published tr
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -245,14 +246,22 @@ class Proxy:
 def interrupt(step: str, module: object, monkeypatch: pytest.MonkeyPatch) -> None:
     """Raise KeyboardInterrupt at one step around activation, the way a signal could land there."""
 
+    committed = []
+
     def rename(source: str, target: str, **descriptors: int) -> None:
         if step == "before the link" and target == "collections":
             raise KeyboardInterrupt
         os.rename(source, target, **descriptors)
-        if (step == "after the link" and target == "collections") or (
+        committed.append(target == "collections")
+        if (step.startswith("after the link") and target == "collections") or (
             step == "between the legacy renames" and source == "collections"
         ):
             raise KeyboardInterrupt
+
+    def readlink(path: str, **descriptors: int) -> str:
+        if step == "after the link, unreadable" and any(committed):  # the cleanup cannot tell what committed
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return os.readlink(path, **descriptors)
 
     def exchanged(base: int, first: str, second: str) -> bool:
         swap(base, first, second)
@@ -261,7 +270,7 @@ def interrupt(step: str, module: object, monkeypatch: pytest.MonkeyPatch) -> Non
     def rmtree(*_arguments: object, **_descriptors: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(module, "os", Proxy(os, rename=rename))
+    monkeypatch.setattr(module, "os", Proxy(os, rename=rename, readlink=readlink))
     if step == "after the exchange":
         monkeypatch.setattr(module, "exchange", exchanged)
     elif step == "between the legacy renames":
@@ -272,8 +281,8 @@ def interrupt(step: str, module: object, monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.parametrize(
     ("step", "lands_on"),
-    [("before the link", "old"), ("after the link", "new"), ("during the prune", "new"),
-     ("between the legacy renames", "old"), ("after the exchange", "new")],
+    [("before the link", "old"), ("after the link", "new"), ("after the link, unreadable", "new"),
+     ("during the prune", "new"), ("between the legacy renames", "old"), ("after the exchange", "new")],
 )  # fmt: skip
 def test_an_interrupt_around_activation_leaves_a_complete_runtime_active(
     host: Host, step: str, lands_on: str, monkeypatch: pytest.MonkeyPatch
