@@ -232,6 +232,82 @@ def test_a_publish_moves_the_real_directory_an_earlier_release_installed_into_re
     assert (host.base / f"releases/legacy-{release}/ansible_collections/community/general/MANIFEST.json").is_file()
 
 
+class Proxy:
+    """The program's view of a module, with some functions replaced."""
+
+    def __init__(self, real: object, **replaced: object) -> None:
+        self.__dict__.update(replaced, _real=real)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._real, name)
+
+
+def interrupt(step: str, module: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise KeyboardInterrupt at one step around activation, the way a signal could land there."""
+
+    def rename(source: str, target: str, **descriptors: int) -> None:
+        if step == "before the link" and target == "collections":
+            raise KeyboardInterrupt
+        os.rename(source, target, **descriptors)
+        if (step == "after the link" and target == "collections") or (
+            step == "between the legacy renames" and source == "collections"
+        ):
+            raise KeyboardInterrupt
+
+    def exchanged(base: int, first: str, second: str) -> bool:
+        swap(base, first, second)
+        raise KeyboardInterrupt
+
+    def rmtree(*_arguments: object, **_descriptors: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "os", Proxy(os, rename=rename))
+    if step == "after the exchange":
+        monkeypatch.setattr(module, "exchange", exchanged)
+    elif step == "between the legacy renames":
+        monkeypatch.setattr(module, "exchange", lambda *_arguments: False)
+    elif step == "during the prune":
+        monkeypatch.setattr(module, "shutil", Proxy(shutil, rmtree=rmtree))
+
+
+@pytest.mark.parametrize(
+    ("step", "lands_on"),
+    [("before the link", "old"), ("after the link", "new"), ("during the prune", "new"),
+     ("between the legacy renames", "old"), ("after the exchange", "new")],
+)  # fmt: skip
+def test_an_interrupt_around_activation_leaves_a_complete_runtime_active(
+    host: Host, step: str, lands_on: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Whatever the moment, collections names a whole, valid runtime: the one before, or the new one, never neither.
+    if "legacy" in step or "exchange" in step:  # #927's real directory, valid as it stands
+        shutil.copytree(host.staging, host.base / "collections/ansible_collections")
+        (host.base / "collections").chmod(0o755)
+        old = "directory"
+    else:
+        host.publish()
+        if step == "during the prune":
+            host.publish()  # an older release for the prune to reach
+        old = host.active()
+    before = host.releases() if (host.base / "releases").is_dir() else set()
+    module = load()
+    interrupt(step, module, monkeypatch)
+    umask = os.umask(0o022)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            module.publish(str(host.base), str(host.staging), PINS)  # type: ignore[attr-defined]
+    finally:
+        os.umask(umask)
+    new = host.releases() - before - {name for name in host.releases() if name.startswith("legacy-")}
+    active = host.active() if (host.base / "collections").is_symlink() else "directory"
+    if lands_on == "old":
+        assert active == old
+        assert new == set(), "the new release is removed"
+    else:
+        assert [active] == [f"releases/{name}" for name in new]
+    assert host.run("check").returncode == 0, host.run("check").stdout
+    assert not list(host.base.glob(".collections-*")), "no temporary name is left behind"
+
+
 @pytest.mark.parametrize(("limit", "value"), [("bytes", 10), ("entries", 10), ("depth", 1), ("path", 20)])
 def test_a_staging_tree_past_the_copy_budget_is_refused_and_the_active_runtime_kept(
     host: Host, limit: str, value: int, monkeypatch: pytest.MonkeyPatch

@@ -457,7 +457,8 @@ def exchange(base: int, first: str, second: str) -> bool:
 def activate(base: int, release: str) -> str | None:
     """Point BASE/collections at the release in one step; return the release it showed before, if any.
 
-    Once the link is in place nothing raises: the caller removes the new release on an exception.
+    On any exception, an interrupt included, the caller's settle() decides from the link itself whether this
+    committed, so nothing here undoes its own steps.
     """
     link = f".collections-{release}"
     os.symlink(f"releases/{release}", link, dir_fd=base)
@@ -465,7 +466,7 @@ def activate(base: int, release: str) -> str | None:
         info: os.stat_result | None = os.stat("collections", dir_fd=base, follow_symlinks=False)
     except FileNotFoundError:
         info = None
-    previous, moved = None, False
+    previous = None
     if info is not None and stat.S_ISLNK(info.st_mode):
         match = RELEASE.match(os.readlink("collections", dir_fd=base))
         previous = match[1] if match else None
@@ -479,15 +480,36 @@ def activate(base: int, release: str) -> str | None:
                 return None
             return previous
         os.rename("collections", f"releases/{previous}", src_dir_fd=base, dst_dir_fd=base)  # a moment without one
-        moved = True
-    try:
-        os.rename(link, "collections", src_dir_fd=base, dst_dir_fd=base)
-    except BaseException:
-        if moved:
-            os.rename(f"releases/{previous}", "collections", src_dir_fd=base, dst_dir_fd=base)
-        os.unlink(link, dir_fd=base)
-        raise
+    os.rename(link, "collections", src_dir_fd=base, dst_dir_fd=base)
     return previous
+
+
+def settle(base: int, releases: int, release: str) -> None:
+    """After a failed or interrupted publish, leave BASE/collections naming a whole runtime.
+
+    When the link already names the new release, activation committed: keep it, and file #927's directory if an
+    exchange left it under the temporary name. Otherwise put #927's directory back if it was moved out, drop the
+    temporary link and remove the new release.
+    """
+    link, legacy = f".collections-{release}", f"legacy-{release}"
+    try:
+        committed = os.readlink("collections", dir_fd=base) == f"releases/{release}"
+    except OSError:  # missing, or #927's real directory
+        committed = False
+    if committed:
+        with contextlib.suppress(OSError):
+            if stat.S_ISDIR(os.stat(link, dir_fd=base, follow_symlinks=False).st_mode):
+                os.rename(link, f"releases/{legacy}", src_dir_fd=base, dst_dir_fd=base)
+        return
+    with contextlib.suppress(FileNotFoundError):
+        os.stat("collections", dir_fd=base, follow_symlinks=False)
+        legacy = ""  # collections is still there: nothing was moved out
+    if legacy:
+        with contextlib.suppress(FileNotFoundError):
+            os.rename(f"releases/{legacy}", "collections", src_dir_fd=base, dst_dir_fd=base)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(link, dir_fd=base)
+    shutil.rmtree(release, dir_fd=releases)
 
 
 def publish(path: str, staging: str, pins: dict[str, str]) -> dict[str, object]:
@@ -503,8 +525,8 @@ def publish(path: str, staging: str, pins: dict[str, str]) -> dict[str, object]:
         build(releases, release, source, pins, {"base": path, "staging": staging})
         os.sync()  # the content is on disk before any reader can reach it through the link
         previous = activate(base, release)
-    except BaseException:
-        shutil.rmtree(release, dir_fd=releases)
+    except BaseException:  # an interrupt takes this path too
+        settle(base, releases, release)
         raise
     finally:
         os.close(source)
