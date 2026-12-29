@@ -23,13 +23,14 @@
         mode: '0644'
       loop: "{{ (['hold-platform', 'hold-workers'] if inventory_hostname in groups.praho_platform else []) + (['hold-portal', 'hold-callbacks'] if inventory_hostname in groups.praho_portal else []) }}"
       register: native_reasserted
-    # service_facts lists .service units only, never timers: ask systemd for both unit files. A unit that is not
-    # installed prints nothing, and its exit status of 1 is not a failure.
+    # service_facts lists .service units only, never timers: ask systemd for both unit files. Units that are not
+    # installed print nothing and exit 1; anything on stderr (no bus, no systemd) fails rather than holds nothing.
     - name: Discover the units failure recovery holds
       command: systemctl list-unit-files --no-legend --no-pager praho-qcluster.service praho-backup.timer
       register: native_recovery_services
       changed_when: false
-      failed_when: native_recovery_services.rc | default(0) not in [0, 1]
+      failed_when: >-
+        native_recovery_services.rc | default(0) not in [0, 1] or native_recovery_services.stderr | default('') | length > 0
     - name: Keep business workers and backup scheduling disabled
       systemd:
         name: "{{ item }}"

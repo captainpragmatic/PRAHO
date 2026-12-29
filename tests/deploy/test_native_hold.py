@@ -48,6 +48,20 @@ def test_recovery_disables_every_installed_unit_the_timer_included(present: list
         assert rendered is (unit in present), unit
 
 
+@pytest.mark.parametrize(
+    ("rc", "stderr", "fails"),
+    [(0, "", False), (1, "", False), (1, "Failed to connect to bus: No such file or directory", True), (4, "", True)],
+)
+def test_recovery_fails_when_systemd_cannot_say_which_units_are_installed(rc: int, stderr: str, *, fails: bool) -> None:
+    # No unit files listed exits 1 with nothing on stderr; a broken systemctl must not read as nothing to hold.
+    discover = tasks()[DISCOVER]
+    variables = {"native_recovery_services": {"rc": rc, "stderr": stderr}}
+    rendered = Templar(loader=DataLoader(), variables=variables).template(
+        trust_as_template("{{ " + discover["failed_when"] + " }}")
+    )
+    assert rendered is fails
+
+
 def test_an_unreachable_host_still_fails_recovery_loudly() -> None:
     # The play tolerates an unreachable host only to report it: the closing assert reads the discovery's result.
     found = tasks()
