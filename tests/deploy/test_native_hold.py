@@ -48,14 +48,23 @@ def test_recovery_disables_every_installed_unit_the_timer_included(present: list
         assert rendered is (unit in present), unit
 
 
+RAN = {"stdout": "", "stdout_lines": [], "end": "2026-12-29 23:50:00.000000"}
+
+
 @pytest.mark.parametrize(
-    ("rc", "stderr", "fails"),
-    [(0, "", False), (1, "", False), (1, "Failed to connect to bus: No such file or directory", True), (4, "", True)],
+    ("result", "fails"),
+    [
+        ({**RAN, "rc": 0, "stderr": ""}, False),
+        ({**RAN, "rc": 1, "stderr": ""}, False),  # no unit file matched
+        ({**RAN, "rc": 1, "stderr": "Failed to connect to bus: No such file or directory"}, True),
+        ({**RAN, "rc": 4, "stderr": ""}, True),
+        ({"failed": True, "rc": 1, "module_stderr": "Traceback", "msg": "MODULE FAILURE"}, True),  # never ran
+    ],
 )
-def test_recovery_fails_when_systemd_cannot_say_which_units_are_installed(rc: int, stderr: str, *, fails: bool) -> None:
-    # No unit files listed exits 1 with nothing on stderr; a broken systemctl must not read as nothing to hold.
+def test_recovery_fails_when_systemd_cannot_say_which_units_are_installed(result: dict[str, Any], *, fails: bool) -> None:
+    # No unit files listed exits 1 with nothing on stderr; a broken systemctl or module must not read as nothing held.
     discover = tasks()[DISCOVER]
-    variables = {"native_recovery_services": {"rc": rc, "stderr": stderr}}
+    variables = {"native_recovery_services": result}
     rendered = Templar(loader=DataLoader(), variables=variables).template(
         trust_as_template("{{ " + discover["failed_when"] + " }}")
     )
@@ -63,12 +72,16 @@ def test_recovery_fails_when_systemd_cannot_say_which_units_are_installed(rc: in
 
 
 def test_an_unreachable_host_still_fails_recovery_loudly() -> None:
-    # The play tolerates an unreachable host only to report it: the closing assert reads the discovery's result.
+    # The play tolerates an unreachable host only to report it: SSH lost during discovery or while stopping and
+    # disabling the units must fail the closing assert and suppress the "held" report.
     found = tasks()
-    assert found[DISCOVER]["register"] == "native_recovery_services"
-    assert "not (native_recovery_services.unreachable | default(false))" in found[
-        "Refuse to claim recovery of an unreachable origin"
-    ]["assert"]["that"]
+    assert (found[DISCOVER]["register"], found[DISABLE]["register"]) == ("native_recovery_services", "native_recovery_held")
+    report = found["Report failure recovery state without configuration values"]["when"]
+    refuse = found["Refuse to claim recovery of an unreachable origin"]["assert"]["that"]
+    for name in ("native_reasserted", "native_recovery_services", "native_recovery_held"):
+        assert f"not ({name}.unreachable | default(false))" in refuse, name
+        variables = {name: {"unreachable": True}}
+        assert Templar(loader=DataLoader(), variables=variables).template(trust_as_template("{{ " + report + " }}")) is False
 
 
 def docker(*args: str, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:

@@ -24,13 +24,15 @@
       loop: "{{ (['hold-platform', 'hold-workers'] if inventory_hostname in groups.praho_platform else []) + (['hold-portal', 'hold-callbacks'] if inventory_hostname in groups.praho_portal else []) }}"
       register: native_reasserted
     # service_facts lists .service units only, never timers: ask systemd for both unit files. Units that are not
-    # installed print nothing and exit 1; anything on stderr (no bus, no systemd) fails rather than holds nothing.
+    # installed print nothing and exit 1. Only a command that ran (it has an end) and wrote nothing to stderr counts:
+    # no bus, no systemd or a failed module fails rather than holds nothing.
     - name: Discover the units failure recovery holds
       command: systemctl list-unit-files --no-legend --no-pager praho-qcluster.service praho-backup.timer
       register: native_recovery_services
       changed_when: false
       failed_when: >-
-        native_recovery_services.rc | default(0) not in [0, 1] or native_recovery_services.stderr | default('') | length > 0
+        native_recovery_services.end is not defined or native_recovery_services.rc | default(-1) not in [0, 1]
+        or native_recovery_services.stderr | default('missing') | length > 0
     - name: Keep business workers and backup scheduling disabled
       systemd:
         name: "{{ item }}"
@@ -38,6 +40,7 @@
         enabled: false
       loop: [praho-qcluster.service, praho-backup.timer]
       when: item in native_recovery_services.stdout_lines | default([]) | map('split') | map('first')
+      register: native_recovery_held
     - name: Report the reachable checkout SHA for recovery
       command: "git -C {{ project_root }}/src rev-parse HEAD"
       become_user: "{{ project_user }}"
@@ -45,7 +48,9 @@
       register: native_failure_sha
       failed_when: false
     - name: Report failure recovery state without configuration values
-      when: not (native_reasserted.unreachable | default(false)) and not (native_recovery_services.unreachable | default(false))
+      when: >-
+        not (native_reasserted.unreachable | default(false)) and not (native_recovery_services.unreachable | default(false))
+        and not (native_recovery_held.unreachable | default(false))
       debug:
         msg: "{{ inventory_hostname }} release={{ native_failure_sha.stdout | default('unavailable', true) }}; ingress and workers held"
     - name: Refuse to claim recovery of an unreachable origin
@@ -53,4 +58,5 @@
         that:
           - not (native_reasserted.unreachable | default(false))
           - not (native_recovery_services.unreachable | default(false))
+          - not (native_recovery_held.unreachable | default(false))
         fail_msg: "SSH unavailable: maintenance and worker hold recovery is unverified; inspect this host through console access."
