@@ -9,9 +9,8 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from apps.common.types import Ok
-
 from apps.audit.models import AuditEvent
+from apps.common.types import Ok
 from apps.provisioning import sftp_allowlist, sftp_push
 from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
 from apps.users.models import User
