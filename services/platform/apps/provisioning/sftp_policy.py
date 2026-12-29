@@ -31,6 +31,7 @@ UNITS_TAG = "PRAHO_SFTP_UNITS"
 LISTENER_TAG = "PRAHO_SFTP_LISTENER"
 STATE_TAG = "PRAHO_SFTP_STATE"
 KEY_TAG = "PRAHO_SFTP_KEY"
+LEFTOVER_TAG = "PRAHO_SFTP_LEFTOVER"
 LOADED_TAG = "PRAHO_SFTP_LOADED"
 # The include exists in its canonical form and equals the applied state, the live sets equal its union, and
 # nothing is drifted or half-applied.
@@ -234,7 +235,11 @@ def verify_sftp_node(
     reported = any(line == NODE_TAG or line.startswith(("PRAHO_SFTP_", ERROR_TAG)) for line in services)
     if not has_customer_sftp(policy_version):
         if reported:
-            _fail("customer SFTP artefacts on a profile without customer SFTP")
+            left = [name for row in _rows(services, LEFTOVER_TAG) if isinstance(row, list) for name in row]
+            _fail(
+                "customer SFTP artefacts on a profile without customer SFTP"
+                + (": " + ", ".join(map(str, left)) if left else "")
+            )
         return
     if _rows(services, ERROR_TAG):
         _fail("the node could not report its customer SFTP state")

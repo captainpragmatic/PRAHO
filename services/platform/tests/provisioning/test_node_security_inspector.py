@@ -158,7 +158,12 @@ class InspectorTests(TestCase):
                 with (
                     patch.object(self.module.shutil, "which", return_value="/usr/sbin/ufw"),
                     patch.object(self.module, "command", side_effect=command),
-                    patch.object(self.module, "Path", side_effect=hooks.__getitem__),
+                    # Any other path (the customer SFTP files every profile checks for) is absent.
+                    patch.object(
+                        self.module,
+                        "Path",
+                        side_effect=lambda name, hooks=hooks: hooks.get(name) or Mock(exists=lambda: False),
+                    ),
                     patch.object(self.module.os, "access", side_effect=access),
                     patch.object(self.module, "forwarding_flags", return_value={"ipv4": 0, "ipv6": {"all": 0}}),
                     patch.object(self.module, "versions", return_value={"webmin": "2.690", "virtualmin": "8.3.0"}),
@@ -500,10 +505,57 @@ class SftpInspectorTests(TestCase):
         self.assertFalse(any("203.0.113.0" in row for row in rows))
         self.assertFalse(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
 
-    def test_another_profile_reports_the_same_table_as_unclassified_native_rows(self):
+    def test_another_profile_reports_a_leftover_table_for_the_judge_to_refuse(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
         rows = self.rows(self.module.TENANT_PROFILE)
-        self.assertFalse(any(row.startswith("PRAHO_SFTP_NFT") for row in rows))
-        self.assertTrue(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+        self.assertEqual(len([row for row in rows if row.startswith("PRAHO_SFTP_NFT ")]), 3)
+        self.assertFalse(any("203.0.113.0" in row for row in rows))  # its members never enter evidence
+        self.assertFalse(any(row.startswith("PRAHO_NETWORK_NATIVE") and "praho_sftp" in row for row in rows))
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_network(rows, self.module.TENANT_PROFILE, required=False)
+        self.assertIn("without customer SFTP", str(refused.exception))
+
+    def test_every_profile_reports_its_sftp_state_so_leftovers_are_refused(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import node_security_profiles as profiles  # noqa: PLC0415
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        def command(argv, timeout=20):
+            if argv[0] == "perl":
+                return "[]"
+            if argv[:2] == ["virtualmin", "list-features"]:
+                return json.dumps({"data": []})
+            return ""
+
+        # A leftover helper or include without the rest is a partial installation: it reports an error row.
+        leftover = ['PRAHO_SFTP_ERROR {"status":"unreviewed"}']
+        for profile in sorted(self.module.PROFILES):
+            for reported in ([], leftover):
+                with (
+                    self.subTest(profile=profile, leftover=bool(reported)),
+                    patch.object(self.module, "Path", side_effect=lambda name: SimpleNamespace(exists=lambda: False)),
+                    patch.object(self.module, "inspect_sftp", return_value=reported) as sftp,
+                    patch.object(self.module, "inspect_tenant", return_value=[]),
+                    patch.object(self.module, "inspect_crowdsec", return_value=[]),
+                    patch.object(self.module, "inspect_ssh", return_value=[]),
+                    patch.object(self.module, "inspect_firewall", return_value=[]),
+                    patch.object(self.module, "versions", return_value={}),
+                    patch.object(self.module, "command", side_effect=command),
+                ):
+                    services = self.module.inspect("a" * 64, profile, "b" * 64, "c" * 64)["services"]
+                    sftp.assert_called_once_with(full=profiles.has_customer_sftp(profile))
+                    self.assertEqual(leftover[0] in services, bool(reported))
+                    if not reported:
+                        sftp_policy.verify_sftp_node(services, profile, required=False)  # a clean node passes
+                        continue
+                    expected = "could not report" if profiles.has_customer_sftp(profile) else "without customer SFTP"
+                    with self.assertRaises(ValidationError) as refused:
+                        sftp_policy.verify_sftp_node(services, profile, required=False)
+                    self.assertIn(expected, str(refused.exception))
 
     def test_nothing_installed_is_a_clean_absence(self):
         with patch.object(self.module.Path, "exists", return_value=False):
@@ -566,6 +618,46 @@ class SftpInspectorTests(TestCase):
         for record in ("ExecReload=garbage", "ExecReload=" + shown("x", check).split("=", 1)[1] + " " + shown("x", test).split("=", 1)[1]):
             with self.subTest(record=record[:40]):
                 self.assertNotEqual(listener_with(*releases["24.04"], record)["exec"], clean["exec"])
+
+    def test_a_profile_without_customer_sftp_reports_only_which_leftovers_exist(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+
+        # A leftover listener configuration may name customers (an explicit AllowUsers line); nothing of it is read.
+        present = {"/etc/ssh/sshd_config_sftp", "/usr/local/sbin/praho-sftp-allow"}
+        with (
+            patch.object(self.module.Path, "exists", lambda path: str(path) in present),
+            patch.object(self.module, "command", side_effect=AssertionError("nothing runs on a leftover")),
+            patch.object(self.module, "_root_file", side_effect=AssertionError("nothing is read on a leftover")),
+        ):
+            rows = self.module.inspect_sftp(full=False)
+        self.assertEqual(rows, ["PRAHO_SFTP_V1", 'PRAHO_SFTP_LEFTOVER ["/etc/ssh/sshd_config_sftp","/usr/local/sbin/praho-sftp-allow"]'])
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_node(rows, self.module.TENANT_PROFILE, required=False)
+        self.assertIn("without customer SFTP: /etc/ssh/sshd_config_sftp, /usr/local/sbin/praho-sftp-allow", str(refused.exception))
+
+    def test_unreviewed_listener_principals_leave_the_node_only_as_digests(self):
+        config = (
+            Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho-sshd-config-sftp"
+        ).read_bytes() + b"AllowUsers alice@203.0.113.0/24\nDenyUsers bob\n"
+        shown = (
+            "port 2222\nallowusers praho-sftp-nobody@127.0.0.255/32\nallowusers alice@203.0.113.0/24\n"
+            "denyusers root\ndenyusers praho-*\ndenyusers bob\n"
+        )
+        with (
+            patch.object(self.module, "_root_file", return_value=config),
+            patch.object(self.module, "command", return_value=shown),
+            patch.object(self.module.Path, "mkdir"),
+            patch.object(self.module.Path, "write_text"),
+        ):
+            projection = self.module._sftp_static_projection()
+        self.assertNotIn("alice", json.dumps(projection))
+        self.assertNotIn("203.0.113.0", json.dumps(projection))
+        self.assertNotIn("bob", json.dumps(projection))
+        self.assertEqual(projection["allowusers"][0], "praho-sftp-nobody@127.0.0.255/32")
+        self.assertEqual(projection["denyusers"][:2], ["root", "praho-*"])
+        self.assertEqual(len(projection["allowusers"]) + len(projection["denyusers"]), 5)
 
     def test_inspection_runs_only_read_only_tools_never_the_installed_helper(self):
         config = (

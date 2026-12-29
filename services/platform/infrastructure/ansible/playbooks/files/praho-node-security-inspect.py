@@ -232,7 +232,8 @@ def inspect(
             + inspect_ssh(profile)
             + (inspect_crowdsec(helper_sha256, lock_sha256) if profile in CROWDSEC_PROFILES else [])
             + (inspect_tenant() if profile in TENANT_PROFILES else [])
-            + (inspect_sftp() if profile in SFTP_PROFILES else [])
+            # Every profile: customer SFTP left on a node without it is judged, not overlooked.
+            + inspect_sftp(full=profile in SFTP_PROFILES)
         ),
         "firewall": inspect_firewall(profile),
         "proposed_changes": proposed,
@@ -306,6 +307,8 @@ SFTP_SSHD_KEYS = (
 )
 
 
+# The reviewed listener principals; any other AllowUsers or DenyUsers value leaves the node only as a digest.
+SFTP_PRINCIPALS = frozenset({"praho-sftp-nobody@127.0.0.255/32", "root", "praho-*"})
 SFTP_INCLUDE_DIRECTIVE = "Include /var/lib/praho/sftp/allow-users.conf"
 SFTP_STATE = Path("/var/lib/praho/sftp")
 SFTP_INCLUDE_LINE = re.compile(r"AllowUsers [a-z0-9_][a-z0-9_-]{0,31}@[0-9a-f.:]{2,39}/[0-9]{1,3}")
@@ -334,7 +337,10 @@ def _sftp_static_projection() -> dict[str, object]:
         for line in command(["/usr/sbin/sshd", "-T", "-f", str(copy)]).splitlines():
             key, _, value = line.partition(" ")
             if key in SFTP_SSHD_KEYS:
-                projection.setdefault(key, []).append(" ".join(value.split()))  # 9.6 pads some values
+                value = " ".join(value.split())  # 9.6 pads some values
+                if key in {"allowusers", "denyusers"} and value not in SFTP_PRINCIPALS:
+                    value = "sha256:" + hashlib.sha256(value.encode()).hexdigest()  # may name a customer
+                projection.setdefault(key, []).append(value)
         return dict(projection)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -519,14 +525,19 @@ def _sftp_loaded_unit(unit: str) -> dict[str, object]:
     return loaded
 
 
-def inspect_sftp() -> list[str]:
+def inspect_sftp(*, full: bool = True) -> list[str]:
     """Customer SFTP (#787): bounded rows of static facts and verdicts; never an allowlist entry or a username.
 
-    Nothing installed is a clean absence (no rows). Nothing on the node is executed but sshd -T, systemctl and nft.
+    Nothing installed is a clean absence (no rows). It runs on every profile; on one without customer SFTP (not
+    `full`) a leftover is reported only by which managed paths exist, and nothing of it is read or run. Nothing on
+    the node is executed but sshd -T, systemctl and nft.
     """
     managed = [*SFTP_FILES, *(str(SFTP_STATE / name) for name in SFTP_RUNTIME), "/etc/praho-sftp/policy.json"]
-    if not any(Path(name).exists() for name in managed):
+    present = sorted(name for name in managed if Path(name).exists())
+    if not present:
         return []  # a fresh node; any leftover file is a partial installation and is judged in full
+    if not full:
+        return ["PRAHO_SFTP_V1", _network_row("PRAHO_SFTP_LEFTOVER", present)]
     try:
         units = {}
         for unit in SFTP_UNITS:
@@ -1173,7 +1184,7 @@ def inspect_network(native: dict | None, profile: str = BASE_PROFILE) -> list[st
             rows += [f"PRAHO_{family}_NAT_BEGIN", *saved, f"PRAHO_{family}_NAT_END"]
         rows.append(_network_row("PRAHO_XTABLES_BACKEND", backends))
         for entry in native["nftables"]:
-            if profile in SFTP_PROFILES and len(entry) == 1:
+            if len(entry) == 1:  # on every profile, so a leftover table is judged and its members never reported
                 kind, value = next(iter(entry.items()))
                 if (
                     isinstance(value, dict)
