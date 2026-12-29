@@ -970,8 +970,41 @@ def check() -> int:
     return 1
 
 
+def _unexpired(accounts: dict[str, Any], now: float) -> dict[str, Any]:
+    return {
+        user: {**entry, "networks": [n for n in entry["networks"] if n["expires_at"] > now]}
+        for user, entry in accounts.items()
+    }
+
+
+def _owed(*records: dict[str, Any]) -> dict[str, list[int]]:
+    """Cleanup records merged: every uid any of them owes, per user (an earlier record kept one uid per user)."""
+    merged: dict[str, set[int]] = {}
+    for record in records:
+        for user, uids in record.items():
+            merged.setdefault(user, set()).update(int(uid) for uid in (uids if isinstance(uids, list) else [uids]))
+    return {user: sorted(uids) for user, uids in sorted(merged.items())}
+
+
+def _confirmed_stopped() -> bool:
+    try:
+        return listener_stopped()
+    except (OSError, subprocess.SubprocessError):
+        return False  # an unanswered query is no stop
+
+
 def boot() -> int:
-    """Before the listener starts: the table, then the last applied sets, expired networks already gone."""
+    """Load the table, then the last applied sets with expired networks gone, and end what that took away.
+
+    At boot the listener has not started, and a restart of this unit restarts the listener too (Requires=). Run under
+    a listener systemd does not confirm stopped, boot never assumes no session exists:
+
+    - one snapshot is recorded before anything is published or can fail: the applied list without expired networks,
+      and every cleanup owed (a pending cleanup's users, an unpromoted transition's, the expired networks' owners);
+    - if that took anything away, the running sshd may still serve the wider list, so boot stops it (confirmed) and
+      records drift, as the minute check does; only a Platform push starts it again;
+    - then the owed sessions are ended. A cleanup it cannot finish stays recorded and the unit fails.
+    """
     if TABLE_FILE.is_file() and run([command("nft"), "-f", str(TABLE_FILE)]).returncode:
         print("praho-sftp-allow: table_load_failed", file=sys.stderr)
         return 1
@@ -979,21 +1012,32 @@ def boot() -> int:
         with locked():
             pending = load(PENDING)
             current = applied_state()
-            now = time.time()
-            accounts = {
-                user: {**entry, "networks": [n for n in entry["networks"] if n["expires_at"] > now]}
-                for user, entry in current["accounts"].items()
+            published = _unexpired(current["accounts"], time.time())
+            expired = {
+                user: _identities(user, current["accounts"][user])
+                for user in published
+                if published[user] != current["accounts"][user]
             }
-            # The listener has not started yet, so no session can exist: undo the pending transition by loading the applied state.
+            users = _owed(
+                current.get("cleanup_users", {}) if current.get("cleanup") == "pending" else {},
+                (pending or {}).get("cleanup_users", {}),
+                expired,
+            )
+            state = {
+                **current,
+                "accounts": published,
+                "cleanup": "pending" if users else "done",
+                "cleanup_users": users,
+            }
+            if state != current:
+                write_atomic(APPLIED, canonical(state))
             # Its configuration is the unit's own start check, not the table's: a drifted one must not block the table.
-            apply_live(accounts, listener=False, validate=False)
-            if pending is not None:
-                PENDING.unlink()
-            if accounts != current["accounts"]:
-                write_atomic(
-                    APPLIED, canonical({**current, "accounts": accounts, "cleanup": "done", "cleanup_users": {}})
-                )
-    except (RefusedError, UncertainError, OSError) as error:
+            apply_live(published, listener=False, validate=False)
+            PENDING.unlink(missing_ok=True)  # its sets are undone and its users recorded above
+            if (pending is not None or expired) and not _confirmed_stopped():
+                hold_listener(["boot_took_access_away"])
+            cleanup(state, preauth=True)
+    except (RefusedError, UncertainError, OSError, subprocess.SubprocessError, ValueError) as error:
         print(f"praho-sftp-allow: boot {error}", file=sys.stderr)
         return 1
     return 0

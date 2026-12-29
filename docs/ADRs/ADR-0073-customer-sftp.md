@@ -83,7 +83,12 @@ The allowlist exists twice, built by one root helper from one applied state:
 
 The table loads at boot (`praho-sftp-firewall.service`) before UFW restores its rules and before the listener can
 start. During hardening it loads before the host firewall converges, and the firewall adds its 2222 allowance (on a v4
-node only) once the helper confirms the loaded table is exactly the reviewed one with the applied members.
+node only) once the helper confirms the loaded table is exactly the reviewed one with the applied members. Hardening
+restarts that unit when the table changes, and systemd restarts the listener with it (`Requires=`). Boot still never
+assumes the listener is down. It first records the applied list without expired networks, together with every cleanup
+it owes (a pending cleanup, an unpromoted transition, the owners of expired networks), and only then publishes that
+list. If that took access away and systemd does not confirm the listener is stopped, boot stops it and records drift,
+as the minute check does; Platform's next push starts it again. Then it ends the owed sessions.
 
 ### 4. The helper and its pinned key
 

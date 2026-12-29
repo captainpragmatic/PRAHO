@@ -534,6 +534,164 @@ class SessionTests(HelperTestCase):
         self.assertFalse((self.node.root / "proc/502").exists())
 
 
+class BootUnderARunningListenerTests(HelperTestCase):
+    """`boot` may run under a live listener (run by hand, or with systemd not answering); a restart of its unit restarts
+    the listener too. It may not assume that no session exists (#787 gate review)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.node.table()
+        self.a = self.node.owner("ab", 1001, "11")
+        self.b = self.node.owner("abc", 1002, "12")
+        self.node.daemon(500)
+        self.node.process(500, 1, 0)
+        self.node.process(501, 500, 0)  # A's connection
+        self.node.process(502, 501, 1001)
+        self.node.process(511, 500, 0)  # B's connection
+        self.node.process(512, 511, 1002)
+        self.helper.TABLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.helper.TABLE_FILE.write_text("table inet praho_sftp {}\n")
+
+    def at(self, when: int) -> Any:
+        clock = type("Clock", (), {"time": staticmethod(lambda: when), "sleep": staticmethod(lambda _: None)})
+        return patch.object(self.helper, "time", clock)
+
+    def boot_at(self, when: int) -> int:
+        with self.at(when):
+            return self.helper.main(["praho-sftp-allow", "boot"])
+
+    def alive(self, pid: int) -> bool:
+        return (self.node.root / "proc" / str(pid)).exists()
+
+    def applied(self) -> dict[str, Any]:
+        return json.loads(self.helper.APPLIED.read_text())
+
+    def held(self) -> bool:
+        """Stopped by boot, with the drift recorded so that only a push starts it again."""
+        drift = self.node.root / "var/lib/praho/sftp/drift"
+        return not (self.node.root / "unit-active").exists() and drift.exists() and "boot" in drift.read_text()
+
+    def granted(self, *, a_expiring: bool) -> None:
+        a_networks = [network("86.120.14.7/32", NOW + 30), network("86.120.15.0/24")] if a_expiring else [network("86.120.15.0/24")]
+        self.push(1, {**self.a, "networks": a_networks}, {**self.b, "networks": [network("86.120.16.0/24")]})
+        with patch.object(self.helper, "cleanup"):  # B's revocation is applied, its cleanup interrupted
+            self.push(2, {**self.a, "networks": a_networks}, {**self.b, "networks": []})
+        self.assertEqual(self.applied()["cleanup"], "pending")
+        self.assertTrue(self.alive(512))
+
+    def test_a_pending_cleanup_survives_a_boot_with_the_listener_running_and_its_session_ends(self) -> None:
+        self.node.policy(listener=True)
+        self.granted(a_expiring=True)
+        self.assertTrue((self.node.root / "unit-active").exists())
+        self.assertEqual(self.boot_at(NOW + 60), 0)
+        self.assertTrue(self.held(), "sshd may still serve the wider list it was started with")
+        self.assertFalse(self.alive(512), "the revoked account's live session must end")
+        self.assertFalse(self.alive(502), "the account whose network expired loses its sessions")
+        applied = self.applied()
+        self.assertEqual((applied["cleanup"], applied["cleanup_users"]), ("done", {"ab": [1001], "abc": [1002]}))
+        self.assertEqual([n["cidr"] for n in applied["accounts"]["ab"]["networks"]], ["86.120.15.0/24"])
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])
+        self.assertEqual(self.node.include(), "AllowUsers ab@86.120.15.0/24\n")
+        # Platform's next push starts it again.
+        with self.at(NOW + 60):
+            _, result = self.push(3, {**self.a, "networks": [network("86.120.15.0/24")]}, {**self.b, "networks": []})
+        self.assertEqual(result["listener"], "active")
+
+    def test_a_pending_transition_under_a_running_listener_is_undone_with_its_sessions_ended(self) -> None:
+        self.node.policy(listener=True)
+        self.push(1, {**self.a, "networks": []}, {**self.b, "networks": [network("86.120.16.0/24")]})
+        self.assertTrue((self.node.root / "unit-active").exists())
+        # A transition granting A was published, then the helper died before promotion.
+        self.helper.write_atomic(self.helper.PENDING, json.dumps({"generation": 2, "cleanup_users": {"ab": [1001]}}))
+        self.node.killed.clear()
+        self.assertEqual(self.boot_at(NOW), 0)
+        self.assertTrue(self.held())
+        self.assertFalse(self.alive(502))
+        self.assertFalse(self.helper.PENDING.exists())
+        self.assertEqual(self.applied()["cleanup"], "done")
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.16.0/24"])
+
+    def test_a_boot_that_takes_nothing_away_leaves_a_running_listener_alone(self) -> None:
+        self.node.policy(listener=True)
+        self.push(1, {**self.a, "networks": [network("86.120.15.0/24")]})
+        self.node.nft_state(allowed4=[], allowed6=[])  # what the table load leaves
+        self.assertEqual(self.boot_at(NOW), 0)
+        self.assertTrue((self.node.root / "unit-active").exists())
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])
+        self.assertTrue(self.alive(502))
+
+    def test_a_failed_cleanup_under_a_running_listener_stays_owed_and_never_republishes_an_expired_network(self) -> None:
+        self.node.policy(listener=True)
+        self.push(
+            1,
+            {**self.a, "networks": [network("86.120.14.7/32", NOW + 30), network("86.120.15.0/24")]},
+            {**self.b, "networks": [network("86.120.16.0/24")]},
+        )
+        self.assertTrue((self.node.root / "unit-active").exists())
+        self.helper.write_atomic(self.helper.PENDING, json.dumps({"generation": 2, "cleanup_users": {"abc": [1002]}}))
+        with patch("os.kill"):  # nothing dies, so every cleanup fails
+            for retry in ("boot", "check", "push"):
+                with self.subTest(retry=retry), self.at(NOW + 60):
+                    if retry == "boot":
+                        self.assertEqual(self.helper.main(["praho-sftp-allow", "boot"]), 1)
+                        self.assertTrue(self.held())
+                    elif retry == "check":
+                        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+                    else:
+                        code, _ = self.push(3, {**self.a, "networks": [network("86.120.15.0/24")]}, {**self.b, "networks": []})
+                        self.assertEqual(code, 75)
+                    self.assertNotIn("86.120.14.7/32", self.node.sets()["allowed4"])
+                    self.assertNotIn("86.120.14.7/32", self.node.include())
+                    applied = self.applied()
+                    self.assertEqual((applied["cleanup"], applied["cleanup_users"]), ("pending", {"ab": [1001], "abc": [1002]}))
+
+    def test_an_unanswered_listener_query_counts_as_running_and_the_sets_are_restored(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32", NOW + 30), network("86.120.15.0/24")]})
+        self.node.nft_state(allowed4=[], allowed6=[])
+        timeout = subprocess.TimeoutExpired(["systemctl"], 30)
+        with patch.object(self.helper, "listener_stopped", side_effect=timeout):
+            self.assertEqual(self.boot_at(NOW + 60), 1)  # the stop is not confirmed
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])
+        self.assertEqual(self.applied()["cleanup_users"], {"ab": [1001]})
+
+    def test_a_network_expiring_during_boot_is_recorded_as_it_was_published(self) -> None:
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32", NOW + 30), network("86.120.15.0/24")]})
+        clock = [NOW + 29]
+        publish = self.helper.apply_live
+
+        def expiring_meanwhile(*args: Any, **kwargs: Any) -> str:
+            clock[0] = NOW + 31
+            return publish(*args, **kwargs)
+
+        later = type("Clock", (), {"time": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda _: None)})
+        with patch.object(self.helper, "time", later), patch.object(self.helper, "apply_live", expiring_meanwhile):
+            self.assertEqual(self.helper.main(["praho-sftp-allow", "boot"]), 0)
+        applied = self.applied()
+        recorded = sorted(n["cidr"] for n in applied["accounts"]["ab"]["networks"])
+        self.assertEqual(recorded, ["86.120.14.7/32", "86.120.15.0/24"])  # left for the next check's transition
+        self.assertEqual(self.node.sets()["allowed4"], recorded)
+        self.assertEqual(self.node.include(), self.helper.include_text(applied["accounts"]))
+
+    def test_a_boot_with_the_listener_stopped_finishes_a_pending_cleanup_and_the_expired_users(self) -> None:
+        self.granted(a_expiring=True)  # the policy keeps the listener off
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.node.killed.clear()
+        self.assertEqual(self.boot_at(NOW + 60), 0)
+        self.assertFalse((self.node.root / "var/lib/praho/sftp/drift").exists())  # nothing to stop
+        self.assertEqual(sorted(self.node.killed), [501, 502, 511, 512])  # orphans left in the listener's cgroup
+        applied = self.applied()
+        self.assertEqual((applied["cleanup"], applied["cleanup_users"]), ("done", {"ab": [1001], "abc": [1002]}))
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])
+
+    def test_a_cleanup_a_boot_cannot_finish_stays_recorded(self) -> None:
+        self.granted(a_expiring=True)
+        with patch("os.kill"):  # nothing dies
+            self.assertEqual(self.boot_at(NOW + 60), 1)
+        applied = self.applied()
+        self.assertEqual((applied["cleanup"], applied["cleanup_users"]), ("pending", {"ab": [1001], "abc": [1002]}))
+        self.assertEqual(self.node.sets()["allowed4"], ["86.120.15.0/24"])  # the table is loaded all the same
+
+
 class ListenerAndCheckTests(HelperTestCase):
     def setUp(self) -> None:
         super().setUp()

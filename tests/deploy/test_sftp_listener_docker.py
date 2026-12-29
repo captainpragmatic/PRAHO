@@ -220,19 +220,24 @@ def test_a_lost_or_hand_edited_include_never_starts_the_listener(node: Node) -> 
         assert login(node, node.alice).returncode == 0
 
 
+def session_of(node: Node, who: Owner) -> subprocess.Popen[bytes]:
+    """A real password session over the listener that stays open until it is killed or ended on the node."""
+    return subprocess.Popen(  # noqa: S603 -- the docker CLI and fixed arguments
+        [
+            DOCKER, "exec", "-i", "-e", f"SSH_ASKPASS=/root/askpass-{who.user}", "-e", "SSH_ASKPASS_REQUIRE=force",
+            "-e", "DISPLAY=none", node.container, "setsid", "-w", "sftp", "-F", "/dev/null", "-P", "2222",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PubkeyAuthentication=no",
+            "-o", "PreferredAuthentications=password", f"{who.user}@{node.address}",
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def test_a_drift_stop_ends_established_sessions(node: Node) -> None:
     assert converge(node.container, listener=True).returncode == 0
     run(node, "systemctl", "stop", "praho-sftp-check.timer")
     assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "active"
-    session = subprocess.Popen(  # noqa: S603 -- the docker CLI and fixed arguments
-        [
-            DOCKER, "exec", "-i", "-e", "SSH_ASKPASS=/root/askpass-alice", "-e", "SSH_ASKPASS_REQUIRE=force",
-            "-e", "DISPLAY=none", node.container, "setsid", "-w", "sftp", "-F", "/dev/null", "-P", "2222",
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PubkeyAuthentication=no",
-            "-o", "PreferredAuthentications=password", f"alice@{node.address}",
-        ],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    session = session_of(node, node.alice)
     try:
         for _ in range(50):
             if run(node, "pgrep", "-u", "alice").stdout.strip():
@@ -242,6 +247,81 @@ def test_a_drift_stop_ends_established_sessions(node: Node) -> None:
         run(node, "chmod", "0755", "/home/bob")  # another tenant's home opened to everyone
         assert run(node, "/usr/local/sbin/praho-sftp-allow", "check").returncode == 1
         assert not run(node, "pgrep", "-u", "alice").stdout.strip(), "a session outlived the drift stop"
+    finally:
+        session.kill()
+        session.wait()
+
+
+def expiring_session(node: Node) -> tuple[subprocess.Popen[bytes], str]:
+    """Alice's live session on a network that has just expired, beside Bob's lasting grant on the same address."""
+    assert converge(node.container, listener=True).returncode == 0
+    run(node, "systemctl", "stop", "praho-sftp-check.timer")  # the expiry is left to the boot step under test
+    expires = int(run(node, "date", "+%s").stdout) + 20
+    granted = apply(
+        node, 1, node.alice.account(f"{node.address}/32", expires_at=expires), node.bob.account(f"{node.address}/32")
+    )
+    assert granted["listener"] == "active"
+    session = session_of(node, node.alice)
+    try:
+        for _ in range(50):
+            if run(node, "pgrep", "-u", "alice").stdout.strip():
+                break
+            run(node, "sleep", "0.2")
+        assert run(node, "pgrep", "-u", "alice").stdout.strip(), "the session never started"
+        while int(run(node, "date", "+%s").stdout) <= expires:
+            run(node, "sleep", "1")
+        return session, main_pid(node)
+    except BaseException:
+        session.kill()
+        session.wait()
+        raise
+
+
+def main_pid(node: Node) -> str:
+    return run(node, "systemctl", "show", "--property=MainPID", "--value", "sshd-sftp.service").stdout.strip()
+
+
+def assert_only_the_expired_grant_is_gone(node: Node) -> dict[str, object]:
+    assert not run(node, "pgrep", "-u", "alice").stdout.strip(), "a session outlived its expired network"
+    applied = json.loads(run(node, "cat", "/var/lib/praho/sftp/applied.json").stdout)
+    assert applied["accounts"]["alice"]["networks"] == []
+    assert applied["cleanup"] == "done"
+    assert run(node, "systemctl", "is-active", "sshd-sftp.service").stdout.strip() == "active"
+    assert login(node, node.bob).returncode == 0
+    assert login(node, node.alice).returncode != 0
+    return applied
+
+
+def test_a_firewall_restart_restarts_the_listener_so_its_sessions_end_with_it(node: Node) -> None:
+    # Hardening restarts the firewall unit when table.nft changes. The listener Requires= it, so systemd restarts the
+    # listener too (KillMode=control-group ends every session) and boot runs with it stopped.
+    session, before = expiring_session(node)
+    try:
+        restart = run(node, "systemctl", "restart", "praho-sftp-firewall.service")
+        assert restart.returncode == 0, restart.stderr
+        assert main_pid(node) != before, "the listener kept running through the firewall unit's restart"
+        assert_only_the_expired_grant_is_gone(node)
+    finally:
+        session.kill()
+        session.wait()
+
+
+def test_a_boot_under_a_live_listener_stops_it_and_ends_the_session_its_expiry_took_away(node: Node) -> None:
+    # The boot step run while the listener serves: sshd may still hold the wider list, so boot stops it (confirmed),
+    # records the drift and ends the expired owner's session; Platform's next push starts it again.
+    session, _ = expiring_session(node)
+    try:
+        booted = run(node, "/usr/local/sbin/praho-sftp-allow", "boot")
+        assert booted.returncode == 0, booted.stderr
+        assert run(node, "systemctl", "is-active", "sshd-sftp.service").stdout.strip() != "active"
+        assert "boot" in run(node, "cat", "/var/lib/praho/sftp/drift").stdout
+        assert not run(node, "pgrep", "-u", "alice").stdout.strip(), "a session outlived its expired network"
+        applied = json.loads(run(node, "cat", "/var/lib/praho/sftp/applied.json").stdout)
+        assert applied["accounts"]["alice"]["networks"] == []
+        assert (applied["cleanup"], applied["cleanup_users"]) == ("done", {"alice": [node.alice.uid]})
+        assert apply(node, 2, node.alice.account(), node.bob.account(f"{node.address}/32"))["listener"] == "active"
+        assert login(node, node.bob).returncode == 0
+        assert login(node, node.alice).returncode != 0
     finally:
         session.kill()
         session.wait()
