@@ -64,7 +64,7 @@ The history is as sensitive as `/etc` itself.
 
 ```
 praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
-praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>
+praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>
 ```
 
 The argv contract is append-only: new flags must be optional, and the helper ignores an unknown leading `--option`
@@ -120,9 +120,10 @@ that queue exists, and never waits (ADR-0077 §7).
 - **Journalled before done:** the record reads `<time> <result> unjournalled` until the event's line is in
   `panel-journal`, then `<time> <result>`. Only that whole second form retires a claim: an empty or cut-short record
   counts as unjournalled, and the helper stops before it would install one. A failed append is an error: the claim is
-  deferred, and the retry journals the stored outcome as `captured` without reading the tree again. A claim a day old
-  with a record or a trailer is retired from any queue, without calling the helper; if its line never got written,
-  only the runner's log names it.
+  deferred, and the retry (`--recorded`) journals the stored outcome as `captured`. It never reads the tree or
+  commits, and fails for a later retry if the record is gone. That retry runs whatever the claim's age, since it
+  commits nothing. A claim a day old without a record never calls the helper: its trailer among the last 50 commits
+  retires it, and otherwise it moves to `failed`.
 - **Never held up:** the runner stops a slow helper after 270 seconds (SIGTERM to its process group, then SIGKILL),
   keeps the claim, and starts no claim after 180 seconds.
 

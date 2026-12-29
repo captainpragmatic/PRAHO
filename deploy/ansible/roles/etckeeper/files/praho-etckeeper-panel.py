@@ -146,11 +146,12 @@ def stop(process: subprocess.Popen[str]) -> None:
             pipe.close()
 
 
-def record(name: str) -> str:
-    """One helper call for one claimed event; its result word, or "error"."""
+def record(name: str, *, journal_only: bool = False) -> str:
+    """One helper call for one claimed event; its result word, or "error". With journal_only (an unjournalled record
+    exists) the helper only journals the event: it never reads the tree or commits."""
     action, domain = read_marker(PROCESSING / name)
     process = subprocess.Popen(  # noqa: S603 -- the fixed root-owned helper, validated arguments by position
-        [HELPER, "panel", action, domain, name, epoch_of(name)],
+        [HELPER, *(["--recorded"] if journal_only else []), "panel", action, domain, name, epoch_of(name)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -206,7 +207,8 @@ def recorded(name: str) -> bool | None:
 
 
 def expired(name: str, now: float) -> bool:
-    """A claim not recorded within a day never calls the helper: it would label today's changes with an old hook."""
+    """A claim a day old without a completion record never calls the helper: it would label today's changes with an
+    old hook. One with an unjournalled record still does: the helper only journals it from the record."""
     return now - int(epoch_of(name)) > GIVE_UP_AFTER
 
 
@@ -232,10 +234,10 @@ def committed_events() -> frozenset[str]:
 
 
 def retire_expired(name: str, queue: Path, events: frozenset[str] | None = None) -> None:
-    """A claim a day old never calls the helper. Its record or its trailer (a helper stopped after its commit, before
-    its record) says whether it was recorded; an unjournalled one keeps no journal line, and this log names it.
-    A sweep of many such claims passes the trailers it read once."""
-    if recorded(name) is not None or name in (committed_events() if events is None else events):
+    """A claim a day old without a completion record (checked by the caller) never calls the helper. Its trailer (a
+    helper stopped after its commit, before its record) says whether it was recorded. A sweep of many such claims
+    passes the trailers it read once."""
+    if name in (committed_events() if events is None else events):
         log(f"{name} captured")
         retire(name, queue)
     else:
@@ -262,12 +264,14 @@ def handle(name: str) -> None:
         log(f"{name} was already recorded; claim retired")
         retire(name)
         return
-    # Pending and processing claims too: the units may have been stopped, or the host off, for more than a day.
-    if expired(name, time.time()):
+    # Pending and processing claims too: the units may have been stopped, or the host off, for more than a day. With an
+    # unjournalled record the helper is called whatever the age: it journals the event from the record, reads no tree
+    # and commits nothing.
+    if done is None and expired(name, time.time()):
         retire_expired(name, PROCESSING)
         return
     try:
-        result = record(name)
+        result = record(name, journal_only=done is False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         log(f"{name} error: {error}")
         result = "error"
@@ -285,7 +289,13 @@ def requeue_deferred(now: float) -> None:
     for name in markers(DEFERRED):
         path = DEFERRED / name
         try:
-            if expired(name, now):
+            # A claim a day old is settled here by its record, read once: journalled, it is retired; without one, its
+            # trailer decides. With an unjournalled record it waits for its retry like any other claim.
+            done = recorded(name) if expired(name, now) else False
+            if done:
+                log(f"{name} was already recorded; claim retired")
+                retire(name, DEFERRED)
+            elif done is None:
                 if events is None:
                     events = committed_events()
                 retire_expired(name, DEFERRED, events)

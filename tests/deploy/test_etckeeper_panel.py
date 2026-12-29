@@ -264,29 +264,139 @@ def test_a_journal_trim_that_fails_after_the_line_was_written_never_journals_the
 
 
 @pytest.mark.parametrize("directory", ["processing", "deferred"])
-@pytest.mark.parametrize("evidence", ["unjournalled record", "trailer"])
-def test_a_claim_a_day_old_that_was_recorded_is_retired_from_any_queue_state(
-    panel: Panel, tmp_path: Path, directory: str, evidence: str
+def test_a_claim_a_day_old_whose_commit_is_found_by_its_trailer_is_retired_without_the_helper(
+    panel: Panel, tmp_path: Path, directory: str
 ) -> None:
-    # Its journal line kept failing for a day: the claim is retired, never failed, and never calls the helper.
+    # No completion record (the helper stopped after its commit): an old claim never calls the helper.
     called = tmp_path / "helper-called"
     refusing = tmp_path / "refusing-helper"
     refusing.write_text(f"#!/bin/sh\ntouch {called}\nexit 1\n")
     refusing.chmod(0o755)
     name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
-    if evidence == "trailer":
-        (panel.node.etc / "virtualmin.conf").write_text("recorded\n")
-        git(panel.node.etc, "add", "-A")
-        git(panel.node.etc, "commit", "-q", "-m", "virtualmin: after create-domain example.com", "-m", f"PRAHO-Panel-Event: {name}")
-    else:
-        (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    (panel.node.etc / "virtualmin.conf").write_text("recorded\n")
+    git(panel.node.etc, "add", "-A")
+    git(panel.node.etc, "commit", "-q", "-m", "virtualmin: after create-domain example.com", "-m", f"PRAHO-Panel-Event: {name}")
     head = git(panel.node.etc, "rev-parse", "HEAD")
     (panel.node.etc / "apache2.conf").write_text("written today\n")
     assert f"{name} captured" in panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(refusing)).stdout
-    assert not called.exists(), "a claim a day old never calls the helper"
+    assert not called.exists(), "a claim a day old without a record never calls the helper"
     assert not (panel.node.state / "panel-journal").exists()
     assert panel.entries("failed") == panel.entries(directory) == panel.entries("done") == []
     assert git(panel.node.etc, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("directory", ["processing", "deferred"])
+def test_a_claim_a_day_old_with_an_unjournalled_record_is_still_journalled_once(panel: Panel, directory: str) -> None:
+    # Its journal append failed just before the claim turned a day old. The helper journals it from the record and
+    # reads no tree, so today's edit is never committed under the old hook.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    if directory == "deferred":
+        old = time.time() - 301
+        os.utime(panel.queue / "deferred" / name, (old, old))
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} captured" in panel.run().stdout
+    lines = panel.node.panel_journal()
+    assert [line.split()[3] for line in lines] == [name]
+    assert lines[0].endswith("result=captured")
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+    assert panel.entries("failed") == panel.entries(directory) == panel.entries("done") == panel.entries("pending") == []
+
+
+def test_a_journal_only_call_never_commits_even_when_its_record_is_gone(panel: Panel) -> None:
+    # The runner saw an unjournalled record; if the helper then cannot find it, it fails for a retry, never commits.
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    event, when = f"{int(time.time()) - 86401}-4242", str(int(time.time()) - 86401)
+    result = execute([SH, str(HELPER), "--recorded", "panel", "CREATE_DOMAIN", "example.com", event, when], env=panel.node.env)
+    assert result.returncode != 0
+    assert "no completion record" in result.stderr
+    assert panel.subjects() == ["Initial commit"]
+    assert not (panel.node.state / "panel-journal").exists()
+
+
+@pytest.mark.parametrize("age", [0, 86401])
+def test_the_runner_asks_only_for_a_journal_line_when_the_record_is_unjournalled(
+    panel: Panel, tmp_path: Path, age: int
+) -> None:
+    seen = tmp_path / "argv"
+    stub = tmp_path / "recording-helper"
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {seen}\necho "praho-etckeeper: captured panel virtualmin $5 head=x"\n')
+    stub.chmod(0o755)
+    # A day-old claim too: only the flag keeps a failed record check in the helper from reaching the tree.
+    name = panel.drop(epoch=int(time.time()) - age, directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z clean unjournalled\n")
+    assert f"{name} captured" in panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub)).stdout
+    assert seen.read_text().split("\n")[:2] == ["--recorded", "panel"]
+    # A claim without a record is recorded as usual.
+    fresh = panel.drop(pid=7)
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub))
+    assert seen.read_text().split("\n")[:2] == ["panel", "CREATE_DOMAIN"]
+    assert fresh not in panel.entries("pending")
+
+
+def test_the_expiry_decision_reads_no_record_of_its_own(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = load_runner(panel, monkeypatch)
+    expired_claim = panel.drop(epoch=int(time.time()) - 86401, pid=1, directory="processing")
+    healthy = panel.drop(pid=2)
+    looked_up: list[str] = []
+
+    def once(name: str) -> None:
+        if name in looked_up:
+            pytest.fail(f"the record of {name} was read twice")
+        looked_up.append(name)
+
+    monkeypatch.setattr(runner, "recorded", once)
+    monkeypatch.setattr(runner, "committed_events", frozenset)
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "committed")
+    assert runner.main() == 0
+    assert panel.entries("failed") == [expired_claim]
+    assert healthy not in panel.entries("pending") + panel.entries("processing")
+
+
+def test_a_day_old_deferred_claim_with_a_journalled_record_is_retired_by_the_sweep_alone(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its journal line is in (a trim failed after it). One read of the record retires it: a second read that failed
+    # would have sent it to the helper, and journalled it again.
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="deferred")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    real, reads = runner.recorded, []
+
+    def read_once(claim: str) -> bool | None:
+        if claim in reads:
+            pytest.fail(f"the record of {claim} was read twice")
+        reads.append(claim)
+        return real(claim)
+
+    monkeypatch.setattr(runner, "recorded", read_once)
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("the helper ran for a journalled record"))
+    assert runner.main() == 0
+    assert panel.entries("deferred") == panel.entries("pending") == panel.entries("done") == panel.entries("failed") == []
+
+
+def test_a_sweep_keeps_a_deferred_claim_whose_record_cannot_be_checked_and_goes_on(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    epoch = int(time.time()) - 86401
+    stuck = panel.drop(epoch=epoch, pid=1, directory="deferred")
+    unrecorded = panel.drop(epoch=epoch, pid=2, directory="deferred")
+    real_lstat = os.lstat
+
+    def failing_lstat(path, *arguments, **options):
+        if Path(path) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_lstat(path, *arguments, **options)
+
+    monkeypatch.setattr(runner.os, "lstat", failing_lstat)
+    monkeypatch.setattr(runner, "committed_events", frozenset)
+    runner.requeue_deferred(time.time())
+    assert panel.entries("deferred") == [stuck]
+    assert panel.entries("failed") == [unrecorded]
 
 
 @pytest.mark.parametrize("directory", ["pending", "processing", "deferred"])
@@ -474,7 +584,7 @@ def test_no_pending_claim_starts_once_a_slow_scan_has_used_up_the_start_window(
         return names
 
     monkeypatch.setattr(runner, "markers", slow_scan)
-    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("a claim started after the start window"))
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("a claim started after the start window"))
     assert runner.main() == 0
     assert panel.entries("pending") == [name]
 
@@ -493,7 +603,7 @@ def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel
         raise SystemExit("killed")
 
     monkeypatch.setattr(runner.os, "replace", killed_after_the_move)
-    monkeypatch.setattr(runner, "record", lambda _name: "deferred")
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "deferred")
     with pytest.raises(SystemExit):
         runner.handle(name)
     assert time.time() - (panel.queue / "deferred" / name).stat().st_mtime < 60
@@ -551,16 +661,18 @@ def test_a_completion_record_that_cannot_be_read_or_moved_aside_never_stops_the_
     # A record that cannot be read is never taken as journalled: the helper journals it from the record.
     assert runner.recorded(unreadable) is False
     # One that cannot be moved aside keeps only its own claim waiting.
-    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("the helper ran for an unchecked record"))
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("the helper ran for an unchecked record"))
     runner.handle(stuck)
     assert panel.entries("deferred") == [stuck]
 
 
+@pytest.mark.parametrize("age", [0, 86401])
 def test_a_completion_record_whose_metadata_cannot_be_read_never_fails_the_run(
-    panel: Panel, monkeypatch: pytest.MonkeyPatch
+    panel: Panel, monkeypatch: pytest.MonkeyPatch, age: int
 ) -> None:
     runner = load_runner(panel, monkeypatch)
-    stuck = panel.drop(pid=1, directory="processing")
+    # A day old too: the expiry decision reads no record of its own.
+    stuck = panel.drop(epoch=int(time.time()) - age, pid=1, directory="processing")
     (panel.queue / "done" / stuck).write_text("2026-12-26T10:00:00Z committed\n")
     healthy = panel.drop(pid=2)
     real_lstat = os.lstat
@@ -571,7 +683,7 @@ def test_a_completion_record_whose_metadata_cannot_be_read_never_fails_the_run(
         return real_lstat(path, *arguments, **options)
 
     monkeypatch.setattr(runner.os, "lstat", failing_lstat)
-    monkeypatch.setattr(runner, "record", lambda _name: "committed")
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "committed")
     # The record is checked by the claim, then again by the cleanup at the end of the run: neither stops it.
     assert runner.main() == 0
     assert panel.entries("deferred") == [stuck]

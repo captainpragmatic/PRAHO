@@ -264,7 +264,8 @@ else's label.
     open longer than six hours died, and holds nothing back. A deferred claim leaves the watched
     directories, and a five-minute timer queues it again. A claim not recorded within a day, whatever its queue
     state (the units stopped, the host off), moves to `panel/failed` without calling the helper: an old hook never
-    labels today's changes.
+    labels today's changes. A claim with an unjournalled record is not in that case: it was recorded, and only its
+    journal line is still owed.
   - The runner stops a slow helper itself after 270 seconds, inside the unit's 300-second timeout. It sends SIGTERM to
     the helper's whole process group first, then SIGKILL, and keeps the claim. It starts no claim after 180 seconds.
   - Anything in the queue that is not a regular file named like a marker is moved aside, and so is a completion
@@ -278,9 +279,10 @@ else's label.
   only a whole unmarked record retires a claim. An empty or cut-short record counts as unjournalled, and the helper
   stops before it would install one. A failed append is an error. The claim is deferred, and its retry journals
   the stored outcome as `captured` without reading the tree again, so a clean or raced event never labels a later
-  edit. The journals are trimmed after the record is final, so a failed trim never journals an event twice. A claim a
-  day old never calls the helper: with a record or its trailer it is retired from any queue, and only the runner's
-  log names an event whose line was never written.
+  edit. The runner passes `--recorded` for it: that call never reads the tree or commits, and fails for a later retry
+  if the record is gone. The journals are trimmed after the record is final, so a failed trim never journals an event twice. That
+  retry runs whatever the claim's age, since it reads no tree and commits nothing. A claim a day old without a
+  record never calls the helper: its trailer among the last 50 commits retires it, from any queue.
 - **Where it runs.** The role installs the runner, the queue (root, 0700) and the units, and idles on a host without
   the dispatcher. `virtualmin_harden.yml` imports these tasks on a node where the role is installed.
   - The tenant baseline installs the new dispatcher together with the tenant program that pins its bytes.

@@ -2,7 +2,7 @@
 # Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
 #
 #   praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
-#   praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>
+#   praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>
 #
 # --generated says the playbook made the id up (no praho_run_id was given); --explicit (the default) says it was given.
 # before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
@@ -20,7 +20,9 @@
 #            is "unknown". "captured" means this event was already recorded: its trailer is in a commit, or its
 #            completion record says so. Every result but "deferred" leaves a completion record,
 #            panel/done/<event id>, for the runner. It is marked "unjournalled" until the event's journal line is
-#            written: a failed append leaves it so, and the runner calls again to journal it.
+#            written: a failed append leaves it so, and the runner calls again to journal it. --recorded says the
+#            runner saw that record: the call only journals the event, never reads the tree or commits, and fails for
+#            a retry if the record is gone.
 #
 # Every call appends a boundary (HEAD and result) to the journal, committed or not, so a run's change set is
 # <before head>..<after head> even when apt hooks or the daily timer made the commits in between. Other open runs are
@@ -63,17 +65,19 @@ die() {
 # Leading options. The hook argv contract is append-only: new flags are optional, and an unknown one (from a newer
 # playbook than this helper) is ignored with a notice, never an abort.
 provenance=explicit
+journal_only=""
 while :; do
 	case "${1:-}" in
 	--generated) provenance=generated ;;
 	--explicit) provenance=explicit ;;
+	--recorded) journal_only=1 ;;
 	--?*) printf 'praho-etckeeper: ignoring unknown option %s\n' "$1" >&2 ;;
 	*) break ;;
 	esac
 	shift
 done
 if [ "${1:-}" = panel ]; then
-	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>"
+	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>"
 	mode=panel
 	playbook=virtualmin
 	journal_file=$STATE/panel-journal
@@ -402,7 +406,11 @@ baseline)
 panel)
 	# Recorded by an earlier call whose journal line was never written (the runner calls only then, or without a
 	# record): journal it now, and never commit for it again.
-	if [ -f "$STATE/panel/done/$run" ] || panel_captured; then
+	if [ -n "$journal_only" ]; then
+		# Whatever the claim's age: nothing here can read the tree or commit.
+		[ -f "$STATE/panel/done/$run" ] || die "no completion record for $run: nothing to journal, nothing committed"
+		result=captured
+	elif [ -f "$STATE/panel/done/$run" ] || panel_captured; then
 		result=captured
 	elif writer_busy || run_in_progress; then
 		result=deferred
