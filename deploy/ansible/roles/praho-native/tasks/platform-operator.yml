@@ -48,7 +48,15 @@
   become_user: "{{ project_user }}"
   register: release_collection_requirements
 
-# Parsed here on the controller: root gets JSON, never the release's YAML.
+# Parsed here on the controller: root gets JSON, never the release's YAML. A name pinned twice would collapse.
+- name: Refuse a release that pins a collection twice
+  assert:
+    that: release_pins | length == release_pins | unique | length
+    fail_msg: "The release's requirements.yml pins a collection more than once: {{ release_pins }}"
+  vars:
+    release_pins: >-
+      {{ (release_collection_requirements.content | b64decode | from_yaml).collections | map(attribute='name') | list }}
+
 - name: Note the release's collection pins
   set_fact:
     runtime_collection_pins: >-
@@ -82,6 +90,13 @@
         group: root
         mode: "0644"
       when: not release_collection_installer.stat.exists
+
+    # A fresh cache each rebuild: a damaged one the publisher refused is never offered again.
+    - name: Empty the project user's collection cache
+      file:
+        path: "{{ project_root }}/.cache/ansible-collections"
+        state: absent
+      become_user: "{{ project_user }}"
 
     # Galaxy first, else GitHub at the pinned release commits, and the cached versions checked either way.
     - name: Install the release's pins into the project user's collection cache

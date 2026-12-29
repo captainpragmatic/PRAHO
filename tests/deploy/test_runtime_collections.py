@@ -120,9 +120,21 @@ def damage(host: Host, how: str) -> None:
         (module.parent / "extra.py").chmod(0o644)
     elif how == "missing dependency":
         shutil.rmtree(tree / "ansible/mysql")
+    elif how == "unreadable":  # root could hash it, the services could not load it
+        module.chmod(0o600)
+    elif how == "unsearchable":
+        module.parent.chmod(0o700)
+    elif how == "writable collections":
+        tree.chmod(0o775)
+    elif how == "writable releases":
+        (host.base / "releases").chmod(0o777)
 
 
-@pytest.mark.parametrize("how", ["edited", "extra", "writable", "missing dependency"])
+@pytest.mark.parametrize(
+    "how",
+    ["edited", "extra", "writable", "missing dependency", "unreadable", "unsearchable", "writable collections",
+     "writable releases"],
+)  # fmt: skip
 def test_check_fails_on_a_damaged_runtime_a_different_pin_or_none_at_all(host: Host, how: str) -> None:
     assert host.run("check").returncode == 1  # nothing published yet
     host.publish()
@@ -191,15 +203,50 @@ def test_a_planted_or_wrong_staging_tree_is_refused_and_the_active_runtime_kept(
     assert host.run("check").returncode == 0
 
 
-def test_a_publish_moves_the_real_directory_an_earlier_release_installed_into_releases(host: Host) -> None:
+def swap(base: int, first: str, second: str) -> bool:
+    """renameat2(RENAME_EXCHANGE) where the test runs without it: the same end state."""
+    os.rename(second, ".swap", src_dir_fd=base, dst_dir_fd=base)
+    os.rename(first, second, src_dir_fd=base, dst_dir_fd=base)
+    os.rename(".swap", first, src_dir_fd=base, dst_dir_fd=base)
+    return True
+
+
+@pytest.mark.parametrize("exchange", ["system", "exchanged", "renamed"])
+def test_a_publish_moves_the_real_directory_an_earlier_release_installed_into_releases(
+    host: Host, exchange: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     legacy = host.base / "collections/ansible_collections"
     shutil.copytree(host.staging, legacy, symlinks=True)  # as ansible-galaxy installed it, links and all
     (host.base / "collections").chmod(0o755)
     assert host.run("check").returncode == 1
-    release = host.publish()
+    module = load()
+    if exchange != "system":  # the system's own: renameat2 on Linux, the two renames elsewhere
+        monkeypatch.setattr(module, "exchange", swap if exchange == "exchanged" else lambda *_arguments: False)
+    umask = os.umask(0o022)
+    try:
+        release = module.publish(str(host.base), str(host.staging), PINS)["published"]  # type: ignore[attr-defined]
+    finally:
+        os.umask(umask)
     assert host.active() == f"releases/{release}"
     assert host.releases() == {release, f"legacy-{release}"}
     assert (host.base / f"releases/legacy-{release}/ansible_collections/community/general/MANIFEST.json").is_file()
+
+
+@pytest.mark.parametrize("limit", ["bytes", "entries"])
+def test_a_staging_tree_past_the_copy_budget_is_refused_and_the_active_runtime_kept(
+    host: Host, limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = host.publish()
+    module = load()
+    monkeypatch.setitem(module.LIMITS, limit, 10)  # type: ignore[attr-defined]
+    umask = os.umask(0o022)
+    try:
+        with pytest.raises(module.RefusedError, match=f"exceed 10 {limit}"):  # type: ignore[attr-defined]
+            module.publish(str(host.base), str(host.staging), PINS)  # type: ignore[attr-defined]
+    finally:
+        os.umask(umask)
+    assert host.active() == f"releases/{release}"
+    assert host.releases() == {release}
 
 
 def test_only_the_active_release_and_the_one_before_it_are_kept(host: Host) -> None:
@@ -219,6 +266,7 @@ def load() -> object:
     spec = importlib.util.spec_from_file_location("runtime_collections", PROGRAM)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # a fresh copy each time: @dataclass resolves the class's module through here
     spec.loader.exec_module(module)
     return module
 

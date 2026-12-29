@@ -423,6 +423,27 @@ def test_root_gets_the_release_pins_as_json_parsed_on_the_controller() -> None:
         assert argv[argv.index("--base") + 1] == "/opt/praho-ansible"
 
 
+def test_every_rebuild_starts_from_an_empty_cache() -> None:
+    # The installer checks only that listed files exist, so a damaged cache it keeps would be refused on every retry.
+    tasks = operator_tasks()
+    empty = tasks["Empty the project user's collection cache"]
+    assert (empty["file"], empty["become_user"]) == ({"path": CACHE, "state": "absent"}, "{{ project_user }}")
+    names = [task["name"] for task in tasks["Rebuild the runtime collections from the release's pins"]["block"]]
+    assert names.index("Empty the project user's collection cache") == names.index(INSTALL) - 1
+
+
+@pytest.mark.parametrize(("names", "passes"), [(["a.b", "c.d"], True), (["a.b", "c.d", "a.b"], False)])
+def test_a_release_that_pins_a_collection_twice_is_refused(names: list[str], *, passes: bool) -> None:
+    # The pins reach root as a mapping, where a second entry would silently replace the first.
+    task = operator_tasks()["Refuse a release that pins a collection twice"]
+    names_yaml = yaml.safe_dump({"collections": [{"name": name, "version": "1.0.0"} for name in names]})
+    variables = {"release_collection_requirements": {"content": base64.b64encode(names_yaml.encode()).decode()}}
+    variables["release_pins"] = Templar(loader=DataLoader(), variables=variables).template(
+        trust_as_template(task["vars"]["release_pins"])
+    )
+    assert render("{{ " + task["assert"]["that"] + " }}", **variables) == str(passes)
+
+
 @pytest.mark.parametrize(("rc", "rebuilds", "fails"), [(0, False, False), (1, True, False), (2, False, True)])
 def test_a_runtime_that_holds_the_pins_skips_the_install_and_the_publish(rc: int, *, rebuilds: bool, fails: bool) -> None:
     # The check is offline and read-only, so an unchanged rerun needs neither Galaxy nor GitHub and changes nothing.
