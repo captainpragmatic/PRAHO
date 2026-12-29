@@ -12,6 +12,7 @@ import base64
 import json
 import secrets
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
@@ -277,6 +278,17 @@ def expiring_session(node: Node) -> tuple[subprocess.Popen[bytes], str]:
         raise
 
 
+def listener_settled(node: Node) -> str:
+    """The listener's state once its restart is over: `systemctl restart` of the table unit returns when that unit is
+    up, and systemd restarts the listener only after it (Requires=, After=)."""
+    for _ in range(60):
+        state = run(node, "systemctl", "show", "--property=ActiveState", "--value", "sshd-sftp.service").stdout.strip()
+        if state not in {"activating", "deactivating", "reloading"}:
+            return state
+        time.sleep(0.5)
+    raise AssertionError(f"the listener never settled after its restart: {state}")
+
+
 def main_pid(node: Node) -> str:
     return run(node, "systemctl", "show", "--property=MainPID", "--value", "sshd-sftp.service").stdout.strip()
 
@@ -299,6 +311,7 @@ def test_a_firewall_restart_restarts_the_listener_so_its_sessions_end_with_it(no
     try:
         restart = run(node, "systemctl", "restart", "praho-sftp-firewall.service")
         assert restart.returncode == 0, restart.stderr
+        assert listener_settled(node) == "active"
         assert main_pid(node) != before, "the listener kept running through the firewall unit's restart"
         assert_only_the_expired_grant_is_gone(node)
     finally:
@@ -389,6 +402,7 @@ def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(nod
     run(node, "nft", "flush", "set", "inet", "praho_sftp", "allowed4")
     with pytest.raises(Exception, match="sets_match"):
         verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
+    # Inspected at once: the inspector itself waits out the listener's restart, which systemd runs after this returns.
     run(node, "systemctl", "restart", "praho-sftp-firewall.service")
     verify_sftp_node(inspect(node)["services"], LAB_PROFILE, required=True)
     # A drop-in changes no shipped file and no unit state, but KillMode=process would let a drift stop leave the
@@ -412,3 +426,16 @@ def test_the_inspector_reports_what_the_judge_accepts_and_no_allowlist_entry(nod
     run(node, "nft", "add", "rule", "inet", "praho_sftp", "input", "tcp", "dport", "2222", "accept")
     with pytest.raises(Exception, match="SFTP"):
         verify_sftp_network(inspect(node)["firewall"], LAB_PROFILE, required=True)
+
+
+def test_an_inspection_right_after_a_table_restart_reads_the_listener_once_it_is_up(node: Node) -> None:
+    # systemd restarts the listener only after the table unit's restart returns (Requires=, After=). On a loaded node
+    # (here the listener's own cgroup held to 5% of a CPU) it is still starting when an inspection begins, and the
+    # inspector waits for it rather than reporting it activating.
+    docker("cp", str(PLAYBOOKS / "files/praho-node-security-inspect.py"), f"{node.container}:/root/inspect.py")
+    assert converge(node.container, listener=True).returncode == 0
+    assert apply(node, 1, node.alice.account(f"{node.address}/32"))["listener"] == "active"
+    assert run(node, "systemctl", "set-property", "--runtime", "sshd-sftp.service", "CPUQuota=5%").returncode == 0
+    assert run(node, "systemctl", "restart", "praho-sftp-firewall.service").returncode == 0
+    (row,) = [line for line in inspect(node)["services"] if line.startswith("PRAHO_SFTP_UNITS ")]
+    assert json.loads(row.split(" ", 1)[1])["sshd-sftp.service"] == ["enabled", "active"]

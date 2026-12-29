@@ -136,7 +136,7 @@ print encode_json([sort { $a->{'name'} cmp $b->{'name'} } @result]);
 """
 
 
-def command(argv: list[str], timeout: int = 20, limit: int = LIMIT) -> str:
+def command(argv: list[str], timeout: float = 20, limit: int = LIMIT) -> str:
     """Fixed read-only commands only. Missing tooling is an incomplete inspection."""
     if not argv or argv[0] not in {
         "perl",
@@ -274,6 +274,10 @@ SFTP_FILES = (
     "/usr/local/lib/praho/sftp/table.nft",
 )
 SFTP_UNITS = ("sshd-sftp.service", "praho-sftp-firewall.service", "praho-sftp-check.timer")
+# A unit mid-start, mid-stop or mid-reload is read again until it settles, for at most this long.
+SFTP_SETTLE_SECONDS = 20.0
+SFTP_SETTLE_POLL = 0.25
+SFTP_TRANSITIONAL = frozenset({"activating", "deactivating", "reloading", "refreshing"})
 # Every shipped unit as systemd runs it: a drop-in or an edit awaiting a reload changes neither a file's digest nor a
 # unit's state, yet changes what runs (KillMode=process would let a drift stop leave the sessions alive).
 SFTP_LOADED_UNITS = (*SFTP_UNITS, "praho-sftp-check.service")
@@ -500,6 +504,45 @@ def _sftp_command(value: str) -> str | None:
     return match[1] if match and value.count("{ path=") == 1 else None
 
 
+def _sftp_unit_snapshot(first: dict[str, str], deadline: float | None) -> dict[str, list[str]]:
+    """One read of every unit; a re-read never runs past `deadline`, and a crash is never reported as a state."""
+    units: dict[str, list[str]] = {}
+    for unit in SFTP_UNITS:
+        remaining = 20.0 if deadline is None else min(20.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise ValueError("The SFTP units did not settle within the inspection bound")
+        shown = command(
+            ["systemctl", "show", "--property=UnitFileState,ActiveState,SubState,NRestarts", unit], remaining
+        )
+        properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+        units[unit] = [properties.get("UnitFileState", ""), properties.get("ActiveState", "")]
+        # NRestarts counts systemd's own restarts after a failure, never a requested restart.
+        restarts = first.setdefault(unit, properties.get("NRestarts", ""))
+        if properties.get("SubState") == "auto-restart" or properties.get("NRestarts", "") != restarts:
+            raise ValueError(f"{unit} failed and was restarted during the inspection")
+    return units
+
+
+def _sftp_unit_states() -> dict[str, list[str]]:
+    """Each unit's [UnitFileState, ActiveState] once systemd has finished starting, stopping or reloading it.
+
+    A restart of the table unit returns before systemd restarts the listener after it (Requires=, After=), and a
+    push reloads the listener: read at that moment it is still activating. Such a transition is read again, for at
+    most SFTP_SETTLE_SECONDS in all, and is reported as it is when the bound passes. A crash is never waited out:
+    a unit waiting to restart, or one restarted by systemd since the first read (even if it is up again), fails the
+    inspection instead.
+    """
+    deadline = time.monotonic() + SFTP_SETTLE_SECONDS
+    first: dict[str, str] = {}
+    units = _sftp_unit_snapshot(first, None)
+    while any(state in SFTP_TRANSITIONAL for _, state in units.values()):
+        if time.monotonic() + SFTP_SETTLE_POLL >= deadline:
+            break
+        time.sleep(SFTP_SETTLE_POLL)
+        units = _sftp_unit_snapshot(first, deadline)
+    return units
+
+
 def _sftp_unit_paths() -> list[str]:
     """The manager's own unit search path (`systemctl show --property=UnitPath`)."""
     shown = command(["systemctl", "show", "--property=UnitPath"])
@@ -576,11 +619,7 @@ def inspect_sftp(*, full: bool = True) -> list[str]:
         return ["PRAHO_SFTP_V1", _network_row("PRAHO_SFTP_LEFTOVER", present)]
     try:
         paths = _sftp_unit_paths()
-        units = {}
-        for unit in SFTP_UNITS:
-            shown = command(["systemctl", "show", "--property=UnitFileState,ActiveState", unit])
-            properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
-            units[unit] = [properties.get("UnitFileState", ""), properties.get("ActiveState", "")]
+        units = _sftp_unit_states()
         rows = [
             _network_row(
                 "PRAHO_SFTP_FILES", {name: hashlib.sha256(_root_file(Path(name))).hexdigest() for name in SFTP_FILES}

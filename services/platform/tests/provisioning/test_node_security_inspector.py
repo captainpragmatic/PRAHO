@@ -623,6 +623,82 @@ class SftpInspectorTests(TestCase):
             with self.subTest(record=record[:40]):
                 self.assertNotEqual(listener_with(*releases["24.04"], record)["exec"], clean["exec"])
 
+    def settle(self, listener_states, took=0.0):
+        """The units as the inspector reports them while the listener goes through `listener_states` (one per read;
+        the last repeats), on a clock that only the inspector's sleeps and each systemctl read (`took`) advance."""
+        polls = []
+        clock = [0.0]
+
+        def command(argv, timeout=20, limit=0):
+            self.assertLessEqual(timeout, 20)
+            clock[0] += took
+            unit = argv[-1]
+            if unit != "sshd-sftp.service":
+                return "UnitFileState=enabled\nActiveState=active\nSubState=running\nNRestarts=0\n"
+            polls.append(clock[0])
+            active, sub, restarts = listener_states[min(len(polls), len(listener_states)) - 1]
+            return f"UnitFileState=enabled\nActiveState={active}\nSubState={sub}\nNRestarts={restarts}\n"
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(self.module, "command", side_effect=command),
+            patch.object(self.module.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.module.time, "sleep", side_effect=sleep),
+        ):
+            try:
+                return self.module._sftp_unit_states()["sshd-sftp.service"], polls
+            except ValueError as error:
+                return str(error), polls
+
+    def test_the_unit_states_are_read_once_systemd_has_settled_them_but_never_wait_out_a_crash(self):
+        from django.core.exceptions import ValidationError  # noqa: PLC0415
+
+        from apps.provisioning import sftp_policy  # noqa: PLC0415
+        from tests.provisioning.test_sftp_policy import node_rows  # noqa: PLC0415
+
+        bound = self.module.SFTP_SETTLE_SECONDS
+        # A restart of the table unit returns before systemd restarts the listener after it (Requires=, After=).
+        starting = [("activating", "start-pre", 0), ("activating", "start", 0), ("active", "running", 0)]
+        state, polls = self.settle(starting)
+        self.assertEqual((state, len(polls)), (["enabled", "active"], 3))
+        state, polls = self.settle([("reloading", "reload", 0), ("active", "running", 0)])  # a push reloading it
+        self.assertEqual(state, ["enabled", "active"])
+        # A crash fails the inspection at once: waiting to restart, restarting again, or already up again.
+        for crashed in (
+            [("activating", "auto-restart", 1)],
+            [("activating", "start-pre", 0), ("activating", "start-pre", 1)],
+            [("activating", "start-pre", 0), ("active", "running", 1)],
+        ):
+            with self.subTest(crashed=crashed):
+                state, polls = self.settle(crashed)
+                self.assertEqual(state, "sshd-sftp.service failed and was restarted during the inspection")
+                self.assertEqual(len(polls), len(crashed))
+        # A start that never ends is reported as it is, and nothing is read once the bound has passed.
+        state, polls = self.settle([("activating", "start", 0)])
+        self.assertEqual(state, ["enabled", "activating"])
+        self.assertLessEqual(polls[-1], bound)
+        # Slow reads count against the same bound: a re-read that would end past it fails instead of passing late.
+        late = [("activating", "start", 0), ("active", "running", 0)]
+        state, polls = self.settle(late, took=6.6)  # the first read ends at 19.8 s: no time for a second one
+        self.assertEqual((state, len(polls)), (["enabled", "activating"], 1))
+        state, polls = self.settle(late, took=5.0)  # the second read begins at 15.25 s and runs out of time
+        self.assertEqual(state, "The SFTP units did not settle within the inspection bound")
+        # Whatever is still in transition, the judge refuses.
+        units = dict(sftp_policy.UNIT_STATES, **{"sshd-sftp.service": ["enabled", "activating"]})
+        with self.assertRaises(ValidationError) as refused:
+            sftp_policy.verify_sftp_node(node_rows(**{sftp_policy.UNITS_TAG: units}), self.module.SFTP_PROFILE, required=False)
+        self.assertIn('"sshd-sftp.service": ["enabled", "activating"]', str(refused.exception))
+        # A crash reported by the inspection is refused too.
+        with (
+            patch.object(self.module.Path, "exists", return_value=True),
+            patch.object(self.module, "_sftp_unit_paths", return_value=["/nonexistent"]),
+            patch.object(self.module, "_sftp_unit_states", side_effect=ValueError("crashed")),
+        ):
+            rows = self.module.inspect_sftp()
+        self.assertEqual(rows, ['PRAHO_SFTP_ERROR {"status":"unreviewed"}'])
+
     def test_drop_ins_are_counted_on_disk_wherever_systemd_reads_them_loaded_or_not(self):
         self.assertEqual(
             self.module._sftp_dropin_dirs("sshd-sftp.service"), ["sshd-sftp.service.d", "sshd-.service.d", "service.d"]
