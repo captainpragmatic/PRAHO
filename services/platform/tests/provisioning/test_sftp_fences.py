@@ -84,12 +84,60 @@ class FenceTests(SftpCase):
         self.assertTrue(sftp_push.fence_account_sftp(self.account, target).is_ok())
         dropped.assert_not_called()  # the owner recorded is the source node's; the target's cleanup already ran
 
-    def test_a_disabled_listener_never_counts_as_fenced(self) -> None:
-        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={}, listener="disabled")))
+    def test_the_fence_holds_with_the_listener_down_once_the_account_is_off_the_list(self) -> None:
+        # One tenant's `chmod o+r ~` puts the listener into home-mode drift: that must not block every restore and
+        # migration away from the node. The fence needs the applied list without the account and a listener that
+        # either reloaded it or is confirmed down, not a serving listener.
+        for state in ("drift", "stopped"):
+            with self.subTest(listener=state):
+                plans = self.answering(
+                    lambda plan, state=state: Ok(receipt(plan.accounts, plan.generation, users={}, listener=state))
+                )
+                dropped = self.drop(Ok({"status": "ok", "dropped": True}))
+                self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
+                dropped.assert_called_once()
+                self.assertEqual(SftpNodeState.objects.get(server=self.server).applied_generation, plans[0].generation)
+
+    def test_an_account_still_listed_is_not_fenced_whatever_the_listener(self) -> None:
+        user = self.account.virtualmin_username
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={user: []}, listener="drift")))
         dropped = self.drop(Ok({"status": "ok", "dropped": True}))
-        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_err())
+        result = sftp_push.fence_account_sftp(self.account, self.server)
+        self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.UNKNOWN)
         dropped.assert_not_called()
         self.assertEqual(SftpNodeState.objects.get(server=self.server).applied_generation, 0)
+
+    def test_a_disabled_listener_is_uncertain_because_sshd_may_still_serve_the_old_list(self) -> None:
+        # The helper answers "disabled" without stopping or reloading sshd, so a running daemon keeps its previous
+        # AllowUsers until the minute check stops it.
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={}, listener="disabled")))
+        dropped = self.drop(Ok({"status": "ok", "dropped": True}))
+        result = sftp_push.fence_account_sftp(self.account, self.server)
+        self.assertTrue(result.is_err())
+        self.assertIs(retriability_of(result), Retriability.UNKNOWN)
+        dropped.assert_not_called()
+        self.assertEqual(SftpNodeState.objects.get(server=self.server).applied_generation, 0)
+
+    def test_the_listener_error_is_recorded_with_the_fence_and_never_over_a_newer_push(self) -> None:
+        self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={}, listener="drift")))
+        self.drop(Ok({"status": "ok", "dropped": True}))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertIn("drift", state.last_error)
+        self.assertIsNotNone(state.next_retry_at)
+
+        without = frozenset({self.account.pk})
+
+        def overtaken(plan: sftp_push.PushPlan) -> Any:
+            # A newer push settles, listener active, before this fence's late "drift" receipt is read.
+            sftp_push._settle(self.server, sftp_push.build_push(self.server, without=without))
+            return Ok(receipt(plan.accounts, plan.generation, users={}, listener="drift"))
+
+        self.answering(overtaken)
+        sftp_push.fence_account_sftp(self.account, self.server)
+        state = SftpNodeState.objects.get(server=self.server)
+        self.assertEqual((state.last_error, state.next_retry_at), ("", None))
 
     def test_unconfirmed_session_drop_is_uncertain(self) -> None:
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})))

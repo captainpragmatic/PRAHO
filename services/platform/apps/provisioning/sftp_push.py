@@ -54,6 +54,9 @@ BIND_TASK = "apps.provisioning.sftp_push.bind_identity_task"
 BINDS_PER_PASS = 20
 # The listener is on (the migration fence guards it): a push counts only while it is active; stopped or disabled fails.
 ACCEPTED_LISTENER = frozenset({"active"})
+# A fence holds when the listener reloaded the new list or is confirmed down. "disabled" is neither: the helper writes
+# the include without stopping or reloading sshd, so a running daemon may still serve the previous list.
+FENCE_LISTENER = frozenset({"active", "drift", "stopped"})
 # A migration away from the node excludes the account from `quiescing` on, until it commits or ends.
 _TERMINAL_MIGRATION = ("completed", "failed", "rolled_back")
 _BEFORE_FENCE = ("pending", "lowering_ttl")
@@ -200,12 +203,23 @@ def build_push(server: VirtualminServer, *, above: int = 0, without: frozenset[A
         return PushPlan(state.generation, accounts, state.desired_revision, current)
 
 
+def _audit_failure(server: VirtualminServer, error: str) -> None:
+    from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
+
+    AuditService.log_simple_event(
+        "sftp_push_failed",
+        content_object=server,
+        description=f"SFTP allowlist push to {server.hostname} failed",
+        new_values={"error": error[:255]},
+        actor_type="system",
+    )
+    logger.warning("⚠️ [SFTP] Push to %s failed: %s", server.hostname, error)
+
+
 def _record_failure(
     server: VirtualminServer, error: str, generation: int | None = None, accounts: list[dict[str, Any]] | None = None
 ) -> None:
     """Audit every failure; mark the node failed only if no newer push has settled since this one was built."""
-    from apps.audit.services import AuditService  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
-
     with transaction.atomic():
         state = _locked_state(server)
         if generation is None or generation > state.applied_generation:
@@ -213,14 +227,7 @@ def _record_failure(
             state.next_retry_at = timezone.now() + RETRY_AFTER
             state.failed_digest = list_digest(accounts) if accounts is not None else ""
             state.save(update_fields=["last_error", "next_retry_at", "failed_digest", "updated_at"])
-        AuditService.log_simple_event(
-            "sftp_push_failed",
-            content_object=server,
-            description=f"SFTP allowlist push to {server.hostname} failed",
-            new_values={"error": error[:255]},
-            actor_type="system",
-        )
-    logger.warning("⚠️ [SFTP] Push to %s failed: %s", server.hostname, error)
+        _audit_failure(server, error)
 
 
 def _omissions(receipt: dict[str, Any]) -> dict[str, str]:
@@ -232,8 +239,14 @@ def _omissions(receipt: dict[str, Any]) -> dict[str, str]:
     return found
 
 
-def _settle(server: VirtualminServer, plan: PushPlan, omitted: dict[str, str] | None = None) -> bool:
-    """Record the receipt only if it answers the generation still in flight; an older one changes nothing."""
+def _settle(
+    server: VirtualminServer, plan: PushPlan, omitted: dict[str, str] | None = None, listener_error: str = ""
+) -> bool:
+    """Record the receipt only if it answers the generation still in flight; an older one changes nothing.
+
+    A node that applied the list but whose listener does not serve keeps that as its error and its retry, set under
+    the same lock, so a late receipt never overwrites a newer push's state.
+    """
     with transaction.atomic():
         state = _locked_state(server)
         if state.in_flight_generation != plan.generation or plan.generation < state.applied_generation:
@@ -243,8 +256,8 @@ def _settle(server: VirtualminServer, plan: PushPlan, omitted: dict[str, str] | 
         state.applied_at = timezone.now()
         state.in_flight_generation = None
         state.acked_revision = max(state.acked_revision, plan.revision)
-        state.last_error = ""
-        state.next_retry_at = None
+        state.last_error = listener_error[:255]
+        state.next_retry_at = timezone.now() + RETRY_AFTER if listener_error else None
         state.failed_digest = ""
         state.applied_omitted = omitted or {}
         if state.acked_revision == state.desired_revision:
@@ -267,16 +280,36 @@ def _send(server: VirtualminServer, plan: PushPlan) -> Result[dict[str, Any], st
     )
 
 
-def _receipt_refusal(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
+def _receipt_mismatch(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
+    """Why the receipt does not prove the node applied exactly this push; None when it does, whatever the listener."""
     if receipt.get("status") != "ok":
         return f"the node answered {str(receipt.get('status'))[:40]}"
     if receipt.get("applied_generation") != plan.generation or receipt.get("digest") != _helper_digest(
         plan.generation, plan.accounts
     ):
         return "the node's receipt does not answer this push"
+    return None
+
+
+def _listener_refusal(receipt: dict[str, Any]) -> str | None:
+    """A node that applied the list but whose listener does not serve (drift, stopped or disabled)."""
     if receipt.get("listener") not in ACCEPTED_LISTENER:
         return f"the node's SFTP listener is {str(receipt.get('listener'))[:20]}"
     return None
+
+
+def _fence_gap(receipt: dict[str, Any], user: str) -> str | None:
+    """Why an applied list does not fence this user out: a listener that may still serve the old list, or the user."""
+    if receipt.get("listener") not in FENCE_LISTENER:
+        return f"the node's SFTP listener is {str(receipt.get('listener'))[:20]}: sshd may still serve the old list"
+    users = receipt.get("users")
+    if not isinstance(users, dict) or user in users:
+        return "The node still lists the account after the fence"
+    return None
+
+
+def _receipt_refusal(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
+    return _receipt_mismatch(plan, receipt) or _listener_refusal(receipt)
 
 
 def _build(server: VirtualminServer, *, above: int = 0, without: frozenset[Any] = frozenset()) -> Result[PushPlan, str]:
@@ -357,14 +390,19 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
         _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
         return Err(result.unwrap_err(), retriability=retriability_of(result))
     receipt = result.unwrap()
-    if refusal := _receipt_refusal(plan, receipt):
+    # The fence needs the applied list without the account and a listener that reloaded it or is confirmed down, not
+    # a serving one: one tenant's home-mode drift stops the listener for everyone, and must not block every restore
+    # and migration away from the node.
+    if refusal := _receipt_mismatch(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
         definite = receipt.get("status") not in {"ok", "stale_generation"}
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE if definite else Retriability.UNKNOWN)
-    users = receipt.get("users")
-    if not isinstance(users, dict) or account.virtualmin_username in users:
-        return Err("The node still lists the account after the fence", retriability=Retriability.UNKNOWN)
-    _settle(server, plan, _omissions(receipt))
+    if gap := _fence_gap(receipt, account.virtualmin_username):
+        _record_failure(server, gap, plan.generation, plan.accounts)
+        return Err(gap, retriability=Retriability.UNKNOWN)
+    down = _listener_refusal(receipt) or ""
+    if _settle(server, plan, _omissions(receipt), listener_error=down) and down:
+        _audit_failure(server, down)  # the node still needs attention; the fence itself holds
     # The applied list just shrank, so the helper's own cleanup already ended the account's sessions there. The
     # explicit drop-user is for an owner recorded on this very node: a restore elsewhere carries the source's owner,
     # which the target never had (it would refuse the foreign uid).
