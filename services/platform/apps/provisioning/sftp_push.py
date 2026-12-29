@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from uuid import UUID
 
+    from django.db.models import QuerySet
+
     from .virtualmin_models import VirtualminAccount, VirtualminServer
 
 logger = logging.getLogger(__name__)
@@ -129,8 +131,14 @@ def _excluded_accounts(server: VirtualminServer) -> set[Any]:
     return set(restoring) | set(leaving)
 
 
-def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> bool:
-    """A committed component move to this node counts only once its activation here is recorded (plan D3, v5 #6).
+def _activation_proved(barrier: object, server: VirtualminServer) -> bool:
+    proof = (barrier if isinstance(barrier, dict) else {}).get("target_activation") or {}
+    return isinstance(proof, dict) and proof.get("complete") is True and proof.get("server_id") == str(server.pk)
+
+
+def _unactivated(server: VirtualminServer, account_ids: Iterable[Any] | None = None) -> set[Any]:
+    """Accounts whose committed component move to this node has no recorded activation here (plan D3, v5 #6), read
+    in one query for the whole node.
 
     Other contracts verify tenancy on the target before activating, and that verification is what records the
     native owner this list binds to.
@@ -138,23 +146,38 @@ def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> boo
     from .virtualmin_migration_models import VirtualminMigration  # noqa: PLC0415 -- app cycle
 
     moves = VirtualminMigration.objects.filter(
-        account=account,
         target_server=server,
         cutover_committed_at__isnull=False,
         contract=VirtualminMigration.Contract.IMPORTED_WEB,
     ).exclude(status__in=_TERMINAL_MIGRATION)
-    for move in moves:
-        proof = (move.barrier_state or {}).get("target_activation") or {}
-        if proof.get("complete") is not True or proof.get("server_id") != str(server.pk):
-            return False
-    return True
+    if account_ids is not None:
+        moves = moves.filter(account_id__in=list(account_ids))
+    return {
+        account_id
+        for account_id, barrier in moves.values_list("account_id", "barrier_state")
+        if not _activation_proved(barrier, server)
+    }
+
+
+def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> bool:
+    return account.pk not in _unactivated(server, [account.pk])
+
+
+def _listable(server: VirtualminServer, accounts: QuerySet[VirtualminAccount]) -> QuerySet[VirtualminAccount]:
+    """The access rule's account conditions for one node as one query, however many accounts it holds: active,
+    unheld, enabled (ADR-0051), not kept off by a restore or a move away, and activated here if it moved in."""
+    from .migration_enabled_state import enabled_accounts  # noqa: PLC0415 -- app cycle
+
+    held_off = _excluded_accounts(server) | _unactivated(server)
+    return enabled_accounts(
+        accounts.filter(server=server, status="active", tenant_hold_reason="", restore_hold="")
+    ).exclude(pk__in=held_off)
 
 
 def sftp_access_for(
     server: VirtualminServer, *, now: datetime | None = None, without: frozenset[Any] = frozenset()
 ) -> list[dict[str, Any]]:
     """The full list for one node, as the helper takes it: one entry per account, sorted by user."""
-    from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
     from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
@@ -162,21 +185,17 @@ def sftp_access_for(
         return []
     moment = now or timezone.now()
     node = node_identity(server)
-    excluded = _excluded_accounts(server) | set(without)
     networks: dict[Any, list[dict[str, Any]]] = {}
     for row in SftpAllowedNetwork.objects.filter(account__server=server, expires_at__gt=moment).order_by("network"):
         networks.setdefault(row.account_id, []).append(
             {"cidr": row.network, "expires_at": int(row.expires_at.timestamp())}
         )
-    accounts = VirtualminAccount.objects.filter(
-        pk__in=list(networks), server=server, status="active", tenant_hold_reason="", restore_hold=""
-    ).exclude(pk__in=excluded)
+    accounts = _listable(server, VirtualminAccount.objects.filter(pk__in=list(networks))).exclude(pk__in=set(without))
     payload = []
     for account in accounts:
         identity = _identity_for(account, server, node)
-        if identity is None or not current_policy(account).enabled or not _activated_here(account, server):
-            continue
-        payload.append({**identity, "networks": networks[account.pk]})
+        if identity is not None:
+            payload.append({**identity, "networks": networks[account.pk]})
     return sorted(payload, key=lambda entry: entry["user"])
 
 
@@ -555,26 +574,8 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
 
     moment = now or timezone.now()
     node = node_identity(server)
-    candidates = (
-        VirtualminAccount.objects.filter(
-            server=server,
-            status="active",
-            tenant_hold_reason="",
-            restore_hold="",
-            sftp_networks__expires_at__gt=moment,
-        )
-        .exclude(pk__in=_excluded_accounts(server))
-        .distinct()
-    )
-    from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
-
-    unbound = [
-        account.pk
-        for account in candidates
-        if _identity_for(account, server, node) is None
-        and current_policy(account).enabled
-        and _activated_here(account, server)
-    ]
+    candidates = _listable(server, VirtualminAccount.objects.filter(sftp_networks__expires_at__gt=moment)).distinct()
+    unbound = [account.pk for account in candidates if _identity_for(account, server, node) is None]
     # A fair share each pass: accounts whose check keeps failing never hold the others back.
     return random.sample(unbound, len(unbound))
 

@@ -15,13 +15,15 @@ from django.utils import timezone
 
 from apps.common.types import Result, Retriability
 
-from .domain_veto import blocking_domain_status
+from .domain_veto import blocking_domain_status, exclude_domain_disabled
 from .service_models import Service
 from .virtualmin_gateway import listing_attribute
 from .virtualmin_migration_models import ACTIVE_JOB_STATUSES, VirtualminMigration
 from .virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
 
 if TYPE_CHECKING:
+    from django.db.models import QuerySet
+
     from .virtualmin_migration_service import VirtualminMigrationService
 
 _READY_PHASES = frozenset({"bridging", "repointing"})
@@ -55,6 +57,12 @@ def current_policy(account: VirtualminAccount) -> EnabledPolicy:
     return EnabledPolicy(
         status == "active" and hold is None, status, hold, str(service["suspension_reason"] or "") if service else ""
     )
+
+
+def enabled_accounts(accounts: QuerySet[VirtualminAccount]) -> QuerySet[VirtualminAccount]:
+    """`current_policy(account).enabled` for many accounts in one query: the Service is active and no domain bound
+    under the account's own name holds hosting off (domain_veto's same match)."""
+    return exclude_domain_disabled(accounts.filter(service__status="active"))
 
 
 @contextmanager

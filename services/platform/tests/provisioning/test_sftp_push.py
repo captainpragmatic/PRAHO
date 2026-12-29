@@ -7,8 +7,9 @@ from typing import Any
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django_q.models import Schedule
 
@@ -255,6 +256,108 @@ class AccessRuleTests(SftpCase):
     def test_expired_entries_are_never_pushed(self) -> None:
         SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())
         self.assertEqual(self.users(), [])
+
+
+class ListQueryTests(SftpCase):
+    """A node's list costs the same queries for 7 accounts as for 31: it is built on every reconcile pass and under
+    the node's state lock (#928 review)."""
+
+    KINDS = ("listed", "service_suspended", "own_domain_held", "addon_domain_held", "move_proved", "move_unproved", "unbound")
+
+    def domain(self, account: VirtualminAccount, name: str, status: str) -> None:
+        from apps.domains.models import TLD, Domain, Registrar  # noqa: PLC0415
+        from apps.provisioning.relationship_models import ServiceDomain  # noqa: PLC0415
+
+        tld, _created = TLD.objects.get_or_create(
+            extension="test",
+            defaults={
+                "description": ".test",
+                "registration_price_cents": 5000,
+                "renewal_price_cents": 5000,
+                "transfer_price_cents": 5000,
+                "min_registration_period": 1,
+                "max_registration_period": 10,
+                "is_active": True,
+            },
+        )
+        registrar, _created = Registrar.objects.get_or_create(
+            name="sftp-registrar", defaults={"display_name": "SFTP", "website_url": "https://x.test", "status": "active"}
+        )
+        domain = Domain.objects.create(
+            name=name, tld=tld, registrar=registrar, customer=account.service.customer, status=status
+        )
+        ServiceDomain.objects.create(service=account.service, domain=domain)
+
+    def populate(self, first: int, count: int) -> dict[str, list[str]]:
+        made: dict[str, list[str]] = {kind: [] for kind in self.KINDS}
+        for n in range(first, first + count):
+            kind = self.KINDS[n % len(self.KINDS)]
+            account = make_account(self.server)
+            if kind != "unbound":
+                account = bind(account)
+            sftp_allowlist.add_network(account.pk, f"9.9.{n // 200}.{n % 200 + 1}").unwrap()
+            if kind == "service_suspended":
+                type(account.service).objects.filter(pk=account.service_id).update(status="suspended")
+            elif kind == "own_domain_held":
+                self.domain(account, account.domain, "suspended")
+            elif kind == "addon_domain_held":
+                self.domain(account, f"addon-{account.domain}", "suspended")  # another name holds nothing
+            elif kind.startswith("move_"):
+                proof = {"complete": True, "server_id": str(self.server.pk)} if kind == "move_proved" else {}
+                VirtualminMigration.objects.create(
+                    account=account,
+                    source_server=make_server(),
+                    target_server=self.server,
+                    archive_name=f"archive-{n}",
+                    status="activating",
+                    cutover_committed_at=timezone.now(),
+                    contract=VirtualminMigration.Contract.IMPORTED_WEB,
+                    barrier_state={"target_activation": proof},
+                )
+            made[kind].append(account.virtualmin_username)
+        return made
+
+    def one_by_one(self) -> list[str]:
+        """The access rule read account by account, as the list was built before it was batched."""
+        from apps.provisioning.migration_enabled_state import current_policy  # noqa: PLC0415
+
+        node = node_identity(self.server)
+        return sorted(
+            account.virtualmin_username
+            for account in VirtualminAccount.objects.filter(server=self.server, sftp_networks__isnull=False).distinct()
+            if sftp_push._identity_for(account, self.server, node) is not None
+            and current_policy(account).enabled
+            and sftp_push._activated_here(account, self.server)
+        )
+
+    def counted(self, build: Any) -> tuple[int, Any]:
+        server = type(self.server).objects.select_related("node_deployment").get(pk=self.server.pk)
+        with CaptureQueriesContext(connection) as queries:
+            built = build(server)
+        return len(queries), built
+
+    def test_the_list_and_the_owner_checks_cost_the_same_queries_for_7_accounts_as_for_31(self) -> None:
+        made = self.populate(0, len(self.KINDS))
+        small, listed = self.counted(sftp_push.sftp_access_for)
+        small_unbound, unbound = self.counted(sftp_push.accounts_needing_identity)
+        self.assertEqual(len(unbound), 1)
+        for kind, users in self.populate(len(self.KINDS), 4 * len(self.KINDS)).items():
+            made[kind] += users
+        large, listed = self.counted(sftp_push.sftp_access_for)
+        large_unbound, unbound = self.counted(sftp_push.accounts_needing_identity)
+        self.assertEqual((large, large_unbound), (small, small_unbound))
+        expected = sorted([self.account.virtualmin_username, *made["listed"], *made["addon_domain_held"], *made["move_proved"]])
+        self.assertEqual([entry["user"] for entry in listed], expected)
+        self.assertEqual([entry["user"] for entry in listed], self.one_by_one())
+        self.assertEqual(len(unbound), 5)
+
+    def test_the_list_built_under_the_node_lock_costs_the_same_too(self) -> None:
+        self.populate(0, len(self.KINDS))
+        small, _plan = self.counted(sftp_push.build_push)
+        self.populate(len(self.KINDS), 4 * len(self.KINDS))
+        large, plan = self.counted(sftp_push.build_push)
+        self.assertEqual(large, small)
+        self.assertEqual(len(plan.accounts), 1 + 3 * 5)
 
 
 def receipt(plan_accounts: list[dict[str, Any]], generation: int, **fields: Any) -> dict[str, Any]:
