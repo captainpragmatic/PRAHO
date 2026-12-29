@@ -79,15 +79,23 @@ def regular(path: Path) -> bool:
         return False
 
 
-def markers(directory: Path) -> list[str]:
-    """The directory's markers, oldest first. Anything else in a queue directory is moved aside, never looped on."""
-    names = []
-    for entry in sorted(os.listdir(directory)):
+def is_marker(directory: Path, entry: str) -> bool:
+    """Whether the entry is a marker. Anything else in a queue directory is moved aside, never looped on. An entry that
+    cannot be checked is left where it is for a later run: one entry never stops the queue."""
+    try:
         if MARKER.fullmatch(entry) and regular(directory / entry):
-            names.append(entry)
-        elif directory != DONE:
-            log(f"moved aside an entry that is not a marker: {entry[:64]!r}")
+            return True
+        if directory != DONE:
             os.replace(directory / entry, FAILED / f"invalid-{time.time_ns()}")
+            log(f"moved aside an entry that is not a marker: {entry[:64]!r}")
+    except OSError as error:
+        log(f"skipped an entry that could not be checked: {entry[:64]!r}: {error}")
+    return False
+
+
+def markers(directory: Path) -> list[str]:
+    """The directory's markers, oldest first."""
+    names = [entry for entry in sorted(os.listdir(directory)) if is_marker(directory, entry)]
     return sorted(names, key=lambda name: tuple(int(part) for part in name.split("-")))
 
 
@@ -173,17 +181,27 @@ def recorded(name: str) -> bool | None:
     """The helper's completion record: True once journalled, False while its journal line is missing, None without one.
 
     Only a whole journalled record, exactly as the helper writes it ("<UTC time> <result>" and a newline, with a result
-    that retires a claim), is True. Anything else there (empty, cut short, unjournalled) is False: the helper is called
-    again, and journals it from the record.
+    that retires a claim), is True. Anything else there (empty, cut short, unjournalled, unreadable) is False: the
+    helper is called again, and journals it from the record. An entry that is not a regular file is never followed or
+    read: it is moved aside, as anything in the queue that is not a marker is, and the claim has no record.
     """
+    path = DONE / name
     try:
-        descriptor = os.open(DONE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        info = os.lstat(path)
     except FileNotFoundError:
         return None
+    if not stat.S_ISREG(info.st_mode):
+        os.replace(path, FAILED / f"invalid-{time.time_ns()}")
+        log(f"moved aside a completion record that is not a regular file: {name}")
+        return None
     try:
-        content = os.read(descriptor, MAX_MARKER_BYTES)
-    finally:
-        os.close(descriptor)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            content = os.read(descriptor, MAX_MARKER_BYTES)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return False
     return JOURNALLED.fullmatch(content) is not None
 
 
@@ -225,8 +243,22 @@ def retire_expired(name: str, queue: Path, events: frozenset[str] | None = None)
         os.replace(queue / name, FAILED / name)
 
 
+def defer(name: str) -> None:
+    log(f"{name} queued again in {RETRY_AFTER // 60} minutes")
+    # Stamped before the move: a run killed between the two never leaves an old time on a deferred claim.
+    os.utime(PROCESSING / name)
+    os.replace(PROCESSING / name, DEFERRED / name)
+
+
 def handle(name: str) -> None:
-    if recorded(name):
+    try:
+        done = recorded(name)
+    except OSError as error:
+        # Never a stop for the queue: this claim waits, and the next one is handled.
+        log(f"{name} error: its completion record could not be checked: {error}")
+        defer(name)
+        return
+    if done:
         log(f"{name} was already recorded; claim retired")
         retire(name)
         return
@@ -243,10 +275,8 @@ def handle(name: str) -> None:
         log(f"{name} {result}")
         retire(name)
         return
-    log(f"{name} {result}; queued again in {RETRY_AFTER // 60} minutes")
-    # Stamped before the move: a run killed between the two never leaves an old time on a deferred claim.
-    os.utime(PROCESSING / name)
-    os.replace(PROCESSING / name, DEFERRED / name)
+    log(f"{name} {result}")
+    defer(name)
 
 
 def requeue_deferred(now: float) -> None:
@@ -254,20 +284,27 @@ def requeue_deferred(now: float) -> None:
     events: frozenset[str] | None = None
     for name in markers(DEFERRED):
         path = DEFERRED / name
-        if expired(name, now):
-            if events is None:
-                events = committed_events()
-            retire_expired(name, DEFERRED, events)
-        elif now - path.stat().st_mtime >= RETRY_AFTER:
-            os.replace(path, PENDING / name)
+        try:
+            if expired(name, now):
+                if events is None:
+                    events = committed_events()
+                retire_expired(name, DEFERRED, events)
+            elif now - path.stat().st_mtime >= RETRY_AFTER:
+                os.replace(path, PENDING / name)
+        except OSError as error:
+            # Its completion record could not be checked: the claim stays deferred, and the sweep goes on.
+            log(f"{name} error: {error}")
 
 
 def clean_done(now: float) -> None:
     for name in markers(DONE):
         path = DONE / name
-        waiting = any((queue / name).exists() for queue in (PENDING, PROCESSING, DEFERRED))
-        if now - path.stat().st_mtime > STALE_DONE_AFTER and not waiting:
-            path.unlink(missing_ok=True)
+        try:
+            waiting = any((queue / name).exists() for queue in (PENDING, PROCESSING, DEFERRED))
+            if now - path.stat().st_mtime > STALE_DONE_AFTER and not waiting:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            log(f"kept a completion record that could not be checked: {name}: {error}")
 
 
 def main() -> int:

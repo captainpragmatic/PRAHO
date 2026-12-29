@@ -267,7 +267,8 @@ else's label.
     labels today's changes.
   - The runner stops a slow helper itself after 270 seconds, inside the unit's 300-second timeout. It sends SIGTERM to
     the helper's whole process group first, then SIGKILL, and keeps the claim. It starts no claim after 180 seconds.
-  - Anything in the queue that is not a regular file named like a marker is moved aside.
+  - Anything in the queue that is not a regular file named like a marker is moved aside, and so is a completion
+    record that is not a regular file. It is never followed or read, and its claim goes on without a record.
   - The service has no start limit, so a burst of hooks never leaves the queue without a consumer.
 - **Recorded once.** The helper writes `panel/done/<event id>` under the lock right after the commit. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. A helper killed between its

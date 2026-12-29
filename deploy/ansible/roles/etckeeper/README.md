@@ -113,7 +113,7 @@ that queue exists, and never waits (ADR-0077 §7).
   - `deferred` (a package run, the daily commit, or a PRAHO run in progress that opened in the last six hours) or an
     error moves it to `deferred`, which the timer queues again after five minutes;
   - a marker a day old that was never recorded moves to `failed`, and so does anything in the queue that is not a
-    marker.
+    marker. A completion record that is not a regular file is moved aside too, never followed or read.
 - **Recorded once:** the helper writes `panel/done/<event id>` under the lock, right after its commit. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between
   its commit and its record, with 50 more commits before the replay, records an event twice (ADR-0077 §7).

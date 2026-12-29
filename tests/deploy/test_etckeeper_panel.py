@@ -195,6 +195,28 @@ def test_a_completion_record_that_does_not_read_as_journalled_is_journalled_on_r
     assert panel.entries("processing") == panel.entries("done") == []
 
 
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_a_completion_record_that_is_not_a_regular_file_is_moved_aside_and_work_continues(panel: Panel, kind: str) -> None:
+    now = int(time.time()) + 1
+    stuck = panel.drop(epoch=now, pid=1, directory="processing")
+    entry = panel.queue / "done" / stuck
+    if kind == "directory":
+        entry.mkdir()
+    else:
+        # Never followed: what it points at reads as journalled, and must not retire the claim.
+        target = panel.node.state / "elsewhere"
+        target.write_text("2026-12-26T10:00:00Z committed\n")
+        entry.symlink_to(target)
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    later = panel.drop(epoch=now, pid=2)
+    result = panel.run()
+    assert f"{stuck} committed" in result.stdout
+    assert f"{later} clean" in result.stdout
+    assert not os.path.lexists(entry)
+    assert [name.startswith("invalid-") for name in panel.entries("failed")] == [True]
+    assert panel.entries("processing") == panel.entries("pending") == panel.entries("deferred") == []
+
+
 def test_a_completion_record_that_cannot_be_written_stops_the_helper_before_its_journal_line(panel: Panel) -> None:
     # Each step that writes the record stops the helper with its reason, before any journal line.
     node = panel.node
@@ -502,6 +524,59 @@ def test_a_stale_completion_record_is_kept_while_its_claim_still_waits(
     os.utime(record, (old, old))
     runner.clean_done(time.time())
     assert record.exists(), "the record is what retires the claim once it is a day old"
+
+
+def test_a_completion_record_that_cannot_be_read_or_moved_aside_never_stops_the_queue(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    unreadable = panel.drop(pid=1, directory="processing")
+    (panel.queue / "done" / unreadable).write_text("2026-12-26T10:00:00Z committed\n")
+    stuck = panel.drop(pid=2, directory="processing")
+    (panel.queue / "done" / stuck).mkdir()
+    real_open, real_replace = os.open, os.replace
+
+    def failing_open(path, *arguments, **options):
+        if Path(path) == runner.DONE / unreadable:
+            raise OSError(5, "Input/output error")
+        return real_open(path, *arguments, **options)
+
+    def failing_replace(source, target):
+        if Path(source) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(runner.os, "open", failing_open)
+    monkeypatch.setattr(runner.os, "replace", failing_replace)
+    # A record that cannot be read is never taken as journalled: the helper journals it from the record.
+    assert runner.recorded(unreadable) is False
+    # One that cannot be moved aside keeps only its own claim waiting.
+    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("the helper ran for an unchecked record"))
+    runner.handle(stuck)
+    assert panel.entries("deferred") == [stuck]
+
+
+def test_a_completion_record_whose_metadata_cannot_be_read_never_fails_the_run(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    stuck = panel.drop(pid=1, directory="processing")
+    (panel.queue / "done" / stuck).write_text("2026-12-26T10:00:00Z committed\n")
+    healthy = panel.drop(pid=2)
+    real_lstat = os.lstat
+
+    def failing_lstat(path, *arguments, **options):
+        if Path(path) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_lstat(path, *arguments, **options)
+
+    monkeypatch.setattr(runner.os, "lstat", failing_lstat)
+    monkeypatch.setattr(runner, "record", lambda _name: "committed")
+    # The record is checked by the claim, then again by the cleanup at the end of the run: neither stops it.
+    assert runner.main() == 0
+    assert panel.entries("deferred") == [stuck]
+    assert healthy not in panel.entries("pending") + panel.entries("processing")
+    assert (panel.queue / "done" / stuck).exists()
 
 
 def test_a_host_without_the_queue_does_nothing(tmp_path: Path) -> None:
