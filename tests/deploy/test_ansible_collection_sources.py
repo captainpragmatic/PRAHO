@@ -308,51 +308,83 @@ def render(template: str, **variables: object) -> str:
     return str(Templar(loader=DataLoader(), variables=variables).template(trust_as_template(template)))
 
 
-@pytest.mark.parametrize(("release_has_installer", "root"), [(True, "/srv/praho/src"), (False, STAGED_INSTALLER)])
-def test_the_native_role_installs_the_runtime_collections_through_the_installer(
-    *, release_has_installer: bool, root: str
-) -> None:
+def staging(release_has_installer: bool) -> dict[str, object]:
+    return {
+        "project_root": "/srv/praho",
+        "role_path": str(ROOT / "deploy/ansible/roles/praho-native"),
+        "release_collection_installer": {"stat": {"exists": release_has_installer}},
+    }
+
+
+@pytest.mark.parametrize("release_has_installer", [True, False])
+def test_root_runs_only_the_root_owned_copy_of_the_installer(*, release_has_installer: bool) -> None:
+    # The deployed tree belongs to project_user: root never executes from it.
     task = operator_tasks()["Install pinned runtime Ansible collections"]
-    # The deployed release's own installer, or the staged one for a release from before it; the venv that runs the
-    # node playbooks either way.
     bash, installer, bin_dir = task["command"]["argv"]
-    variables = {"project_root": "/srv/praho", "release_collection_installer": {"stat": {"exists": release_has_installer}}}
+    variables = staging(release_has_installer)
     assert bash == "/bin/bash"
-    assert render(installer, **variables) == f"{root}/scripts/install-ansible-collections.sh"
+    assert render(installer, **variables) == f"{STAGED_INSTALLER}/scripts/install-ansible-collections.sh"
+    assert not render(installer, **variables).startswith("/srv/praho")
     assert render(bin_dir, **variables) == "/srv/praho/.venv-linux/bin"
     # The installer reads its install path from Ansible's own first collection path.
     assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == RUNTIME_COLLECTIONS
     assert task["changed_when"] == "'Installing' in runtime_collections.stdout"
 
 
-def test_a_release_from_before_the_installer_gets_this_controllers_installer_with_its_own_pins() -> None:
-    # A rollback checks out a release without scripts/install-ansible-collections.sh. The role then stages this
-    # controller's installer and GitHub pins beside that release's requirements.yml; the installer's closing check
-    # holds the collections to that file.
+@pytest.mark.parametrize("release_has_installer", [True, False])
+def test_the_installer_is_staged_as_root_from_the_release_or_for_an_older_release_from_this_controller(
+    *, release_has_installer: bool
+) -> None:
     tasks = operator_tasks()
     found = tasks["Find the deployed release's collection installer"]["stat"]
     assert found["path"] == "{{ project_root }}/src/scripts/install-ansible-collections.sh"
-    stage = tasks["Stage this controller's collection installer for a release without one"]
-    assert stage["when"] == "not release_collection_installer.stat.exists"
-    steps = {step["name"]: step for step in stage["block"]}
-    role = ROOT / "deploy/ansible/roles/praho-native"
-    controller = steps["Copy this controller's installer and GitHub pins"]
-    copied = {
-        item["dest"]: Path(render(controller["copy"]["src"], role_path=str(role), item=item)).resolve()
-        for item in controller["loop"]
+    directories = tasks["Create the root-owned installer directories"]
+    assert "when" not in directories
+    assert (directories["file"]["owner"], directories["file"]["group"], directories["file"]["mode"]) == (
+        "root",
+        "root",
+        "0755",
+    )
+    assert "" in directories["loop"] and "scripts" in directories["loop"]
+    stage = tasks["Stage the collection installer and its GitHub pins"]
+    assert "when" not in stage
+    variables = staging(release_has_installer)
+    remote = render(str(stage["copy"]["remote_src"]), **variables)
+    assert remote == str(release_has_installer)
+    staged = {}
+    for item in stage["loop"]:
+        source = render(stage["copy"]["src"], **variables, item=item)
+        assert render(stage["copy"]["dest"], **variables, item=item) == f"{STAGED_INSTALLER}/{item['path']}"
+        assert (stage["copy"]["owner"], stage["copy"]["group"]) == ("root", "root")
+        staged[item["path"]] = (source, render(stage["copy"]["mode"], **variables, item=item))
+    if release_has_installer:
+        # The release's own installer and GitHub pins, which match its requirements.yml.
+        expected = {path: f"/srv/praho/src/{path}" for path in staged}
+        assert {path: source for path, (source, _mode) in staged.items()} == expected
+    else:
+        # A release from before the installer (a rollback past it): this controller's copies.
+        assert {path: Path(source).resolve() for path, (source, _mode) in staged.items()} == {
+            "scripts/install-ansible-collections.sh": INSTALLER,
+            "services/platform/infrastructure/ansible/requirements-github.yml": ANSIBLE / "requirements-github.yml",
+        }
+    assert {path: mode for path, (_source, mode) in staged.items()} == {
+        "scripts/install-ansible-collections.sh": "0755",
+        "services/platform/infrastructure/ansible/requirements-github.yml": "0644",
     }
-    assert copied == {
-        "scripts/install-ansible-collections.sh": INSTALLER,
-        "services/platform/infrastructure/ansible/requirements-github.yml": ANSIBLE / "requirements-github.yml",
-    }
-    own = steps["Copy the release's own pins"]["copy"]
-    assert own["remote_src"] is True
-    assert own["src"] == "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
-    assert own["dest"] == f"{STAGED_INSTALLER}/services/platform/infrastructure/ansible/requirements.yml"
+    own = tasks["Stage the release's own pins"]
+    assert "when" not in own
+    assert own["copy"]["remote_src"] is True
+    assert own["copy"]["src"] == "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
+    assert own["copy"]["dest"] == f"{STAGED_INSTALLER}/services/platform/infrastructure/ansible/requirements.yml"
+    assert (own["copy"]["owner"], own["copy"]["group"], own["copy"]["mode"]) == ("root", "root", "0644")
     names = list(tasks)
-    assert names.index("Find the deployed release's collection installer") < names.index(
-        "Stage this controller's collection installer for a release without one"
-    ) < names.index("Install pinned runtime Ansible collections")
+    assert (
+        names.index("Find the deployed release's collection installer")
+        < names.index("Create the root-owned installer directories")
+        < names.index("Stage the collection installer and its GitHub pins")
+        < names.index("Stage the release's own pins")
+        < names.index("Install pinned runtime Ansible collections")
+    )
 
 
 def test_a_rerun_with_the_pins_in_place_reports_no_change(stub: Stub) -> None:
