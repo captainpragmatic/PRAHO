@@ -380,6 +380,7 @@ def digest(value: object) -> str:
 def write_atomic(target: Path, content: str, mode: int = 0o600) -> None:
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    replaced = False
     try:
         with os.fdopen(descriptor, "w") as handle:
             handle.write(content)
@@ -387,9 +388,10 @@ def write_atomic(target: Path, content: str, mode: int = 0o600) -> None:
             os.fsync(handle.fileno())
         os.chmod(temporary, mode)
         os.replace(temporary, target)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
+        replaced = True
+    finally:
+        if not replaced:  # whatever stopped the write, even an interrupt, leaves no partial file behind
+            Path(temporary).unlink(missing_ok=True)
     directory = os.open(target.parent, os.O_RDONLY)
     try:
         os.fsync(directory)

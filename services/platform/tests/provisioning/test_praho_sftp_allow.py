@@ -534,6 +534,17 @@ class SessionTests(HelperTestCase):
         self.assertFalse((self.node.root / "proc/502").exists())
 
 
+class AtomicWriteTests(HelperTestCase):
+    def test_a_write_that_fails_or_is_interrupted_leaves_no_partial_file(self) -> None:
+        target = self.node.root / "var/lib/praho/sftp/applied.json"
+        for error in (OSError("disk full"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.helper.os, "replace", side_effect=error), self.assertRaises(type(error)):
+                    self.helper.write_atomic(target, "{}")
+                self.assertEqual([path.name for path in target.parent.iterdir() if path.name.startswith(".applied")], [])
+                self.assertFalse(target.exists())
+
+
 class BootUnderARunningListenerTests(HelperTestCase):
     """`boot` may run under a live listener (run by hand, or with systemd not answering); a restart of its unit restarts
     the listener too. It may not assume that no session exists (#787 gate review)."""
