@@ -127,7 +127,9 @@ and release rollback procedure rather than restarting old workers against the ne
 
 Platform and its task worker include `ansible-core` from the locked Platform dependency group and
 OpenSSH client tools. Docker builds and native deployment install the pinned collections in
-`services/platform/infrastructure/ansible/requirements.yml` into `/opt/praho-ansible/collections`.
+`services/platform/infrastructure/ansible/requirements.yml` into `/opt/praho-ansible/collections`,
+through `scripts/install-ansible-collections.sh`: from Galaxy, or, when Galaxy is unavailable, from
+GitHub at each pinned release's commit. Either way the installed versions are checked.
 The service processes read that directory. Docker uses a private controller home under `/tmp`; native
 units use separate mode-0700 runtime directories under `/run`. Native `ProtectHome` and `ProtectSystem`
 remain enabled. Portal does not need these

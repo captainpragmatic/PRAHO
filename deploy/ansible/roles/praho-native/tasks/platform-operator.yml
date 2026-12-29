@@ -7,13 +7,18 @@
     group: root
     mode: "0755"
 
+# Galaxy first, else GitHub at the pinned release commits, and the installed versions checked either way. With the pins
+# already in place it installs nothing and prints no "Installing", so a rerun reports no change.
 - name: Install pinned runtime Ansible collections
-  command: >-
-    {{ project_root }}/.venv-linux/bin/ansible-galaxy collection install
-    -r {{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml
-    -p /opt/praho-ansible/collections
+  command:
+    argv:
+      - /bin/bash
+      - "{{ project_root }}/src/scripts/install-ansible-collections.sh"
+      - "{{ project_root }}/.venv-linux/bin"
   environment:
     ANSIBLE_LOCAL_TEMP: /tmp
+    # The installer installs into Ansible's own first collection path.
+    ANSIBLE_COLLECTIONS_PATH: /opt/praho-ansible/collections
   register: runtime_collections
   changed_when: "'Installing' in runtime_collections.stdout"
 

@@ -285,3 +285,61 @@ def test_anything_but_the_pinned_versions_in_the_install_path_fails(stub: Stub, 
     run, _calls = install(stub, mode)
     assert run.returncode != 0
     assert "✅" not in run.stdout
+
+
+# --- The production paths: the native role and the Platform image ---------------------------------------------------
+
+RUNTIME_COLLECTIONS = "/opt/praho-ansible/collections"
+OPERATOR_TASKS = ROOT / "deploy/ansible/roles/praho-native/tasks/platform-operator.yml"
+PLATFORM_IMAGE = ROOT / "deploy/platform/Dockerfile"
+
+
+def test_the_native_role_installs_the_runtime_collections_through_the_installer() -> None:
+    tasks = {task["name"]: task for task in yaml.safe_load(OPERATOR_TASKS.read_text())}
+    task = tasks["Install pinned runtime Ansible collections"]
+    # The deployed source tree's own copy, run by the venv that runs the node playbooks.
+    assert task["command"]["argv"] == [
+        "/bin/bash",
+        "{{ project_root }}/src/scripts/install-ansible-collections.sh",
+        "{{ project_root }}/.venv-linux/bin",
+    ]
+    # The installer reads its install path from Ansible's own first collection path.
+    assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == RUNTIME_COLLECTIONS
+    assert task["changed_when"] == "'Installing' in runtime_collections.stdout"
+
+
+def test_a_rerun_with_the_pins_in_place_reports_no_change(stub: Stub) -> None:
+    # The role's changed_when reads stdout for ansible-galaxy's "Installing": the check-first exit never prints it.
+    write_manifests(stub[2], galaxy_pins(), dependencies=DEPENDENCIES)
+    run, calls = install(stub, "both-down")
+    assert run.returncode == 0, run.stderr
+    assert calls == []
+    assert "Installing" not in run.stdout
+
+
+def test_the_platform_image_installs_requirements_yml_through_the_installer() -> None:
+    builder = PLATFORM_IMAGE.read_text().split("\nFROM ")[1]
+    # The installer finds both requirements files where they sit in the repository, relative to itself.
+    assert "COPY scripts/install-ansible-collections.sh /build/scripts/" in builder
+    assert (
+        "COPY services/platform/infrastructure/ansible/requirements.yml"
+        " services/platform/infrastructure/ansible/requirements-github.yml"
+        " /build/services/platform/infrastructure/ansible/"
+    ) in builder
+    assert (
+        f"RUN ANSIBLE_COLLECTIONS_PATH={RUNTIME_COLLECTIONS} /build/scripts/install-ansible-collections.sh"
+        " /app/.venv/bin"
+    ) in builder
+    # The build context keeps them: .dockerignore drops no parent of these paths.
+    ignored = [line for line in (ROOT / ".dockerignore").read_text().splitlines() if line and line[0] not in "#!"]
+    assert not {"scripts", "services", "services/platform", "services/platform/infrastructure"} & set(ignored)
+
+
+def test_no_deploy_path_calls_ansible_galaxy_itself() -> None:
+    # Every production install goes through scripts/install-ansible-collections.sh, which owns the GitHub fallback.
+    raw = [
+        str(path.relative_to(ROOT))
+        for path in (ROOT / "deploy").rglob("*")
+        if path.is_file() and "ansible-galaxy collection install" in path.read_text(errors="replace")
+    ]
+    assert raw == []
