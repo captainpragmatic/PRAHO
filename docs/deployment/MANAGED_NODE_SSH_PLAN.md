@@ -134,8 +134,57 @@ A v4 node pins one more root key: the customer SFTP allowlist helper's, as
 - Generate a dedicated ed25519 pair for it and point
   `PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH` and `PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH`
   at it. Native deployment refuses a key file others can read or replace, like
-  the CrowdSec key; container operators mount both files into Platform and
-  Q-cluster.
+  the CrowdSec key.
+  The native layout is root-owned, the Platform group, mode 0640, in parent
+  directories only root can change, and its key guard checks all of that.
+- Container operators add `deploy/docker-compose.sftp-allow.yml` after the
+  Platform base file, beside `docker-compose.node-ssh.yml`, before the first v4
+  hardening preview (the preview records the key's fingerprint). It reads both
+  host paths from the env file, mounts each file read-only into Platform and
+  Q-cluster (where the reconcile and queued pushes run), and points the two
+  settings at the mounts. The Portal does not receive it.
+- Platform reads the private key as the image's `django` user, so the container
+  layout differs from the native one: on the host, own the key by that uid, mode
+  0600, in parent directories only root can change, with no other user mapped to
+  that uid. Read the uid without starting the application (a plain `run` would
+  migrate the database first):
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.staging" \
+    docker compose --env-file .env.staging -f deploy/docker-compose.single-server.yml \
+    run --rm --no-deps --entrypoint id platform -u
+  ```
+
+  Then start with the overlays:
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.staging" \
+    docker compose --env-file .env.staging \
+    -f deploy/docker-compose.single-server.yml \
+    -f deploy/docker-compose.node-ssh.yml \
+    -f deploy/docker-compose.sftp-allow.yml up -d
+  ```
+
+  `deploy/scripts/deploy.sh` and `rollback.sh` run Compose with the base file
+  only, as for the node-SSH overlay. When they recreate Platform and Q-cluster,
+  the key mounts go and every allowlist push fails. Re-apply the overlays straight
+  after either script with the inputs it used, never the defaults:
+  - `VERSION=<the tag it deployed or rolled back to>` and `--no-build`. Without
+    them Compose takes `latest`, which undoes a rollback;
+  - the same base file and profile;
+  - for the bundled PostgreSQL (`platform-only --with-db` or `--full`),
+    `DB_HOST=db DB_SSLMODE=disable`, which `deploy.sh` exports for its own run.
+
+  ```bash
+  PRAHO_ENV_FILE="$PWD/.env.prod" VERSION=v1.2.3 \
+    docker compose --env-file .env.prod \
+    -f deploy/docker-compose.single-server.yml \
+    -f deploy/docker-compose.node-ssh.yml \
+    -f deploy/docker-compose.sftp-allow.yml up -d --no-build
+  ```
+
+  After `rollback.sh database`, check that `docker inspect praho_platform` still
+  lists the `/etc/praho/sftp-allow/` mounts before re-applying anything.
 - Set `infrastructure.platform_egress_cidrs` to Platform's own outbound
   addresses. It must stay inside `infrastructure.node_admin_allowed_cidrs`; the
   settings chokepoint refuses either change that would break that, and refuses
