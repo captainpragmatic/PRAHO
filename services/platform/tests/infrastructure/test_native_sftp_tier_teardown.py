@@ -482,19 +482,62 @@ class SftpTierProbingControlTests(SimpleTestCase):
         with TemporaryDirectory() as directory:
             logs = Path(directory)
             (logs / f"{domain}_access_log").write_text("x" * 120)
+            clock = {"now": 0.0}
+            # Not open for the first request's whole 5 s window, then behind, then at the end.
+            offsets = [None] * 11 + [60, 120]
             with (
                 patch.object(tier, "VIRTUALMIN_LOGS", logs),
                 patch.object(tier, "run", return_value=Mock(stdout="404", returncode=0)) as run,
-                patch.object(tier, "crowdsec_offset", side_effect=[None, 60, 120]) as offset,
-                patch.object(tier.time, "sleep"),
+                patch.object(tier, "crowdsec_offset", side_effect=offsets) as offset,
+                patch.object(tier.time, "sleep", side_effect=lambda seconds: clock.update(now=clock["now"] + seconds)),
+                patch.object(tier.time, "monotonic", side_effect=lambda: clock["now"]),
             ):
                 tier.wait_until_acquired(domain, v4)
         offset.assert_called_with(str(logs / f"{domain}_access_log"))
+        self.assertEqual(offset.call_count, len(offsets))
         warmups = self.curls(run)
-        self.assertEqual(len(warmups), 3)
+        self.assertEqual(len(warmups), 2, "a second warm-up only after the first one's window passed")
         for argv in warmups:
             self.assert_domain_request(argv, domain, v4)
         self.assertEqual(len({argv[-1] for argv in warmups}), 1, "one path: a warm-up must not look like probing")
+
+    def test_an_agent_that_reads_each_line_late_is_waited_for_not_outrun(self):
+        # Each warm-up grows the log. An agent that reads the new line only after the first sample must be polled
+        # against the size captured after that request, not overtaken by the next request (review of aead51ab1).
+        tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"
+        clock = {"now": 0.0}
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / f"{domain}_access_log"
+            log.write_text("")
+            agent = {"read": 0, "seen": 0}
+
+            def run(*argv, **_kwargs):
+                if argv[0] == "curl":
+                    with log.open("a") as handle:
+                        handle.write("192.0.2.7 - - [29/Dec/2026] \"GET /praho-acquisition-check\" 404 196\n")
+                    agent["seen"] = 0
+                return Mock(stdout="404", returncode=0)
+
+            def offset(_path):
+                # The first look after a request still finds the agent behind; it has caught up by the next.
+                agent["seen"] += 1
+                if agent["seen"] > 1:
+                    agent["read"] = log.stat().st_size
+                return agent["read"]
+
+            def sleep(seconds):
+                clock["now"] += seconds
+
+            with (
+                patch.object(tier, "VIRTUALMIN_LOGS", Path(directory)),
+                patch.object(tier, "run", side_effect=run) as fake,
+                patch.object(tier, "crowdsec_offset", side_effect=offset),
+                patch.object(tier.time, "sleep", side_effect=sleep),
+                patch.object(tier.time, "monotonic", side_effect=lambda: clock["now"]),
+            ):
+                tier.wait_until_acquired(domain, v4)
+        self.assertEqual(len(self.curls(fake)), 1, "the agent caught up on the first request's line")
+        self.assertLess(clock["now"], 5)
 
     def test_a_domain_log_crowdsec_never_opens_fails_naming_the_log(self):
         tier, domain, v4 = self.tier, "sftp787-crowdsec-abc123.test", "95.216.10.20"

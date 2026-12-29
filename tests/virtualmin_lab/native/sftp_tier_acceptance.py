@@ -678,14 +678,19 @@ def wait_until_acquired(domain: str, v4: str, timeout: float = 180) -> None:
     deadline = time.monotonic() + timeout
     while True:
         run(*domain_request(domain, v4, "/praho-acquisition-check"), check=False, timeout=15)
+        # Poll against the size this request left, so the next request never moves the target of a slow reader.
         size = log.stat().st_size if log.exists() else 0
-        offset = crowdsec_offset(str(log))
-        if size and offset is not None and offset >= size:
-            return
+        settle = min(time.monotonic() + 5, deadline)
+        while True:
+            offset = crowdsec_offset(str(log))
+            if size and offset is not None and offset >= size:
+                return
+            if time.monotonic() >= settle:
+                break
+            time.sleep(0.5)
         if time.monotonic() >= deadline:
             state = "not open" if offset is None else f"read to {offset} of {size} bytes"
             raise AssertionError(f"CrowdSec has not read {log} after {timeout:.0f} s: {state}")
-        time.sleep(5)
 
 
 def kernel_banned(address: str) -> bool:
