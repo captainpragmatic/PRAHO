@@ -23,7 +23,7 @@ from apps.common.types import Err, Ok, Result, Retriability
 
 from .node_security_profiles import has_tenant_baseline, is_lab_profile
 from .tenant_baseline_policy import TENANT_CONTROLS, VERDICTS
-from .virtualmin_security import connection_identity, selected_profile
+from .virtualmin_security import connection_identity, node_identity, selected_profile
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -245,7 +245,7 @@ def verify_account_tenancy(  # noqa: PLR0911 -- skipped, transport, identity, pi
                 _("The account's tenant hold changed while it was being checked; it is checked again."),
                 retriability=Retriability.RETRIABLE,
             )
-        record_sftp_identity(current, receipt, identity, owners)
+        record_sftp_identity(current, receipt, owners)
     return Ok(receipt)
 
 
@@ -257,10 +257,11 @@ def _owner_generations(server: VirtualminServer, domain: str) -> dict[Any, int]:
     )
 
 
-def record_sftp_identity(
-    server: VirtualminServer, receipt: dict[str, Any], identity: str, owners: dict[Any, int]
-) -> None:
+def record_sftp_identity(server: VirtualminServer, receipt: dict[str, Any], owners: dict[Any, int]) -> None:
     """Bind the account to the native owner this node's passing receipt names (#787, ADR-0073).
+
+    It is bound to the machine (node_identity), not to the connection identity the receipt was checked against: a
+    Platform-side change such as the egress networks or a credential rotation changes no owner on the machine.
 
     Only accounts whose owner generation is the one read before the check: a restore, move or newer check since
     then has newer evidence, and this receipt is not recorded over it.
@@ -271,7 +272,7 @@ def record_sftp_identity(
 
     native = {
         "server_id": str(server.pk),
-        "connection_identity": identity,
+        "node_identity": node_identity(server),
         "domain_id": str(receipt["domain_id"]),
         "user": str(receipt["owner"]),
         "uid": int(receipt["uid"]),

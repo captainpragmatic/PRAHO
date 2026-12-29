@@ -423,7 +423,7 @@ class VirtualminAccount(models.Model):
         blank=True,
         editable=False,
         help_text=_(
-            "The native owner a passing tenant check on this node reported (#787): server, connection identity, domain "
+            "The native owner a passing tenant check on this node reported (#787): server, node identity, domain "
             "id, owner, uid and home. The SFTP allowlist binds to it; empty when no check on the current node has passed"
         ),
     )

@@ -96,6 +96,28 @@ def connection_identity(server: VirtualminServer) -> str:
     return _connection_identity(server, _vault_identity(server.hostname))
 
 
+def node_identity(server: VirtualminServer) -> str:
+    """The machine a node row names: the row, its hostname, its deployment and cloud resource, and its host keys.
+
+    Evidence about the machine's own accounts binds to this: the SFTP allowlist's recorded native owners (#787).
+    connection_identity also covers what Platform holds about reaching and governing the node (its credential and
+    vault entry, the administrative and egress networks, the operator and helper keys, the profile), so editing any
+    of those would unbind every owner on every node although no account on the machine changed. The node's helper
+    checks each listed owner against its own accounts and Virtualmin's domain file before granting it, whatever
+    Platform recorded.
+    """
+    deployment = getattr(server, "node_deployment", None)
+    return _digest(
+        {
+            "server": str(server.pk),
+            "hostname": server.hostname,
+            "deployment": str(deployment.pk) if deployment else None,
+            "resource": deployment.external_node_id if deployment else None,
+            "ssh_host_keys": deployment.ssh_host_keys if deployment else server.imported_ssh_host_keys or None,
+        }
+    )
+
+
 def connection_identities(servers: Iterable[VirtualminServer]) -> dict[UUID, str]:
     """Use the exact single-node algorithm with one bounded credential query.
 

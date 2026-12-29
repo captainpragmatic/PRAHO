@@ -19,7 +19,7 @@ from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork, SftpNode
 from apps.provisioning.tenant_verification import verify_account_tenancy
 from apps.provisioning.virtualmin_migration_models import VirtualminMigration
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob
-from apps.provisioning.virtualmin_security import connection_identity
+from apps.provisioning.virtualmin_security import node_identity
 from apps.provisioning.virtualmin_tasks import setup_virtualmin_scheduled_tasks
 from tests.factories.node_security_factories import tenant_node
 from tests.provisioning.sftp_fixtures import make_account, make_server
@@ -31,7 +31,7 @@ CONNECTION = "connection-identity-1"
 def bind(account: VirtualminAccount, **overrides: object) -> VirtualminAccount:
     identity = {
         "server_id": str(account.server_id),
-        "connection_identity": CONNECTION,
+        "node_identity": node_identity(account.server),
         "domain_id": "1700000001",
         "user": account.virtualmin_username,
         "uid": 1001,
@@ -85,7 +85,7 @@ class AccessRuleTests(SftpCase):
     def test_identity_must_name_this_node_its_current_connection_and_this_owner(self) -> None:
         for overrides in (
             {"server_id": str(make_server().pk)},
-            {"connection_identity": "another"},
+            {"node_identity": "another"},
             {"user": "someoneelse"},
             {"uid": "1001"},
         ):
@@ -94,6 +94,47 @@ class AccessRuleTests(SftpCase):
                 self.assertEqual(self.users(), [])
         VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
         self.assertEqual(self.users(), [])
+
+    def test_platform_side_connection_inputs_never_unbind_the_recorded_owner(self) -> None:
+        # Editing the egress or administrative networks, rotating a credential or upgrading a helper changes the
+        # connection identity but no account on the machine: every recorded owner would otherwise need a new check.
+        user = self.account.virtualmin_username
+        self.assertEqual(self.users(), [user])
+        with patch("apps.provisioning.virtualmin_security.connection_identity", return_value="egress-edited"):
+            self.assertEqual(self.users(), [user])
+            self.assertEqual(sftp_push.accounts_needing_identity(self.server), [])
+
+    def test_another_machine_behind_the_row_unbinds_the_recorded_owner(self) -> None:
+        user = self.account.virtualmin_username
+        for field, value in (("hostname", "rebuilt.example.test"), ("imported_ssh_host_keys", "ssh-ed25519 AAAAnew")):
+            with self.subTest(field=field):
+                bind(self.account)
+                self.assertEqual(self.users(), [user])
+                setattr(self.server, field, value)
+                self.server.save()  # the hostname is a natural key: only save() re-binds its secrets
+                self.assertEqual(self.users(), [])
+                self.assertEqual(sftp_push.accounts_needing_identity(self.server), [self.account.pk])
+
+    def test_the_node_identity_reads_the_machine_and_nothing_platform_side(self) -> None:
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        deployed = SimpleNamespace(pk=7, external_node_id="hcloud-1", ssh_host_keys={"ed25519": "AAAA1"})
+        server = SimpleNamespace(pk=1, hostname="n1.example.test", node_deployment=deployed, imported_ssh_host_keys="")
+        before = node_identity(server)
+        with (
+            patch("apps.provisioning.sftp_keys.platform_egress_cidrs", return_value=["198.51.100.0/24"]),
+            patch("apps.infrastructure.ansible_service.node_admin_allowed_cidrs", return_value=["192.0.2.0/24"]),
+            patch("apps.provisioning.virtualmin_security._vault_identity", return_value={"rotation_count": 9}),
+        ):
+            self.assertEqual(node_identity(server), before)
+        for change in (
+            {"external_node_id": "hcloud-2"},
+            {"ssh_host_keys": {"ed25519": "AAAA2"}},
+            {"pk": 8},
+        ):
+            with self.subTest(change=change):
+                rebuilt = SimpleNamespace(**{**vars(deployed), **change})
+                self.assertNotEqual(node_identity(SimpleNamespace(**{**vars(server), "node_deployment": rebuilt})), before)
 
     def test_status_holds_and_policy_exclude_the_account(self) -> None:
         cases: list[dict[str, Any]] = [
@@ -374,19 +415,17 @@ class PushTests(SftpCase):
     def test_an_unbuildable_push_is_recorded_and_the_next_node_still_runs(self) -> None:
         second = make_server()
         bind(make_account(second))
-        calls = []
 
         def identity(server: Any) -> str:
-            calls.append(server.pk)
             if server.pk == self.server.pk:
-                raise ValidationError("trust file unreadable")
-            return CONNECTION
+                raise ValidationError("node row unreadable")
+            return node_identity(server)
 
         self.answering(lambda plan: Ok(receipt(plan.accounts, plan.generation)))
-        with patch("apps.provisioning.virtualmin_security.connection_identity", side_effect=identity):
+        with patch("apps.provisioning.virtualmin_security.node_identity", side_effect=identity):
             outcome = sftp_push.reconcile([self.server, second])
         self.assertEqual((outcome["failed"], outcome["pushed"]), (1, 1))
-        self.assertIn("trust file unreadable", self.state().last_error)
+        self.assertIn("node row unreadable", self.state().last_error)
 
     def test_an_unexpected_fault_on_one_node_never_stops_the_others(self) -> None:
         second = make_server()
@@ -552,7 +591,7 @@ class NativeIdentityTests(VirtualminTaskTestBase):
             self.account.sftp_native_identity,
             {
                 "server_id": str(self.server.pk),
-                "connection_identity": connection_identity(self.server),
+                "node_identity": node_identity(self.server),
                 "domain_id": "1700000009",
                 "user": "tenant",
                 "uid": 1042,

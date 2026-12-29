@@ -4,8 +4,8 @@
 hold: it lives there, is active, its hosting policy is enabled (ADR-0051), it carries no tenant or restore hold, no
 restore job is running on it, and no migration away from the node has begun quiescing without committing. A
 committed migration target also needs its recorded activation on this node. The account must have a native owner
-recorded from a passing tenant check on this node's current connection identity, and at least one unexpired
-network.
+recorded from a passing tenant check on this very machine (`virtualmin_security.node_identity`), and at least one
+unexpired network.
 
 `push_node(server)` sends that list under a fresh generation, allocated under the node's `SftpNodeState` lock in
 the transaction that reads it. The allocator never decreases: a node ahead of Platform (after a database
@@ -85,12 +85,13 @@ def list_digest(accounts: list[dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(accounts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _identity_for(account: VirtualminAccount, server: VirtualminServer, connection: str) -> dict[str, Any] | None:
+def _identity_for(account: VirtualminAccount, server: VirtualminServer, node: str) -> dict[str, Any] | None:
+    """The recorded native owner, if it was recorded on this very machine (virtualmin_security.node_identity)."""
     native = account.sftp_native_identity
     if (
         not isinstance(native, dict)
         or native.get("server_id") != str(server.pk)
-        or native.get("connection_identity") != connection
+        or native.get("node_identity") != node
         or native.get("user") != account.virtualmin_username
         or type(native.get("uid")) is not int
         or not isinstance(native.get("domain_id"), str)
@@ -152,12 +153,12 @@ def sftp_access_for(
     """The full list for one node, as the helper takes it: one entry per account, sorted by user."""
     from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
-    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
     if not node_takes_sftp(server):
         return []
     moment = now or timezone.now()
-    connection = connection_identity(server)
+    node = node_identity(server)
     excluded = _excluded_accounts(server) | set(without)
     networks: dict[Any, list[dict[str, Any]]] = {}
     for row in SftpAllowedNetwork.objects.filter(account__server=server, expires_at__gt=moment).order_by("network"):
@@ -169,7 +170,7 @@ def sftp_access_for(
     ).exclude(pk__in=excluded)
     payload = []
     for account in accounts:
-        identity = _identity_for(account, server, connection)
+        identity = _identity_for(account, server, node)
         if identity is None or not current_policy(account).enabled or not _activated_here(account, server):
             continue
         payload.append({**identity, "networks": networks[account.pk]})
@@ -421,7 +422,7 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
     # The applied list just shrank, so the helper's own cleanup already ended the account's sessions there. The
     # explicit drop-user is for an owner recorded on this very node: a restore elsewhere carries the source's owner,
     # which the target never had (it would refuse the foreign uid).
-    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
     native = account.sftp_native_identity if isinstance(account.sftp_native_identity, dict) else {}
     uid = native.get("uid")
@@ -429,7 +430,7 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
         type(uid) is int
         and native.get("user") == account.virtualmin_username
         and native.get("server_id") == str(plan.server.pk)
-        and native.get("connection_identity") == connection_identity(plan.server)
+        and native.get("node_identity") == node_identity(plan.server)
     ):
         dropped = helper_rpc(
             plan.server,
@@ -544,10 +545,10 @@ def _due(state: SftpNodeState | None, wanted: str, now: datetime) -> bool:
 def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None = None) -> list[Any]:
     """Accounts that would be listed but for a missing or stale recorded owner on this node."""
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
-    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
     moment = now or timezone.now()
-    connection = connection_identity(server)
+    node = node_identity(server)
     candidates = (
         VirtualminAccount.objects.filter(
             server=server,
@@ -564,7 +565,7 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
     unbound = [
         account.pk
         for account in candidates
-        if _identity_for(account, server, connection) is None
+        if _identity_for(account, server, node) is None
         and current_policy(account).enabled
         and _activated_here(account, server)
     ]
@@ -575,7 +576,7 @@ def accounts_needing_identity(server: VirtualminServer, *, now: datetime | None 
 def _needs_identity(account: VirtualminAccount) -> bool:
     """The scheduler's rule for one account, without scanning the node's other accounts."""
     from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
-    from .virtualmin_security import connection_identity  # noqa: PLC0415 -- app cycle
+    from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
     server = account.server
     return (
@@ -584,7 +585,7 @@ def _needs_identity(account: VirtualminAccount) -> bool:
         and not account.restore_hold
         and account.sftp_networks.filter(expires_at__gt=timezone.now()).exists()
         and account.pk not in _excluded_accounts(server)
-        and _identity_for(account, server, connection_identity(server)) is None
+        and _identity_for(account, server, node_identity(server)) is None
         and current_policy(account).enabled
         and _activated_here(account, server)
     )
@@ -593,7 +594,7 @@ def _needs_identity(account: VirtualminAccount) -> bool:
 def bind_identity_task(account_id: str) -> None:
     """Record an account's native owner through a read-only tenant check on its node (#787).
 
-    The account moved, was restored, created again, or its node's connection identity changed since its last
+    The account moved, was restored or created again, or its node row now names another machine, since its last
     passing check. A passing check records the owner it reports; anything else leaves the account off the list.
     """
     from uuid import uuid4  # noqa: PLC0415

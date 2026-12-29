@@ -210,11 +210,11 @@ class OwnerGenerationTests(SiteCase):
             "uid": 1001,
             "home": f"/home/{self.account.virtualmin_username}",
         }
-        record_sftp_identity(self.server, receipt, CONNECTION, owners)
+        record_sftp_identity(self.server, receipt, owners)
         self.account.refresh_from_db()
         self.assertEqual(self.account.sftp_native_identity, {})
         fresh = _owner_generations(self.server, self.account.domain)
-        record_sftp_identity(self.server, receipt, CONNECTION, fresh)
+        record_sftp_identity(self.server, receipt, fresh)
         self.account.refresh_from_db()
         self.assertEqual(self.account.sftp_native_identity["uid"], 1001)
         self.assertEqual(self.account.sftp_identity_generation, fresh[self.account.pk] + 1)
@@ -273,7 +273,7 @@ class FollowUpTests(SiteCase):
             "uid": 1001,
             "home": f"/home/{self.account.virtualmin_username}",
         }
-        record_sftp_identity(self.server, receipt, CONNECTION, dict(older))  # the newer check: same owner
-        record_sftp_identity(self.server, {**receipt, "uid": 4242}, CONNECTION, older)  # the older one, late
+        record_sftp_identity(self.server, receipt, dict(older))  # the newer check: same owner
+        record_sftp_identity(self.server, {**receipt, "uid": 4242}, older)  # the older one, late
         self.account.refresh_from_db()
         self.assertEqual(self.account.sftp_native_identity["uid"], 1001)
