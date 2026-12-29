@@ -215,6 +215,32 @@ def test_a_firewall_that_lets_other_networks_reach_webmin_refuses_the_values(har
     assert "reach Webmin (port 10000): 198.51.100.7/32, 2001:db8::/48, 203.0.113.9/32" in refusal
 
 
+@pytest.mark.parametrize(
+    ("profile", "sftp_open", "refused"),
+    [
+        # Stale v3 values on a v4 node: the real run would close the customer SFTP port, the dry run cannot tell.
+        ("virtualmin-web-only-v3", True, True),
+        ("virtualmin-web-only-v4", False, True),
+        ("virtualmin-web-only-v4", True, False),
+        ("virtualmin-web-only-v3", False, False),
+    ],
+)
+def test_the_profile_must_match_whether_the_node_offers_customer_sftp(
+    hardened: Hardened, profile: str, sftp_open: bool, refused: bool
+) -> None:
+    hardened.unshadow()
+    if sftp_open:
+        rules = hardened.node.etc / "ufw/user.rules"
+        rules.write_text(rules.read_text() + "### tuple ### allow tcp 2222 0.0.0.0/0 any 0.0.0.0/0 in\n")
+    refusal = hardened.acceptance.policy_refusal(
+        {**OWN_VALUES, "security_policy_version": profile}, hardened.acceptance.precheck(), 9876
+    )
+    if refused:
+        assert refusal is not None and "customer SFTP" in refusal
+    else:
+        assert refusal is None
+
+
 def test_an_ssh_rule_the_values_would_remove_refuses_them(hardened: Hardened) -> None:
     # An SSH-only exception: the real activation would delete it, the dry run skips that command.
     hardened.unshadow()
@@ -532,6 +558,35 @@ def test_a_node_that_changed_during_the_dry_run_and_the_wait_is_never_edited(
     with pytest.raises(ValueError, match=refusal):
         harness.vm.etc_history(Path("vm.json"))
     assert ("probe", "edit") not in harness.calls
+
+
+def test_a_manifest_that_names_another_run_than_the_locked_one_is_refused_before_any_step(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    harness = Harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    with pytest.raises(harness.vm.RunChangedError):
+        harness.vm.etc_history(Path("vm.json"), "another-run")
+    assert harness.calls == []
+
+
+def test_the_dispatch_binds_the_check_to_the_run_read_before_its_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vm = load("provider_vm")
+    seen: list[Any] = []
+    # The run is read before the lock: a read inside it would see the replacement.
+    monkeypatch.setattr(vm, "read_manifest", lambda _path: {"run": "r2" if ("locked", True) in seen else "r1"})
+
+    def locked(path: Path, action: Any, *, authority: bool) -> None:
+        seen.append(("locked", authority))
+        action(path)
+
+    monkeypatch.setattr(vm, "locked_action", locked)
+    monkeypatch.setattr(vm, "etc_history", lambda _path, run=None: seen.append(("check", run)))
+    monkeypatch.setattr(vm.sys, "argv", ["provider_vm.py", "etc-history", "--manifest", str(tmp_path / "vm.json")])
+    vm.main()
+    assert seen == [("locked", True), ("check", "r1")]
 
 
 def test_the_check_dry_runs_waits_for_apt_edits_hardens_then_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

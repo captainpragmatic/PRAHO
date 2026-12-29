@@ -239,10 +239,13 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
     be loopback-only;
   - the networks must be the ones the firewall lets reach SSH and Webmin;
   - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
+  - the profile must offer customer SFTP exactly when the firewall opens port 2222 (a v4 profile). A v4 node opens
+    2222 only once its allowlist table is confirmed, so on a refusal there, run hardening once more first;
   - a dry run (`--check`) with the values must report `changed=0`, or the check stops and names the changed tasks.
 
   The dry run alone cannot tell: the firewall activation and the Webmin login update are commands, which `--check`
-  skips.
+  skips. Like sftp-tier, the check refuses a manifest that names another run than the one it locked. Like every
+  native action, it trusts the manifest not to be replaced while it runs.
 - **Inconclusive, not failed:** another writer committed the edit first (an apt run, the daily commit, a panel
   recording), or a step deferred.
 - **On a failure** the comment line stays in the file until the next hardening run.

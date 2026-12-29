@@ -76,6 +76,10 @@ PROFILES = frozenset(
     }
 )
 CROWDSEC_PROFILES = frozenset(profile for profile in PROFILES if "+crowdsec-" in profile)
+# The profiles whose firewall opens the customer SFTP listener to anyone (#787, ADR-0073).
+SFTP_PROFILES = frozenset(profile for profile in PROFILES if profile.startswith("virtualmin-web-only-v4"))
+SFTP_PORT = "2222"
+ANYWHERE = frozenset({"0.0.0.0/0", "::/0"})
 # Only the node's own policy comes from the operator's file. Everything else (the run id, the recording id, the
 # connection and its proof) is the harness's.
 OPERATOR_VALUES = frozenset(
@@ -194,6 +198,7 @@ def precheck() -> dict[str, Any]:
         "head": git("rev-parse", "--verify", "HEAD").decode("ascii").strip(),
         "webmin_logins": webmin_logins(),
         "firewall_networks": firewall_networks(),
+        "public_ports": public_ports(),
         "firewall_hooks": firewall_hooks(),
     }
 
@@ -229,19 +234,29 @@ def webmin_logins() -> dict[str, list[str]]:
     return logins
 
 
+def ufw_tuples() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for name in ("user.rules", "user6.rules"):
+        try:
+            found.extend(UFW_TUPLE.findall((ETC / "ufw" / name).read_text(errors="replace")))
+        except OSError:
+            continue
+    return found
+
+
 def firewall_networks() -> dict[str, list[str]]:
     """The networks ufw lets reach each port it limits to sources: the administrative allowlist the last hardening
     applied, for SSH and for Webmin."""
     by_port: dict[str, set[str]] = {}
-    for name in ("user.rules", "user6.rules"):
-        try:
-            text = (ETC / "ufw" / name).read_text(errors="replace")
-        except OSError:
-            continue
-        for port, source in UFW_TUPLE.findall(text):
-            if source not in {"0.0.0.0/0", "::/0"}:
-                by_port.setdefault(port, set()).add(source)
+    for port, source in ufw_tuples():
+        if source not in ANYWHERE:
+            by_port.setdefault(port, set()).add(source)
     return {port: networks_of(sorted(sources)) for port, sources in sorted(by_port.items())}
+
+
+def public_ports() -> list[str]:
+    """The ports ufw opens to anyone: the web ports, and customer SFTP where the profile offers it."""
+    return sorted({port for port, source in ufw_tuples() if source in ANYWHERE})
 
 
 def firewall_hooks() -> dict[str, str]:
@@ -383,6 +398,14 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
                 f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
                 + ", ".join(firewall.get(port) or ["none"])
             )
+    # The firewall activation closes or opens the customer SFTP port by the profile, and --check skips it.
+    offers = SFTP_PORT in answer.get("public_ports", [])
+    if (values["security_policy_version"] in SFTP_PROFILES) != offers:
+        return (
+            f"security_policy_version {values['security_policy_version']} "
+            + ("does not offer" if offers else "offers")
+            + f" customer SFTP, but the firewall {'opens' if offers else 'keeps closed'} port {SFTP_PORT}"
+        )
     approved = values.get("security_reviewed_firewall_hooks") or {}
     unapproved = sorted(hook for hook, digest in answer.get("firewall_hooks", {}).items() if approved.get(hook) != digest)
     if unapproved:

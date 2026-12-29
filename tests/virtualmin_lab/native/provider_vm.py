@@ -917,7 +917,7 @@ def etc_history_read(path: Path) -> None:
         print("(the history reached the inventory's sanity bound: some before-commits or names are left out)")
 
 
-def etc_history(path: Path) -> None:
+def etc_history(path: Path, run: str | None = None) -> None:
     """#777 acceptance 3 on the owned, already hardened VM: a hand edit to a tracked file hardening owns, then a direct
     virtualmin_harden.yml run, its before and after commits, and the drift explainer naming the before-commit.
 
@@ -932,6 +932,10 @@ def etc_history(path: Path) -> None:
     acceptance = etc_history_module()
     values = acceptance.harden_values(Path(os.environ.get(ETC_HISTORY_VARS, "")))
     manifest, _server = owned_server(path)
+    # The run read before the lock was taken, as sftp-tier binds it: a manifest that names another run by now is
+    # refused, never adopted.
+    if run is not None and manifest["run"] != run:
+        raise RunChangedError(run)
     if manifest["phase"] not in {"prepared", "verifying", "verified"}:
         raise ValueError("Prepare and harden the exact owned Ubuntu VM before the /etc history acceptance")
     checked = probe(path, "precheck")
@@ -1046,7 +1050,10 @@ def main() -> None:
         # Read-only, so it never takes the controller lock: it can run beside a workflow, before teardown.
         authorize(path)
         action(path)
-    elif arguments.action in {"verify", "kernel-tier", "etc-history", "destroy"}:
+    elif arguments.action == "etc-history":
+        run = str(read_manifest(path)["run"])
+        locked_action(path, lambda locked: etc_history(locked, run), authority=True)
+    elif arguments.action in {"verify", "kernel-tier", "destroy"}:
         locked_action(path, action, authority=arguments.action != "destroy")
     else:
         action(path)
