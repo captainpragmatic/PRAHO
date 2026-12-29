@@ -40,13 +40,18 @@ def lay_out(staging: Path, versions: dict[str, str], dependencies: dict[str, dic
             (folder / path).write_bytes(content)
             (folder / path).chmod(0o644)
             listed.append({"name": path, "ftype": "file", "chksum_type": "sha256", "chksum_sha256": sha256(content)})
+        # ansible-galaxy keeps a link to a file in the same collection; FILES.json lists it as that file's content.
+        (folder / "plugins/modules/alias.py").symlink_to("../../README.md")
+        listed.append({"name": "plugins/modules/alias.py", "ftype": "file", "chksum_type": "sha256",
+                       "chksum_sha256": sha256(b"readme\n")})  # fmt: skip
         listing = json.dumps({"files": listed, "format": 1}).encode()
         (folder / "FILES.json").write_bytes(listing)
         info = {"namespace": namespace, "name": name, "version": version, "dependencies": dependencies.get(collection, {})}
         recorded = {"name": "FILES.json", "ftype": "file", "chksum_type": "sha256", "chksum_sha256": sha256(listing)}
         (folder / "MANIFEST.json").write_text(json.dumps({"collection_info": info, "file_manifest_file": recorded}))
     for path in [staging, *staging.rglob("*")]:
-        path.chmod(0o755 if path.is_dir() else 0o644)
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() else 0o644)
 
 
 class Host:
@@ -96,6 +101,8 @@ def test_a_publish_copies_the_pins_and_their_dependencies_as_new_files_then_poin
         info = path.lstat()
         assert info.st_uid == os.geteuid()
         assert oct(info.st_mode & 0o7777) == ("0o755" if path.is_dir() else "0o644"), path
+        assert not path.is_symlink() and (path.is_dir() or path.is_file()), path
+    assert (tree / "community/general/plugins/modules/alias.py").read_text() == "readme\n"
     for collection in (*PINS, "ansible.mysql"):
         copied, staged = host.module(collection, tree).stat(), host.module(collection).stat()
         assert (copied.st_dev, copied.st_ino) != (staged.st_dev, staged.st_ino)
@@ -135,6 +142,12 @@ def plant(host: Host, how: str, tmp_path: Path) -> Path | None:
     if how == "symlink":
         module.unlink()
         module.symlink_to(outside)
+    elif how == "link out":
+        module.unlink()
+        module.symlink_to(os.path.relpath(outside, module.parent))
+    elif how == "link to a link":
+        module.unlink()
+        module.symlink_to("alias.py")
     elif how == "hardlink":
         module.unlink()
         os.link(outside, module)
@@ -161,8 +174,8 @@ def plant(host: Host, how: str, tmp_path: Path) -> Path | None:
 
 @pytest.mark.parametrize(
     "how",
-    ["symlink", "hardlink", "fifo", "linked directory", "linked staging path", "edited", "wrong version",
-     "dependency out of range", "missing dependency"],
+    ["symlink", "link out", "link to a link", "hardlink", "fifo", "linked directory", "linked staging path", "edited",
+     "wrong version", "dependency out of range", "missing dependency"],
 )  # fmt: skip
 def test_a_planted_or_wrong_staging_tree_is_refused_and_the_active_runtime_kept(
     host: Host, how: str, tmp_path: Path
@@ -178,13 +191,11 @@ def test_a_planted_or_wrong_staging_tree_is_refused_and_the_active_runtime_kept(
     assert host.run("check").returncode == 0
 
 
-def test_the_real_directory_an_earlier_release_installed_counts_until_a_publish_moves_it_into_releases(
-    host: Host,
-) -> None:
+def test_a_publish_moves_the_real_directory_an_earlier_release_installed_into_releases(host: Host) -> None:
     legacy = host.base / "collections/ansible_collections"
-    shutil.copytree(host.staging, legacy)
+    shutil.copytree(host.staging, legacy, symlinks=True)  # as ansible-galaxy installed it, links and all
     (host.base / "collections").chmod(0o755)
-    assert host.run("check").returncode == 0
+    assert host.run("check").returncode == 1
     release = host.publish()
     assert host.active() == f"releases/{release}"
     assert host.releases() == {release, f"legacy-{release}"}

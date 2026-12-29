@@ -10,9 +10,10 @@ The native role installs this from the controller and runs it with the system Py
 BASE/collections is a link to BASE/releases/<id>, or #927's real directory until the first publish moves it into
 releases. publish opens the staging tree one component at a time without following links and copies the pinned
 collections and their declared dependencies into a new release, as new root-owned files (0644) and directories
-(0755). It refuses anything else on the way: links, devices, FIFOs, sockets, a file with a second hard link, an
-entry the staging owner does not own. Then it validates the copy, never the staging tree, and only then moves the
-link. A valid collection is exactly what its FILES.json lists, every hash matching, with the FILES.json hash its
+(0755). A link ansible-galaxy kept inside a collection (LICENSES, tests) becomes a copy of the file it names, when
+that file is in the same collection and reached through no other link. Anything else is refused: any other link,
+devices, FIFOs, sockets, a file with a second hard link, an entry the staging owner does not own. Then it validates
+the copy, never the staging tree, and only then moves the link. A valid collection is exactly what its FILES.json lists, every hash matching, with the FILES.json hash its
 MANIFEST.json records, the pinned version and every declared dependency in range. Only the active release and the
 one before it are kept.
 """
@@ -135,16 +136,60 @@ def subdirectory(parent: int, name: str, owner: int, where: str, *, root_owned: 
     return fd
 
 
-def copy_tree(source: int, target: int, owner: int, where: str) -> None:
-    """Copy an open directory into an open, empty one as new entries of the running user."""
-    for name, folder, fd in entries(source, owner, where, root_owned=False):
+def linked(collection: int, path: list[str], link: str, owner: int, where: str) -> int:
+    """Open the regular file a link inside a collection names, as ansible-galaxy keeps such links (LICENSES, tests).
+
+    The target is resolved by name within the collection and opened without following any link, so a link that leaves
+    the collection, is absolute, or reaches a link or a directory is refused.
+    """
+    resolved: list[str] = []
+    for part in [*path[:-1], *link.split("/")]:
+        if link.startswith("/") or (part == ".." and not resolved):
+            raise RefusedError(f"{where}/{path[-1]} links outside the collection")
+        if part == "..":
+            resolved.pop()
+        elif part not in ("", "."):
+            resolved.append(part)
+    if not resolved:
+        raise RefusedError(f"{where}/{path[-1]} links to the collection itself")
+    fd = os.dup(collection)
+    try:
+        for part in resolved[:-1]:
+            try:
+                child = os.open(part, DIRECTORY, dir_fd=fd)
+            except OSError as error:
+                raise RefusedError(f"{where}/{path[-1]} links through {part} ({error.strerror})") from None
+            os.close(fd)
+            fd = child
+        info, target = opened(fd, resolved[-1], owner, where, root_owned=False)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(target)
+        raise RefusedError(f"{where}/{path[-1]} links to a directory")
+    return target
+
+
+def copy_tree(source: int, target: int, owner: int, where: str, collection: tuple[int, list[str]]) -> None:
+    """Copy an open directory into an open, empty one as new entries of the running user, links as their content.
+
+    collection is the collection's open staging root and the path to this directory from it.
+    """
+    root, path = collection
+    for name in sorted(os.listdir(source)):
+        info = os.stat(name, dir_fd=source, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode) and info.st_uid == owner:
+            folder, fd = False, linked(root, [*path, name], os.readlink(name, dir_fd=source), owner, where)
+        else:
+            info, fd = opened(source, name, owner, where, root_owned=False)
+            folder = stat.S_ISDIR(info.st_mode)
         try:
             if folder:
                 os.mkdir(name, 0o755, dir_fd=target)
                 child = os.open(name, DIRECTORY, dir_fd=target)
                 try:
                     os.fchmod(child, 0o755)
-                    copy_tree(fd, child, owner, f"{where}/{name}")
+                    copy_tree(fd, child, owner, f"{where}/{name}", (root, [*path, name]))
                 finally:
                     os.close(child)
             else:
@@ -315,7 +360,7 @@ def copy_collection(source: int, root: int, collection: str, owner: int, staging
         finally:
             os.close(target)
         try:
-            copy_tree(folder, copy, owner, f"{staging}/{namespace}/{name}")
+            copy_tree(folder, copy, owner, f"{staging}/{namespace}/{name}", (folder, []))
             declared = read_json(copy, "MANIFEST.json")["collection_info"]
         finally:
             os.close(copy)
