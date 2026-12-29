@@ -14,9 +14,13 @@ from django.utils import timezone
 from apps.infrastructure.dns_agreement import Agreement
 from apps.provisioning.virtualmin_migration_models import MigrationBridge, VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import VirtualminMigrationService, resolve_migration
+from apps.settings.services import SettingsService
 from tests.factories.node_security_factories import answer_tenant_verification, tenant_node
 from tests.provisioning.acme_fakes import issue_chain
 from tests.provisioning.test_component_migration_admission import ComponentAdmissionTestBase
+
+# Captured before any test patches it: the real settings read, for the test that drives a setting end to end.
+REAL_GET_SETTING = SettingsService.get_setting
 
 
 class ComponentWorkerTests(ComponentAdmissionTestBase):
@@ -25,6 +29,10 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         # A clean target passes the tenant check; it answers for the pinned native account (the target's domain id).
         self.pinned = {"domain_id": "987654321", "owner": self.account.virtualmin_username, "sites": ["987654321"]}
         self.tenant_node = answer_tenant_verification(self, **self.pinned)
+        # These tests cover the converge path; the setting's own default (off) is covered on its own below.
+        self.auto_converge = self.enterContext(
+            patch("apps.provisioning.component_migration_worker.component_auto_converge_enabled", return_value=True)
+        )
         self.migration = self.start(self.approve(self.review()))
         self.token = uuid4()
         self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
@@ -245,7 +253,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             depths.append(len(connection.atomic_blocks))
             type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": self.account.virtualmin_username, "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "", "verified": True,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -350,7 +358,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         def restore_starts_during_a_refusing_check(_server, request, **_options):
             type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": self.account.virtualmin_username, "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "", "verified": False,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -377,7 +385,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             mode = "converge" if options.get("converge", True) else "check"
             calls.append(mode)
             receipt = {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
                 "verified": True, "drift": [], "node": dict.fromkeys(TENANT_CONTROLS, "pass"), **self.pinned,
             }
@@ -399,7 +407,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
             calls.append("converge" if options.get("converge", True) else "check")
             self.verify_depths.append(len(connection.atomic_blocks))
             receipt = {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "uid": 1001, "gid": 2001, "home": "/home/tenant", "error": "",
                 "verified": True, "drift": [], "node": dict.fromkeys(TENANT_CONTROLS, "pass"), **self.pinned,
             }
@@ -699,6 +707,71 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.account.refresh_from_db()
         self.assertEqual(self.account.tenant_hold_reason, "")
 
+    def test_with_auto_converge_off_drift_goes_to_containment_and_review_without_a_converge(self):
+        self.auto_converge.return_value = False
+        self._activating()
+        order, calls = [], []
+        drift = {"verified": False, "drift": ["987654321:htaccess"]}
+        with (
+            self._recording(order),
+            self._node_in_turn([drift], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        # Only the read-only check: never a converge.
+        self.assertEqual(calls, ["check"])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", False)])
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.status, "suspended")
+        self.assertTrue(self.account.tenant_hold_reason)
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_auto_converge"], False)
+        self.assertNotIn("component_target_activation_complete", self.migration.barrier_state)
+
+    def test_with_auto_converge_off_a_clean_target_completes(self):
+        self.auto_converge.return_value = False
+        self._activating()
+        order, calls = [], []
+        with self._recording(order), self._node_in_turn([], calls):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "check"])
+        self.assertEqual(order, [("target_activate", False), ("target_policy", True)])
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "bridging")
+
+    def test_with_auto_converge_on_drift_converges_and_the_decision_is_recorded(self):
+        self._activating()
+        order, calls = [], []
+        with self._recording(order), self._node_in_turn([{"verified": False, "drift": ["987654321:htaccess"]}], calls):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check", "converge", "check"])
+        self.migration.refresh_from_db()
+        self.assertIs(self.migration.barrier_state["component_target_auto_converge"], True)
+
+    def test_a_resumed_activation_keeps_the_auto_converge_decision_it_recorded(self):
+        # Recorded off when the activation was issued; the setting turned on since: the resume still never converges.
+        self._activating()
+        self.phase(
+            "activating",
+            barrier_state={
+                **self.migration.barrier_state,
+                "component_target_activation_issued": True,
+                "component_target_activation_enabled": False,
+                "component_target_activation_intended": True,
+                "component_target_activation_native_complete": True,
+                "component_target_auto_converge": False,
+            },
+        )
+        order, calls = [], []
+        drift = {"verified": False, "drift": ["987654321:htaccess"]}
+        with (
+            self._recording(order),
+            self._node_in_turn([drift], calls),
+            self.assertRaisesMessage(ValueError, "Tenant baseline not verified on the target"),
+        ):
+            self.worker()._activate(self.migration, self.token)
+        self.assertEqual(calls, ["check"])
+
     def test_a_converge_that_leaves_drift_is_contained_and_held_for_review(self):
         self._activating()
         order, calls = [], []
@@ -918,7 +991,7 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         def suspend_while_checking(_server, request, **_options):
             type(self.account.service).objects.filter(pk=self.account.service_id).update(status="suspended")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "", "verified": True,
                 "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -1299,3 +1372,47 @@ class ComponentContractApprovedUnderEarlierWebminTests(ComponentAdmissionTestBas
         self.assertTrue(result.is_ok(), result)
         self.migration.refresh_from_db()
         self.assertEqual(self.migration.status, "completed", self.migration.error_detail)
+
+
+class ComponentAutoConvergeSettingTests(ComponentAdmissionTestBase):
+    """The setting itself, written through SettingsService, decides what a new activation records (default off)."""
+
+    KEY = "provisioning.component_auto_converge_enabled"
+
+    def setUp(self):
+        super().setUp()
+        # The migration base answers settings from a dict; this key alone is read through the real SettingsService.
+        real_get_setting = SettingsService.get_setting.side_effect
+        self.enterContext(
+            patch(
+                "apps.settings.services.SettingsService.get_setting",
+                side_effect=lambda key, default=None: (
+                    REAL_GET_SETTING(key, default) if key == self.KEY else real_get_setting(key, default)
+                ),
+            )
+        )
+        self.migration = self.start(self.approve(self.review()))
+        self.token = uuid4()
+        self.assertTrue(self.migration.acquire_lease(self.token, timedelta(minutes=5)))
+
+    def record_decision(self) -> object:
+        from apps.provisioning.component_migration_worker import ComponentMigrationWorker  # noqa: PLC0415
+
+        ComponentMigrationWorker()._record_activation_decision(self.migration, self.token)
+        self.migration.refresh_from_db()
+        return self.migration.barrier_state["component_target_auto_converge"]
+
+    def test_an_activation_records_auto_converge_off_by_default(self):
+        self.assertIs(self.record_decision(), False)
+
+    def test_an_activation_records_auto_converge_on_when_the_setting_is_enabled(self):
+        result = SettingsService.update_setting(
+            key="provisioning.component_auto_converge_enabled", value=True, reason="effect test"
+        )
+        self.assertTrue(result.is_ok(), result)
+        self.assertIs(self.record_decision(), True)
+
+    def test_turning_the_setting_off_again_is_what_a_new_activation_records(self):
+        SettingsService.update_setting(key="provisioning.component_auto_converge_enabled", value=True, reason="on")
+        SettingsService.update_setting(key="provisioning.component_auto_converge_enabled", value=False, reason="off")
+        self.assertIs(self.record_decision(), False)

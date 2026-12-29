@@ -56,6 +56,16 @@ def _forward_only(migration: VirtualminMigration) -> bool:
     )
 
 
+AUTO_CONVERGE_SETTING = "provisioning.component_auto_converge_enabled"
+
+
+def component_auto_converge_enabled() -> bool:
+    """Whether a component activation may converge drift on its pinned target (ADR-0078 section 5). Default off."""
+    from apps.settings.services import SettingsService  # noqa: PLC0415 -- settings read at the decision point
+
+    return SettingsService.get_boolean_setting(AUTO_CONVERGE_SETTING, False)
+
+
 class ComponentMigrationWorker(VirtualminMigrationService):
     """Every remote mutation has its own native identity receipt and current lease guard."""
 
@@ -192,18 +202,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         if limits.is_err():
             raise ValueError(limits.unwrap_err())
         with activation_guard(migration, token):
-            if not migration.barrier_state.get("component_target_activation_issued"):
-                self._state(
-                    migration,
-                    token,
-                    component_target_activation_issued=True,
-                    # Disabled first (ADR-0078 section 5): the restored configuration never serves before the node
-                    # converges and verifies it below; the policy it was meant to have is recorded with it. An
-                    # activation issued before this rule keeps the decision it recorded.
-                    component_target_activation_enabled=False,
-                    component_target_activation_intended=current_policy(migration.account).enabled
-                    and not migration.account.tenant_hold_reason,
-                )
+            self._record_activation_decision(migration, token)
             enabled = migration.barrier_state.get("component_target_activation_enabled")
             if type(enabled) is not bool:
                 raise ValueError("The target activation lost its original explicit enabled policy")
@@ -214,7 +213,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         # exactly what the node already did. The ingress fence is released, so the node now converges the account and
         # verifies it, pinned to the target's native id and owner; it runs with no row locked (it can take minutes),
         # this worker's lease keeps the migration, and the guard below re-validates lease, state and account first.
-        refusal = self._target_tenancy_refusal(migration, converge=True)
+        refusal = self._target_tenancy_refusal(migration, converge=self._auto_converge(migration))
         if refusal is not None:
             # The target the node just activated may serve, so it is switched off, but only while this worker still
             # owns a committed, unrestored account: the guard re-validates that first.
@@ -277,7 +276,11 @@ class ComponentMigrationWorker(VirtualminMigrationService):
         """
         pin = (str(migration.barrier_state.get("target_domain_id") or ""), migration.account.virtualmin_username)
         served = self._target_tenancy_refusal(migration)
-        if served is not None and served.startswith(f"{_NOT_VERIFIED}{_REPAIRABLE_DRIFT}"):
+        if (
+            served is not None
+            and served.startswith(f"{_NOT_VERIFIED}{_REPAIRABLE_DRIFT}")
+            and self._auto_converge(migration)
+        ):
             # The enable restored what the disable saved (the override, shell or cron): the converge the node would run
             # on that change anyway, once, pinned and unlocked like the first; its verify is the verdict. Holding the
             # account here would only repeat the disable, converge and enable cycle on every resume.
@@ -305,6 +308,29 @@ class ComponentMigrationWorker(VirtualminMigrationService):
             raise self._late_hold(late_hold, contained=contained)
         if served is not None:
             raise self._refused(served, contained=contained)
+
+    def _record_activation_decision(self, migration: VirtualminMigration, token: UUID) -> None:
+        """Under the activation guard: the decisions an activation records once and every resume keeps."""
+        if not migration.barrier_state.get("component_target_activation_issued"):
+            self._state(
+                migration,
+                token,
+                component_target_activation_issued=True,
+                # Disabled first (ADR-0078 section 5): the restored configuration never serves before the node
+                # converges and verifies it below; the policy it was meant to have is recorded with it. An
+                # activation issued before this rule keeps the decision it recorded.
+                component_target_activation_enabled=False,
+                component_target_activation_intended=current_policy(migration.account).enabled
+                and not migration.account.tenant_hold_reason,
+            )
+        if "component_target_auto_converge" not in migration.barrier_state:
+            # Read once and recorded with the activation, so every resume keeps the same decision.
+            self._state(migration, token, component_target_auto_converge=component_auto_converge_enabled())
+
+    @staticmethod
+    def _auto_converge(migration: VirtualminMigration) -> bool:
+        """The decision this activation recorded when it was issued; never re-read from the setting."""
+        return migration.barrier_state.get("component_target_auto_converge") is True
 
     @staticmethod
     def _refused(refusal: str, *, contained: bool) -> Exception:

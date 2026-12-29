@@ -23,7 +23,7 @@ def tenant_node(**receipt: Any) -> _patch[Any]:
 
     def answer(_server: object, request: dict[str, str], **_options: object) -> dict[str, Any]:
         return {
-            "schema": 1,
+            "schema": 2,
             "identity": request["identity"],
             "operation": request["operation"],
             "domain": request["domain"],

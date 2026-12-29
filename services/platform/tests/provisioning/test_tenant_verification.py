@@ -51,7 +51,7 @@ class TenantReceiptTests(VirtualminTaskTestBase):
 
     def receipt(self, **fields: object) -> dict[str, object]:
         return {
-            "schema": 1,
+            "schema": 2,
             "identity": connection_identity(self.server),
             "operation": "op-1",
             "domain": self.account.domain,
@@ -134,6 +134,24 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         with tenant_node(**drift):
             result = verify_account_tenancy(self.server, self.account.domain, "op-1", expect=("1001", "tenant"))
         self.assertFalse(result.unwrap_err().startswith(REPAIRABLE_DRIFT))
+
+    def test_a_receipt_from_a_program_that_cannot_tell_htaccess_content_apart_never_converges_htaccess(self) -> None:
+        # Programs before schema 2 report restored .htaccess content as plain "htaccess", the name a wide vhost
+        # override also has: from them "htaccess" is not repairable. Other drift still is.
+        from apps.provisioning.tenant_verification import REPAIRABLE_DRIFT  # noqa: PLC0415
+
+        cases = (
+            (1, ["1001:htaccess"], False),
+            (1, ["htaccess", "1001:php_pool"], False),
+            (1, ["1001:php_pool"], True),
+            (2, ["1001:htaccess"], True),
+        )
+        for schema, drift, repairable in cases:
+            with self.subTest(schema=schema, drift=drift), tenant_node(schema=schema, verified=False, drift=drift):
+                result = verify_account_tenancy(
+                    self.server, self.account.domain, "op-1", converge=False, expect=("1001", "tenant")
+                )
+            self.assertIs(result.unwrap_err().startswith(REPAIRABLE_DRIFT), repairable, result.unwrap_err())
 
     def test_a_pinned_verify_judges_a_busy_answer_as_busy_not_as_another_account(self) -> None:
         # A busy receipt names no account (empty id): it is retried, never read as a different one.
@@ -240,7 +258,8 @@ class TenantReceiptTests(VirtualminTaskTestBase):
         for name, receipt in (
             ("refused", self.receipt(verified=False, error="Account lacks required hosting features")),
             ("truthy, not true", self.receipt(verified="true")),
-            ("schema", self.receipt(schema=2)),
+            ("schema", self.receipt(schema=3)),
+            ("schema zero", self.receipt(schema=0)),
             ("extra key", extra),
             ("missing key", missing),
             ("no domain id", self.receipt(domain_id="")),
@@ -672,7 +691,7 @@ class TenantLifecycleGateTests(VirtualminTaskTestBase):
 
     def receipt_for(self, request: dict[str, str]) -> dict[str, object]:
         return {
-            "schema": 1, "identity": request["identity"], "operation": request["operation"],
+            "schema": 2, "identity": request["identity"], "operation": request["operation"],
             "domain": request["domain"], "domain_id": "1001", "owner": "tenant", "uid": 1001, "gid": 2001,
             "home": "/home/tenant", "sites": ["1001"], "drift": [], "error": "", "verified": True,
             "node": dict.fromkeys(TENANT_CONTROLS, "pass"),

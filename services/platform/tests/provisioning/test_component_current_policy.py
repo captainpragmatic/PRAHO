@@ -146,7 +146,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         def hold_while_refusing(_server, request, **_options):
             type(self.service).objects.filter(pk=self.service.pk).update(status="suspended")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
                 "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -178,7 +178,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
             depths.append(len(connection.atomic_blocks))
             type(self.account).objects.filter(pk=self.account.pk).update(restore_hold="restore")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": [], "error": "",
                 "verified": True, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -234,7 +234,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
             from apps.provisioning.tenant_baseline_policy import TENANT_CONTROLS  # noqa: PLC0415
 
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
                 "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),
@@ -261,7 +261,7 @@ class ComponentCurrentPolicyTests(ComponentAdmissionTestBase):
         def hold_while_refusing(_server, request, **_options):
             type(self.service).objects.filter(pk=self.service.pk).update(status="suspended")
             return {
-                "schema": 1, "identity": request["identity"], "operation": request["operation"],
+                "schema": 2, "identity": request["identity"], "operation": request["operation"],
                 "domain": request["domain"], "domain_id": "987654321", "owner": "tenant", "uid": 1001, "gid": 2001,
                 "home": "/home/tenant", "sites": ["987654321"], "drift": ["987654321:htaccess"], "error": "",
                 "verified": False, "node": dict.fromkeys(TENANT_CONTROLS, "pass"),

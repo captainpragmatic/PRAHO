@@ -263,6 +263,8 @@ def _names_another_account(receipt: object, expect: tuple[str, str]) -> bool:
 
 
 _UNREPAIRABLE_DRIFT = frozenset({"htaccess_content"})
+# The verify receipt schema from which restored .htaccess content is reported apart, as htaccess_content.
+_CONTENT_DRIFT_SCHEMA = 2
 
 
 def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must bind to
@@ -277,6 +279,12 @@ def _repairable_drift(  # noqa: PLR0913 -- the receipt and every value it must b
         and all(re.fullmatch(r"(?:[0-9]{1,20}:)?[a-z_]{1,40}", entry) for entry in receipt["drift"])
         # Restored .htaccess content that asks for more than the baseline: every converge refuses it, after other writes.
         and not any(entry.rpartition(":")[2] in _UNREPAIRABLE_DRIFT for entry in receipt["drift"])
+        # A program before schema 2 reports restored .htaccess content as "htaccess" too, so from it that name is
+        # never repairable (ADR-0078 section 5).
+        and not (
+            receipt["schema"] < _CONTENT_DRIFT_SCHEMA
+            and any(entry.rpartition(":")[2] == "htaccess" for entry in receipt["drift"])
+        )
         and receipt["home"].startswith("/")
         and receipt["error"] == ""
         and (receipt["domain_id"], receipt["owner"]) == expect
@@ -307,7 +315,7 @@ def _well_formed(receipt: object) -> bool:
     strings = ("identity", "operation", "domain", "domain_id", "owner", "home", "error")
     return bool(
         type(receipt["schema"]) is int
-        and receipt["schema"] == 1
+        and receipt["schema"] in (1, _CONTENT_DRIFT_SCHEMA)
         and all(type(receipt[key]) is str for key in strings)
         and type(receipt["uid"]) is int
         and type(receipt["gid"]) is int

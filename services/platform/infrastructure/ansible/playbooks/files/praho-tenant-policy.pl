@@ -2009,7 +2009,7 @@ if ($mode eq 'verify') {
         # A verify that could not take its locks by its deadline still answers with a receipt that says so, so Platform
         # retries it as not judged yet rather than reading a busy node as a refusal.
         print "PRAHO_TENANT_VERIFY ", $json->encode({
-            schema => 1, identity => $ARGV[3], operation => $ARGV[2], domain => $ARGV[1], domain_id => '',
+            schema => 2, identity => $ARGV[3], operation => $ARGV[2], domain => $ARGV[1], domain_id => '',
             owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => $busy,
             verified => JSON::PP::false, node => tenant_check(1)->{'controls'},
         }), "\n";
@@ -2116,7 +2116,7 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     my $id = $top ? $top->{'id'} : '';
     unless ($top) {
         print "PRAHO_TENANT_VERIFY ", $json->encode({
-            schema => 1, identity => $identity, operation => $operation, domain => $name, domain_id => '',
+            schema => 2, identity => $identity, operation => $operation, domain => $name, domain_id => '',
             owner => '', uid => -1, gid => -1, home => '', sites => [], drift => [], error => 'Unknown account',
             verified => JSON::PP::false, node => tenant_check(1)->{'controls'},
         }), "\n";
@@ -2167,8 +2167,9 @@ elsif ($mode eq 'verify' || $mode eq 'check-account') {
     $error ||= 'The account changed name during verification' if $ok && $domain && !$same;
     my $verified = $ok && $same && !@drift && !tenant_missing_features($domain) ? JSON::PP::true : JSON::PP::false;
     # Evidence bound to this account, its owner and hosting scope, and the operation that asked.
+    # Schema 2: restored .htaccess content is its own drift (htaccess_content), apart from a wide override.
     print "PRAHO_TENANT_VERIFY ", $json->encode({
-        schema => 1,
+        schema => 2,
         identity => $identity,
         operation => $operation,
         domain => $name,

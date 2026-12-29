@@ -14916,6 +14916,21 @@ msgstr "Activare migrare Virtualmin"
 msgid "Allow staff to migrate a single-domain Virtualmin account."
 msgstr "Permite personalului să migreze conturi Virtualmin cu un singur domeniu."
 
+#: apps/settings/catalog.py:2621
+msgid "Converge moved websites automatically"
+msgstr "Aduceți automat la conformitate site-urile mutate"
+
+#: apps/settings/catalog.py:2623
+msgid ""
+"When a moved website's restored configuration drifts from the tenant "
+"baseline, let the node repair it and activate the website without staff "
+"review. Off: drift is contained and goes to staff review."
+msgstr ""
+"Când configurația restaurată a unui site mutat se abate de la baza de "
+"izolare a contului, nodul o repară și activează site-ul fără verificarea "
+"personalului. Dezactivat: abaterea este izolată și trimisă spre verificare "
+"personalului."
+
 #: apps/settings/catalog.py:2608
 msgid "Enable differential backups"
 msgstr "Activați copiile de siguranță diferențiale"
