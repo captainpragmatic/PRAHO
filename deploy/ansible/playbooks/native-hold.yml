@@ -23,16 +23,20 @@
         mode: '0644'
       loop: "{{ (['hold-platform', 'hold-workers'] if inventory_hostname in groups.praho_platform else []) + (['hold-portal', 'hold-callbacks'] if inventory_hostname in groups.praho_portal else []) }}"
       register: native_reasserted
-    - name: Discover running units
-      service_facts:
+    # service_facts lists .service units only, never timers: ask systemd for both unit files. A unit that is not
+    # installed prints nothing, and its exit status of 1 is not a failure.
+    - name: Discover the units failure recovery holds
+      command: systemctl list-unit-files --no-legend --no-pager praho-qcluster.service praho-backup.timer
       register: native_recovery_services
+      changed_when: false
+      failed_when: native_recovery_services.rc | default(0) not in [0, 1]
     - name: Keep business workers and backup scheduling disabled
       systemd:
         name: "{{ item }}"
         state: stopped
         enabled: false
       loop: [praho-qcluster.service, praho-backup.timer]
-      when: item in ansible_facts.services | default({})
+      when: item in native_recovery_services.stdout_lines | default([]) | map('split') | map('first')
     - name: Report the reachable checkout SHA for recovery
       command: "git -C {{ project_root }}/src rev-parse HEAD"
       become_user: "{{ project_user }}"

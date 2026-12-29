@@ -265,7 +265,9 @@ def test_only_the_active_release_and_the_one_before_it_are_kept(host: Host) -> N
 @pytest.mark.parametrize("pins", [{"../etc.passwd": "1.0.0"}, {"community.general": "12.6"}, {}, []])
 def test_pins_must_name_collections_and_semantic_versions(host: Host, pins: dict[str, str]) -> None:
     # Exit 2 fails the role's check task outright; 1 would send it on to rebuild.
-    assert host.run("check", pins=pins).returncode == 2
+    run = host.run("check", pins=pins)
+    assert run.returncode == 2
+    assert "--pins" in run.stderr
 
 
 def load() -> object:
