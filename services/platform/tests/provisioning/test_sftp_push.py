@@ -267,23 +267,36 @@ class PushTests(SftpCase):
         self.assertEqual([push["generation"] for push in sent], [1, 42])
         self.assertEqual(self.state().applied_generation, 42)
 
-    def test_a_second_stale_answer_is_a_failure(self) -> None:
-        self.answering(
-            Ok({"status": "stale_generation", "applied_generation": 41}),
-            Ok({"status": "stale_generation", "applied_generation": 90}),
+    def test_a_node_that_applied_this_generation_with_another_list_is_overtaken_once(self) -> None:
+        # After a Platform database restore the counter can hand out a generation the node already applied.
+        sent = self.answering(
+            Ok({"status": "generation_conflict", "applied_generation": 1}),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation)),
         )
-        self.assertTrue(sftp_push.push_node(self.server).is_err())
-        state = self.state()
-        self.assertEqual(state.applied_generation, 0)
-        self.assertGreaterEqual(state.generation, 42)
-        self.assertTrue(state.last_error)
+        self.assertTrue(sftp_push.push_node(self.server).is_ok())
+        self.assertEqual([push["generation"] for push in sent], [1, 2])
+        self.assertEqual(self.state().applied_generation, 2)
+
+    def test_a_second_ahead_answer_is_a_failure(self) -> None:
+        for second in ("stale_generation", "generation_conflict"):
+            with self.subTest(second=second):
+                before = self.state().generation
+                self.answering(
+                    Ok({"status": "stale_generation", "applied_generation": before + 41}),
+                    Ok({"status": second, "applied_generation": before + 90}),
+                )
+                self.assertTrue(sftp_push.push_node(self.server).is_err())
+                state = self.state()
+                self.assertEqual(state.applied_generation, 0)
+                self.assertGreaterEqual(state.generation, before + 42)
+                self.assertTrue(state.last_error)
 
     def test_failures_record_an_error_a_retry_time_and_an_audit(self) -> None:
         cases = [
             Err("Node helper outcome unknown (deadline)"),
             lambda plan: Ok(receipt(plan.accounts, plan.generation, digest="0" * 64)),
             lambda plan: Ok(receipt(plan.accounts, plan.generation + 1)),
-            Ok({"status": "generation_conflict", "applied_generation": 1}),
+            Ok({"status": "refused", "reason": "accounts_invalid"}),
         ]
         self.answering(*cases)
         for _case in cases:

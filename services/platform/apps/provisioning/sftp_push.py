@@ -322,29 +322,49 @@ def _build(server: VirtualminServer, *, above: int = 0, without: frozenset[Any] 
         return Err(message)
 
 
-def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa: PLR0911 -- each outcome named
+# The node is ahead of Platform's counter (after a Platform database restore, say): it applied a later generation, or
+# this very generation with another list.
+_AHEAD = frozenset({"stale_generation", "generation_conflict"})
+
+
+def _send_overtaking(
+    server: VirtualminServer, plan: PushPlan, *, without: frozenset[Any] = frozenset()
+) -> Result[tuple[PushPlan, dict[str, Any]], str]:
+    """Send the plan, rebuilding once above the generation a node ahead of Platform reports.
+
+    An Err is already recorded as the node's failure. A second "ahead" answer is returned as a receipt, for the caller
+    to refuse as not answering its push.
+    """
+    from apps.common.types import Retriability, retriability_of  # noqa: PLC0415
+
+    result = _send(server, plan)
+    if result.is_ok() and result.unwrap().get("status") in _AHEAD:
+        reported = result.unwrap().get("applied_generation")
+        if type(reported) is not int or reported < 0:
+            _record_failure(server, "the node reported no usable generation", plan.generation, plan.accounts)
+            return Err("The node reported no usable generation", retriability=Retriability.UNKNOWN)
+        built = _build(server, above=reported, without=without)
+        if built.is_err():
+            return Err(built.unwrap_err(), retriability=Retriability.UNKNOWN)
+        plan = built.unwrap()
+        result = _send(server, plan)
+    if result.is_err():
+        _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
+        return Err(result.unwrap_err(), retriability=retriability_of(result))
+    return Ok((plan, result.unwrap()))
+
+
+def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:
     """Push the node's full list; Ok only for a receipt that answers exactly this push."""
     if not node_takes_sftp(server):
         return Ok({"status": "skipped"})
     built = _build(server)
     if built.is_err():
         return Err(built.unwrap_err())
-    plan = built.unwrap()
-    result = _send(server, plan)
-    if result.is_ok() and result.unwrap().get("status") == "stale_generation":
-        reported = result.unwrap().get("applied_generation")
-        if type(reported) is not int or reported < 0:
-            _record_failure(server, "the node reported no usable generation", plan.generation, plan.accounts)
-            return Err("the node reported no usable generation")
-        built = _build(server, above=reported)
-        if built.is_err():
-            return Err(built.unwrap_err())
-        plan = built.unwrap()
-        result = _send(server, plan)
-    if result.is_err():
-        _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
-        return Err(result.unwrap_err())
-    receipt = result.unwrap()
+    sent = _send_overtaking(server, built.unwrap())
+    if sent.is_err():
+        return Err(sent.unwrap_err())
+    plan, receipt = sent.unwrap()
     if refusal := _receipt_mismatch(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
         return Err(refusal)
@@ -381,27 +401,16 @@ def fence_account_sftp(account: VirtualminAccount, server: VirtualminServer) -> 
     built = _build(server, without=without)
     if built.is_err():
         return Err(built.unwrap_err(), retriability=Retriability.UNKNOWN)
-    plan = built.unwrap()
-    result = _send(server, plan)
-    if result.is_ok() and result.unwrap().get("status") == "stale_generation":
-        reported = result.unwrap().get("applied_generation")
-        if type(reported) is not int or reported < 0:
-            return Err("The node reported no usable generation", retriability=Retriability.UNKNOWN)
-        built = _build(server, above=reported, without=without)
-        if built.is_err():
-            return Err(built.unwrap_err(), retriability=Retriability.UNKNOWN)
-        plan = built.unwrap()
-        result = _send(server, plan)
-    if result.is_err():
-        _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
-        return Err(result.unwrap_err(), retriability=retriability_of(result))
-    receipt = result.unwrap()
+    sent = _send_overtaking(server, built.unwrap(), without=without)
+    if sent.is_err():
+        return Err(sent.unwrap_err(), retriability=retriability_of(sent))
+    plan, receipt = sent.unwrap()
     # The fence needs the applied list without the account and a listener that reloaded it or that this apply confirmed
     # stopped, not a serving one: one tenant's home-mode drift stops the listener for everyone, and must not block every
     # restore and migration away from the node.
     if refusal := _receipt_mismatch(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
-        definite = receipt.get("status") not in {"ok", "stale_generation"}
+        definite = receipt.get("status") not in {"ok", *_AHEAD}
         return Err(refusal, retriability=Retriability.NOT_RETRIABLE if definite else Retriability.UNKNOWN)
     if gap := _fence_gap(receipt, account.virtualmin_username):
         _record_failure(server, gap, plan.generation, plan.accounts)

@@ -62,6 +62,26 @@ class FenceTests(SftpCase):
         self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
         self.assertEqual(plans[-1].generation, 31)
 
+    def test_a_node_that_applied_this_generation_with_another_list_is_overtaken_once(self) -> None:
+        plans = self.answering(
+            Ok({"status": "generation_conflict", "applied_generation": 1}),
+            lambda plan: Ok(receipt(plan.accounts, plan.generation, users={})),
+        )
+        self.drop(Ok({"status": "ok", "dropped": True}))
+        self.assertTrue(sftp_push.fence_account_sftp(self.account, self.server).is_ok())
+        self.assertEqual([plan.generation for plan in plans], [1, 2])
+
+    def test_a_second_ahead_answer_is_uncertain_not_a_refusal(self) -> None:
+        for second in ("stale_generation", "generation_conflict"):
+            with self.subTest(second=second):
+                self.answering(
+                    Ok({"status": "generation_conflict", "applied_generation": 1}),
+                    Ok({"status": second, "applied_generation": 90}),
+                )
+                result = sftp_push.fence_account_sftp(self.account, self.server)
+                self.assertTrue(result.is_err())
+                self.assertIs(retriability_of(result), Retriability.UNKNOWN)
+
     def test_outcomes_that_prove_nothing_are_uncertain_and_refusals_are_definite(self) -> None:
         cases = [
             (Err("Node helper outcome unknown (deadline)"), Retriability.UNKNOWN),
