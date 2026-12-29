@@ -5,6 +5,7 @@ Galaxy returned 503 for days in December 2026, and every CI path that installs c
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -297,98 +298,171 @@ OPERATOR_TASKS = ROOT / "deploy/ansible/roles/praho-native/tasks/platform-operat
 PLATFORM_IMAGE = ROOT / "deploy/platform/Dockerfile"
 
 
-STAGED_INSTALLER = "/opt/praho-ansible/installer"
+TOOLS = "/usr/local/lib/praho/collections"
+PUBLISHER = ["/usr/bin/python3", "-I", "-B", f"{TOOLS}/runtime_collections.py"]
+CACHE = "{{ project_root }}/.cache/ansible-collections"
+# Task keywords that say when or how a task runs, not what it runs or reads.
+CONTROL = {"name", "when", "register", "changed_when", "failed_when", "become_user", "block"}
+INSTALL = "Install the release's pins into the project user's collection cache"
+PUBLISH = "Publish the cached collections as a new root-owned runtime"
 
 
 def operator_tasks() -> dict[str, dict[str, Any]]:
-    return {task["name"]: task for task in yaml.safe_load(OPERATOR_TASKS.read_text())}
+    """Every task by name, each block's own tasks included."""
+    tasks = {}
+    for task in yaml.safe_load(OPERATOR_TASKS.read_text()):
+        tasks[task["name"]] = task
+        tasks.update({inner["name"]: inner for inner in task.get("block", [])})
+    return tasks
+
+
+def strings(value: object) -> list[str]:
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in strings(item)]
+    return [str(value)]
 
 
 def render(template: str, **variables: object) -> str:
     return str(Templar(loader=DataLoader(), variables=variables).template(trust_as_template(template)))
 
 
-def staging(release_has_installer: bool) -> dict[str, object]:
-    return {
-        "project_root": "/srv/praho",
-        "role_path": str(ROOT / "deploy/ansible/roles/praho-native"),
-        "release_collection_installer": {"stat": {"exists": release_has_installer}},
+def test_root_runs_and_reads_nothing_in_the_project_users_tree() -> None:
+    # The deployed tree and its venv belong to project_user, who could change them under any root task that used them.
+    tasks = operator_tasks()
+    for name, task in tasks.items():
+        if "block" in task or "become_user" in task:
+            continue
+        mentions = [text for key, value in task.items() if key not in CONTROL for text in strings(value)]
+        mentions = [text for text in mentions if "project_root" in text]
+        if name == PUBLISH:  # the tree the publisher copies from, as data
+            argv = task["command"]["argv"]
+            assert mentions == [argv[argv.index("--staging") + 1]] == [f"{CACHE}/ansible_collections"]
+        else:
+            assert mentions == [], name
+        if "command" in task:
+            assert task["command"]["argv"][:4] == PUBLISHER, name
+            assert task["command"]["chdir"] == "/"
+        assert not {"shell", "script", "slurp", "stat"} & set(task), name
+        assert not (task.get("copy") or {}).get("remote_src"), name
+    for name in ("Read the deployed release's collection pins", "Find the deployed release's collection installer", INSTALL):
+        assert tasks[name]["become_user"] == "{{ project_user }}", name
+
+
+def test_no_file_is_sent_to_the_host_for_the_project_user() -> None:
+    # A transfer to an unprivileged become needs the temp file handed over (ACLs, or chown by a root login); the
+    # role's other project_user tasks are pipelined modules only.
+    for name, task in operator_tasks().items():
+        if "become_user" in task:
+            assert not {"copy", "template", "script", "unarchive"} & set(task), name
+
+
+def test_the_controller_ships_the_publisher_and_for_older_releases_the_installer_and_github_pins() -> None:
+    task = operator_tasks()["Install this controller's collection publisher, and the installer and GitHub pins for older releases"]
+    assert "when" not in task and "become_user" not in task
+    assert (task["copy"]["owner"], task["copy"]["group"]) == ("root", "root")
+    role_path = ROOT / "deploy/ansible/roles/praho-native"
+    shipped = {
+        render(task["copy"]["dest"], item=item): (
+            Path(render(task["copy"]["src"], role_path=str(role_path), item=item)).resolve(),
+            render(task["copy"]["mode"], item=item),
+        )
+        for item in task["loop"]
+    }
+    assert shipped == {
+        f"{TOOLS}/runtime_collections.py": (role_path / "files/runtime_collections.py", "0755"),
+        f"{TOOLS}/scripts/install-ansible-collections.sh": (INSTALLER, "0755"),
+        f"{TOOLS}/services/platform/infrastructure/ansible/requirements-github.yml": (
+            ANSIBLE / "requirements-github.yml",
+            "0644",
+        ),
     }
 
 
 @pytest.mark.parametrize("release_has_installer", [True, False])
-def test_root_runs_only_the_root_owned_copy_of_the_installer(*, release_has_installer: bool) -> None:
-    # The deployed tree belongs to project_user: root never executes from it.
-    task = operator_tasks()["Install pinned runtime Ansible collections"]
-    bash, installer, bin_dir = task["command"]["argv"]
-    variables = staging(release_has_installer)
-    assert bash == "/bin/bash"
-    assert render(installer, **variables) == f"{STAGED_INSTALLER}/scripts/install-ansible-collections.sh"
-    assert not render(installer, **variables).startswith("/srv/praho")
-    assert render(bin_dir, **variables) == "/srv/praho/.venv-linux/bin"
-    # The installer reads its install path from Ansible's own first collection path.
-    assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == RUNTIME_COLLECTIONS
-    assert task["changed_when"] == "'Installing' in runtime_collections.stdout"
-
-
-@pytest.mark.parametrize("release_has_installer", [True, False])
-def test_the_installer_is_staged_as_root_from_the_release_or_for_an_older_release_from_this_controller(
-    *, release_has_installer: bool
-) -> None:
+def test_the_project_user_installs_the_release_pins_into_its_own_cache(*, release_has_installer: bool) -> None:
     tasks = operator_tasks()
+    variables = {
+        "project_root": "/srv/praho",
+        "release_collection_installer": {"stat": {"exists": release_has_installer}},
+        "release_collection_requirements": {"content": "cGlucw=="},  # "pins"
+    }
     found = tasks["Find the deployed release's collection installer"]["stat"]
     assert found["path"] == "{{ project_root }}/src/scripts/install-ansible-collections.sh"
-    directories = tasks["Create the root-owned installer directories"]
-    assert "when" not in directories
-    assert (directories["file"]["owner"], directories["file"]["group"], directories["file"]["mode"]) == (
-        "root",
-        "root",
-        "0755",
-    )
-    assert "" in directories["loop"] and "scripts" in directories["loop"]
-    stage = tasks["Stage the collection installer and its GitHub pins"]
-    assert "when" not in stage
-    variables = staging(release_has_installer)
-    remote = render(str(stage["copy"]["remote_src"]), **variables)
-    assert remote == str(release_has_installer)
-    staged = {}
-    for item in stage["loop"]:
-        source = render(stage["copy"]["src"], **variables, item=item)
-        assert render(stage["copy"]["dest"], **variables, item=item) == f"{STAGED_INSTALLER}/{item['path']}"
-        assert (stage["copy"]["owner"], stage["copy"]["group"]) == ("root", "root")
-        staged[item["path"]] = (source, render(stage["copy"]["mode"], **variables, item=item))
-    if release_has_installer:
-        # The release's own installer and GitHub pins, which match its requirements.yml.
-        expected = {path: f"/srv/praho/src/{path}" for path in staged}
-        assert {path: source for path, (source, _mode) in staged.items()} == expected
-    else:
-        # A release from before the installer (a rollback past it): this controller's copies.
-        assert {path: Path(source).resolve() for path, (source, _mode) in staged.items()} == {
-            "scripts/install-ansible-collections.sh": INSTALLER,
-            "services/platform/infrastructure/ansible/requirements-github.yml": ANSIBLE / "requirements-github.yml",
-        }
-    assert {path: mode for path, (_source, mode) in staged.items()} == {
-        "scripts/install-ansible-collections.sh": "0755",
-        "services/platform/infrastructure/ansible/requirements-github.yml": "0644",
-    }
-    own = tasks["Stage the release's own pins"]
-    assert "when" not in own
-    assert own["copy"]["remote_src"] is True
-    assert own["copy"]["src"] == "{{ project_root }}/src/services/platform/infrastructure/ansible/requirements.yml"
-    assert own["copy"]["dest"] == f"{STAGED_INSTALLER}/services/platform/infrastructure/ansible/requirements.yml"
-    assert (own["copy"]["owner"], own["copy"]["group"], own["copy"]["mode"]) == ("root", "root", "0644")
+    task = tasks[INSTALL]
+    bash, installer, bin_dir = task["command"]["argv"]
+    assert bash == "/bin/bash"
+    # The release's own installer and GitHub pins, which match its requirements.yml; for a release from before the
+    # installer (a rollback past it), this controller's, given the release's pins as the project user read them.
+    expected = "/srv/praho/src" if release_has_installer else TOOLS
+    assert render(installer, **variables) == f"{expected}/scripts/install-ansible-collections.sh"
+    assert render(bin_dir, **variables) == "/srv/praho/.venv-linux/bin"
+    assert task["environment"]["ANSIBLE_COLLECTIONS_PATH"] == CACHE  # the installer's own first collection path
+    pins = tasks["Give the controller's installer an older release's pins"]
+    assert render("{{ " + pins["when"] + " }}", **variables) == str(not release_has_installer)
+    assert render(pins["copy"]["content"], **variables) == "pins"
+    assert pins["copy"]["dest"] == f"{TOOLS}/services/platform/infrastructure/ansible/requirements.yml"
     names = list(tasks)
-    assert (
-        names.index("Find the deployed release's collection installer")
-        < names.index("Create the root-owned installer directories")
-        < names.index("Stage the collection installer and its GitHub pins")
-        < names.index("Stage the release's own pins")
-        < names.index("Install pinned runtime Ansible collections")
+    assert names.index("Find the deployed release's collection installer") < names.index(
+        "Give the controller's installer an older release's pins"
+    ) < names.index(INSTALL) < names.index(PUBLISH)
+
+
+def test_root_gets_the_release_pins_as_json_parsed_on_the_controller() -> None:
+    tasks = operator_tasks()
+    content = base64.b64encode((ANSIBLE / "requirements.yml").read_bytes()).decode()
+    pins = tasks["Note the release's collection pins"]["set_fact"]["runtime_collection_pins"]
+    rendered = Templar(loader=DataLoader(), variables={"release_collection_requirements": {"content": content}}).template(
+        trust_as_template(pins)
     )
+    assert rendered == galaxy_pins()
+    for name in ("Check the runtime collections against the release's pins", PUBLISH):
+        argv = tasks[name]["command"]["argv"]
+        assert render(argv[argv.index("--pins") + 1], runtime_collection_pins=rendered) == json.dumps(galaxy_pins())
+        assert argv[argv.index("--base") + 1] == "/opt/praho-ansible"
 
 
-def test_a_rerun_with_the_pins_in_place_reports_no_change(stub: Stub) -> None:
-    # The role's changed_when reads stdout for ansible-galaxy's "Installing": the check-first exit never prints it.
+def test_every_rebuild_starts_from_an_empty_cache() -> None:
+    # The installer checks only that listed files exist, so a damaged cache it keeps would be refused on every retry.
+    tasks = operator_tasks()
+    empty = tasks["Empty the project user's collection cache"]
+    assert (empty["file"], empty["become_user"]) == ({"path": CACHE, "state": "absent"}, "{{ project_user }}")
+    names = [task["name"] for task in tasks["Rebuild the runtime collections from the release's pins"]["block"]]
+    assert names.index("Empty the project user's collection cache") == names.index(INSTALL) - 1
+
+
+@pytest.mark.parametrize(("names", "passes"), [(["a.b", "c.d"], True), (["a.b", "c.d", "a.b"], False)])
+def test_a_release_that_pins_a_collection_twice_is_refused(names: list[str], *, passes: bool) -> None:
+    # The pins reach root as a mapping, where a second entry would silently replace the first.
+    task = operator_tasks()["Refuse a release that pins a collection twice"]
+    names_yaml = yaml.safe_dump({"collections": [{"name": name, "version": "1.0.0"} for name in names]})
+    variables = {"release_collection_requirements": {"content": base64.b64encode(names_yaml.encode()).decode()}}
+    variables["release_pins"] = Templar(loader=DataLoader(), variables=variables).template(
+        trust_as_template(task["vars"]["release_pins"])
+    )
+    assert render("{{ " + task["assert"]["that"] + " }}", **variables) == str(passes)
+
+
+@pytest.mark.parametrize(("rc", "rebuilds", "fails"), [(0, False, False), (1, True, False), (2, False, True)])
+def test_a_runtime_that_holds_the_pins_skips_the_install_and_the_publish(rc: int, *, rebuilds: bool, fails: bool) -> None:
+    # The check is offline and read-only, so an unchanged rerun needs neither Galaxy nor GitHub and changes nothing.
+    tasks = operator_tasks()
+    check = tasks["Check the runtime collections against the release's pins"]
+    variables = {"runtime_collections": {"rc": rc}}
+    assert check["command"]["argv"][4] == "check"
+    assert check["changed_when"] is False
+    assert render("{{ " + check["failed_when"] + " }}", **variables) == str(fails)
+    block = tasks["Rebuild the runtime collections from the release's pins"]
+    assert render("{{ " + block["when"] + " }}", **variables) == str(rebuilds)
+    assert {task["name"] for task in block["block"]} >= {INSTALL, PUBLISH}
+    assert tasks[INSTALL]["changed_when"] is False  # only the project user's cache
+    published = {"stdout": json.dumps({"published": "20261229T000000Z-0123abcd", "previous": None})}
+    assert render("{{ " + tasks[PUBLISH]["changed_when"] + " }}", published_collections=published) == "True"
+
+
+def test_a_cache_with_the_pins_in_place_needs_no_source(stub: Stub) -> None:
+    # A damaged runtime is republished from the project user's cache, offline when the cache still holds the pins.
     write_manifests(stub[2], galaxy_pins(), dependencies=DEPENDENCIES)
     run, calls = install(stub, "both-down")
     assert run.returncode == 0, run.stderr
