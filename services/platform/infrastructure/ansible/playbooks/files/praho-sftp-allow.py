@@ -146,6 +146,7 @@ SSHD_CONFIG = path("/etc/ssh/sshd_config_sftp")
 TABLE_FILE = path("/usr/local/lib/praho/sftp/table.nft")
 DOMAINS = path("/etc/webmin/virtual-server/domains")
 HOME = path("/home")
+HOME_MODE = 0o711
 PROC = path("/proc")
 LOCK = path("/run/praho/sftp-allow.lock")
 
@@ -834,13 +835,29 @@ def owner_of(path: Path) -> int:
     return path.lstat().st_uid
 
 
+def _home_root_open() -> bool:
+    """/home itself must be root's own directory (never a link), 0711 as the tenant baseline sets it."""
+    try:
+        root = HOME.lstat()
+    except OSError:
+        return True
+    return (
+        not stat.S_ISDIR(root.st_mode)
+        or stat.S_IMODE(root.st_mode) != HOME_MODE
+        or (root.st_uid, root.st_gid) != (os.geteuid(), os.getegid())
+    )
+
+
 def home_refusal(accounts: dict[str, Any]) -> str | None:
     """The shared /home chroot holds only because no home is open to other tenants.
 
-    A root-owned service home (the CrowdSec gateway's, whose integrity contract requires root:root parents) may be
+    A customer chrooted at /home enters its own home but cannot list the others' names (_home_root_open). A
+    root-owned service home (the CrowdSec gateway's, whose integrity contract requires root:root parents) may be
     traversable by others, never listable or writable: its principal still has to reach its keys.
     """
-    for entry in HOME.iterdir() if HOME.is_dir() else []:
+    if _home_root_open():
+        return "home_root"
+    for entry in HOME.iterdir():
         if entry.is_symlink():
             return f"home_symlink:{entry.name}"
         status = entry.lstat()

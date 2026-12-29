@@ -148,6 +148,9 @@ class FakeNode:
             script.chmod(0o755)
         for directory in ("etc/webmin/virtual-server/domains", "home", "proc", "etc/praho-sftp", "etc/ssh"):
             (self.root / directory).mkdir(parents=True)
+        # /home as the tenant baseline leaves it: the helper's own (root's on a node), 0711.
+        os.chown(self.root / "home", -1, os.getegid())
+        (self.root / "home").chmod(0o711)
         self.users: dict[str, pwd.struct_passwd] = {}
         self.killed: list[int] = []
         self.pre_steps: list[int] = []
@@ -1020,11 +1023,47 @@ class FailClosedListenerTests(HelperTestCase):
             (home("examplecom", 1001, 0o711), "home_mode:examplecom"),
             (home("praho-webmin-tunnel", 999, 0o750), None),
         ]
+        real = self.helper.HOME
         for entry, expected in cases:
             with self.subTest(entry=entry.name, expected=expected), patch.object(
-                self.helper, "HOME", SimpleNamespace(is_dir=lambda: True, iterdir=lambda entry=entry: [entry])
+                self.helper, "HOME", SimpleNamespace(lstat=real.lstat, iterdir=lambda entry=entry: [entry])
             ):
                 self.assertEqual(self.helper.home_refusal({}), expected)
+
+    def test_a_listable_home_root_holds_the_listener_though_every_home_is_closed(self) -> None:
+        # Every home stays 0750, but a 0755 /home lets each customer chrooted there list every tenant's home name.
+        self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
+        self.assertTrue((self.node.root / "unit-active").exists())
+        self.helper.HOME.chmod(0o755)
+        self.assertEqual(self.helper.main(["praho-sftp-allow", "check"]), 1)
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.assertIn("home_root", self.helper.DRIFT.read_text())
+        _, result = self.push(2, {**self.a, "networks": [network("86.120.14.8/32")]})
+        self.assertEqual((result["status"], result["listener"]), ("ok", "drift"))
+        self.assertFalse((self.node.root / "unit-active").exists())
+        self.helper.HOME.chmod(0o711)
+        _, result = self.push(3, {**self.a, "networks": [network("86.120.14.8/32")]})
+        self.assertEqual(result["listener"], "active")
+
+    def test_home_itself_must_be_a_root_directory_and_never_a_link(self) -> None:
+        home = self.helper.HOME
+        self.assertIsNone(self.helper.home_refusal({}))
+        for mode in (0o751, 0o755, 0o1711, 0o733):
+            with self.subTest(mode=oct(mode)):
+                home.chmod(mode)
+                self.assertEqual(self.helper.home_refusal({}), "home_root")
+        home.chmod(0o711)
+        for owner in ("geteuid", "getegid"):
+            with self.subTest(owner=owner), patch.object(self.helper.os, owner, return_value=4242):
+                self.assertEqual(self.helper.home_refusal({}), "home_root")
+        moved = home.with_name("home-real")
+        home.rename(moved)
+        self.assertEqual(self.helper.home_refusal({}), "home_root")  # missing
+        home.symlink_to(moved, target_is_directory=True)
+        self.assertEqual(self.helper.home_refusal({}), "home_root")  # a link, even to a 0711 directory
+        home.unlink()
+        moved.rename(home)
+        self.assertIsNone(self.helper.home_refusal({}))
 
     def test_a_push_after_home_drift_publishes_the_list_but_keeps_the_listener_stopped(self) -> None:
         self.push(1, {**self.a, "networks": [network("86.120.14.7/32")]})
