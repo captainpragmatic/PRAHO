@@ -70,6 +70,9 @@ PROFILES = frozenset(
         "virtualmin-web-only-v3",
         "virtualmin-web-only-v3+crowdsec-v1",
         "virtualmin-web-only-v3+lab-v1",
+        "virtualmin-web-only-v4",
+        "virtualmin-web-only-v4+crowdsec-v1",
+        "virtualmin-web-only-v4+lab-v1",
     }
 )
 CROWDSEC_PROFILES = frozenset(profile for profile in PROFILES if "+crowdsec-" in profile)
