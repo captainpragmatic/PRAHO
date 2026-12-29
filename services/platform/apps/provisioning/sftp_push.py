@@ -611,41 +611,57 @@ def _enqueue_bind(account_id: str) -> None:
     async_task(BIND_TASK, account_id, timeout=TENANT_VERIFY_TIMEOUT + 60, sync=False)
 
 
+def _reconcile_node(server: VirtualminServer, now: datetime) -> tuple[str, int]:
+    """One node's share of the pass: queue its owner checks, then push it if due. Returns (outcome, binds queued)."""
+    state = SftpNodeState.objects.filter(server=server).first()
+    try:
+        wanted = list_digest(sftp_access_for(server, now=now))
+        unbound = accounts_needing_identity(server, now=now)[:BINDS_PER_PASS]
+    except (ValidationError, ValueError, OSError):
+        wanted, unbound = "", []  # unreadable now: push_node records why, and the other nodes still run
+    binding = 0
+    for account_id in unbound:
+        try:
+            _enqueue_bind(str(account_id))
+            binding += 1
+        except Exception:  # an enqueue that fails is retried by the next pass
+            logger.exception("🔥 [SFTP] Could not queue the owner check for account %s", account_id)
+    if not _due(state, wanted, now):
+        return "skipped", binding
+    return ("pushed" if push_node(server).is_ok() else "failed"), binding
+
+
 def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, int]:
-    """The 5-minute pass: sweep expired entries, then push each SFTP node whose list is due."""
-    from .sftp_allowlist import sweep_expired  # noqa: PLC0415 -- app cycle
+    """The 5-minute pass: sweep expired entries, then push each SFTP node whose list is due.
+
+    One account's or one node's unexpected fault is logged and counted, never raised: the rest of the pass runs.
+    """
+    from . import sftp_allowlist  # noqa: PLC0415 -- app cycle
     from .virtualmin_models import VirtualminServer  # noqa: PLC0415 -- app cycle
 
     now = timezone.now()
     swept = 0
     expired = SftpAllowedNetwork.objects.filter(expires_at__lte=now).values_list("account_id", flat=True).distinct()
     for account_id in list(expired):
-        swept += sweep_expired(account_id, now=now)
-    pushed = failed = binding = 0
+        try:
+            swept += sftp_allowlist.sweep_expired(account_id, now=now)
+        except Exception:  # the next pass sweeps it again; meanwhile no list includes an expired entry
+            logger.exception("🔥 [SFTP] Could not sweep the expired networks of account %s", account_id)
+    counts = {"pushed": 0, "failed": 0, "binding": 0}
     # Every SFTP node, whatever its placement status: a disabled node may still serve and still hold grants.
     candidates = servers if servers is not None else VirtualminServer.objects.all()
     for server in candidates:
         if not node_takes_sftp(server):
             continue
-        state = SftpNodeState.objects.filter(server=server).first()
         try:
-            wanted = list_digest(sftp_access_for(server, now=now))
-            unbound = accounts_needing_identity(server, now=now)[:BINDS_PER_PASS]
-        except (ValidationError, ValueError, OSError):
-            wanted, unbound = "", []  # unreadable now: push_node records why, and the other nodes still run
-        for account_id in unbound:
-            try:
-                _enqueue_bind(str(account_id))
-                binding += 1
-            except Exception:  # an enqueue that fails is retried by the next pass
-                logger.exception("🔥 [SFTP] Could not queue the owner check for account %s", account_id)
-        if not _due(state, wanted, now):
-            continue
-        if push_node(server).is_ok():
-            pushed += 1
-        else:
-            failed += 1
-    return {"swept": swept, "pushed": pushed, "failed": failed, "binding": binding}
+            outcome, binding = _reconcile_node(server, now)
+        except Exception:
+            logger.exception("🔥 [SFTP] Reconciling %s raised; the other nodes still run", server.hostname)
+            outcome, binding = "failed", 0
+        counts["binding"] += binding
+        if outcome != "skipped":
+            counts[outcome] += 1
+    return {"swept": swept, **counts}
 
 
 def reconcile_task() -> dict[str, int]:

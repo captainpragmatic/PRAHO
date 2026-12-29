@@ -375,6 +375,41 @@ class PushTests(SftpCase):
         self.assertEqual((outcome["failed"], outcome["pushed"]), (1, 1))
         self.assertIn("trust file unreadable", self.state().last_error)
 
+    def test_an_unexpected_fault_on_one_node_never_stops_the_others(self) -> None:
+        second = make_server()
+        bind(make_account(second))
+        pushed: list[Any] = []
+
+        def push(server: Any) -> Any:
+            if server.pk == self.server.pk:
+                raise RuntimeError("an unexpected fault")
+            pushed.append(server.pk)
+            return Ok({"status": "ok"})
+
+        with patch.object(sftp_push, "push_node", side_effect=push), self.assertLogs(sftp_push.logger, "ERROR"):
+            outcome = sftp_push.reconcile([self.server, second])
+        self.assertEqual((outcome["failed"], outcome["pushed"]), (1, 1))
+        self.assertEqual(pushed, [second.pk])
+
+    def test_an_unexpected_fault_sweeping_one_account_never_stops_the_pass(self) -> None:
+        second = make_server()
+        other = bind(make_account(second))
+        sftp_allowlist.add_network(other.pk, "8.8.4.4").unwrap()
+        SftpAllowedNetwork.objects.update(expires_at=timezone.now())
+        swept: list[Any] = []
+
+        def sweep(account_id: Any, *, now: Any = None) -> int:
+            if str(account_id) == str(self.account.pk):
+                raise RuntimeError("an unexpected fault")
+            swept.append(account_id)
+            return 1
+
+        self.answering(*[lambda plan: Ok(receipt(plan.accounts, plan.generation))] * 2)
+        with patch.object(sftp_allowlist, "sweep_expired", side_effect=sweep), self.assertLogs(sftp_push.logger, "ERROR"):
+            outcome = sftp_push.reconcile([self.server, second])
+        self.assertEqual((outcome["swept"], outcome["pushed"]), (1, 2))
+        self.assertEqual(swept, [other.pk])
+
     def test_a_node_without_customer_sftp_is_never_contacted(self) -> None:
         with patch.object(sftp_push, "_send") as send:
             self.assertEqual(sftp_push.push_node(make_server("virtualmin-web-only-v3")).unwrap(), {"status": "skipped"})
