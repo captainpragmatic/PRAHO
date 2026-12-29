@@ -131,11 +131,14 @@ OpenSSH client tools. Docker builds and native deployment install the pinned col
 from Galaxy, or, when Galaxy is unavailable, from GitHub at each pinned release's commit. Either way the
 installed versions are checked. The service processes read `/opt/praho-ansible/collections`.
 Native deployment never has root run what the project user built: the installer runs as the project user
-into `/opt/praho/.cache/ansible-collections`. Root then copies that tree, without following links, into a
-new root-owned release under `/opt/praho-ansible/releases`, using a program from the deploying controller.
-It validates the copy against FILES.json, MANIFEST.json and the pins, and only then points
-`/opt/praho-ansible/collections` at it. The release before stays for a manual rollback. A runtime that
-already holds the release's pins is left alone, with no network. Docker uses a private controller home under `/tmp`; native
+into a fresh `/opt/praho/.cache/ansible-collections`. Root then copies that tree into a new root-owned release
+under `/opt/praho-ansible/releases`, using a program from the deploying controller. The copy follows no link
+on the way. A link ansible-galaxy kept inside a collection becomes a copy of the file it names; any other
+link, a FIFO, a device or a file the project user does not own is refused. Root validates the copy against
+FILES.json, MANIFEST.json and the pins, and only then points `/opt/praho-ansible/collections` at it. The
+release before stays for a manual rollback. A runtime that already holds the release's pins is left alone,
+with no network.
+Docker uses a private controller home under `/tmp`; native
 units use separate mode-0700 runtime directories under `/run`. Native `ProtectHome` and `ProtectSystem`
 remain enabled. Portal does not need these
 tools. Installing Ansible only on the deployment laptop does not supply the application runtime.
