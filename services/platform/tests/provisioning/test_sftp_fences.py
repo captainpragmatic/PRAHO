@@ -259,3 +259,22 @@ class MigrationFenceTests(BarrierCase):
                 self.assertIn("SFTP fence", migration.error_detail)
                 self.assertIsNone(migration.source_disabled_at)
                 self.assertNotIn("disable-domain", self._programs("source"))
+
+    def test_a_failed_fence_on_an_unreachable_legacy_source_still_rolls_back(self) -> None:
+        # The fence failed because the source cannot be reached; reading the source's enabled state fails the same
+        # way. That read only decides whether a resumed disable must be undone: it must never stop the abort.
+        migration, token = self._held("quiescing", contract="legacy")
+        self.effects[("source", "list-domains")] = Err("Node unreachable", retriability=Retriability.UNKNOWN)
+        with (
+            patch.object(sftp_push, "fence_account_sftp", return_value=Err("unknown", retriability=Retriability.UNKNOWN)),
+            patch.object(sftp_push, "sftp_access_changed") as changed,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            VirtualminMigrationService().execute(migration, token)
+        migration.refresh_from_db()
+        self.assertEqual(migration.status, "rolled_back")
+        self.assertIn("SFTP fence", migration.error_detail)
+        self.assertIsNone(migration.source_disabled_at)
+        self.assertNotIn("disable-domain", self._programs("source"))
+        self.assertNotIn(migration.account_id, sftp_push._excluded_accounts(migration.source_server))
+        self.assertIn(str(migration.source_server_id), {str(arg) for call in changed.call_args_list for arg in call.args})

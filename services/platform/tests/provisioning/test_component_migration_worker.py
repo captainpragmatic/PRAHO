@@ -64,6 +64,26 @@ class ComponentWorkerTests(ComponentAdmissionTestBase):
         self.assertFalse(self.migration.restore_issued)
         self.assertIsNone(self.migration.source_disabled_at)
 
+    def test_a_failed_sftp_fence_rolls_back_before_any_source_hold(self):
+        from apps.common.types import Err, Retriability  # noqa: PLC0415
+        from apps.provisioning import sftp_push  # noqa: PLC0415
+
+        unknown = Err("Node helper outcome unknown (deadline)", retriability=Retriability.UNKNOWN)
+        with (
+            patch.object(sftp_push, "fence_account_sftp", return_value=unknown),
+            patch("apps.provisioning.component_migration_worker.run_source_operation") as native,
+            patch("apps.provisioning.virtualmin_tasks.schedule_migration_wake"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            result = VirtualminMigrationService().execute(self.migration, self.token)
+        self.assertTrue(result.is_ok(), result)
+        self.migration.refresh_from_db()
+        self.assertEqual(self.migration.status, "rolled_back")
+        self.assertIn("SFTP fence", self.migration.error_detail)
+        native.assert_not_called()
+        self.assertNotIn("component_source_hold_issued", self.migration.barrier_state)
+        self.assertNotIn(self.migration.account_id, sftp_push._excluded_accounts(self.migration.source_server))
+
     def test_component_backup_persists_only_the_published_selected_receipt(self):
         self.phase("backing_up", barrier_state={"component_source_hold_issued": True})
         exported = {

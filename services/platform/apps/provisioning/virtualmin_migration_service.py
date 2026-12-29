@@ -847,16 +847,24 @@ class VirtualminMigrationService:
 
         fenced = fence_account_sftp(migration.account, migration.source_server)
         if fenced.is_err():
+            detail = f"SFTP fence: {fenced.unwrap_err()}"
             if (
                 migration.contract != VirtualminMigration.Contract.CUTOVER
                 and migration.source_disabled_at is None
                 and migration.pre_migration_snapshot["status"] != "suspended"
-                and self._domain(migration.source_server, migration.account.domain)["enabled"] is False
             ):
                 # A resumed legacy quiesce whose disable ran before its record was written: record it now, so the
-                # compensation re-enables the source instead of finishing rolled back with the site down.
-                self._move(migration, token, migration.status, source_disabled_at=timezone.now())
-            self._abort(migration, token, DefiniteMigrationFailureError(f"SFTP fence: {fenced.unwrap_err()}"))
+                # compensation re-enables the source instead of finishing rolled back with the site down. The fence
+                # often failed because the source is unreachable, and so is this read: it never stops the abort.
+                try:
+                    disabled = self._domain(migration.source_server, migration.account.domain)["enabled"] is False
+                except Exception as error:
+                    logger.warning("⚠️ [VirtualminMigration] migration=%s source state unread: %s", migration.pk, error)
+                    disabled = False
+                    detail += "; the source's enabled state could not be read, so check that its site is enabled"
+                if disabled:
+                    self._move(migration, token, migration.status, source_disabled_at=timezone.now())
+            self._abort(migration, token, DefiniteMigrationFailureError(detail))
             return False
         return True
 

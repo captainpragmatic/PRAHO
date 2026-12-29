@@ -27,9 +27,10 @@ from .component_target_transport import run_target_operation
 from .migration_bridge_service import BridgePreparation
 from .migration_enabled_state import EnabledPolicy, activation_guard, current_policy, record_activation
 from .migration_routing import observe_frontends, prepare_frontend_snapshot
-from .virtualmin_migration_models import PRE_COMMIT_STATUSES, MigrationBridge, VirtualminMigration
+from .virtualmin_migration_models import _TERMINAL_STATUSES, PRE_COMMIT_STATUSES, MigrationBridge, VirtualminMigration
 from .virtualmin_migration_service import (
     TTL_POLL_SECONDS,
+    DefiniteMigrationFailureError,
     MigrationDeferredError,
     MigrationLeaseLostError,
     VirtualminMigrationService,
@@ -100,7 +101,13 @@ class ComponentMigrationWorker(VirtualminMigrationService):
 
         fenced = fence_account_sftp(migration.account, migration.source_server)
         if fenced.is_err():
-            raise ValueError(f"SFTP fence before the component source hold: {fenced.unwrap_err()}")
+            # Nothing is held yet: the compensation finishes rolled back, and the account returns to the source's list.
+            self._abort(
+                migration,
+                token,
+                DefiniteMigrationFailureError(f"SFTP fence before the component source hold: {fenced.unwrap_err()}"),
+            )
+            return
         self._state(migration, token, component_source_hold_issued=True)
         run_source_operation(migration, token, "source_hold")
         run_source_operation(migration, token, "source_verify")
@@ -557,7 +564,7 @@ class ComponentMigrationWorker(VirtualminMigrationService):
                         self._move(migration, lease_token, "compensating", error_detail="Component migration cancelled")
                 phase = migration.status
                 handlers[phase](migration, lease_token)
-                if phase in PRE_COMMIT_STATUSES and migration.status != phase:
+                if phase in PRE_COMMIT_STATUSES and migration.status not in {phase, *_TERMINAL_STATUSES}:
                     raise MigrationDeferredError(
                         timezone.now() + timedelta(seconds=1), "Continue the component migration checkpoint"
                     )
