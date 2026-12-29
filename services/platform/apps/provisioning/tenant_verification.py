@@ -284,8 +284,16 @@ def record_sftp_identity(server: VirtualminServer, receipt: dict[str, Any], owne
     if not owners:
         return
     # Every accepted pass advances the generation, a confirmation of the same owner included: an older check that saw
-    # something else can then never record over it.
-    accepted = VirtualminAccount.objects.filter(current, server=server)
+    # something else can then never record over it. The accounts are locked first, as the account mutex every writer
+    # takes, so a check never waits on a restore or a create holding the account with a bare UPDATE outside that order.
+    locked = list(
+        VirtualminAccount.objects.select_for_update(no_key=True)
+        .filter(current, server=server)
+        .values_list("pk", flat=True)
+    )
+    if not locked:
+        return
+    accepted = VirtualminAccount.objects.filter(pk__in=locked)
     newly_bound = accepted.exclude(sftp_native_identity=native).exists()
     accepted.update(
         sftp_native_identity=native,
