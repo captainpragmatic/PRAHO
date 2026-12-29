@@ -10,11 +10,13 @@ nothing while it waits.
   committed, clean, captured, raced   the claim is retired
   deferred, an error, no answer       the claim moves to panel/deferred/, outside the watched directories; a run at
                                       least five minutes later queues it again, and a claim a day old moves to
-                                      panel/failed/
+                                      panel/failed/, unless its completion record or its trailer says it was recorded
 
 A claim a killed run left in panel/processing/ is redone first: its completion record (panel/done/<event>, written by
-the helper under the lock right after the commit) or its commit trailer among the last 50 commits stops it from being
-recorded twice. processing/ is watched, so that recovery starts at once.
+the helper under the lock) or its commit trailer among the last 50 commits stops it from being recorded twice.
+processing/ is watched, so that recovery starts at once. The helper marks the record "unjournalled" until the event's
+journal line is written. Only a journalled record retires a claim here; for an unjournalled one the helper is called
+again, and it journals the stored outcome as "captured" without reading the tree again.
 
 The runner stops a slow helper itself, SIGTERM first (git removes its lock files on it), well before the unit's
 timeout, and keeps the claim for a later run.
@@ -160,9 +162,22 @@ def record(name: str) -> str:
     return answer.group(1)
 
 
-def retire(name: str) -> None:
-    (PROCESSING / name).unlink(missing_ok=True)
+def retire(name: str, queue: Path = PROCESSING) -> None:
+    (queue / name).unlink(missing_ok=True)
     (DONE / name).unlink(missing_ok=True)
+
+
+def recorded(name: str) -> bool | None:
+    """The helper's completion record: True once journalled, False while its journal line is missing, None without one."""
+    try:
+        descriptor = os.open(DONE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        words = os.read(descriptor, MAX_MARKER_BYTES).decode("utf-8", "replace").split()
+    finally:
+        os.close(descriptor)
+    return words[-1:] != ["unjournalled"]
 
 
 def expired(name: str, now: float) -> bool:
@@ -170,10 +185,10 @@ def expired(name: str, now: float) -> bool:
     return now - int(epoch_of(name)) > GIVE_UP_AFTER
 
 
-def committed(name: str) -> bool:
-    """Whether the event's own commit is among the last 50, by its exact trailer, as the helper checks it.
+def committed_events() -> frozenset[str]:
+    """The events whose own commit is among the last 50, by their exact trailers, as the helper checks them.
 
-    Read-only: no git lock is taken. A history that cannot be read counts as not committed.
+    Read-only: no git lock is taken. A history that cannot be read holds no event.
     """
     try:
         completed = subprocess.run(  # noqa: S603 -- fixed git binary, fixed arguments
@@ -187,24 +202,30 @@ def committed(name: str) -> bool:
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return completed.returncode == 0 and name in completed.stdout.split("\n")
+        return frozenset()
+    return frozenset(completed.stdout.split("\n")) if completed.returncode == 0 else frozenset()
+
+
+def retire_expired(name: str, queue: Path, events: frozenset[str] | None = None) -> None:
+    """A claim a day old never calls the helper. Its record or its trailer (a helper stopped after its commit, before
+    its record) says whether it was recorded; an unjournalled one keeps no journal line, and this log names it.
+    A sweep of many such claims passes the trailers it read once."""
+    if recorded(name) is not None or name in (committed_events() if events is None else events):
+        log(f"{name} captured")
+        retire(name, queue)
+    else:
+        log(f"{name} was not recorded within a day; moved to failed")
+        os.replace(queue / name, FAILED / name)
 
 
 def handle(name: str) -> None:
-    if (DONE / name).exists():
+    if recorded(name):
         log(f"{name} was already recorded; claim retired")
         retire(name)
         return
     # Pending and processing claims too: the units may have been stopped, or the host off, for more than a day.
     if expired(name, time.time()):
-        # A helper stopped after its commit, before its completion record: its trailer says it was recorded.
-        if committed(name):
-            log(f"{name} captured")
-            retire(name)
-        else:
-            log(f"{name} was not recorded within a day; moved to failed")
-            os.replace(PROCESSING / name, FAILED / name)
+        retire_expired(name, PROCESSING)
         return
     try:
         result = record(name)
@@ -222,11 +243,14 @@ def handle(name: str) -> None:
 
 
 def requeue_deferred(now: float) -> None:
+    # Read once per sweep, and only when a claim has expired: this runs before the start window is checked.
+    events: frozenset[str] | None = None
     for name in markers(DEFERRED):
         path = DEFERRED / name
         if expired(name, now):
-            log(f"{name} was not recorded within a day; moved to failed")
-            os.replace(path, FAILED / name)
+            if events is None:
+                events = committed_events()
+            retire_expired(name, DEFERRED, events)
         elif now - path.stat().st_mtime >= RETRY_AFTER:
             os.replace(path, PENDING / name)
 
@@ -234,7 +258,8 @@ def requeue_deferred(now: float) -> None:
 def clean_done(now: float) -> None:
     for name in markers(DONE):
         path = DONE / name
-        if now - path.stat().st_mtime > STALE_DONE_AFTER and not (PROCESSING / name).exists():
+        waiting = any((queue / name).exists() for queue in (PENDING, PROCESSING, DEFERRED))
+        if now - path.stat().st_mtime > STALE_DONE_AFTER and not waiting:
             path.unlink(missing_ok=True)
 
 

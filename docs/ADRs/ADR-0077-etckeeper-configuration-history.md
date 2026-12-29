@@ -273,6 +273,12 @@ else's label.
   after a crash is retired by that record, or by its trailer among the last 50 commits. A helper killed between its
   commit and its record, with 50 more commits landing before the replay, records the event twice. `panel/processing`
   is watched, so the replay starts at once.
+- **Journalled before done.** The record is marked `unjournalled` until the event's line is in `panel-journal`, and
+  only an unmarked record retires a claim. A failed append is an error. The claim is deferred, and its retry journals
+  the stored outcome as `captured` without reading the tree again, so a clean or raced event never labels a later
+  edit. The journals are trimmed after the record is final, so a failed trim never journals an event twice. A claim a
+  day old never calls the helper: with a record or its trailer it is retired from any queue, and only the runner's
+  log names an event whose line was never written.
 - **Where it runs.** The role installs the runner, the queue (root, 0700) and the units, and idles on a host without
   the dispatcher. `virtualmin_harden.yml` imports these tasks on a node where the role is installed.
   - The tenant baseline installs the new dispatcher together with the tenant program that pins its bytes.

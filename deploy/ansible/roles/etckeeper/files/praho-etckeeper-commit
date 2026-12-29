@@ -17,8 +17,10 @@
 #            "virtualmin: after <action> <domain> (every /etc change since <previous commit>)". It names what triggered
 #            the commit, never what is in it: another writer may have committed the hook's change already. <action>
 #            and <domain> are the hook's raw VIRTUALSERVER_ACTION and VIRTUALSERVER_DOM, checked here; anything else
-#            is "unknown". "captured" means this event was already recorded (its trailer is in a commit). Every
-#            result but "deferred" leaves a completion record, panel/done/<event id>, for the runner.
+#            is "unknown". "captured" means this event was already recorded: its trailer is in a commit, or its
+#            completion record says so. Every result but "deferred" leaves a completion record,
+#            panel/done/<event id>, for the runner. It is marked "unjournalled" until the event's journal line is
+#            written: a failed append leaves it so, and the runner calls again to journal it.
 #
 # Every call appends a boundary (HEAD and result) to the journal, committed or not, so a run's change set is
 # <before head>..<after head> even when apt hooks or the daily timer made the commits in between. Other open runs are
@@ -51,6 +53,7 @@ JOURNAL_LINES=${PRAHO_ETCKEEPER_JOURNAL_LINES:-5000}
 # Panel events keep their own journal: on a busy panel they would otherwise push the PRAHO runs' lines, which the drift
 # explainer reads as its boundary, out of the run journal.
 journal_file=$STATE/journal
+journal_name=journal
 
 die() {
 	printf 'praho-etckeeper: error: %s\n' "$*" >&2
@@ -74,6 +77,7 @@ if [ "${1:-}" = panel ]; then
 	mode=panel
 	playbook=virtualmin
 	journal_file=$STATE/panel-journal
+	journal_name="panel journal"
 	run=$4
 	panel_epoch=$5
 	case "$panel_epoch" in
@@ -168,7 +172,11 @@ trim() {
 }
 
 journal() {
-	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file"
+	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file" ||
+		die "could not append to the $journal_name $journal_file"
+}
+
+trim_journals() {
 	trim "$journal_file"
 	# A panel recording may have closed deferred runs in the run journal.
 	if [ "$journal_file" != "$STATE/journal" ] && [ -f "$STATE/journal" ]; then
@@ -297,9 +305,12 @@ panel_captured() {
 	printf '%s\n' "$recorded" | grep -qxF "$run"
 }
 
+# The completion record, in two steps: "<time> <result> unjournalled" as soon as the outcome is known, then
+# "<time> <result>" once the journal line is written. The runner retires a claim only on the second. On the first it
+# calls again, and the helper journals the stored outcome without reading the tree again.
 panel_done() {
 	mkdir -p "$STATE/panel/done"
-	printf '%s %s\n' "$now" "$1" >"$STATE/panel/done/$run.tmp"
+	printf '%s %s%s\n' "$now" "$1" "${2:+ $2}" >"$STATE/panel/done/$run.tmp"
 	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run"
 }
 
@@ -386,7 +397,9 @@ baseline)
 	fi
 	;;
 panel)
-	if panel_captured; then
+	# Recorded by an earlier call whose journal line was never written (the runner calls only then, or without a
+	# record): journal it now, and never commit for it again.
+	if [ -f "$STATE/panel/done/$run" ] || panel_captured; then
 		result=captured
 	elif writer_busy || run_in_progress; then
 		result=deferred
@@ -395,7 +408,7 @@ panel)
 	else
 		close_deferred
 	fi
-	[ "$result" = deferred ] || panel_done "$result"
+	[ "$result" = deferred ] || panel_done "$result" unjournalled
 	;;
 bootstrap)
 	if [ -e "$record" ]; then
@@ -418,6 +431,11 @@ if [ -s "$STATE/refused-keys" ]; then
 	refused=" refused-keys=$(wc -l <"$STATE/refused-keys" | tr -d ' ')"
 fi
 journal "$result$refused"
+# A panel event is done once its journal line is written. A failed append exits above, its record still unjournalled.
+if [ "$mode" = panel ] && [ "$result" != deferred ]; then
+	panel_done "$result"
+fi
+trim_journals
 printf 'praho-etckeeper: %s %s %s %s head=%s%s\n' "$result" "$mode" "$playbook" "$run" "$(head_sha)" "$refused"
 }
 

@@ -112,10 +112,16 @@ that queue exists, and never waits (ADR-0077 §7).
   - `committed`, `clean`, `raced`, or `captured` (the event is already recorded) retire the marker;
   - `deferred` (a package run, the daily commit, or a PRAHO run in progress that opened in the last six hours) or an
     error moves it to `deferred`, which the timer queues again after five minutes;
-  - a marker a day old moves to `failed`, and so does anything in the queue that is not a marker.
-- **Recorded once:** the helper writes `panel/done/<event id>` right after its commit, under the lock. A claim replayed
+  - a marker a day old that was never recorded moves to `failed`, and so does anything in the queue that is not a
+    marker.
+- **Recorded once:** the helper writes `panel/done/<event id>` under the lock, right after its commit. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between
   its commit and its record, with 50 more commits before the replay, records an event twice (ADR-0077 §7).
+- **Journalled before done:** the record reads `<time> <result> unjournalled` until the event's line is in
+  `panel-journal`, then `<time> <result>`. Only the second retires a claim. A failed append is an error: the claim is
+  deferred, and the retry journals the stored outcome as `captured` without reading the tree again. A claim a day old
+  with a record or a trailer is retired from any queue, without calling the helper; if its line never got written,
+  only the runner's log names it.
 - **Never held up:** the runner stops a slow helper after 270 seconds (SIGTERM to its process group, then SIGKILL),
   keeps the claim, and starts no claim after 180 seconds.
 
