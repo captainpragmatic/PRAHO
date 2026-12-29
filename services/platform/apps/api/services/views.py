@@ -200,14 +200,15 @@ def customer_service_detail_api(request: HttpRequest, customer: Customer, servic
             return Response({"success": False, "error": "Service not found or access denied"}, status=404)
 
         # Serialize data
-        serializer = ServiceDetailSerializer(service)
+        # Billing facts follow the invoice API's role rule; an unknown role sees none (#787).
+        billing_visible = getattr(request, "_customer_role", None) in BILLING_ROLES
+        serializer = ServiceDetailSerializer(service, context={"billing_visible": billing_visible})
 
         from apps.provisioning.virtualmin_usage_service import observations_apply, usage_history  # noqa: PLC0415
 
         usage_trends: dict[str, object] = {
             "disk_usage_trend": [],  # Would be populated from monitoring data
             "bandwidth_usage_trend": [],  # Would be populated from monitoring data
-            "uptime_percentage": None,
         }
         if observations_apply(service):
             usage_trends = usage_history(service)
@@ -602,7 +603,6 @@ def service_usage_stats_api(request: HttpRequest, customer: Customer, service_id
                 "period": period,
                 "disk_usage_trend": [],  # Would be populated from monitoring
                 "bandwidth_usage_trend": [],  # Would be populated from monitoring
-                "uptime_percentage": None,
             },
             "alerts": [],  # Would include usage warnings, limits exceeded, etc.
         }

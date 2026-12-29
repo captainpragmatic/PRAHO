@@ -647,7 +647,6 @@ def usage_history(service: Service, days: int = 30) -> dict[str, object]:
         "disk_usage_trend": [],
         "bandwidth_usage_trend": [],
         "disk_sparkline": "",
-        "uptime_percentage": None,
     }
     if state is None:
         return result

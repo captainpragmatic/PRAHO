@@ -507,7 +507,8 @@ class UsageApiTests(HMACTestMixin, MigrationTestBase):
         value = response.json()["data"]["usage"]
         self.assertIsNone(value["current_usage"]["disk_usage_gb"])
         self.assertEqual(value["current_usage"]["usage_state"], "unknown")
-        self.assertIsNone(value["historical_usage"]["uptime_percentage"])
+        # No uptime is measured, so none is reported at all (#787), rather than a placeholder.
+        self.assertNotIn("uptime_percentage", value["historical_usage"])
 
     def test_catalog_edit_preserves_assigned_warning_context_and_real_source_history(self):
         self.plan.disk_space_gb = 1

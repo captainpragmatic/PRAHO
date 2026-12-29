@@ -2,15 +2,24 @@
 # SERVICES API SERIALIZERS - CUSTOMER HOSTING SERVICES 📦
 # ===============================================================================
 
-from decimal import Decimal
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, ClassVar, cast
 
-from django.db.models import prefetch_related_objects
+from django.core.exceptions import ObjectDoesNotExist
+from django.db.models import Q, prefetch_related_objects
 from django.utils import timezone
 from rest_framework import serializers
 
 from apps.billing.currency_policy import get_selling_currency_policy
+from apps.billing.invoice_models import Invoice
+from apps.billing.metering_models import BillingCycle
 from apps.billing.services import preview_customer_vat_rate
+from apps.billing.subscription_models import Subscription
+from apps.common.financial_arithmetic import calculate_line_totals
+from apps.common.utils import operator_local_date
+from apps.domains.models import Domain
 from apps.provisioning.hosting_limit_selectors import (
     allowance_gib,
     hosting_limits_summary,
@@ -27,6 +36,151 @@ def service_monthly_price(service: Service) -> Decimal:
     """Display the saved service charge, without repricing it from today's catalog."""
     months = {"monthly": 1, "quarterly": 3, "semi_annual": 6, "annual": 12}[service.billing_cycle]
     return service.price / months
+
+
+# The stored suspension reasons a customer may be told about; anything else (staff free text) reads "other".
+SUSPENSION_REASONS = {
+    "payment_overdue": "unpaid",
+    "customer_suspended": "account",
+    "staff_account_suspend": "policy",
+}
+# The primary domain's observed DNS state, in the page's words; "unknown", "stale" and "not applicable" stay apart.
+DNS_STATES = {"healthy": "connected", "broken": "problem", "unknown": "unknown", "not_applicable": "not_applicable"}
+# A PRAHO-registered domain's expiry is shown this close to it (#787).
+REGISTRATION_EXPIRY_WINDOW = timedelta(days=60)
+
+
+def _subscription_of(service: Service) -> Subscription | None:
+    """The service's subscription, only while it belongs to the service's current customer.
+
+    Staff can move a service to another customer without moving its subscription; the new owner must
+    not be shown the previous customer's renewal, cancellation or grace dates.
+    """
+    try:
+        subscription = service.subscription
+    except ObjectDoesNotExist:
+        return None
+    return subscription if subscription.customer_id == service.customer_id else None
+
+
+def _local_day(moment: datetime | None) -> str | None:
+    return operator_local_date(moment).isoformat() if moment else None
+
+
+def primary_dns_status(service: Service) -> tuple[str | None, Mapping[str, object] | None]:
+    """The service's primary domain, and the cached DNS observation for it.
+
+    The hosting account's own domain is the primary one, and its observation (one per account) is about
+    that name only. Without an account, the service's recorded primary domain has no observation.
+    """
+    from apps.provisioning import hosted_domain_dns_service as monitoring  # noqa: PLC0415  # Cross-app (ADR-0007)
+    from apps.provisioning.virtualmin_models import VirtualminAccount  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+    account = VirtualminAccount.objects.filter(service_id=service.pk).first()
+    if account is None:
+        return service.get_primary_domain(), None
+    return account.domain, monitoring.cached_status(account)
+
+
+def _dns_word(observed: Mapping[str, object] | None) -> str:
+    """The page's word for an observation; a stale reading is "stale", never "unknown" or a past green."""
+    state = str((observed or {}).get("state", ""))
+    if observed is None or state == "not_applicable":
+        return "not_applicable"
+    if observed.get("stale"):
+        return "stale"
+    return DNS_STATES.get(state, "unknown")
+
+
+def _overdue_invoices(service: Service, subscription: Subscription | None) -> list[dict[str, object]]:
+    """The customer's overdue invoices for this service, each at its remaining balance after payments.
+
+    An invoice is this service's when one of its lines bills the service, or when it is the post-paid usage
+    invoice of one of the service's subscription cycles (usage lines carry no service).
+    """
+    now = timezone.now()
+    belongs = Q(lines__service=service)
+    if subscription is not None:
+        belongs |= Q(usage_billing_cycles__subscription=subscription)
+    candidates = (
+        Invoice.objects.filter(belongs, customer_id=service.customer_id)
+        .filter(Q(status="overdue") | Q(status="issued", due_at__lt=now))
+        .distinct()
+        .order_by("due_at", "pk")
+    )
+    documents: list[dict[str, object]] = []
+    for invoice in candidates:
+        remaining = invoice.get_remaining_amount()
+        if remaining > 0:
+            documents.append(
+                {
+                    "kind": "invoice",
+                    "number": invoice.number,
+                    "remaining_cents": remaining,
+                    "currency": invoice.currency_id,
+                    "due_on": _local_day(invoice.due_at),
+                }
+            )
+    return documents
+
+
+def _unpaid_renewal_proformas(subscription: Subscription) -> list[dict[str, object]]:
+    """The renewal proformas a grace period waits on: the subscription's prepared or past-due cycles' unpaid ones.
+
+    The same selection the grace starter uses (`mark_overdue_renewals`), so an unrelated accepted proforma
+    (a cancelled plan change, say) is never presented as the overdue renewal.
+    """
+    cycles = (
+        BillingCycle.objects.filter(
+            subscription=subscription,
+            collection_status__in=("prepared", "past_due"),
+            period_start__lte=timezone.now(),  # a later, prepared renewal is not due yet
+            proforma__status__in=("sent", "accepted"),
+            proforma__customer_id=subscription.customer_id,
+        )
+        .exclude(proforma__payments__status__in=("pending", "succeeded"))
+        .select_related("proforma")
+        .order_by("period_start", "pk")
+    )
+    seen: set[object] = set()
+    documents: list[dict[str, object]] = []
+    for cycle in cycles:
+        proforma = cycle.proforma
+        if proforma is None or proforma.pk in seen:
+            continue
+        seen.add(proforma.pk)
+        documents.append(
+            {
+                "kind": "proforma",
+                "number": proforma.number,
+                "remaining_cents": proforma.total_cents,
+                "currency": proforma.currency_id,
+                "due_on": None,
+            }
+        )
+    return documents
+
+
+def _registration_expiries(service: Service, names: list[str]) -> dict[str, str]:
+    """The operator-local expiry day of each displayed name registered through PRAHO, within the warning window.
+
+    Matched by the registered name itself, so a subdomain row never inherits its parent's registration,
+    and limited to the service's own customer's active registrations.
+    """
+    horizon = timezone.now() + REGISTRATION_EXPIRY_WINDOW
+    registrations = Domain.objects.filter(
+        name__in=[name.lower() for name in names],
+        customer_id=service.customer_id,
+        status="active",
+        expires_at__isnull=False,
+        expires_at__lte=horizon,
+    ).values_list("name", "expires_at")
+    return {name.lower(): day for name, expires in registrations if (day := _local_day(expires)) is not None}
+
+
+def _money_cents(amount: Decimal) -> int:
+    """A saved two-decimal amount in cents (exact)."""
+    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_EVEN))
 
 
 def hosting_raise_data(service: Service) -> dict[str, object] | None:
@@ -303,6 +457,14 @@ class ServiceDetailSerializer(UsageRepresentationMixin):
     # The account name to point the customer's domain at, once it is live (ADR-0061 P1.11)
     hosting = serializers.SerializerMethodField()
 
+    # The service page facts (#787): each read here, never computed by the portal
+    renews_on = serializers.SerializerMethodField()
+    ends_on = serializers.SerializerMethodField()
+    cycle_price = serializers.SerializerMethodField()
+    amount_due = serializers.SerializerMethodField()
+    suspension = serializers.SerializerMethodField()
+    domains = serializers.SerializerMethodField()
+
     class Meta:
         model = Service
         fields: ClassVar = [
@@ -348,10 +510,15 @@ class ServiceDetailSerializer(UsageRepresentationMixin):
             "suspended_at",
             "expires_at",
             "updated_at",
-            # Admin notes (limited)
-            "suspension_reason",
             "permissions",
             "hosting",
+            # The service page facts (#787)
+            "renews_on",
+            "ends_on",
+            "cycle_price",
+            "amount_due",
+            "suspension",
+            "domains",
         ]
 
     def get_status_color(self, obj: Service) -> str:
@@ -438,6 +605,93 @@ class ServiceDetailSerializer(UsageRepresentationMixin):
             "plan_features": plan.features,
             "auto_provision": plan.auto_provision,
         }
+
+    def get_renews_on(self, obj: Service) -> str | None:
+        """The end of the period paid for (the subscription's current period end), not the next invoice date."""
+        subscription = _subscription_of(obj)
+        return _local_day(subscription.current_period_end) if subscription else None
+
+    def get_ends_on(self, obj: Service) -> str | None:
+        """The day a scheduled cancellation takes effect, or None when none is scheduled."""
+        subscription = _subscription_of(obj)
+        if subscription is None or not subscription.will_cancel_at_period_end:
+            return None
+        return _local_day(subscription.current_period_end)
+
+    def get_cycle_price(self, obj: Service) -> dict[str, object]:
+        """The saved price for the service's own billing cycle, with the customer's VAT and the total (#689).
+
+        The VAT is rounded the way invoice lines round it (banker's rounding, `calculate_line_totals`).
+        """
+        net = _money_cents(obj.price)
+        totals = calculate_line_totals(net, preview_customer_vat_rate(obj.customer))
+        return {
+            "net_cents": net,
+            "vat_cents": totals.tax_cents,
+            "total_cents": totals.line_total_cents,
+            "currency": obj.currency_id,
+            "cycle": obj.billing_cycle,
+        }
+
+    def get_amount_due(self, obj: Service) -> dict[str, object] | None:
+        """What is due now for this service: its overdue documents, each at what is still unpaid, and the pause date.
+
+        Billing facts follow the invoice API's role rule (BILLING_ROLES): other members, and callers whose
+        role is unknown, get None. The documents are the customer's overdue invoices that bill this
+        service and, while a dunning grace period runs, its unpaid renewal proformas (what starts that
+        grace). The pause date is read only from the grace period: without one, none is promised.
+        """
+        if not self.context.get("billing_visible", False):
+            return None
+        subscription = _subscription_of(obj)
+        documents = _overdue_invoices(obj, subscription)
+        grace = None
+        if (
+            subscription is not None
+            and subscription.status == "past_due"
+            and subscription.grace_period_ends_at is not None
+            and subscription.grace_period_ends_at > timezone.now()  # an expired grace is the worker's to act on
+        ):
+            grace = subscription.grace_period_ends_at
+            documents.extend(_unpaid_renewal_proformas(subscription))
+        if not documents and grace is None:
+            return None
+        return {"documents": documents, "pause_on": _local_day(grace)}
+
+    def get_suspension(self, obj: Service) -> dict[str, object] | None:
+        """When and why a suspended service was suspended; staff free text is never sent."""
+        if obj.status != "suspended":
+            return None
+        return {"since": _local_day(obj.suspended_at), "reason": SUSPENSION_REASONS.get(obj.suspension_reason, "other")}
+
+    def get_domains(self, obj: Service) -> list[dict[str, object]]:
+        """One row per domain, the primary one first even when no domain binding records it.
+
+        Only the primary domain carries an observed DNS state, and only on the row whose name is the one
+        the observation is about; every other row reads "unknown". No certificate state is claimed.
+        A registration expiry belongs to the row whose displayed name is the registered name (never a
+        subdomain of it), and only for the service's own customer's active PRAHO registrations.
+        """
+        primary_name, observed = primary_dns_status(obj)
+        primary = (primary_name or "").lower()
+        rows: list[tuple[str, str]] = [
+            (row.full_domain_name, row.domain_type) for row in obj.domains.select_related("domain").order_by("pk")
+        ]
+        if primary_name and primary not in {name.lower() for name, _ in rows}:
+            rows.append((primary_name, "primary"))
+        expiries = _registration_expiries(obj, [name for name, _ in rows])
+        result: list[dict[str, object]] = [
+            {
+                "name": name,
+                "domain_type": domain_type,
+                "is_primary": bool(primary) and name.lower() == primary,
+                "dns": _dns_word(observed) if bool(primary) and name.lower() == primary else "unknown",
+                "registration_expires_on": expiries.get(name.lower()),
+            }
+            for name, domain_type in rows
+        ]
+        # The primary row first, the others in their own order (a stable sort).
+        return sorted(result, key=lambda row: row["is_primary"] is not True)
 
     def get_hosting(self, obj: Service) -> dict[str, Any] | None:
         from apps.provisioning.account_hostname_hosting import hosting_summary  # noqa: PLC0415  # Cross-app (ADR-0007)
