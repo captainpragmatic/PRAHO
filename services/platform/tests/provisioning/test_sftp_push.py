@@ -281,8 +281,6 @@ class PushTests(SftpCase):
     def test_failures_record_an_error_a_retry_time_and_an_audit(self) -> None:
         cases = [
             Err("Node helper outcome unknown (deadline)"),
-            lambda plan: Ok(receipt(plan.accounts, plan.generation, listener="stopped")),
-            lambda plan: Ok(receipt(plan.accounts, plan.generation, listener="disabled")),  # the listener is on now
             lambda plan: Ok(receipt(plan.accounts, plan.generation, digest="0" * 64)),
             lambda plan: Ok(receipt(plan.accounts, plan.generation + 1)),
             Ok({"status": "generation_conflict", "applied_generation": 1}),
@@ -295,6 +293,31 @@ class PushTests(SftpCase):
             self.assertEqual(state.applied_generation, 0)
             self.assertGreaterEqual(state.next_retry_at, before + timedelta(minutes=5) - timedelta(seconds=1))
         self.assertEqual(AuditEvent.objects.filter(action="sftp_push_failed").count(), len(cases))
+
+    def test_an_applied_push_with_the_listener_down_settles_and_reports_the_listener(self) -> None:
+        # The node applied this list: its generation, digest and acknowledged wish are recorded, so the staff page shows
+        # no overdue revocation. The listener that does not serve is the node's error, with its retry time.
+        for listener in ("drift", "stopped", "disabled"):
+            with self.subTest(listener=listener):
+                with self.captureOnCommitCallbacks(execute=True):
+                    sftp_push.sftp_access_changed(self.server.pk)  # a revocation waiting for this push
+                sent = self.answering(
+                    lambda plan, listener=listener: Ok(receipt(plan.accounts, plan.generation, listener=listener))
+                )
+                before = timezone.now()
+                audits = AuditEvent.objects.filter(action="sftp_push_failed").count()
+                result = sftp_push.push_node(self.server)
+                self.assertTrue(result.is_err())
+                self.assertIn(listener, result.unwrap_err())
+                state = self.state()
+                self.assertEqual(state.applied_generation, sent[-1]["generation"])
+                self.assertEqual(state.applied_digest, sftp_push.list_digest(sent[-1]["accounts"]))
+                self.assertEqual(state.acked_revision, state.desired_revision)
+                self.assertIsNone(state.revoke_requested_at)
+                self.assertIsNone(state.in_flight_generation)
+                self.assertIn(listener, state.last_error)
+                self.assertGreaterEqual(state.next_retry_at, before + timedelta(minutes=5) - timedelta(seconds=1))
+                self.assertEqual(AuditEvent.objects.filter(action="sftp_push_failed").count(), audits + 1)
 
     def test_an_older_receipt_never_settles_over_a_newer_push(self) -> None:
         def overtaken(plan: sftp_push.PushPlan) -> Any:
@@ -437,6 +460,21 @@ class ReconcileTests(SftpCase):
                     calls = send.call_count
                     sftp_push.reconcile([self.server])
                     self.assertEqual(send.call_count, calls + 1)
+
+    def test_a_node_whose_listener_is_down_waits_for_its_retry_time_unless_the_list_changes(self) -> None:
+        def send(_server: object, plan: sftp_push.PushPlan) -> Any:
+            return Ok(receipt(plan.accounts, plan.generation, listener="drift"))
+
+        with patch.object(sftp_push, "_send", side_effect=send) as pushed:
+            sftp_push.reconcile([self.server])
+            sftp_push.reconcile([self.server])  # unchanged list, before the retry time
+            self.assertEqual(pushed.call_count, 1)
+            SftpNodeState.objects.filter(server=self.server).update(next_retry_at=timezone.now() - timedelta(seconds=1))
+            sftp_push.reconcile([self.server])
+            self.assertEqual(pushed.call_count, 2)
+            SftpAllowedNetwork.objects.filter(account=self.account).update(expires_at=timezone.now())
+            sftp_push.reconcile([self.server])  # a changed list goes at once
+            self.assertEqual(pushed.call_count, 3)
 
     def test_a_disabled_node_is_still_reconciled(self) -> None:
         type(self.server).objects.filter(pk=self.server.pk).update(status="disabled")

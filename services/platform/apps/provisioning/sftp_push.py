@@ -258,7 +258,8 @@ def _settle(
         state.acked_revision = max(state.acked_revision, plan.revision)
         state.last_error = listener_error[:255]
         state.next_retry_at = timezone.now() + RETRY_AFTER if listener_error else None
-        state.failed_digest = ""
+        # The applied list is also the one that "failed": an unchanged list waits for the retry time.
+        state.failed_digest = state.applied_digest if listener_error else ""
         state.applied_omitted = omitted or {}
         if state.acked_revision == state.desired_revision:
             state.push_requested_at = None
@@ -308,10 +309,6 @@ def _fence_gap(receipt: dict[str, Any], user: str) -> str | None:
     return None
 
 
-def _receipt_refusal(plan: PushPlan, receipt: dict[str, Any]) -> str | None:
-    return _receipt_mismatch(plan, receipt) or _listener_refusal(receipt)
-
-
 def _build(server: VirtualminServer, *, above: int = 0, without: frozenset[Any] = frozenset()) -> Result[PushPlan, str]:
     """Build a push, or the reason it could not be built (an unreadable identity input), recorded for this node."""
     try:
@@ -346,13 +343,20 @@ def push_node(server: VirtualminServer) -> Result[dict[str, Any], str]:  # noqa:
         _record_failure(server, result.unwrap_err(), plan.generation, plan.accounts)
         return Err(result.unwrap_err())
     receipt = result.unwrap()
-    if refusal := _receipt_refusal(plan, receipt):
+    if refusal := _receipt_mismatch(plan, receipt):
         _record_failure(server, refusal, plan.generation, plan.accounts)
         return Err(refusal)
     omitted = _omissions(receipt)
     if omitted:
         logger.warning("⚠️ [SFTP] %s omitted %d account(s): %s", server.hostname, len(omitted), sorted(omitted)[:10])
-    _settle(server, plan, omitted)
+    # The node applied this list whatever its listener does: record it, so acknowledged revocations stop showing as
+    # overdue, and keep a listener that does not serve as the node's error and retry, under the same lock.
+    down = _listener_refusal(receipt) or ""
+    settled = _settle(server, plan, omitted, listener_error=down)
+    if down:
+        if settled:
+            _audit_failure(server, down)
+        return Err(down)
     logger.info("✅ [SFTP] %s applied generation %d", server.hostname, plan.generation)
     return Ok(receipt)
 
