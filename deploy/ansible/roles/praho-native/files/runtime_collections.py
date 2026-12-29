@@ -46,8 +46,9 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 METADATA = {"MANIFEST.json", "FILES.json"}
-# Far above what the pins hold (about 40 MiB in 5,000 entries); a staging tree past them is refused while copying.
-LIMITS = {"bytes": 256 << 20, "entries": 50_000, "metadata": 16 << 20}
+# Far above what the pins hold (about 40 MiB in 5,000 entries, 10 directories deep, paths under 200 characters); a
+# staging tree past any of them is refused while it is copied, before it can cost root's disk or memory.
+LIMITS = {"bytes": 256 << 20, "entries": 50_000, "depth": 32, "path": 1024, "metadata": 16 << 20}
 RENAME_EXCHANGE = 2  # renameat2(2), linux/fs.h
 # What the Platform's services, not root, need to load the runtime: read files, read and search directories.
 READABLE = {"file": 0o444, "directory": 0o555}
@@ -194,17 +195,32 @@ def copy_file(source: int, target: int, name: str, staging: Staging) -> None:
         while chunk := content.read(1 << 20):  # counted as read, so a file growing or sparse meets the same budget
             staging.budget["bytes"] -= len(chunk)
             if staging.budget["bytes"] < 0:
-                raise RefusedError(f"{staging.where}: the staged collections exceed {LIMITS['bytes']} bytes")
+                raise RefusedError(
+                    f"{staging.where}: the staged collections exceed the bytes limit ({LIMITS['bytes']})"
+                )
             copy.write(chunk)
+
+
+def charge(staging: Staging, path: list[str], name: str) -> bool:
+    """Count one staged entry against the budget; refuse it past the entries or path limit."""
+    staging.budget["entries"] -= 1
+    for limit, over in (
+        ("entries", staging.budget["entries"] < 0),
+        ("path", len("/".join([*path, name])) > LIMITS["path"]),
+    ):
+        if over:
+            raise RefusedError(f"{staging.where}: the staged collections exceed the {limit} limit ({LIMITS[limit]})")
+    return True
 
 
 def copy_tree(source: int, target: int, staging: Staging, path: list[str]) -> None:
     """Copy an open directory of the collection, at path within it, into an open empty one: links as their content."""
     where = "/".join([staging.where, *path])
-    for name in sorted(os.listdir(source)):
-        staging.budget["entries"] -= 1
-        if staging.budget["entries"] < 0:
-            raise RefusedError(f"{where}: the staged collections exceed {LIMITS['entries']} entries")
+    if len(path) > LIMITS["depth"]:
+        raise RefusedError(f"{where}: the staged collections exceed the depth limit ({LIMITS['depth']})")
+    with os.scandir(source) as listing:  # one entry at a time, each charged before the next is read
+        names = [entry.name for entry in listing if charge(staging, path, entry.name)]
+    for name in names:
         info = os.stat(name, dir_fd=source, follow_symlinks=False)
         if stat.S_ISLNK(info.st_mode) and info.st_uid == staging.owner:
             folder, fd = False, linked(staging, [*path, name], os.readlink(name, dir_fd=source))
@@ -493,11 +509,13 @@ def publish(path: str, staging: str, pins: dict[str, str]) -> dict[str, object]:
     finally:
         os.close(source)
     try:  # published: a release left behind only costs space
-        for name in os.listdir(releases):
-            if name not in {release, previous}:
+        for name in sorted(set(os.listdir(releases)) - {release, str(previous)}):
+            try:
                 shutil.rmtree(name, dir_fd=releases)
+            except OSError as error:
+                print(f"⚠️ [Ansible] Old runtime collections {name} not removed: {error}", file=sys.stderr)
     except OSError as error:
-        print(f"⚠️ [Ansible] Old runtime collections not removed: {error}", file=sys.stderr)
+        print(f"⚠️ [Ansible] Old runtime collections not listed: {error}", file=sys.stderr)
     os.close(releases)
     os.close(base)
     return {"published": release, "previous": previous}

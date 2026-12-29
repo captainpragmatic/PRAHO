@@ -232,16 +232,17 @@ def test_a_publish_moves_the_real_directory_an_earlier_release_installed_into_re
     assert (host.base / f"releases/legacy-{release}/ansible_collections/community/general/MANIFEST.json").is_file()
 
 
-@pytest.mark.parametrize("limit", ["bytes", "entries"])
+@pytest.mark.parametrize(("limit", "value"), [("bytes", 10), ("entries", 10), ("depth", 1), ("path", 20)])
 def test_a_staging_tree_past_the_copy_budget_is_refused_and_the_active_runtime_kept(
-    host: Host, limit: str, monkeypatch: pytest.MonkeyPatch
+    host: Host, limit: str, value: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Root's disk and memory are spent only within the budget: plugins/modules/alias.py is 2 deep and 24 long.
     release = host.publish()
     module = load()
-    monkeypatch.setitem(module.LIMITS, limit, 10)  # type: ignore[attr-defined]
+    monkeypatch.setitem(module.LIMITS, limit, value)  # type: ignore[attr-defined]
     umask = os.umask(0o022)
     try:
-        with pytest.raises(module.RefusedError, match=f"exceed 10 {limit}"):  # type: ignore[attr-defined]
+        with pytest.raises(module.RefusedError, match=f"exceed the {limit} limit"):  # type: ignore[attr-defined]
             module.publish(str(host.base), str(host.staging), PINS)  # type: ignore[attr-defined]
     finally:
         os.umask(umask)
@@ -250,10 +251,15 @@ def test_a_staging_tree_past_the_copy_budget_is_refused_and_the_active_runtime_k
 
 
 def test_only_the_active_release_and_the_one_before_it_are_kept(host: Host) -> None:
-    first, second, third = host.publish(), host.publish(), host.publish()
+    first, second = host.publish(), host.publish()
+    (host.base / "releases/0-stray").write_text("")  # one entry that cannot be removed as a release
+    run = host.run("publish")
+    assert run.returncode == 0, run.stderr
+    third = json.loads(run.stdout)["published"]
     assert host.active() == f"releases/{third}"
-    assert host.releases() == {second, third}
+    assert host.releases() == {second, third, "0-stray"}  # the stray stays, and the cleanup goes on past it
     assert first not in host.releases()
+    assert "0-stray not removed" in run.stderr
 
 
 @pytest.mark.parametrize("pins", [{"../etc.passwd": "1.0.0"}, {"community.general": "12.6"}, {}, []])
