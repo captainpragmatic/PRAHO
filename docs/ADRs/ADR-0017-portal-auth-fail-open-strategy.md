@@ -181,6 +181,13 @@ compensating control.
   session before the person confirmed echoes the earlier window and is refused, so a copy of the
   cookie never acts in a window its owner opened. The window is not secret: the portal sends only
   what its own session holds.
+- **Confirmed, not only signed in (amended 2026-12-30, #787).** A few actions need a check made on the
+  confirm page, not a login: revealing the SFTP password and adding, extending or removing an address on
+  the SFTP allowlist (ADR-0073 section 9). Each session also records when the confirm page last passed
+  (`confirmed_at`): only that check sets it, at the same instant as `reauth_at`, and a login sets
+  `reauth_at` alone. Such a view calls `step_up_refusal(request, confirmed=True)`, which also requires
+  `confirmed_at` to equal the current `reauth_at`. A login inside the last 300 s therefore still sends
+  the person to confirm, and a later login cannot borrow an earlier confirmation.
 - **The refusal.** A guarded view calls `apps.api.step_up.step_up_refusal` after its own owner and
   role checks and before it writes. Outside the window it answers `403 {"code": "reauth_required"}`,
   `no-store`, with no `active` key, so the portal never reads it as an ended session. A request
@@ -195,8 +202,9 @@ compensating control.
   an existing legal or tax identity (a first fill is free), the person's name or phone, a GDPR export
   request and its download, revealing a gift-card code, every change to what a hosted DNS zone
   publishes (confirming an import, switching name servers, deleting the zone, adding, changing or
-  deleting a record), a request to upgrade, downgrade, suspend or cancel a service, and authorizing
-  a saved card for automatic charges. Payments the portal can start all need the cardholder present;
+  deleting a record), a request to upgrade, downgrade, suspend or cancel a service, undoing a
+  scheduled cancellation, revealing the SFTP password and changing the SFTP allowlist (both
+  confirmed), and authorizing a saved card for automatic charges. Payments the portal can start all need the cardholder present;
   only that authorization lets a card be charged without them.
   `tests/api/test_step_up_inventory.py` lists every route under `api/` as guarded or exempt with a
   reason, and fails on a new one nobody has classified.
@@ -204,7 +212,9 @@ compensating control.
   auth middleware sends the browser to `/confirm-identity/` with the page to come back to (HTMX gets
   `HX-Redirect`; a fetch that asks for JSON gets `403 {"error": "reauth_required", "redirect": …}`
   and goes there), and drops the messages the refused view queued. A session refusal in the same
-  request still wins. The confirm page reads the 2FA state from Platform each time, and only a wrong
+  request still wins. A view can name the page to come back to (`request_context.set_step_up_return`),
+  which the middleware prefers once it passes the same same-site check. File access uses this to carry a
+  one-shot attempt that only the matching confirm arms (ADR-0073 section 9). The confirm page reads the 2FA state from Platform each time, and only a wrong
   answer spends the per-person re-auth budget.
 - **Deploying.** After section 6 is deployed everywhere: Portal first (it handles a refusal it does
   not yet receive), then Platform. Every portal session open at the deploy ends once: none carries
@@ -276,3 +286,6 @@ between a disable and an outage that starts right after it.
 - **2026-10-28.** Platform-owned sessions implemented (section 6). Lifetimes unchanged until the
   300 s re-check lands.
 - **2026-10-29.** The 300 s re-check implemented (section 7).
+- **2026-12-30.** Amended for #787: confirmed windows (`confirmed_at`) for the SFTP password and allowlist,
+  and a view-chosen return page (section 7). The users migration only adds the column, so rolling back
+  leaves it in place; an older Platform ignores it and asks for no confirmed window.

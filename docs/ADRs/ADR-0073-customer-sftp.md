@@ -2,9 +2,10 @@
 
 ## Status
 
-**Accepted** — 2026-12-25 (#787). The node listener, its allowlist and the Platform side ship together; the portal
-pages, the owner email and Platform-mediated database export follow in the second #787 change and extend this record.
-Not yet proven on a real host: the checks listed under "Proof".
+**Accepted** — 2026-12-25 (#787). The node listener, its allowlist and the Platform side shipped first. The customer
+side (section 9: the portal's File access section, Show, address detection, the owner email, ownership transfer and
+the server-key notice) followed on 2026-12-30. Platform-mediated database export follows separately and will extend
+this record. Not yet proven on a real host: the checks listed under "Proof".
 
 ## Date
 
@@ -163,6 +164,50 @@ the reviewed helper key exactly once, and on v4 the firewall judge requires 2222
 customer SFTP may show none of it. Final verification also re-checks that the egress and helper key are still the
 ones the approved preview recorded.
 
+### 9. The customer side
+
+- **Who sees it.** The service page's File access section is for owners and technical members only, and never in a
+  customer view (ADR-0065): Platform's routes require `TECH_ROLES`, the customer-view policy has no File access route,
+  and the portal renders "Ask an account owner" or the customer-view line on the server without calling Platform. A
+  refusal degrades the section, never the page.
+- **What it shows.** Where to connect: the account's hosting name while it is live on the account's server, else the
+  server's hostname; port 2222; the username. Also the server key's SHA256 fingerprint, read from the ed25519 key
+  Platform enrolled for that machine (never from the node's own report), and the allowed networks with their expiry.
+  Platform says whether the node applied them, from the node's acknowledged state for this machine and grant version.
+  It stays "revoking" while a removal is unconfirmed, and the portal then says a removed address may still connect.
+  An account that can't take file access (unsupported, inactive, held, moving, disabled) gets its reason and its
+  networks, so a removal stays possible, but no login facts.
+- **Show and the allowlist need a confirmed identity check** (ADR-0017 section 7): a check made on the confirm page
+  within the last 300 s, not a login. Platform re-reads ownership, the requester's active technical membership and
+  the window under the account lock, audits every reveal (`sftp_password_shown`), and limits reveals to 10 an hour and
+  allowlist writes to 30 an hour per customer and service. The portal stores a one-shot intent when Platform asks for
+  the check: the company, the service, what was asked and a random attempt that travels in the confirm page's `next`.
+  Only the matching confirm arms it, any other confirm or a company switch drops it, and only a return carrying that
+  attempt uses it, taking it before acting. The password exists only in the reveal's `no-store` answer, never in the
+  service page. The allow step comes back with the same choices and adds nothing by itself.
+- **The owner email.** Every add and extend emails the active owners ("an address was allowed for file access"),
+  through the essential, gated send path. Removal and expiry send nothing.
+- **Address detection.** Two names, one with only an A record and one with only AAAA, each answer `GET /` at the edge
+  with the caller's address as the edge saw it, and nothing else. They are deployment config, empty by default
+  (`PRAHO_ADDRESS_IPV4_DOMAIN`, `PRAHO_ADDRESS_IPV6_DOMAIN`), and stay DNS-only. The browser asks them only when both
+  are valid names and the portal has a trusted proxy list. Only then does the CSP name them. The browser keeps a public
+  address of its family, the portal checks it again, Platform says whether a live network covers it, and the portal
+  suggests the address (IPv4) or its /64 (IPv6). Unset names mean manual entry. On staging the native sites answer
+  only the operator allowlist.
+- **Ownership transfer** is refused in both ownership fences while the account has allowlist entries, or until staff
+  revoke file access for transfer. That step pushes the node without the account and records a marker only if nothing
+  granted access meanwhile (`sftp_grant_version`), and any add, extend or move clears it. Saves that don't name these
+  fields never write them (`LOCKED_WRITER_FIELDS`).
+- **The server-key notice.** Each committed move (a cutover of either contract, a legacy repoint, a component move, a
+  recovery) records one `ServerKeyNotice` per account and cause, only when the account's server really changed. The
+  notice pass decides from current facts: a newer move or a server change supersedes it; it expires after 30 days; an
+  inactive account or a missing address waits; an account without customer SFTP gets the plain "your site moved"
+  email; otherwise the email carries the new host and the fingerprint the 2222 listener presents. The email pipeline
+  owns delivery and retries behind a final dispatch policy (`server_key_dispatch_allowed`). Just before each send it
+  re-checks the notice, the branch and key, the current customer and address, and a live delivery block. A failed
+  email is replaced only for a new address. An erased email or customer is never mailed, and a soft-deleted customer
+  waits.
+
 ## Consequences
 
 ### Positive
@@ -180,12 +225,28 @@ ones the approved preview recorded.
 - One more root helper and one more key on every v4 node.
 - A reload is acknowledged once sshd has validated the new configuration and been signalled; a revoked user's login in
   the moment before sshd re-executes is ended by the post-promotion cleanup.
+- **Known limits of the customer side:**
+  - After an ownership transfer the old owner has seen the password. No code forces a reset: without an allowlist
+    entry, which only the current owner can add, the password is useless. The staff transfer form carries a checklist
+    line recommending a reset for the new owner.
+  - Only the primary domain shows a DNS state; addon domains show "unknown", and no SSL state is claimed.
+  - Detection is off where Docker's published port rewrites the client's source address; the docs say to leave the
+    names unset there.
+  - A revealed password stays in the open page until the person leaves or reloads it.
 
 ### Deploying and rolling back
 
 - Set `infrastructure.platform_egress_cidrs` and the two `PRAHO_SFTP_ALLOW_SSH_{PUBLIC,PRIVATE}_KEY_PATH` files before
   any node moves to v4. Nothing changes on a node until an operator selects v4 and runs the reviewed hardening.
 - Rolling back is a forward fix: a v4 node can't select a lower profile.
+- The customer side adds only additive migrations (users `0014` `confirmed_at`; audit `0029`; provisioning `0055`
+  `applied_accounts`, `0056` `sftp_grant_version` and `sftp_transfer_fence`, `0057` `ServerKeyNotice`) and needs no
+  node change. Deploy Platform and the portal together; notices start with the next committed move, and nothing is
+  sent by hand.
+- Rolling the customer side back: first hold or fail every outstanding `site_moved_server_key` and
+  `site_moved_no_file_access` email (queued, retry-scheduled or sending). Older workers have no move-notice dispatch
+  policy, so they would send them unchecked, even if `0057` is reversed. Then roll back the portal and Platform. The
+  migrations can stay.
 
 ## Proof
 
@@ -206,3 +267,6 @@ judge. The lab contract and the real-VM tier (OpenSSH 10, a reboot across an exp
   ADR-0061 (account hostnames), ADR-0067 (CrowdSec), ADR-0078 (tenant isolation and the reviewed hardening)
 - `infrastructure/ansible/playbooks/files/praho-sftp-allow.py`, `virtualmin_customer_sftp_table.yml`,
   `virtualmin_customer_sftp.yml`, `apps/provisioning/sftp_policy.py`, `sftp_keys.py`, `node_helper_transport.py`
+- The customer side: `apps/provisioning/sftp_customer.py`, `sftp_transfer.py`, `server_key_notice.py`,
+  `apps/api/services/files_views.py`; the portal's `apps/services/files_views.py`, `step_up_intents.py` and
+  `apps/common/address_names.py`; the address sites in `deploy/caddy/Caddyfile{,.portal}` and `Caddyfile.native.j2`

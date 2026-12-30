@@ -210,6 +210,13 @@ Caddy does not replace these application authentication rules.
   allowlist. If distinct clients appear as the same bridge/proxy address, allowing
   that address admits all of them. Fix ingress source preservation or enforce the
   staff boundary at the preceding ingress; do not allow a shared gateway blindly.
+- The File access address check (ADR-0073 section 9) relies on the same source
+  preservation: each address-check name answers with the peer Caddy saw. Leave
+  `PRAHO_ADDRESS_IPV4_DOMAIN` and `PRAHO_ADDRESS_IPV6_DOMAIN` unset wherever
+  distinct clients appear as one address, or a customer would allow everyone
+  behind it. The portal also offers detection only with a non-empty
+  `PORTAL_TRUSTED_PROXY_CIDRS`. Detection only fills in a suggestion: the
+  customer still confirms their identity, and Platform checks every network.
 - Prevent direct access to Django from bypassing Caddy. Platform-only Compose
   still publishes port 8700; restrict it with the deployment firewall/private
   network. Portal-only also publishes 8701.

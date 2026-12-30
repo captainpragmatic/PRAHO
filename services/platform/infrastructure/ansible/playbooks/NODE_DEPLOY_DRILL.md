@@ -136,6 +136,17 @@ Given a Hetzner key, `deploy_node` produces an **active, credentialed** `Virtual
      `active`, and `ls /var/lib/praho/apt-pause` is empty after the run.
    - A second `virtualmin_harden.yml` run reports `changed=0`.
 
+9. **Check customer file access (v4 profiles, ADR-0073).** For one test account:
+   - Its service page's File access section shows the account's hosting name, port 2222, the username and a fingerprint.
+     `ssh-keyscan -t ed25519 -p 2222 <host> | ssh-keygen -lf -` prints the same SHA256 fingerprint.
+   - Allow your address there, confirm, and wait for "Your addresses can connect now". `sftp -P 2222 <user>@<host>`
+     then logs in with the shown password and lands in the account's home. From an address not on the list the
+     connection is refused.
+   - Remove the address: the section says the removal is unconfirmed until the node acknowledges it, and a new login
+     is then refused.
+   - After moving the account to another v4 node, the owner gets one "site moved" email whose fingerprint matches the
+     target's `ssh-keyscan` and the section.
+
 ## Debugging aids
 - Hidden API-user error → do NOT flip `no_log: false` (it logs the plaintext password). Re-run the helper
   on the node with a dummy login and password on stdin to read its error.

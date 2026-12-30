@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Staff see and remove an account's networks on its SFTP access page. Push failures, revocations unconfirmed after five minutes and accounts the node left out show as errors.
   - New settings: `infrastructure.platform_egress_cidrs`, and the `PRAHO_SFTP_ALLOW_SSH_{PUBLIC,PRIVATE}_KEY_PATH` key pair. The customer pages, the owner email and Platform-mediated database export follow in a second change. The real-host acceptance tier (`make test-virtualmin-sftp-tier`) has not run yet.
 
+- The customer side of SFTP and one service page (#787, [ADR-0073](docs/ADRs/ADR-0073-customer-sftp.md) section 9).
+  - The service page is one page of sections instead of tabs. Each fact has one home, and the attention rows sit beside the account banner, never duplicating it. A scheduled cancellation can be undone from Manage by owners and billing members.
+  - A File access (SFTP) section for owners and technical members shows the host, port 2222, username, the server key fingerprint, the allowed addresses and whether the server applied them. "Upload website files" opens it.
+  - Showing the password and changing the allowlist need an identity check on the confirm page within the last 300 s; a login alone does not count ([ADR-0017](docs/ADRs/ADR-0017-portal-auth-fail-open-strategy.md) section 7). Each reveal is audited and limited to 10 an hour; allowlist writes to 30 an hour. Every add and extend emails the owners.
+  - Optional address detection through two address-check names (`PRAHO_ADDRESS_IPV4_DOMAIN`, `PRAHO_ADDRESS_IPV6_DOMAIN`, empty by default) suggests the address to allow. The native and Compose edges serve them; unset means manual entry.
+  - A service can't move to another customer while it has allowlist entries, or until staff revoke file access for transfer.
+  - After a move to another server, owners get one email with the new host and the server key fingerprint their SFTP app will show, or a plain "your site moved" email when the site has no file access.
+  - Known limits: only the primary domain shows a DNS state, and no SSL state is shown yet. After an ownership transfer, staff should reset the password for the new owner.
+
 - Tenant isolation on Virtualmin nodes (#771, [ADR-0078](docs/ADRs/ADR-0078-tenant-isolation-on-virtualmin-nodes.md)): hardening installs a node program that keeps every hosting account apart from the others and repairs it after any Virtualmin change.
   - Owners get no login shell and a neutral GECOS; recovery seeds move to a root-only custom field.
   - CGI is gone, and `.htaccess` can no longer switch on `ExecCGI` or `Includes` (`Indexes` stays allowed, since `DirectoryIndex` needs it).

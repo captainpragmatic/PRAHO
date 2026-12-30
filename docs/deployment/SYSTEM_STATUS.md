@@ -31,6 +31,17 @@ One administrator attention area links to health issues first, then incomplete s
 | Virtualmin nodes | Existing `info` API provides connection health and CPU/RAM/disk. Retrieval time is shown because Virtualmin may cache measurements. Missing values stay unknown. Manual refresh contributes no stored sample. Network rates are unavailable. |
 | FX rates | Re-runs the invoice exchange-rate resolver for today's configured currencies against the home currency, including provenance, age and the last fetch outcome. This row is recomputed on dashboard reads so yesterday's snapshot cannot hide today's missing rates. |
 
+## Customer SFTP failure states (ADR-0073)
+
+The allowlist and its root helper have no System Status row. Each account's SFTP access page shows them:
+- a push that failed;
+- a revocation the node has not confirmed after five minutes;
+- an account the node left out.
+
+The customer's File access section shows the same states in customer words ("Applying", "The file server isn't
+answering", "Removing access"). A node without the helper key, or one whose evidence fails `sftp_policy`, fails final
+hardening verification instead.
+
 ## Refresh limits and failure handling
 
 Account usage is shown separately from node resource health. With

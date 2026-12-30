@@ -1098,6 +1098,11 @@ make rollback VERSION=v1.2.3
 
 **Native installs rolling back past the log rotation change** (releases before Platform and the portal stopped rotating their own log files): remove `/etc/logrotate.d/praho-platform` and `/etc/logrotate.d/praho-portal` first. The older release rotates those files in process again, and logrotate moving them as well would race it. The next deploy of a current release installs them again.
 
+**Rolling back past the customer SFTP pages (#787):** first hold or fail every outstanding `site_moved_server_key`
+and `site_moved_no_file_access` email (queued, scheduled for a retry, or sending). Older Platform workers have no
+dispatch policy for them and would send them unchecked, even if migration `provisioning 0057` is reversed. The
+migrations are additive and can stay ([ADR-0073](../ADRs/ADR-0073-customer-sftp.md), "Deploying and rolling back").
+
 ### PostgreSQL version and existing data
 
 Fresh bundled/native installations use PostgreSQL 16. Existing 15 data requires an explicit
