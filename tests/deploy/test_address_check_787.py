@@ -260,6 +260,8 @@ def test_live_address_check_answers_the_callers_address_and_nothing_else(
             status, body, raw = _wget(peer, edge, host)
             assert (status, body) == (200, caller), (host, raw)
             assert "Cache-Control: no-store" in raw
+            # The site sets HSTS twice, like every site (immediate and deferred); a browser gets one header.
+            assert raw.count("Strict-Transport-Security:") == 1, raw
             assert f"Access-Control-Allow-Origin: https://{routing.PORTAL_HOST}" in raw
             assert "Set-Cookie" not in raw
         # A spoofed forwarding header is refused, never echoed.

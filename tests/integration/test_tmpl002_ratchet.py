@@ -61,7 +61,6 @@ EXPECTED: dict[str, list[str]] = {
 # Raw buttons in service-local templates/components/ directories, per file.
 LOCAL_COMPONENT_BUTTONS: dict[str, int] = {
     "services/platform/templates/components/mobile_header.html": 1,
-    "services/portal/templates/components/clipboard_button.html": 1,
     "services/portal/templates/components/cookie_consent_banner.html": 6,
     "services/portal/templates/components/customer_selector.html": 2,
     "services/portal/templates/components/mfa_disable_button.html": 1,

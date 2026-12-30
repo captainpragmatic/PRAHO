@@ -179,7 +179,7 @@ services:
       - PLATFORM_TO_PORTAL_WEBHOOK_SECRET=${PLATFORM_TO_PORTAL_WEBHOOK_SECRET:?PLATFORM_TO_PORTAL_WEBHOOK_SECRET required}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
-      # #787: the address-check names (empty: manual entry); the same pair the Caddyfile serves.
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
       - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
       - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       # PORTAL_DJANGO_SECRET_KEY gives the portal its own key; without it, it shares the platform's.
@@ -238,7 +238,7 @@ services:
       - "443:443/udp"
     environment:
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
-      # #787: the address-check names (empty: manual entry); the same pair the Caddyfile serves.
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
       - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
       - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}

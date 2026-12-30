@@ -49,7 +49,7 @@ services:
       - PLATFORM_TO_PORTAL_WEBHOOK_SECRET=${PLATFORM_TO_PORTAL_WEBHOOK_SECRET:?PLATFORM_TO_PORTAL_WEBHOOK_SECRET required}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
-      # #787: the address-check names (empty: manual entry); the same pair the Caddyfile serves.
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
       - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
       - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       # The portal's own key (never the platform's: on the platform it derives the MFA, audit and
@@ -101,7 +101,7 @@ services:
       - "443:443"
     environment:
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
-      # #787: the address-check names (empty: manual entry); the same pair the Caddyfile serves.
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
       - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
       - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}

@@ -123,6 +123,7 @@ http://address-check.invalid {$PRAHO_ADDRESS_IPV4_DOMAIN} {$PRAHO_ADDRESS_IPV6_D
             Cache-Control "no-store"
             Access-Control-Allow-Origin "https://{$PORTAL_DOMAIN}"
             X-Content-Type-Options "nosniff"
+            Strict-Transport-Security "{$HSTS_POLICY:max-age=31536000; includeSubDomains}"
             -Set-Cookie
             -Server
         }
