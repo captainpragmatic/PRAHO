@@ -294,14 +294,53 @@ def test_a_rule_that_admits_no_one_to_ssh_or_webmin_is_not_a_refusal(hardened: H
 
 
 def test_firewall_rules_that_cannot_be_read_stop_the_precheck(hardened: Hardened) -> None:
+    # A directory where the rules file belongs fails the read even for root.
     hardened.unshadow()
     rules = hardened.node.etc / "ufw/user.rules"
-    rules.chmod(0)
-    try:
-        with pytest.raises(PermissionError):
-            hardened.acceptance.precheck()
-    finally:
-        rules.chmod(0o600)
+    rules.unlink()
+    rules.mkdir()
+    with pytest.raises(OSError):
+        hardened.acceptance.precheck()
+
+
+def test_a_node_without_ipv6_rules_is_read_from_its_ipv4_rules_alone(hardened: Hardened) -> None:
+    hardened.unshadow()
+    (hardened.node.etc / "ufw/user6.rules").unlink()
+    answer = hardened.acceptance.precheck()
+    assert answer["firewall_networks"] == {"10000": ["198.51.100.7/32"], "9876": ["198.51.100.7/32"]}
+
+
+@pytest.mark.parametrize(
+    ("replace", "by", "refusal"),
+    [
+        # Only UDP reaches Webmin from the administrative network: no evidence of the TCP grant hardening keeps.
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow udp 10000 0.0.0.0/0 any 198.51.100.7 in", "reach Webmin"),
+        # A grant to a list, a range or any port also reaches SSH or Webmin, and hardening would remove it.
+        (None, "allow tcp 9876,10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9876,10000"),
+        (None, "allow tcp 9000:10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9000:10000"),
+        (None, "allow any any 0.0.0.0/0 any 192.0.2.44 in", "through ports any"),
+    ],
+)
+def test_administrative_grants_are_read_as_tcp_and_by_every_port_they_cover(
+    hardened: Hardened, replace: str | None, by: str, refusal: str
+) -> None:
+    hardened.unshadow()
+    path = hardened.node.etc / "ufw/user.rules"
+    text = path.read_text()
+    text = text.replace(f"### tuple ### {replace}\n", f"### tuple ### {by}\n") if replace else text + f"### tuple ### {by}\n"
+    path.write_text(text)
+    found = hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876)
+    assert found is not None and refusal in found, found
+
+
+def test_a_public_udp_rule_on_the_sftp_port_is_no_customer_sftp(hardened: Hardened) -> None:
+    hardened.unshadow()
+    rules = hardened.node.etc / "ufw/user.rules"
+    rules.write_text(rules.read_text() + "### tuple ### allow udp 2222 0.0.0.0/0 any 0.0.0.0/0 in\n")
+    refusal = hardened.acceptance.policy_refusal(
+        {**OWN_VALUES, "security_policy_version": "virtualmin-web-only-v4"}, hardened.acceptance.precheck(), 9876
+    )
+    assert refusal is not None and "customer SFTP" in refusal
 
 
 def test_an_ssh_rule_the_values_would_remove_refuses_them(hardened: Hardened) -> None:

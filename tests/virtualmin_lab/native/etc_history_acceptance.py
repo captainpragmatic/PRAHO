@@ -95,10 +95,12 @@ OPERATOR_VALUES = frozenset(
 WEBMIN_PORT = "10000"
 # ufw keeps each rule's tuple as a comment: "### tuple ### <action>[_<log>] <protocol> <ports> <destination>
 # <source ports> <source> [<application> <source application>] in[_<interface>] [comment=<hex>]". Every incoming
-# allow and limit rule counts, whatever its protocol (`ufw allow 22` keeps "any"), port list or range. An application
-# rule (`ufw allow OpenSSH`) keeps its profile's ports.
+# allow and limit rule that admits TCP counts, as "tcp" or "any" (`ufw allow 22`), whatever its port list or range.
+# SSH, Webmin and customer SFTP are TCP: a UDP rule neither grants them nor is evidence of them. An application rule
+# (`ufw allow OpenSSH`) keeps its profile's ports.
 UFW_TUPLE = re.compile(
-    r"^### tuple ### (?:allow|limit)(?:_\S+)? \S+ (\S+) \S+ \S+ (\S+)(?: \S+ \S+)? in(?:_\S+)?(?: comment=\S*)?$",
+    r"^### tuple ### (?:allow|limit)(?:_\S+)? (?:tcp|any) (\S+) \S+ \S+ (\S+)(?: \S+ \S+)? in(?:_\S+)?"
+    r"(?: comment=\S*)?$",
     re.MULTILINE,
 )
 MAX_WEBMIN_USERS = 64
@@ -421,6 +423,13 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
         # The real run's firewall activation removes such a rule, and --check skips it.
         if any(covers(ports, port) for ports in public):
             return f"the firewall lets anyone reach {service} (port {port}), which hardening would close"
+        # Hardening keeps one rule per network and port: a list, range or any-port grant from a network would go too.
+        wider = sorted(ports for ports in firewall if ports != port and covers(ports, port))
+        if wider:
+            return (
+                f"the firewall lets networks reach {service} (port {port}) through ports {', '.join(wider)},"
+                " which hardening would remove"
+            )
         if firewall.get(port) != wanted:
             return (
                 f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
