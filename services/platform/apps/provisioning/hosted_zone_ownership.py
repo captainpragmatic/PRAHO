@@ -146,8 +146,16 @@ def _refuse_quota_owned_accounts(identifiers: Iterable[Any], using: str) -> None
         )
 
 
+def _refuse_sftp_held_accounts(identifiers: Iterable[Any], using: str) -> None:
+    """Customer-held file access must be revoked, and confirmed revoked, before the owner changes (#787, plan D-6)."""
+    from .sftp_transfer import transfer_refusal  # noqa: PLC0415 -- Ownership boundary imports models.
+
+    if refusal := transfer_refusal(tuple(identifiers), using):
+        raise ValidationError(refusal)
+
+
 @contextmanager
-def fence_service_ownership(expected: dict[Any, int], *, using: str) -> Iterator[None]:
+def fence_service_ownership(expected: dict[Any, int], *, using: str, desired: Iterable[int] = ()) -> Iterator[None]:
     with transaction.atomic(using=using):
         accounts = dict(_accounts(using).filter(service_id__in=expected).values_list("pk", "service_id"))
         locked = _lock_account_names(accounts, using)
@@ -156,6 +164,10 @@ def fence_service_ownership(expected: dict[Any, int], *, using: str) -> Iterator
         fresh_accounts = dict(_accounts(using).filter(service_id__in=expected).values_list("pk", "service_id"))
         if current != expected or locked != accounts or fresh_accounts != accounts:
             raise _stale()
+        new_owners = set(desired)
+        if any(new_owners - {owner} for owner in expected.values()):
+            # Only a real change of customer: a save that rewrites the same owner keeps file access.
+            _refuse_sftp_held_accounts(locked, using)
         yield
         from .virtualmin_usage_service import reset_owner_scope  # noqa: PLC0415
 
@@ -186,6 +198,10 @@ def fence_account_ownership(expected: dict[Any, int], desired: Iterable[int], *,
         current_owners = _lock_services(service_ids, using)
         if locked != expected or owners != current_owners or set(current_owners) != service_ids:
             raise _stale()
+        new_owners = {current_owners[service_id] for service_id in desired}
+        if any(new_owners - {current_owners[service_id]} for service_id in expected.values()):
+            # Moving an account to a service of another customer changes who holds its file access.
+            _refuse_sftp_held_accounts(locked, using)
         yield
         from .database_overage_admission import settle_ownership_change  # noqa: PLC0415 -- Ownership boundary.
         from .virtualmin_usage_service import reset_owner_scope  # noqa: PLC0415
@@ -202,7 +218,7 @@ def fence_account_ownership(expected: dict[Any, int], desired: Iterable[int], *,
 
 def _fence(kind: OwnershipKind, expected: dict[Any, int], desired: Iterable[int], using: str) -> Any:
     return (
-        fence_service_ownership(expected, using=using)
+        fence_service_ownership(expected, using=using, desired=desired)
         if kind == "service"
         else fence_account_ownership(expected, desired, using=using)
     )

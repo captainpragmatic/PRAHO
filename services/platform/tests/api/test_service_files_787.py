@@ -1,0 +1,308 @@
+"""The customer's File access endpoints: the read, the password and the network writes (#787, plan "Commit 6")."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+from unittest.mock import patch
+
+from django.core.cache import cache
+from django.db import DatabaseError
+from django.test import override_settings
+from django.utils import timezone
+
+from apps.audit.models import AuditEvent
+from apps.common import counters
+from apps.provisioning import sftp_allowlist, sftp_push
+from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork
+from apps.provisioning.virtualmin_models import VirtualminAccount
+from apps.users import portal_sessions
+from apps.users.models import CustomerMembership, PortalSession, User
+from tests.helpers.portal_session import BoundSessionMixin, bound_fields, fresh_session
+from tests.helpers.service_domains import ServiceDomainsFixture
+from tests.provisioning.sftp_fixtures import make_server
+from tests.provisioning.test_sftp_push import CONNECTION, bind
+
+PASSWORD = "Sftp-Secret-787!"  # a test fixture
+
+
+@override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
+class FilesCase(BoundSessionMixin, ServiceDomainsFixture):
+    def setUp(self) -> None:
+        cache.clear()
+        self.addCleanup(cache.clear)
+        for target in ("apps.provisioning.virtualmin_security.connection_identity",):
+            patcher = patch(target, return_value=CONNECTION)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        enqueue = patch.object(sftp_push, "_enqueue")
+        enqueue.start()
+        self.addCleanup(enqueue.stop)
+        self.server = make_server()
+        account = VirtualminAccount.objects.create(
+            domain="files787.example.test",
+            server=self.server,
+            virtualmin_username="files787",
+            service=self.service,
+            status="active",
+        )
+        account.set_password(PASSWORD)
+        account.save(update_fields=["encrypted_password"])
+        self.account = bind(account)
+        self.base = f"/api/services/{self.service.pk}/files/"
+
+    def confirmed(self, user: User | None = None) -> dict[str, Any]:
+        """A body whose session window was opened on the confirm page."""
+        who = user or self.user
+        row = fresh_session(who)
+        portal_sessions.mark_reauth(row)
+        return {"customer_id": self.customer.pk, "user_id": who.pk, **bound_fields(row)}
+
+    def login_window(self) -> dict[str, Any]:
+        """A body whose window login opened, as fresh as it gets."""
+        row = fresh_session(self.user)
+        return {"customer_id": self.customer.pk, "user_id": self.user.pk, **bound_fields(row)}
+
+    def member(self, role: str) -> User:
+        user = User.objects.create_user(email=f"files-{role}@example.com")
+        CustomerMembership.objects.create(user=user, customer=self.customer, role=role, is_active=True)
+        return user
+
+
+class FilesReadTests(FilesCase):
+    def test_owners_read_where_to_connect_without_any_identity_check(self) -> None:
+        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+        row = fresh_session(self.user)
+        PortalSession.objects.filter(pk=row.pk).update(reauth_at=timezone.now() - timedelta(hours=1))
+        response = self.portal_post(
+            self.base, {"customer_id": self.customer.pk, "user_id": self.user.pk, **bound_fields(row)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn("no-store", response["Cache-Control"])
+        files = response.json()["data"]["files"]
+        self.assertEqual(
+            (files["access"], files["host"], files["port"], files["username"]),
+            ("available", self.server.hostname, 2222, "files787"),
+        )
+        self.assertEqual([row["network"] for row in files["networks"]], ["8.8.8.8/32"])
+        self.assertNotIn(PASSWORD, response.content.decode())
+
+    def test_it_says_which_of_the_browsers_addresses_are_covered(self) -> None:
+        sftp_allowlist.add_network(self.account.pk, "8.8.8.0/24").unwrap()
+        body = {"customer_id": self.customer.pk, "user_id": self.user.pk}
+        response = self.portal_post(self.base, {**body, "client_addresses": ["8.8.8.9", "2001:db8::1"]})
+        self.assertEqual(response.json()["data"]["files"]["covered"], {"8.8.8.9": True, "2001:db8::1": False})
+        for bad in (["1.1.1.1", "2.2.2.2", "3.3.3.3"], ["not-an-address"], "8.8.8.8", [7]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.portal_post(self.base, {**body, "client_addresses": bad}).status_code, 400)
+
+    def test_an_ineligible_account_gets_its_reason_and_networks_but_no_login_facts(self) -> None:
+        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
+        files = self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": self.user.pk}).json()["data"][
+            "files"
+        ]
+        self.assertEqual(files["access"], "inactive")
+        self.assertEqual(len(files["networks"]), 1)
+        for fact in ("host", "username", "fingerprint", "port"):
+            self.assertNotIn(fact, files)
+
+    def test_a_transfer_committed_during_the_read_hands_over_nothing(self) -> None:
+        from django.db.models import QuerySet  # noqa: PLC0415
+
+        from apps.api.services import files_views  # noqa: PLC0415
+        from apps.provisioning import sftp_customer  # noqa: PLC0415
+        from apps.provisioning.service_models import Service  # noqa: PLC0415
+
+        real = sftp_customer.file_access_details
+
+        def transferred_meanwhile(account: VirtualminAccount, **kwargs: Any) -> dict[str, Any]:
+            # The plain queryset stands in for a transfer that passed its own fence and committed meanwhile.
+            QuerySet(model=Service).filter(pk=self.service.pk).update(customer_id=self.other_service.customer_id)
+            return real(account, **kwargs)
+
+        with patch.object(files_views.sftp_customer, "file_access_details", side_effect=transferred_meanwhile):
+            response = self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": self.user.pk})
+        self.assertEqual(response.status_code, 404, response.content)
+
+    def test_billing_and_viewer_members_and_other_customers_are_refused(self) -> None:
+        for role in ("billing", "viewer"):
+            with self.subTest(role=role):
+                user = self.member(role)
+                response = self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": user.pk})
+                self.assertEqual(response.status_code, 403)
+        tech = self.member("tech")
+        self.assertEqual(
+            self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": tech.pk}).status_code, 200
+        )
+        foreign = f"/api/services/{self.other_service.pk}/files/"
+        self.assertEqual(
+            self.portal_post(foreign, {"customer_id": self.customer.pk, "user_id": self.user.pk}).status_code, 404
+        )
+
+
+@override_settings(RATE_LIMITING_ENABLED=True)
+class PasswordTests(FilesCase):
+    def path(self) -> str:
+        return self.base + "password/"
+
+    def test_the_password_needs_a_check_made_on_the_confirm_page(self) -> None:
+        login = self.portal_post(self.path(), self.login_window())
+        self.assertEqual(login.status_code, 403, login.content)
+        self.assertEqual(login.json(), {"success": False, "code": "reauth_required"})
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+        with self.assertLogs("apps", level="DEBUG") as logs:
+            shown = self.portal_post(self.path(), self.confirmed())
+        self.assertEqual(shown.status_code, 200, shown.content)
+        self.assertEqual(shown.json()["data"]["password"], PASSWORD)
+        self.assertIn("no-store", shown["Cache-Control"])
+        self.assertEqual(AuditEvent.objects.filter(action="sftp_password_shown").count(), 1)
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_an_unbound_account_is_not_ready_and_an_ineligible_one_unavailable(self) -> None:
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
+        self.assertEqual(self.portal_post(self.path(), self.confirmed()).json()["error"], "not_ready")
+        bind(VirtualminAccount.objects.get(pk=self.account.pk))
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
+        self.assertEqual(self.portal_post(self.path(), self.confirmed()).json()["error"], "unavailable")
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+
+    def test_an_empty_stored_password_is_unavailable_and_not_audited(self) -> None:
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(encrypted_password=b"")
+        response = self.portal_post(self.path(), self.confirmed())
+        self.assertEqual((response.status_code, response.json()["error"]), (409, "unavailable"))
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+
+    def test_billing_members_and_other_customers_never_see_it(self) -> None:
+        billing = self.member("billing")
+        self.assertEqual(self.portal_post(self.path(), self.confirmed(billing)).status_code, 403)
+        foreign = f"/api/services/{self.other_service.pk}/files/password/"
+        self.assertEqual(self.portal_post(foreign, self.confirmed()).status_code, 404)
+
+    def test_a_member_demoted_while_the_request_waited_sees_nothing(self) -> None:
+        from apps.api.services import files_views  # noqa: PLC0415
+
+        tech = self.member("tech")
+        body = self.confirmed(tech)
+        real = files_views._lock_account
+
+        def demoted_meanwhile(service_id: int) -> Any:
+            CustomerMembership.objects.filter(user=tech, customer=self.customer).update(role="viewer")
+            return real(service_id)
+
+        with patch.object(files_views, "_lock_account", side_effect=demoted_meanwhile):
+            response = self.portal_post(self.path(), body)
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertNotIn(PASSWORD, response.content.decode())
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+
+    def test_each_service_has_its_own_budget_and_an_outage_is_503(self) -> None:
+        for _ in range(9):
+            self.assertEqual(self.portal_post(self.path(), self.confirmed()).status_code, 200)
+        # Another spelling of the same customer, which authentication accepts, spends the same budget.
+        padded = {**self.confirmed(), "customer_id": f"00{self.customer.pk}"}
+        self.assertEqual(self.portal_post(self.path(), padded).status_code, 200)
+        self.assertEqual(self.portal_post(self.path(), self.confirmed()).status_code, 429)
+        other = f"/api/services/{self.other_service.pk}/files/password/"
+        self.assertEqual(self.portal_post(other, self.confirmed()).status_code, 404)  # not this budget's 429
+        real_increment = counters.increment
+
+        def increment(key: str, *args: Any, **kwargs: Any) -> int:
+            if key.startswith("customer_secret_reveal:"):
+                raise DatabaseError("counter store unreachable")
+            return real_increment(key, *args, **kwargs)
+
+        cache.clear()
+        with patch.object(counters, "increment", side_effect=increment):
+            self.assertEqual(self.portal_post(self.path(), self.confirmed()).status_code, 503)
+
+
+class NetworkWriteTests(FilesCase):
+    def entry(self) -> SftpAllowedNetwork:
+        return sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+
+    def test_every_write_needs_a_check_made_on_the_confirm_page(self) -> None:
+        entry = self.entry()
+        for suffix, body in (
+            ("networks/add/", {"network": "9.9.9.9"}),
+            (f"networks/{entry.pk}/extend/", {}),
+            (f"networks/{entry.pk}/remove/", {}),
+        ):
+            with self.subTest(suffix=suffix):
+                response = self.portal_post(self.base + suffix, {**self.login_window(), **body})
+                self.assertEqual(response.status_code, 403, response.content)
+                self.assertEqual(response.json()["code"], "reauth_required")
+        self.assertEqual(list(SftpAllowedNetwork.objects.values_list("network", flat=True)), ["8.8.8.8/32"])
+        added = self.portal_post(self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9"})
+        self.assertEqual(added.status_code, 200, added.content)
+
+    def test_an_add_or_extension_tells_every_owner_and_a_removal_does_not(self) -> None:
+        second = self.member("owner")
+        with patch("apps.notifications.services.EmailService.send_template_email") as sent:
+            sent.return_value.success = True
+            with self.captureOnCommitCallbacks(execute=True):
+                added = self.portal_post(
+                    self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9", "label": "office"}
+                )
+            entry_id = added.json()["data"]["network"]["id"]
+            self.assertEqual(
+                sorted(call.kwargs["recipient"] for call in sent.call_args_list),
+                sorted([self.user.email, second.email]),
+            )
+            self.assertEqual({call.kwargs["template_key"] for call in sent.call_args_list}, {"sftp_address_allowed"})
+            self.assertEqual(sent.call_args.kwargs["context"]["network"], "9.9.9.9/32")
+            # Account protection: a marketing opt-out must not silence it.
+            self.assertEqual({call.kwargs["essential"] for call in sent.call_args_list}, {True})
+            sent.reset_mock()
+            with self.captureOnCommitCallbacks(execute=True):
+                self.portal_post(self.base + f"networks/{entry_id}/extend/", self.confirmed())
+            self.assertEqual(sent.call_count, 2)
+            sent.reset_mock()
+            with self.captureOnCommitCallbacks(execute=True):
+                removed = self.portal_post(self.base + f"networks/{entry_id}/remove/", self.confirmed())
+            self.assertEqual(removed.status_code, 200, removed.content)
+            sent.assert_not_called()
+
+    def test_a_member_removed_while_the_write_waited_changes_nothing(self) -> None:
+        from apps.api.services import files_views  # noqa: PLC0415
+
+        tech = self.member("tech")
+        body = {**self.confirmed(tech), "network": "9.9.9.9"}
+        real = files_views._lock_account
+
+        def removed_meanwhile(service_id: int) -> Any:
+            CustomerMembership.objects.filter(user=tech, customer=self.customer).update(is_active=False)
+            return real(service_id)
+
+        with patch.object(files_views, "_lock_account", side_effect=removed_meanwhile):
+            response = self.portal_post(self.base + "networks/add/", body)
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertFalse(SftpAllowedNetwork.objects.filter(network="9.9.9.9/32").exists())
+
+    def test_a_refused_add_tells_nobody(self) -> None:
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
+        with patch("apps.notifications.services.EmailService.send_template_email") as sent:
+            with self.captureOnCommitCallbacks(execute=True):
+                refused = self.portal_post(self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9"})
+            self.assertEqual(refused.status_code, 409)
+            sent.assert_not_called()
+
+    def test_a_removal_is_allowed_while_the_account_is_ineligible(self) -> None:
+        entry = self.entry()
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
+        response = self.portal_post(self.base + f"networks/{entry.pk}/remove/", self.confirmed())
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(SftpAllowedNetwork.objects.filter(pk=entry.pk).exists())
+
+    def test_an_eligible_unbound_account_adds_its_first_address_and_its_owner_check_is_queued(self) -> None:
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
+        with patch.object(sftp_push, "_enqueue_bind") as queued, self.captureOnCommitCallbacks(execute=True):
+            added = self.portal_post(self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9"})
+        self.assertEqual(added.status_code, 200, added.content)
+        queued.assert_called_once_with(str(self.account.pk))
+
+    def test_another_customers_entry_cannot_be_touched(self) -> None:
+        entry = self.entry()
+        foreign = f"/api/services/{self.other_service.pk}/files/networks/{entry.pk}/remove/"
+        self.assertEqual(self.portal_post(foreign, self.confirmed()).status_code, 404)
+        self.assertTrue(SftpAllowedNetwork.objects.filter(pk=entry.pk).exists())

@@ -1376,6 +1376,52 @@ class Command(BaseCommand):
                 },
             },
             {
+                "key": "sftp_address_allowed",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "O adresă nouă poate accesa fișierele site-ului - {{brand_name}}",
+                "body_html": """
+                <h2>O adresă nouă poate accesa fișierele site-ului</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>{{actor}} a permis adresa <code>{{network}}</code> să se conecteze prin SFTP la fișierele
+                <strong>{{domain}}</strong>, până la {{expires_on}}.</p>
+                <p>Dacă nu recunoașteți această schimbare, eliminați adresa din zona client, la Acces la fișiere,
+                și schimbați parola găzduirii.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare către proprietari: o adresă nouă poate accesa fișierele site-ului prin SFTP",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                    "network": "Adresa sau rețeaua permisă",
+                    "actor": "Cine a permis adresa",
+                    "expires_on": "Data până la care adresa este permisă",
+                },
+            },
+            {
+                "key": "sftp_address_allowed",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "A new address can reach your website files - {{brand_name}}",
+                "body_html": """
+                <h2>A new address can reach your website files</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>{{actor}} allowed <code>{{network}}</code> to connect over SFTP to the files of
+                <strong>{{domain}}</strong>, until {{expires_on}}.</p>
+                <p>If you don't recognise this change, remove the address in the client area, under File access,
+                and change your hosting password.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Owner notification: a new address can reach the site's files over SFTP",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                    "network": "The allowed address or network",
+                    "actor": "Who allowed it",
+                    "expires_on": "The date the address is allowed until",
+                },
+            },
+            {
                 "key": "provisioning_failed",
                 "locale": "ro",
                 "category": "provisioning",

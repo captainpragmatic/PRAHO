@@ -72,5 +72,20 @@
   {% else %}
     <p class="text-slate-400">{% trans "No networks are allowed for SFTP." %}</p>
   {% endif %}
+
+  {% if node_has_sftp %}
+    {% trans "Ownership transfer" as transfer_title %}
+    {% section_card title=transfer_title html_id="sftp-transfer" %}
+      {% if revoked_for_transfer %}
+        <p class="text-sm text-slate-300" data-testid="sftp-revoked-for-transfer">{% trans "File access is revoked for transfer: the node confirmed the account is off its list and its sessions ended. Any new network cancels this." %}</p>
+      {% else %}
+        <p class="text-sm text-slate-300">{% trans "Before this service moves to another customer, remove every network above, then revoke file access for transfer. The node must confirm it." %}</p>
+        <form method="post" action="{% url 'provisioning:sftp_access_revoke_for_transfer' account.pk %}" class="mt-3" hx-confirm="{% trans "Revoke file access for transfer? The node ends the account's open SFTP sessions." %}">
+          {% csrf_token %}
+          {% trans "Revoke file access for transfer" as revoke_label %}{% button revoke_label type="submit" variant="danger" size="sm" %}
+        </form>
+      {% endif %}
+    {% end_section_card %}
+  {% endif %}
 </div>
 {% endblock %}

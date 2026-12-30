@@ -529,6 +529,8 @@ class AuditEvent(models.Model):
         ("sftp_network_removed", _("SFTP Network Removed")),
         ("sftp_network_expired", _("SFTP Network Expired")),
         ("sftp_push_failed", _("SFTP Allowlist Push Failed")),
+        ("sftp_revoked_for_transfer", _("SFTP Access Revoked for Transfer")),
+        ("sftp_password_shown", _("SFTP Password Shown to the Customer")),
         ("plan_change_payment_binding_rejected", _("Plan Change Payment Binding Rejected")),
         ("plan_change_submission_conflict", _("Plan Change Submission Conflict")),
         ("dns_zone_import_staged", "DNS Zone Import Staged"),

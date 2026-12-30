@@ -6,6 +6,7 @@ from django.urls import path
 
 from .cancellation_views import undo_service_cancellation_api
 from .dns_views import service_dns_recheck_api, service_dns_status_api
+from .files_views import service_files_api, service_files_network_api, service_files_password_api
 from .plan_change_views import plan_change_action_api, plan_change_status_api
 from .request_views import service_request_api
 from .views import (
@@ -31,6 +32,27 @@ urlpatterns = [
     path("<int:service_id>/dns-status/", service_dns_status_api, name="service_dns_status"),
     path("<int:service_id>/dns-status/recheck/", service_dns_recheck_api, name="service_dns_recheck"),
     path("<int:service_id>/actions/", service_request_api, name="request_service_action"),
+    # File access (#787): a read, the password, and who may connect
+    path("<int:service_id>/files/", service_files_api, name="service_files"),
+    path("<int:service_id>/files/password/", service_files_password_api, name="service_files_password"),
+    path(
+        "<int:service_id>/files/networks/add/",
+        service_files_network_api,
+        {"operation": "add"},
+        name="service_files_network_add",
+    ),
+    path(
+        "<int:service_id>/files/networks/<uuid:entry_id>/extend/",
+        service_files_network_api,
+        {"operation": "extend"},
+        name="service_files_network_extend",
+    ),
+    path(
+        "<int:service_id>/files/networks/<uuid:entry_id>/remove/",
+        service_files_network_api,
+        {"operation": "remove"},
+        name="service_files_network_remove",
+    ),
     path("<int:service_id>/plan-changes/<uuid:change_id>/status/", plan_change_status_api, name="plan_change_status"),
     path(
         "<int:service_id>/plan-changes/options/",

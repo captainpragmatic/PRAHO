@@ -795,6 +795,9 @@ class PortalSession(models.Model):
     expires_at = models.DateTimeField()
     # The time of the last password (and second factor) check; the 300 s re-check reads it later.
     reauth_at = models.DateTimeField(null=True, blank=True)
+    # The time of the last check made on the confirm page, never by login: a secret or an allowlist write
+    # needs its window to come from one (#787, ADR-0017 amendment).
+    confirmed_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
     revoke_reason = models.CharField(max_length=32, blank=True, default="")
     ip_digest = models.CharField(max_length=16, blank=True, default="")

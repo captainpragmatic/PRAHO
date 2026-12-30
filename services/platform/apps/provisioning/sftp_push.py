@@ -22,7 +22,7 @@ import json
 import logging
 import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -115,20 +115,22 @@ def _identity_for(account: VirtualminAccount, server: VirtualminServer, node: st
     return {"domain_id": native["domain_id"], "user": native["user"], "uid": native["uid"], "home": native["home"]}
 
 
-def _excluded_accounts(server: VirtualminServer) -> set[Any]:
-    """Accounts a running restore or an unfinished migration keeps off this node's list."""
+def _excluded_accounts(server: VirtualminServer, account_ids: Iterable[Any] | None = None) -> set[Any]:
+    """Accounts a running restore or an unfinished migration keeps off this node's list (only these, if given)."""
     from .virtualmin_migration_models import VirtualminMigration  # noqa: PLC0415 -- app cycle
     from .virtualmin_models import VirtualminProvisioningJob  # noqa: PLC0415 -- app cycle
 
     restoring = VirtualminProvisioningJob.objects.filter(
         server=server, operation="restore_domain", status__in=_ACTIVE_JOB, account__isnull=False
-    ).values_list("account_id", flat=True)
-    leaving = (
-        VirtualminMigration.objects.filter(source_server=server, cutover_committed_at__isnull=True)
-        .exclude(status__in=(*_TERMINAL_MIGRATION, *_BEFORE_FENCE))
-        .values_list("account_id", flat=True)
     )
-    return set(restoring) | set(leaving)
+    leaving = VirtualminMigration.objects.filter(source_server=server, cutover_committed_at__isnull=True).exclude(
+        status__in=(*_TERMINAL_MIGRATION, *_BEFORE_FENCE)
+    )
+    if account_ids is not None:
+        wanted = list(account_ids)
+        restoring = restoring.filter(account_id__in=wanted)
+        leaving = leaving.filter(account_id__in=wanted)
+    return set(restoring.values_list("account_id", flat=True)) | set(leaving.values_list("account_id", flat=True))
 
 
 def _activation_proved(barrier: object, server: VirtualminServer) -> bool:
@@ -163,6 +165,36 @@ def _activated_here(account: VirtualminAccount, server: VirtualminServer) -> boo
     return account.pk not in _unactivated(server, [account.pk])
 
 
+@dataclass(frozen=True)
+class FileAccess:
+    """Whether one account may be on its node's list (plan D-3), and the reason code when it may not."""
+
+    available: bool
+    reason: str = ""  # unsupported, inactive, held, moving, disabled
+
+
+def customer_file_access(account: VirtualminAccount) -> FileAccess:
+    """`_listable`'s rule for one account, read without node-wide queries: what the customer's File access shows.
+
+    A recorded native owner is not part of it: binding follows the first live network, so an eligible account
+    can add its first address and the bind is enqueued then.
+    """
+    from .migration_enabled_state import current_policy  # noqa: PLC0415 -- app cycle
+
+    server = account.server
+    if not node_takes_sftp(server):
+        return FileAccess(False, "unsupported")
+    if account.status != "active":
+        return FileAccess(False, "inactive")
+    if account.tenant_hold_reason or account.restore_hold:
+        return FileAccess(False, "held")
+    if account.pk in _excluded_accounts(server, [account.pk]) or not _activated_here(account, server):
+        return FileAccess(False, "moving")
+    if not current_policy(account).enabled:
+        return FileAccess(False, "disabled")
+    return FileAccess(True)
+
+
 def _listable(server: VirtualminServer, accounts: QuerySet[VirtualminAccount]) -> QuerySet[VirtualminAccount]:
     """The access rule's account conditions for one node as one query, however many accounts it holds: active,
     unheld, enabled (ADR-0051), not kept off by a restore or a move away, and activated here if it moved in."""
@@ -174,29 +206,59 @@ def _listable(server: VirtualminServer, accounts: QuerySet[VirtualminAccount]) -
     ).exclude(pk__in=held_off)
 
 
-def sftp_access_for(
+def network_wire(row: SftpAllowedNetwork) -> dict[str, Any]:
+    """One network as the helper takes it."""
+    return {"cidr": row.network, "expires_at": int(row.expires_at.timestamp())}
+
+
+def wanted_entry(account: VirtualminAccount, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """The wire entry the node's list would carry for this one account now, or None when it would carry none."""
+    from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
+
+    server = account.server
+    if not customer_file_access(account).available:
+        return None
+    identity = _identity_for(account, server, node_identity(server))
+    rows = SftpAllowedNetwork.objects.filter(account=account, expires_at__gt=now or timezone.now()).order_by("network")
+    networks = [network_wire(row) for row in rows]
+    return {**identity, "networks": networks} if identity is not None and networks else None
+
+
+def entry_digest(entry: dict[str, Any]) -> str:
+    """The digest of one complete wire entry, exactly as sent: user, uid, home, domain_id and networks (#787)."""
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _access_with_owners(
     server: VirtualminServer, *, now: datetime | None = None, without: frozenset[Any] = frozenset()
-) -> list[dict[str, Any]]:
-    """The full list for one node, as the helper takes it: one entry per account, sorted by user."""
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """The node's list, and which account each entry is (by user), so an acknowledgement can be read per account."""
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
     from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
 
     if not node_takes_sftp(server):
-        return []
+        return [], {}
     moment = now or timezone.now()
     node = node_identity(server)
     networks: dict[Any, list[dict[str, Any]]] = {}
     for row in SftpAllowedNetwork.objects.filter(account__server=server, expires_at__gt=moment).order_by("network"):
-        networks.setdefault(row.account_id, []).append(
-            {"cidr": row.network, "expires_at": int(row.expires_at.timestamp())}
-        )
+        networks.setdefault(row.account_id, []).append(network_wire(row))
     accounts = _listable(server, VirtualminAccount.objects.filter(pk__in=list(networks))).exclude(pk__in=set(without))
     payload = []
+    owners: dict[str, str] = {}
     for account in accounts:
         identity = _identity_for(account, server, node)
         if identity is not None:
             payload.append({**identity, "networks": networks[account.pk]})
-    return sorted(payload, key=lambda entry: entry["user"])
+            owners[identity["user"]] = str(account.pk)
+    return sorted(payload, key=lambda entry: entry["user"]), owners
+
+
+def sftp_access_for(
+    server: VirtualminServer, *, now: datetime | None = None, without: frozenset[Any] = frozenset()
+) -> list[dict[str, Any]]:
+    """The full list for one node, as the helper takes it: one entry per account, sorted by user."""
+    return _access_with_owners(server, now=now, without=without)[0]
 
 
 @dataclass(frozen=True)
@@ -205,6 +267,9 @@ class PushPlan:
     accounts: list[dict[str, Any]]
     revision: int
     server: VirtualminServer
+    # Which account each entry is, by user; and the machine the plan was built for (#787).
+    owners: dict[str, str] = field(default_factory=dict)
+    node_identity: str = ""
 
 
 def _locked_state(server: VirtualminServer) -> SftpNodeState:
@@ -221,12 +286,15 @@ def build_push(server: VirtualminServer, *, above: int = 0, without: frozenset[A
         # Read the node afresh under the lock: the list and the transport bind to its current identity, not to
         # whatever the caller loaded before waiting.
         current = ServerRow.objects.select_related("node_deployment").get(pk=server.pk)
-        accounts = sftp_access_for(current, without=without)
+        accounts, owners = _access_with_owners(current, without=without)
         state.generation = max(state.generation, above) + 1
         state.in_flight_generation = state.generation
         state.push_requested_at = None  # this build takes the queued push: a later wish queues another
         state.save(update_fields=["generation", "in_flight_generation", "push_requested_at", "updated_at"])
-        return PushPlan(state.generation, accounts, state.desired_revision, current)
+        from .virtualmin_security import node_identity  # noqa: PLC0415 -- app cycle
+
+        node = node_identity(current) if node_takes_sftp(current) else ""
+        return PushPlan(state.generation, accounts, state.desired_revision, current, owners, node)
 
 
 def _audit_failure(server: VirtualminServer, error: str) -> None:
@@ -287,6 +355,16 @@ def _settle(
         # The applied list is also the one that "failed": an unchanged list waits for the retry time.
         state.failed_digest = state.applied_digest if listener_error else ""
         state.applied_omitted = omitted or {}
+        # Per account, what the node acknowledged, and for which machine (the customer page's "applied").
+        state.applied_accounts = {
+            "node_identity": plan.node_identity,
+            "generation": plan.generation,
+            "entries": {
+                plan.owners[entry["user"]]: entry_digest(entry)
+                for entry in plan.accounts
+                if entry["user"] in plan.owners
+            },
+        }
         if state.acked_revision == state.desired_revision:
             state.revoke_requested_at = None
         state.save()
@@ -618,6 +696,18 @@ def bind_identity_task(account_id: str) -> None:
     if result.is_err():
         logger.warning("⚠️ [SFTP] No native owner recorded for %s: %s", account.domain, result.unwrap_err())
     # A passing check that records the owner requests the node's push itself (record_sftp_identity).
+
+
+def enqueue_bind_if_needed(account_id: str) -> None:
+    """Queue the owner check for an account the list would carry but for its missing owner; never raises."""
+    from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    try:
+        account = VirtualminAccount.objects.select_related("server").filter(pk=account_id).first()
+        if account is not None and node_takes_sftp(account.server) and _needs_identity(account):
+            _enqueue_bind(account_id)
+    except Exception:  # the 5-minute pass queues it instead
+        logger.exception("🔥 [SFTP] Could not queue the owner check for account %s", account_id)
 
 
 def _enqueue_bind(account_id: str) -> None:

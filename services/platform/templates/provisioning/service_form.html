@@ -66,6 +66,10 @@
                 <option value="{{ customer.pk }}" {% if is_edit and service.customer_id == customer.pk %}selected{% endif %}>{{ customer.get_display_name }} ({{ customer.cui }})</option>
                 {% endfor %}
               </select>
+              {% if is_edit %}
+              {# #787 plan D-6: the previous owner may have seen the site's passwords; nothing resets them automatically. #}
+              <p class="mt-1 text-sm text-slate-400" data-testid="transfer-checklist">{% trans 'Moving the service to another customer needs its file access revoked for transfer first. Afterwards, reset the hosting password for the new owner: the previous owner may have seen it.' %}</p>
+              {% endif %}
             </div>
 
             <!-- Service Plan -->

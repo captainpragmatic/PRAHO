@@ -57,6 +57,11 @@ urlpatterns = [
         name="sftp_access_remove",
     ),
     path(
+        "accounts/<uuid:account_id>/sftp-access/revoke-for-transfer/",
+        sftp_views.sftp_access_revoke_for_transfer,
+        name="sftp_access_revoke_for_transfer",
+    ),
+    path(
         "accounts/<uuid:account_id>/delete/",
         virtualmin_views.virtualmin_account_delete,
         name="virtualmin_account_delete",

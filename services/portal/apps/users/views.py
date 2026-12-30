@@ -1575,6 +1575,8 @@ def confirm_identity_view(request: HttpRequest) -> HttpResponse:
         {
             "form": form,
             "next": next_url,
+            # A password manager fills the password for this account, not another one it holds (#787).
+            "account_email": request.session.get("email") or "",
             "backup_codes_warning": (
                 ngettext("You have %(count)s backup code left.", "You have %(count)s backup codes left.", remaining)
                 % {"count": remaining}

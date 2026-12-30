@@ -293,6 +293,12 @@ class VirtualminServer(NaturalKeySecretsMixin, models.Model):
         )
 
 
+# Written only by their queryset writers under the account lock (#787); a full save leaves them as stored.
+LOCKED_WRITER_FIELDS = frozenset(
+    {"sftp_native_identity", "sftp_identity_generation", "sftp_grant_version", "sftp_transfer_fence"}
+)
+
+
 class VirtualminAccount(models.Model):
     """
     Virtualmin virtual server account linked to PRAHO service.
@@ -435,6 +441,23 @@ class VirtualminAccount(models.Model):
             "if this has not moved since the check began (#787)"
         ),
     )
+    sftp_grant_version = models.PositiveBigIntegerField(
+        default=0,
+        editable=False,
+        help_text=_(
+            "Advanced by every add, extension and removal of an SFTP network, under the account lock: a transfer "
+            "marker counts only while this has not moved since it was published (#787)"
+        ),
+    )
+    sftp_transfer_fence = models.JSONField(
+        default=dict,
+        blank=True,
+        editable=False,
+        help_text=_(
+            "Staff confirmed the node took the account off its SFTP list and ended its sessions (#787): the grant "
+            "version, server, node identity and owner generation it held. An ownership transfer needs it current"
+        ),
+    )
     bandwidth_quota_mb = models.IntegerField(
         null=True, blank=True, verbose_name=_("Bandwidth Quota (MB)"), help_text=_("Use -1 for unlimited bandwidth")
     )
@@ -540,7 +563,22 @@ class VirtualminAccount(models.Model):
             and {"server", "server_id"}.intersection(fields)
             and type(self).objects.using(self._state.db).filter(pk=self.pk).exclude(server_id=self.server_id).exists()
         )
-        save_with_ownership(self, "account", super().save, args, kwargs)
+        intent: dict[str, Any] = {}
+        if not args and fields is None and not self._state.adding and not kwargs.get("force_insert"):
+            # A full save of a stale instance must never roll back what only the locked writers change (#787): the
+            # recorded SFTP owner and its generation, the grant version and a transfer marker.
+            deferred = self.get_deferred_fields()
+            kwargs = {
+                **kwargs,
+                "update_fields": {
+                    field.name
+                    for field in self._meta.concrete_fields
+                    if not field.primary_key and field.attname not in deferred
+                }
+                - LOCKED_WRITER_FIELDS,
+            }
+            intent["caller_intent"] = None  # still a full save to the resource-plan filters
+        save_with_ownership(self, "account", super().save, args, kwargs, **intent)
         if moved:
             from .hosting_limit_models import ServiceHostingLimits  # noqa: PLC0415 -- Canonical node publication.
 

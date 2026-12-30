@@ -29,6 +29,8 @@ ACTION_OVERRIDES: dict[str, dict[str, Any]] = {
     # Account and authorization changes recorded by model receivers.
     "name_changed": {"severity": "medium", "is_sensitive": True},
     "staff_role_changed": {"is_sensitive": True},
+    # A customer saw a hosting secret after confirming their identity (#787).
+    "sftp_password_shown": {"severity": "medium", "is_sensitive": True},
     "marketing_consent_withdrawn": {"requires_review": True},
     "customer_membership_updated": {"severity": "medium"},
     "customer_membership_deleted": {"severity": "high", "requires_review": True},

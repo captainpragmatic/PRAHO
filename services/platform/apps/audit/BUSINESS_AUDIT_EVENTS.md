@@ -7,7 +7,7 @@ when some code writes it; the list is read from the code, so it cannot drift fro
 classification (category, severity, sensitivity, review) comes from `apps/audit/classification.py`.
 See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 
-609 actions, in 9 categories.
+611 actions, in 9 categories.
 
 ## Account management
 
@@ -417,7 +417,9 @@ See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 | `sftp_network_expired` | low | no | no | provisioning |
 | `sftp_network_extended` | low | no | no | provisioning |
 | `sftp_network_removed` | low | no | no | provisioning |
+| `sftp_password_shown` | medium | no | yes | api |
 | `sftp_push_failed` | low | no | no | provisioning |
+| `sftp_revoked_for_transfer` | low | no | no | provisioning |
 | `status_changed` | low | no | no | audit |
 | `subscription_activated` | low | no | no | billing |
 | `subscription_cancelled` | low | no | no | billing |

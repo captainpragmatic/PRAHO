@@ -13,17 +13,20 @@ from rest_framework.response import Response
 from apps.users import portal_sessions
 
 
-def step_up_refusal(request: HttpRequest) -> Response | None:
+def step_up_refusal(request: HttpRequest, *, confirmed: bool = False) -> Response | None:
     """The refusal for a request that may not act yet, or None when it may.
 
     A request with no bound session is refused as an ended one, whatever ``PORTAL_SESSION_REQUIRED``
     says, so a guarded action is never reachable without a session. A session not checked in the
     last 300 seconds gets ``reauth_required``, which the portal answers by asking for the password.
+    ``confirmed`` also refuses a window that login opened: showing a secret or changing who may reach
+    the files needs the confirm page, even right after login (#787, ADR-0017 amendment).
     """
     row = getattr(request, "portal_session", None)
     if row is None:
         return portal_sessions.session_refused()
-    if portal_sessions.window_open(row, getattr(request, "portal_step_up_at", None), timezone.now()):
+    echoed = getattr(request, "portal_step_up_at", None)
+    if portal_sessions.window_open(row, echoed, timezone.now(), confirmed=confirmed):
         return None
     response = Response({"success": False, "code": "reauth_required"}, status=403)
     response["Cache-Control"] = "no-store"
