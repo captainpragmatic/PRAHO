@@ -91,12 +91,6 @@ def _customer_id(instance: models.Model) -> int | None:
     return cast("int | None", stored)
 
 
-def _stored_customer_id(instance: models.Model) -> int | None:
-    """The customer the stored row belongs to now, before this save."""
-    stored = type(instance)._base_manager.filter(pk=instance.pk).values_list("customer_id", flat=True).first()
-    return cast("int | None", stored)
-
-
 def customer_is_erased(customer_id: int, *, wait: bool = True) -> bool:
     """Whether the customer was erased; with ``wait``, read under a row lock on PostgreSQL inside a transaction.
 
@@ -112,7 +106,7 @@ def customer_is_erased(customer_id: int, *, wait: bool = True) -> bool:
 
     Only a NEW row (or one moved to this customer) needs to wait: the erasure's scrub cannot see a row that is not
     committed yet, or not yet this customer's. A change to an existing row has already locked that row
-    (``_changes_identity``): the erasure scrubs it by an UPDATE that waits for this commit, or this save waited for
+    (``_identity_change``): the erasure scrubs it by an UPDATE that waits for this commit, or this save waited for
     the erasure's scrub and then reads it committed. So ``wait=False`` reads without a lock and adds no customer lock
     to an edit, which would otherwise invert a staff edit's customer-first order (the customer, then its address).
     """
@@ -131,11 +125,21 @@ def customer_is_erased(customer_id: int, *, wait: bool = True) -> bool:
     return Customer.all_objects.filter(pk=customer_id).values_list("anonymized_at", flat=True).first() is not None
 
 
-def _changes_identity(instance: models.Model, fields: tuple[str, ...], update_fields: Any) -> bool:
+def _identity_change(instance: models.Model, fields: tuple[str, ...], update_fields: Any) -> tuple[bool, bool]:
+    """Whether this save of a stored row changes an identity field, and whether it lands on another customer.
+
+    Landing means the row moves to a customer, or the stored row is gone and the save inserts it. Either way
+    the erasure's scrub cannot have seen it there, so it waits like a new row. One read under the row's lock.
+    """
     if update_fields is not None:
         fields = tuple(field for field in fields if field in update_fields)
-    if not fields:
-        return False
+    moving = (
+        instance._meta.label != "customers.Customer"
+        and "customer_id" in instance.__dict__  # a deferred customer is not being set by this save
+        and (update_fields is None or bool({"customer", "customer_id"} & set(update_fields)))
+    )
+    if not fields and not moving:
+        return False, False
     rows = type(instance)._base_manager.filter(pk=instance.pk)
     if connection.in_atomic_block:
         # The row's own lock, which its UPDATE takes anyway: a plain read would see the row as it
@@ -143,8 +147,9 @@ def _changes_identity(instance: models.Model, fields: tuple[str, ...], update_fi
         rows = rows.select_for_update(of=("self",))
     stored = rows.first()
     if stored is None:
-        return True
-    return any(getattr(instance, field) != getattr(stored, field) for field in fields)
+        return True, moving
+    lands = moving and stored.__dict__.get("customer_id") != instance.__dict__["customer_id"]
+    return any(getattr(instance, field) != getattr(stored, field) for field in fields), lands
 
 
 def refuse_identity_for_erased_customer(
@@ -157,12 +162,13 @@ def refuse_identity_for_erased_customer(
     adding = instance._state.adding
     if adding and label not in _REFUSE_NEW:
         return
-    if not adding and not _changes_identity(instance, _IDENTITY_FIELDS[label], update_fields):
-        return
+    lands = adding
+    if not adding:
+        changes, lands = _identity_change(instance, _IDENTITY_FIELDS[label], update_fields)
+        if not changes and not lands:
+            return
     customer_id = _customer_id(instance)
-    # A new row, or one moved to another customer, is one the erasure's scrub cannot have seen: it waits.
-    wait = adding or (label != "customers.Customer" and _stored_customer_id(instance) != customer_id)
-    if customer_id is not None and customer_is_erased(customer_id, wait=wait):
+    if customer_id is not None and customer_is_erased(customer_id, wait=lands):
         logger.warning("⚠️ [GDPR] Refused a %s write that would restore erased customer %s", label, customer_id)
         raise CustomerErasedError(customer_id)
 

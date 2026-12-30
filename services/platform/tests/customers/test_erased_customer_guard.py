@@ -126,6 +126,25 @@ class StaleWritersAreRefusedTests(TestCase):
         fresh = ProformaInvoice.objects.get(pk=proforma.pk)
         fresh.save(update_fields=["status"])  # No identity field: never refused, never locked
 
+    def test_a_proforma_moved_to_an_erased_customer_is_refused(self) -> None:
+        """A move changes no buyer field, but lands the row, and its buyer, on the erased customer."""
+        other = create_individual_customer(first_name="Mihai", last_name="Dobre", email="mihai.dobre@example.test")
+        for update_fields in (None, ["customer"]):
+            with self.subTest(update_fields=update_fields):
+                proforma = ProformaInvoice.objects.create(
+                    customer=other,
+                    number=f"PRO-MOVE-{bool(update_fields)}",
+                    currency=self.currency,
+                    valid_until=timezone.now() + timedelta(days=30),
+                    bill_to_name="Ioana Rowe",
+                )
+                if Customer.all_objects.get(pk=self.customer.pk).anonymized_at is None:
+                    _erase(self.person)
+                proforma.customer_id = self.customer.pk
+                with self.assertRaises(CustomerErasedError):
+                    proforma.save(update_fields=update_fields)
+                self.assertEqual(ProformaInvoice.objects.get(pk=proforma.pk).customer_id, other.pk)
+
     def test_a_stale_address_edit_and_a_new_address_are_refused(self) -> None:
         self.assertIsNotNone(self.stale_address)
         _erase(self.person)
@@ -396,6 +415,46 @@ class ErasureLockTests(TransactionTestCase):
             after = pending.result(timeout=10)
         self.assertEqual((while_held, after), ("written", "written"))
         self.assertEqual(CustomerAddress.objects.get(pk=address.pk).city, "Turda")
+
+    def test_a_row_moved_to_a_customer_being_erased_waits_and_is_refused(self) -> None:
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        from contextlib import ExitStack  # noqa: PLC0415
+
+        from django.db import transaction  # noqa: PLC0415
+
+        from tests.common.postgres_locking import backend_pid, database_worker, wait_for_blocker  # noqa: PLC0415
+
+        _person, customer = _make_person()
+        other = create_individual_customer(first_name="Mihai", last_name="Dobre", email="mihai.dobre@example.test")
+        proforma = ProformaInvoice.objects.create(
+            customer=other,
+            number="PRO-MOVE-RACE-1",
+            currency=create_currency(),
+            valid_until=timezone.now() + timedelta(days=30),
+            bill_to_name="Ioana Rowe",
+        )
+
+        def writer() -> str:
+            try:
+                with transaction.atomic():
+                    row = ProformaInvoice.objects.get(pk=proforma.pk)
+                    row.customer_id = customer.pk
+                    row.save(update_fields=["customer"])
+            except CustomerErasedError:
+                return "refused"
+            return "written"
+
+        with ExitStack() as workers:
+            with transaction.atomic():
+                erasure = backend_pid()
+                Customer.all_objects.select_for_update().get(pk=customer.pk)  # the erasure's customer lock
+                Customer.all_objects.filter(pk=customer.pk).update(name="Anonymized User", anonymized_at=timezone.now())
+                pid, pending = workers.enter_context(database_worker(writer))
+                wait_for_blocker(pid, erasure, pending, table=(Customer._meta.db_table, "COMMIT"), operation="")
+            outcome = pending.result(timeout=10)
+        self.assertEqual(outcome, "refused")
+        self.assertEqual(ProformaInvoice.objects.get(pk=proforma.pk).customer_id, other.pk)
 
     def test_a_cnp_given_while_the_erasure_runs_is_cleared(self) -> None:
         """An edit that gives the person's CNP holds its own row and takes no customer lock. The erasure's CNP
