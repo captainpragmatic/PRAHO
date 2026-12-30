@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -118,10 +118,45 @@ def _snapshot(
     }
 
 
-def _link_due_intent(window: NodeMaintenanceWindow, intent: NodeMaintenanceDelivery) -> None:
-    """Caller holds Window then Delivery. Log publication and typed link commit together."""
+def _lock_customer(customer_id: int) -> Customer | None:
+    """The customer locked by pk, or None when it is gone, erased, deleted, or locked by someone else just now.
+
+    It never waits for that lock. One pass can notify several customers, in more than one batch, so waiting
+    could take them in a different order from an erasure or another pass. A locked customer's notice stays
+    pending, due, for the next pass (every minute).
+    """
     from apps.customers.models import Customer  # noqa: PLC0415
 
+    try:
+        with transaction.atomic():
+            customer = (
+                Customer.all_objects.select_for_update(of=("self",), no_key=True, nowait=True)
+                .filter(pk=customer_id)
+                .first()
+            )
+    except OperationalError as error:
+        if getattr(error.__cause__, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+            raise
+        raise _CustomerBusyError from None
+    if customer is None or customer.deleted_at is not None or customer.anonymized_at is not None:
+        return None
+    return customer
+
+
+_LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL: NOWAIT found the row locked
+
+
+class _CustomerBusyError(Exception):
+    """Another transaction holds the customer's row lock: an erasure in progress, say."""
+
+
+def _link_due_intent(window: NodeMaintenanceWindow, intent: NodeMaintenanceDelivery) -> None:
+    """Caller holds Window then Delivery. Log publication and typed link commit together.
+
+    The customer is locked by pk before its contact is read. An erasure in progress holds that lock, so the
+    notice waits a pass and then finds the customer erased and queues nothing; an erasure that comes second
+    waits for this commit and then scrubs the queued email.
+    """
     if intent.phase != "pending" or intent.email_log_id or intent.due_at > timezone.now():
         return
     current_ids = _current_audience(window, intent.kind).get(intent.customer_id_snapshot, [])
@@ -130,7 +165,10 @@ def _link_due_intent(window: NodeMaintenanceWindow, intent: NodeMaintenanceDeliv
         intent.save()
         return
     intent.selected_service_ids = current_ids
-    customer = Customer.objects.filter(pk=intent.customer_id).first() if intent.customer_id is not None else None
+    try:
+        customer = _lock_customer(intent.customer_id) if intent.customer_id is not None else None
+    except _CustomerBusyError:
+        return  # still pending and due: the next pass tries again
     reason = "customer_unavailable" if customer is None else ""
     if customer is not None and not _preference_allows(customer):
         reason = "maintenance_opt_out"
