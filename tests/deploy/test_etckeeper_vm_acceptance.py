@@ -412,6 +412,36 @@ def test_customer_sftp_open_partly_refuses_either_profile(
         assert refusal is not None and "customer SFTP (port 2222)" in refusal, refusal
 
 
+@pytest.mark.parametrize(
+    ("closed", "verdict"),
+    [((), "pass"), (("user.rules", "user6.rules"), "fail"), (("user6.rules",), "fail"), (("user.rules",), "fail")],
+)
+def test_the_firewall_a_successful_run_left_is_read_before_a_pass(
+    hardened: Hardened, closed: tuple[str, ...], verdict: str
+) -> None:
+    """The firewall activation drops the customer SFTP grant from the rules it saves when its helper cannot confirm
+    the SFTP table, and the playbook still succeeds: the /etc chain alone would pass."""
+    acceptance = hardened.acceptance
+    hardened.unshadow()
+    open_customer_sftp(hardened, ("user.rules", "user6.rules"))
+    values = {**OWN_VALUES, "security_policy_version": "virtualmin-web-only-v4"}
+    checked = acceptance.precheck()
+    assert acceptance.policy_refusal(values, checked, 9876) is None, checked
+    run = acceptance.new_run_id()
+    acceptance.edit(run)
+    hardened.harden(run)
+    result = hardened.judge(checked["head"], run)
+    assert result["verdict"] == "pass", result
+    for name in closed:
+        rules = hardened.node.etc / "ufw" / name
+        rules.write_text("".join(line + "\n" for line in rules.read_text().splitlines() if " 2222 " not in line))
+    judged = acceptance.with_firewall_after(result, values, acceptance.precheck(), 9876)
+    assert judged["verdict"] == verdict, judged
+    assert judged["firewall_after"]["sftp_families"] == sorted({"user.rules": "4", "user6.rules": "6"}[name] for name in ("user.rules", "user6.rules") if name not in closed)
+    if verdict == "fail":
+        assert judged["reason"].startswith("after the hardening run, the firewall no longer holds the node's policy: ")
+
+
 def test_a_public_udp_rule_on_the_sftp_port_is_no_customer_sftp(hardened: Hardened) -> None:
     hardened.unshadow()
     rules = hardened.node.etc / "ufw/user.rules"
@@ -697,15 +727,17 @@ class Harness:
         clean = {"installed": True, "helper": True, "hardened": True, "guard_tracked": True, "uncommitted": [], "firewall_state": "active",
                  "open_runs": [], "head": head, "webmin_logins": {API_USER: ["198.51.100.7/32"], "root": ["127.0.0.1/32"]},
                  "firewall_networks": {"9876": ["198.51.100.7/32"], "10000": ["198.51.100.7/32"]}}
-        # What the second precheck, after the dry run and the apt wait, sees.
+        # What the second precheck, after the dry run and the apt wait, sees, and what the one after the real run sees.
+        self.clean = clean
         self.later: dict[str, Any] = dict(clean)
+        self.after: dict[str, Any] = dict(clean)
         self.prechecks = 0
 
         def probe(_path: Path, *arguments: str, **_options: Any) -> dict[str, Any]:
             self.calls.append(("probe", arguments[0]))
             if arguments[0] == "precheck":
                 self.prechecks += 1
-                return clean if self.prechecks == 1 else self.later
+                return {1: clean, 2: self.later}.get(self.prechecks, self.after)
             return {"before-commits": {"commits": [], "truncated": False}}.get(arguments[0], {})
 
         def run_playbook(_path: Path, _manifest: dict[str, Any], playbook: str, values: dict[str, Any], *, check: bool = False) -> str:
@@ -817,6 +849,8 @@ def test_the_check_dry_runs_waits_for_apt_edits_hardens_then_reads(monkeypatch: 
         ("playbook", "virtualmin_harden.yml", False),
         ("probe", "chain"),
         ("node_python", "praho-etckeeper-explain.py", "explain"),
+        # The firewall the real run left, which --check never saw.
+        ("probe", "precheck"),
         ("probe", "before-commits"),
     ]
     run = harness.calls[5][3]
@@ -827,6 +861,84 @@ def test_the_check_dry_runs_waits_for_apt_edits_hardens_then_reads(monkeypatch: 
     assert kept["before_commits"] == f"r1-{run}-before-commits.json"
     # The verdict is in the manifest before the inventory is asked for.
     assert harness.calls.index(("write", "vm.json")) < harness.calls.index(("probe", "before-commits"))
+
+
+V4_VALUES = {**VALUES, "security_policy_version": "virtualmin-web-only-v4"}
+
+
+def acceptance_evidence(harness: Harness) -> dict[str, Any]:
+    """The run's own evidence file, as last written: the full verdict the manifest names."""
+    names = [call[1] for call in harness.calls if call[0] == "write"]
+    return harness.written[max(index for index, name in enumerate(names) if name.endswith("-acceptance.json"))]
+
+
+def offering_sftp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Harness:
+    """A v4 node whose firewall opens customer SFTP in both families, and whose /etc chain is judged a pass: only the
+    firewall the real run leaves is left to judge."""
+    harness = Harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_VARS, str(private(tmp_path, V4_VALUES)))
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    for answer in (harness.clean, harness.later, harness.after):
+        answer.update({"sftp_families": ["4", "6"], "public_tcp_ports": ["2222", "443", "80"]})
+    # etc_history_module() loads the file afresh on every call: one instance, its chain verdict a pass, for both.
+    module = harness.vm.etc_history_module()
+    monkeypatch.setattr(
+        module,
+        "verdict",
+        lambda run, pre, _facts, _explained: {
+            "run": run,
+            "pre": pre[:12],
+            "edited": module.GUARD,
+            "verdict": "pass",
+            "reason": "the before-step recorded the hand edit and the hardening commit reverted it",
+        },
+    )
+    monkeypatch.setattr(harness.vm, "etc_history_module", lambda: module)
+    return harness
+
+
+def test_a_hardening_run_that_leaves_the_nodes_firewall_as_it_was_passes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    harness = offering_sftp(monkeypatch, tmp_path)
+    harness.vm.etc_history(Path("vm.json"))
+    kept = harness.written[-1]["etc_history_acceptance"]
+    assert kept["verdict"] == "pass", kept
+    assert harness.prechecks == 3
+    assert acceptance_evidence(harness)["firewall_after"]["sftp_families"] == ["4", "6"]
+
+
+@pytest.mark.parametrize(
+    ("after", "reason"),
+    [
+        # The firewall activation drops the SFTP grant when its helper cannot confirm the table, and still succeeds.
+        ({"sftp_families": []}, "keeps closed port 2222"),
+        ({"sftp_families": ["4"]}, "open on IPv4 only"),
+        ({"sftp_families": ["6"]}, "open on IPv6 only"),
+        ({"firewall_state": "inactive"}, "the firewall is inactive"),
+        ({"firewall_networks": {"9876": ["198.51.100.7/32"]}}, "reach Webmin (port 10000): none"),
+    ],
+)
+def test_a_successful_hardening_run_that_closes_customer_sftp_is_not_a_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, after: dict[str, Any], reason: str
+) -> None:
+    harness = offering_sftp(monkeypatch, tmp_path)
+    harness.after.update(after)
+    with pytest.raises(AssertionError, match="acceptance fail"):
+        harness.vm.etc_history(Path("vm.json"))
+    kept = harness.written[-1]["etc_history_acceptance"]
+    assert kept["verdict"] == "fail"
+    assert "after the hardening run, the firewall no longer holds the node's policy" in kept["reason"]
+    assert reason in kept["reason"], kept["reason"]
+
+
+def test_a_chain_that_already_failed_keeps_its_own_reason(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    harness = Harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    harness.after["firewall_state"] = "inactive"
+    with pytest.raises(AssertionError, match="acceptance fail"):
+        harness.vm.etc_history(Path("vm.json"))
+    kept = harness.written[-1]["etc_history_acceptance"]
+    assert kept["reason"] == "the run's before or after journal line is missing"
+    assert acceptance_evidence(harness)["firewall_after"]["firewall_state"] == "inactive"
 
 
 def test_a_before_commit_inventory_that_fails_keeps_the_verdict_and_says_why(
@@ -852,7 +964,14 @@ def test_a_before_commit_inventory_that_fails_keeps_the_verdict_and_says_why(
 
 @pytest.mark.parametrize(
     ("step", "error"),
-    [("edit", OSError), ("harden", RuntimeError), ("chain", OSError), ("explain", ValueError), ("harden", KeyboardInterrupt)],
+    [
+        ("edit", OSError),
+        ("harden", RuntimeError),
+        ("chain", OSError),
+        ("explain", ValueError),
+        ("after", OSError),
+        ("harden", KeyboardInterrupt),
+    ],
 )
 def test_a_failure_after_the_edit_records_a_fail_naming_what_the_node_may_hold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str, error: type[BaseException]
@@ -862,7 +981,8 @@ def test_a_failure_after_the_edit_records_a_fail_naming_what_the_node_may_hold(
     probe, playbook, python = harness.vm.probe, harness.vm.run_playbook, harness.vm.node_python
 
     def failing_probe(path: Path, *arguments: str, **options: Any) -> dict[str, Any]:
-        if arguments[0] == step:
+        # "after" is the firewall read once the real run is over: the precheck asked after the chain.
+        if arguments[0] == step or (step == "after" and arguments[0] == "precheck" and ("probe", "chain") in harness.calls):
             raise error("the connection dropped")
         return probe(path, *arguments, **options)
 

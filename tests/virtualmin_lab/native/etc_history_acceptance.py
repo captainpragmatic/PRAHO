@@ -104,6 +104,8 @@ UFW_TUPLE = re.compile(
     re.MULTILINE,
 )
 MAX_WEBMIN_USERS = 64
+# The firewall read after the real run, as the verdict's evidence keeps it: networks and port expressions, no rule text.
+FIREWALL_EVIDENCE = ("firewall_state", "firewall_networks", "public_tcp_ports", "sftp_families")
 
 
 # --- node side ------------------------------------------------------------------------------------------------------
@@ -624,6 +626,21 @@ def verdict(  # noqa: PLR0911 -- one verdict per link of the chain
     if subjects != [before_subject]:
         return result("fail", f"the explainer named {subjects} for the edited file, not the before-step's commit")
     return result("pass", "the before-step recorded the hand edit and the hardening commit reverted it")
+
+
+def with_firewall_after(result: dict[str, Any], values: dict[str, Any], after: dict[str, Any], ssh_port: int) -> dict[str, Any]:
+    """The verdict, with the firewall the real run left beside it: a pass only while that firewall still holds the
+    node's own policy. --check skips the firewall activation, and the activation keeps customer SFTP closed and still
+    succeeds when its helper cannot confirm the SFTP table, so a successful run can leave a v4 node without it. A
+    verdict that is not a pass keeps its own reason."""
+    judged = {**result, "firewall_after": {key: after.get(key) for key in FIREWALL_EVIDENCE}}
+    if result["verdict"] != "pass":
+        return judged
+    state = after.get("firewall_state")
+    refusal = f"the firewall is {state}" if state != "active" else firewall_refusal(values, after, ssh_port)
+    if refusal is None:
+        return judged
+    return {**judged, "verdict": "fail", "reason": "after the hardening run, the firewall no longer holds the node's policy: " + refusal}
 
 
 if __name__ == "__main__":
