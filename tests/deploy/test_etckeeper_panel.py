@@ -304,6 +304,21 @@ def test_a_claim_a_day_old_with_an_unjournalled_record_is_still_journalled_once(
     assert panel.entries("failed") == panel.entries(directory) == panel.entries("done") == panel.entries("pending") == []
 
 
+def test_a_journal_line_cut_short_by_a_full_disk_never_swallows_the_retry(panel: Panel) -> None:
+    # The failed append wrote part of its line; the retry's line must still stand on its own.
+    name = panel.drop(directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    cut = f"2026-12-26T10:00:00Z panel virtualmin {name} head="
+    (panel.node.state / "panel-journal").write_text(cut)
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    assert f"{name} captured" in panel.run().stdout
+    lines = panel.node.panel_journal()
+    assert lines[0] == cut
+    assert len(lines) == 2 and lines[1].split()[3] == name and lines[1].endswith("result=captured")
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+    assert panel.entries("processing") == panel.entries("done") == []
+
+
 def test_a_journal_only_call_never_commits_even_when_its_record_is_gone(panel: Panel) -> None:
     # The runner saw an unjournalled record; if the helper then cannot find it, it fails for a retry, never commits.
     (panel.node.etc / "apache2.conf").write_text("written today\n")

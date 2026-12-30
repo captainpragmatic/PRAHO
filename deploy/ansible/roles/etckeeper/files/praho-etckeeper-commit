@@ -176,6 +176,10 @@ trim() {
 }
 
 journal() {
+	# A line an earlier append cut short (a full disk) is ended first, so this one is never glued onto it.
+	if [ -s "$journal_file" ] && [ -n "$(tail -c 1 "$journal_file")" ]; then
+		printf '\n' >>"$journal_file" || die "could not append to the $journal_name $journal_file"
+	fi
 	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file" ||
 		die "could not append to the $journal_name $journal_file"
 }
