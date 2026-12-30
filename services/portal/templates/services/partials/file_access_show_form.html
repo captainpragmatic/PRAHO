@@ -1,0 +1,6 @@
+{% load i18n ui_components %}
+{# Show password: asks Platform, which asks for the identity check first when the window is not open (#787). #}
+<form hx-post="{% url 'services:files_password' service_id %}" hx-target="#sftp-password" hx-swap="innerHTML">
+  {% csrf_token %}
+  {% trans "Show password" as show_label %}{% button show_label type="submit" variant="secondary" size="sm" css_class="min-h-11" %}
+</form>

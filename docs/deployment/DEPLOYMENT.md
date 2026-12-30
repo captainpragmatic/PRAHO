@@ -1284,6 +1284,33 @@ These are set in the `.env` file and used by the Portal service:
 | `PLATFORM_API_BASE_URL` | Platform API URL | Portal-only deployment |
 | `PLATFORM_API_SECRET` | HMAC secret for portal auth | Always (defaults to `HMAC_SECRET`) |
 | `PLATFORM_API_ALLOW_INSECURE_HTTP` | Allow HTTP for internal comms | Docker/native (HTTP internal) |
+| `PRAHO_ADDRESS_IPV4_DOMAIN`, `PRAHO_ADDRESS_IPV6_DOMAIN` | The File access address-check names (below) | Optional; empty means manual entry |
+
+#### The File access address check
+
+The service page's File access section can tell a customer which address their browser connects
+from, so they can allow it with one tick. The browser asks two names who it is. Each answers
+`GET /` with the caller's address as the edge saw it, and nothing else. A forwarding header gets a
+400. Every other path or method gets a 404.
+
+- Set both names or neither. One name has only an A record and the other only AAAA, both pointing
+  straight at the edge that serves the portal. Keep them **DNS-only**: behind a CDN proxy the
+  answer would be the proxy's address.
+- The AAAA-only name needs IPv6 reachability for its certificate challenge. With
+  `native_tls_certificate`, the certificate must name both as SANs.
+- The portal offers detection only when both names are set and `PORTAL_TRUSTED_PROXY_CIDRS` is
+  not empty. The CSP then allows connecting to the two names, and nothing changes when they are
+  unset.
+- Native: the template renders the two sites only when the names are set. On staging they answer
+  only the operator allowlist, like the portal itself.
+- Compose (`docker-compose.single-server.yml`, `docker-compose.portal-only.yml`): the names are
+  forwarded to the portal and to Caddy, and both Caddyfiles always carry the site. Unset names
+  drop out of its address list, which leaves only an HTTP name that never resolves.
+- **Leave the names unset where Docker rewrites the client's source address.** The userland proxy
+  does this, and so does IPv6 without ip6tables. The answer would then be the bridge gateway, and
+  a customer would allow the wrong address. Check it once from outside the host:
+  `curl https://<the IPv4 name>/` must print your own public address, and the same for the IPv6
+  name with `curl -6`.
 
 ---
 

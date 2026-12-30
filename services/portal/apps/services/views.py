@@ -31,7 +31,7 @@ from apps.common.rate_limit_feedback import (
     render_platform_unavailable,
 )
 
-from . import service_page
+from . import service_page, step_up_intents
 from .maintenance import maintenance_presentation, maintenance_receipt
 from .services import PlatformAPIError, services_api
 
@@ -132,6 +132,18 @@ def _report_platform_failure(request: HttpRequest, error: PlatformAPIError, *, s
     else:
         logger.error(f"🔥 [Services View] {subject} failed: {error}")
         messages.error(request, fallback)
+
+
+def file_access_mode(request: HttpRequest, role: str | None) -> str:
+    from .files_views import page_mode  # noqa: PLC0415  # files_views imports this module
+
+    return page_mode(request, role)
+
+
+def file_access_url(service_id: int, *, attempt: str) -> str:
+    from .files_views import section_url  # noqa: PLC0415  # files_views imports this module
+
+    return section_url(service_id, attempt=attempt)
 
 
 def _get_session_identity(request: HttpRequest) -> tuple[int | None, int | None]:
@@ -351,6 +363,11 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
             "can_review_plan_change": role in {"owner", "billing"} and bool(service.get("plan_change")),
             # A cancellation scheduled for the period end can be undone by owners and billing members (#787).
             "can_undo_cancellation": role in {"owner", "billing"} and bool(service.get("ends_on")),
+            # File access (#787): loaded as its own partial for owners and technical members, never in a customer
+            # view; ?section=file-access opens it (the identity check returns there).
+            "file_access_mode": file_access_mode(request, role),
+            "file_access_open": request.GET.get("section") == step_up_intents.SECTION,
+            "file_access_url": file_access_url(service_id, attempt=request.GET.get("attempt", "")),
             "usage_period": "30d",
             "usage_history_period_options": [
                 {"value": "7d", "label": _("Last 7 days")},

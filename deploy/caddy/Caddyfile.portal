@@ -107,3 +107,38 @@
         }
     }
 }
+
+# Address check (#787): the File access section asks these two names who the browser is. One name has only an A
+# record and the other only AAAA; each answers GET / with the caller's address as this edge saw it ({remote_host}).
+# Deployment config, empty by default: unset names drop out of the address list below, leaving only an HTTP name that
+# never resolves, so no certificate is requested and nothing answers. Both names stay DNS-only (a CDN proxy would make
+# remote_host the proxy). Leave them unset where Docker's published port rewrites the client's source address
+# (the userland proxy, or IPv6 without ip6tables): the answer would then be the bridge gateway.
+http://address-check.invalid {$PRAHO_ADDRESS_IPV4_DOMAIN} {$PRAHO_ADDRESS_IPV6_DOMAIN} {
+    tls {$ACME_EMAIL:admin@example.com}
+    header Strict-Transport-Security "{$HSTS_POLICY:max-age=31536000; includeSubDomains}"
+    route {
+        header {
+            Content-Type "text/plain; charset=utf-8"
+            Cache-Control "no-store"
+            Access-Control-Allow-Origin "https://{$PORTAL_DOMAIN}"
+            X-Content-Type-Options "nosniff"
+            -Set-Cookie
+            -Server
+        }
+        @forwarded header Forwarded *
+        @xff header X-Forwarded-For *
+        @xreal header X-Real-IP *
+        @proto header X-Forwarded-Proto *
+        respond @forwarded "Forwarding headers are not accepted" 400
+        respond @xff "Forwarding headers are not accepted" 400
+        respond @xreal "Forwarding headers are not accepted" 400
+        respond @proto "Forwarding headers are not accepted" 400
+        @address {
+            method GET
+            path /
+        }
+        respond @address "{remote_host}" 200
+        respond "Not found" 404
+    }
+}

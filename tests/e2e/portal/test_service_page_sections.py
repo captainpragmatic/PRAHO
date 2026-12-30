@@ -49,3 +49,23 @@ def test_a_link_to_a_section_lands_below_the_mobile_header(monitored_customer_pa
         ".map(el => el.getBoundingClientRect().bottom))"
     )
     assert heading.evaluate("el => el.getBoundingClientRect().top") >= header_bottom
+
+
+def test_file_access_opens_and_loads_its_body_under_the_strict_csp(monitored_customer_page: Page, e2e_baseline) -> None:
+    """Closed by default and loaded the first time it is opened; ?section=file-access opens and loads it at once."""
+    page = monitored_customer_page
+    ensure_csp_capture(page)
+    own = e2e_baseline["customers"][0]
+    page.goto(f"{BASE_URL}/services/{own['service_id']}/")
+    section = page.locator("#file-access")
+    body = page.locator("#file-access-body")
+    expect(section).to_be_visible()
+    expect(body).to_be_hidden()
+    expect(body).to_contain_text("Loading")  # nothing asked before it is opened
+    page.locator('[data-testid="upload-website-files"]').click()  # the shared open-from-link behaviour
+    expect(body.locator('[data-testid="file-access"], [data-testid="file-access-message"]')).to_be_visible()
+    page.goto(f"{BASE_URL}/services/{own['service_id']}/?section=file-access")
+    expect(
+        page.locator("#file-access-body").locator('[data-testid="file-access"], [data-testid="file-access-message"]')
+    ).to_be_visible()
+    assert read_csp_violations(page) == []

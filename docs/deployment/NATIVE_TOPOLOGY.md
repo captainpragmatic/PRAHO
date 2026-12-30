@@ -24,7 +24,7 @@ Copy the matching environment example. Configure the following before changing a
 | `PRAHO_PLATFORM_WEBHOOK_SOURCE_CIDRS` | Stable Platform egress addresses permitted to call Portal callbacks |
 | `PLATFORM_ALLOWED_CIDRS` | Staff/VPN access to Platform pages, static files and APIs |
 | `PRAHO_MONITORING_CIDRS` | Independent remote health access; empty denies remote access |
-| `PRAHO_ADDRESS_IPV4_DOMAIN`, `PRAHO_ADDRESS_IPV6_DOMAIN` | Optional paired address-check names on Portal; A-only and AAAA-only respectively |
+| `PRAHO_ADDRESS_IPV4_DOMAIN`, `PRAHO_ADDRESS_IPV6_DOMAIN` | Optional paired address-check names on Portal; A-only and AAAA-only respectively. The File access section asks them who the browser is (DEPLOYMENT.md, "The File access address check"); on staging they answer only the operator allowlist |
 
 CIDRs are space separated and canonical. World-open lists, including equivalent aggregates, are
 rejected. Loopback probes remain available. DNS A/AAAA answers must exactly match declared ingress

@@ -66,6 +66,12 @@
     {# Website: one row per domain; this replaces Access Details, Configuration and the Domains tab. #}
     {% trans "Website" as website_title %}
     {% section_card title=website_title html_id="website" css_class="scroll-mt-20 lg:scroll-mt-6" %}
+      {% section_card_actions %}
+        {% if file_access_mode == "load" %}
+        {# Opens File access through the shared open-from-link behaviour (#787). #}
+        <a href="#file-access" class="inline-flex min-h-11 items-center text-sm text-slate-200 underline underline-offset-2 hover:text-white" data-testid="upload-website-files">{% trans "Upload website files" %} ›</a>
+        {% endif %}
+      {% end_section_card_actions %}
       {% if domains %}
       <ul class="divide-y divide-slate-700" data-testid="service-domains">
         {% for domain in domains %}
@@ -180,6 +186,21 @@
         </div>
       </div>
     </details>
+    {% endif %}
+  {% end_section_card %}
+
+  {# File access (#787): owners and technical members load it as its own partial; others get the reason, with no call. #}
+  {% trans "File access (SFTP)" as file_access_title %}
+  {% section_card title=file_access_title html_id="file-access" collapsible=True open=file_access_open css_class="scroll-mt-20 lg:scroll-mt-6" %}
+    {% if file_access_mode == "load" %}
+      {# Loaded when the section is shown: at once when the page opens it, otherwise the first time it is opened. #}
+      <div id="file-access-body" hx-get="{{ file_access_url }}" hx-trigger="{% if file_access_open %}load{% else %}intersect once{% endif %}" hx-swap="innerHTML" aria-live="polite">
+        <p class="text-sm text-slate-400">{% trans "Loading file access…" %}</p>
+      </div>
+    {% elif file_access_mode == "customer_view" %}
+      <p class="text-sm text-slate-300" data-testid="file-access-message">{% trans "File access isn't available in a customer view." %}</p>
+    {% else %}
+      <p class="text-sm text-slate-300" data-testid="file-access-message">{% trans "Ask an account owner for access." %}</p>
     {% endif %}
   {% end_section_card %}
 

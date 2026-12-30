@@ -277,6 +277,16 @@ class SecurityHeadersMiddleware:
         target_parts.insert(4, "style-src-attr 'none'")
         return tuple(target_parts)
 
+    @staticmethod
+    def _with_address_check(parts: tuple[str, ...]) -> tuple[str, ...]:
+        """connect-src gains the two address-check names when detection is on (#787); otherwise nothing changes."""
+        from apps.common.address_names import connect_sources  # noqa: PLC0415
+
+        extra = connect_sources()
+        if not extra:
+            return parts
+        return tuple(f"{part} {' '.join(extra)}" if part.startswith("connect-src ") else part for part in parts)
+
     def __call__(self, request: HttpRequest) -> HttpResponse:
         response = self.get_response(request)
 
@@ -296,6 +306,7 @@ class SecurityHeadersMiddleware:
         # served only when named. CSP_REPORT_ONLY switches the header name without
         # changing the policy content (the deploy check warns when it is set).
         parts = self._build_csp_parts(request)
+        connect = self._with_address_check(parts)
         report_only = bool(getattr(settings, "CSP_REPORT_ONLY", False))
         if (
             settings.DEBUG
@@ -305,14 +316,14 @@ class SecurityHeadersMiddleware:
         ):
             # Development/E2E staging aid (#206): report what the strict profile would refuse
             # while the enforced policy keeps the old style allowance. Never honoured without DEBUG.
-            response["Content-Security-Policy-Report-Only"] = "; ".join(parts)
-            parts = tuple(
+            response["Content-Security-Policy-Report-Only"] = "; ".join(connect)
+            connect = tuple(
                 "style-src 'self' 'unsafe-inline'" if part.startswith("style-src ") else part
-                for part in parts
+                for part in connect
                 if not part.startswith("style-src-attr ")
             )
         csp_header = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
-        response[csp_header] = "; ".join(parts)
+        response[csp_header] = "; ".join(connect)
 
         # 🔒 SECURITY: Permissions Policy (formerly Feature Policy)
         permissions_policy_parts = [

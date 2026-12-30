@@ -233,6 +233,21 @@ def _parse_service_dates(service: dict[str, Any]) -> None:
             service[field] = parsed
 
 
+def _files_payload(response: object, key: str) -> Any:
+    """One field of a File access answer; a malformed answer is a Platform error, never partial data."""
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict) or key not in data:
+        raise PlatformAPIError("Invalid file access response")
+    return data[key]
+
+
+def _network_payload(response: object) -> dict[str, Any]:
+    network = _files_payload(response, "network")
+    if not isinstance(network, dict):
+        raise PlatformAPIError("Invalid file access response")
+    return network
+
+
 class ServicesAPIClient(PlatformAPIClient):
     """
     Customer hosting services API client for portal service.
@@ -350,6 +365,72 @@ class ServicesAPIClient(PlatformAPIClient):
             idempotent=True,
         )
         return _dns_status_receipt(response)
+
+    def get_service_files(
+        self, customer_id: int, user_id: int, service_id: int, client_addresses: list[str] | None = None
+    ) -> dict[str, Any]:
+        """File access (#787): where to connect, the key fingerprint, the networks and whether they applied.
+
+        A read with no secret and no identity check. Owners and technical members only.
+        """
+        data: dict[str, Any] = {"customer_id": customer_id, "user_id": user_id}
+        if client_addresses:
+            data["client_addresses"] = list(client_addresses)
+        response = self._make_request(
+            "POST", f"/services/{service_id}/files/", user_id=user_id, data=data, idempotent=True
+        )
+        files = _files_payload(response, "files")
+        if not isinstance(files, dict):
+            raise PlatformAPIError("Invalid file access response")
+        return files
+
+    def reveal_sftp_password(self, customer_id: int, user_id: int, service_id: int) -> str:
+        """The SFTP password, after an identity check made on the confirm page (Platform audits each one).
+
+        Raises StepUpRequiredError when Platform wants that check; never retried, never logged.
+        """
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/password/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        password = _files_payload(response, "password")
+        if not isinstance(password, str) or not password:
+            raise PlatformAPIError("Invalid password response")
+        return password
+
+    def add_sftp_network(
+        self, customer_id: int, user_id: int, service_id: int, network: str, label: str = ""
+    ) -> dict[str, Any]:
+        """Allow one address or network to reach the site's files (90 days); Platform tells the owners."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/add/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id, "network": network, "label": label},
+        )
+        return _network_payload(response)
+
+    def extend_sftp_network(self, customer_id: int, user_id: int, service_id: int, entry_id: str) -> dict[str, Any]:
+        """Keep an allowed address for another 90 days."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/{entry_id}/extend/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        return _network_payload(response)
+
+    def remove_sftp_network(self, customer_id: int, user_id: int, service_id: int, entry_id: str) -> str:
+        """Stop an address from reaching the site's files."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/{entry_id}/remove/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        return str(_files_payload(response, "removed"))
 
     def get_service_detail(self, customer_id: int, user_id: int, service_id: int) -> dict[str, Any]:
         """

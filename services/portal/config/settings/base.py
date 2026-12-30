@@ -480,6 +480,11 @@ IPWARE_TRUSTED_PROXY_LIST: list[str] = [
     cidr.strip() for cidr in os.environ.get("PORTAL_TRUSTED_PROXY_CIDRS", "").split(",") if cidr.strip()
 ]
 
+# The address-check names the File access section asks who the browser is (#787): one A-only, one AAAA-only, each
+# answering GET / with the caller's address from the edge. Deployment config, empty by default (manual entry only).
+PRAHO_ADDRESS_IPV4_DOMAIN = os.environ.get("PRAHO_ADDRESS_IPV4_DOMAIN", "").strip()
+PRAHO_ADDRESS_IPV6_DOMAIN = os.environ.get("PRAHO_ADDRESS_IPV6_DOMAIN", "").strip()
+
 # Dedicated fixed-schema events, separate from ordinary application diagnostics.
 CROWDSEC_AUTH_PSEUDONYM_KEY = os.environ.get("CROWDSEC_AUTH_PSEUDONYM_KEY", "")
 CROWDSEC_AUTH_LOG_PATH = os.environ.get("CROWDSEC_AUTH_LOG_PATH", "/var/log/praho/portal/portal-auth.jsonl")

@@ -26,6 +26,9 @@
       - CROWDSEC_AUTH_EVENTS_ENABLED
       - CROWDSEC_AUTH_PSEUDONYM_KEY
       - CROWDSEC_AUTH_LOG_PATH
+      # #787: the File access address-check names (empty: manual entry), the pair the native Caddy serves.
+      - PRAHO_ADDRESS_IPV4_DOMAIN
+      - PRAHO_ADDRESS_IPV6_DOMAIN
     praho_portal_env_base:
       PYTHONPATH: "{{ project_root }}/src/services/portal"
       DJANGO_SETTINGS_MODULE: "{{ django_settings_module }}"
