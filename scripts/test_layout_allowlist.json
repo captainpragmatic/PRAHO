@@ -66,7 +66,9 @@
     "GunicornLogsInUtcTests.test_error_log_time_is_utc"
   ],
   "allowed_duplicate_name_patterns": [
+    "^AttentionListTests\\.test_",
     "^BlockTagTests\\.test_",
+    "^ButtonAndBadgeTests\\.test_",
     "^ButtonAttributeRenderingTests\\.test_",
     "^ButtonClassTests\\.test_",
     "^CoerceRetryAfterSecondsTests\\.test_",
@@ -76,18 +78,23 @@
     "^CounterStoreTests\\.test_",
     "^DeclaredHtmxReachesTheContextTests\\.test_",
     "^DeployedApplicationTests\\.test_",
+    "^DetailListTests\\.test_",
     "^DisplayLocalisationTests\\.test_",
     "^EFacturaEnvironmentTestCase\\.test_oauth_base_url$",
     "^EnhancedWebAuthnCredentialTest\\.test_webauthn_credential_defaults$",
     "^HtmxPayloadAttributeTests\\.test_",
+    "^InputAttrsTests\\.test_",
     "^InputTemplateParityTests\\.test_",
     "^LanguageLocalisationTests\\.test_",
+    "^ModalFixesTests\\.test_",
     "^OneTimeCodeFormRenderingTests\\.test_",
     "^PaginationPushURLTests\\.test_",
     "^PaginationQueryTests\\.test_",
     "^PasswordFormFieldTests\\.test_",
     "^RadioInputTests\\.test_",
     "^RomanianDateFilterTimezoneTestCase\\.test_",
+    "^SectionCardFixesTests\\.test_",
+    "^SectionOpenTests\\.test_",
     "^SharedTranslationRenderingTests\\.test_",
     "^TagCallSitesTests\\.test_",
     "^TestCanBeDestroyedIncludesStopped\\.test_",
@@ -96,7 +103,8 @@
     "^TestRepoDotenvPath\\.test_",
     "^TestStagingLoggingConfiguration\\.test_",
     "^TicketPaginationQueryTests\\.test_",
-    "^UnknownArgumentTests\\.test_"
+    "^UnknownArgumentTests\\.test_",
+    "^UsageMeterTests\\.test_"
   ],
   "duplicate_name_reasons": {
     "JSONFormatterRedactionTests.test_a_secret_next_to_a_quote_is_redacted_and_the_line_stays_json": "Intentional Platform/Portal copies: each isolated service tests its own logging adapter; both suites execute.",
