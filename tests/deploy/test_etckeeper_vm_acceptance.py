@@ -29,6 +29,12 @@ UFW_RULES = (
 )
 
 
+ACTIVE_UFW = (
+    "Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n"
+    "New profiles: skip\n"
+)
+
+
 def load(name: str) -> Any:
     spec = importlib.util.spec_from_file_location(f"{name}_under_test", NATIVE / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
@@ -72,6 +78,14 @@ class Hardened:
         monkeypatch.setattr(acceptance, "ETC", self.node.etc)
         monkeypatch.setattr(acceptance, "STATE", self.node.state)
         monkeypatch.setattr(acceptance, "HELPER", HELPER)
+        # `ufw status verbose` as an enabled, hardened firewall answers it.
+        self.ufw = tmp_path / "ufw"
+        self.ufw_answers(ACTIVE_UFW)
+        monkeypatch.setattr(acceptance, "UFW", self.ufw, raising=False)
+
+    def ufw_answers(self, output: str, status: int = 0) -> None:
+        self.ufw.write_text(f"#!/bin/sh\n[ \"$*\" = \"status verbose\" ] || exit 64\nprintf '%s' '{output}'\nexit {status}\n")
+        self.ufw.chmod(0o755)
 
     def unshadow(self) -> None:
         """Hardened properly: only the dedicated API login may sign in from the administrative networks."""
@@ -517,6 +531,15 @@ def test_a_deferred_before_step_is_inconclusive(hardened: Hardened) -> None:
         ("open run", "A PRAHO run is open"),
         ("never hardened", "Harden the node first"),
         ("no helper", "keeps no PRAHO /etc history"),
+        # The real run enables the firewall and sets its defaults, which --check skips: only a running, hardened
+        # firewall stands for the saved rules.
+        ("ufw inactive", "The firewall is inactive"),
+        ("ufw unreadable", "The firewall is unreadable (ERROR: You need to be root to run this script)"),
+        ("ufw missing", "The firewall is unreadable (FileNotFoundError)"),
+        ("ufw garbled", "The firewall is unreadable"),
+        ("ufw allows incoming", "The firewall is active with other defaults (allow allow)"),
+        ("ufw denies outgoing", "The firewall is active with other defaults (deny deny)"),
+        ("ufw fails with a valid answer", "The firewall is unreadable"),
     ],
 )
 def test_the_precheck_refuses_a_node_the_check_cannot_judge(
@@ -530,6 +553,20 @@ def test_the_precheck_refuses_a_node_the_check_cannot_judge(
     elif change == "never hardened":
         (hardened.node.etc / "praho-security-hardening").unlink()
         git(hardened.node.etc, "commit", "-q", "-am", "unhardened")
+    elif change == "ufw inactive":
+        hardened.ufw_answers("Status: inactive\n")
+    elif change == "ufw unreadable":
+        hardened.ufw_answers("ERROR: You need to be root to run this script\n", status=1)
+    elif change == "ufw missing":
+        hardened.ufw.unlink()
+    elif change == "ufw garbled":
+        hardened.ufw_answers("Statut : actif\n")
+    elif change == "ufw allows incoming":
+        hardened.ufw_answers(ACTIVE_UFW.replace("deny (incoming)", "allow (incoming)"))
+    elif change == "ufw denies outgoing":
+        hardened.ufw_answers(ACTIVE_UFW.replace("allow (outgoing)", "deny (outgoing)"))
+    elif change == "ufw fails with a valid answer":
+        hardened.ufw_answers(ACTIVE_UFW, status=1)
     else:
         monkeypatch.setattr(acceptance, "HELPER", hardened.node.etc / "missing-helper")
     assert refusal in acceptance.precheck_refusal(acceptance.precheck())
@@ -657,7 +694,7 @@ class Harness:
             stored[str(path)] = dict(data)
 
         monkeypatch.setattr(self.vm, "write_manifest", write_manifest)
-        clean = {"installed": True, "helper": True, "hardened": True, "guard_tracked": True, "uncommitted": [],
+        clean = {"installed": True, "helper": True, "hardened": True, "guard_tracked": True, "uncommitted": [], "firewall_state": "active",
                  "open_runs": [], "head": head, "webmin_logins": {API_USER: ["198.51.100.7/32"], "root": ["127.0.0.1/32"]},
                  "firewall_networks": {"9876": ["198.51.100.7/32"], "10000": ["198.51.100.7/32"]}}
         # What the second precheck, after the dry run and the apt wait, sees.
@@ -722,6 +759,7 @@ def test_values_the_node_does_not_show_stop_the_check_before_the_dry_run(monkeyp
     [
         ({"head": "b" * 40}, "changed during the dry run"),
         ({"firewall_networks": {"9876": ["198.51.100.7/32", "203.0.113.9/32"], "10000": ["198.51.100.7/32"]}}, "reach SSH"),
+        ({"firewall_state": "inactive"}, "The firewall is inactive"),
     ],
 )
 def test_a_node_that_changed_during_the_dry_run_and_the_wait_is_never_edited(

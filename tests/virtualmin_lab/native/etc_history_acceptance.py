@@ -34,6 +34,8 @@ from typing import Any, NamedTuple
 ETC = Path(os.environ.get("PRAHO_ETC_HISTORY_ETC", "/etc"))
 STATE = Path(os.environ.get("PRAHO_ETC_HISTORY_STATE", "/var/lib/praho-etckeeper"))
 HELPER = Path(os.environ.get("PRAHO_ETC_HISTORY_HELPER", "/usr/local/sbin/praho-etckeeper-commit"))
+UFW = Path(os.environ.get("PRAHO_ETC_HISTORY_UFW", "/usr/sbin/ufw"))
+UFW_DEFAULTS = re.compile(r"^Default: (\S+) \(incoming\), (\S+) \(outgoing\)", re.MULTILINE)
 GIT = "/usr/bin/git"
 PLAYBOOK = "virtualmin_harden.yml"
 # Tracked in /etc, written by virtualmin_harden.yml from its own copy, and harmless to Apache with one more comment.
@@ -210,7 +212,35 @@ def precheck() -> dict[str, Any]:
         "inexact_ports": inexact_ports(rules),
         "sftp_families": sftp_families(rules),
         "firewall_hooks": firewall_hooks(),
+        "firewall_state": firewall_state(),
     }
+
+
+def firewall_state() -> str:
+    """The running firewall, read-only (`ufw status verbose`): "active" when it is enabled with hardening's defaults
+    (incoming denied, outgoing allowed), otherwise what it is. The saved rules alone cannot tell: the real run enables
+    the firewall and sets those defaults, which --check skips."""
+    try:
+        completed = subprocess.run(  # noqa: S603 -- the fixed ufw binary, a fixed read-only argument list
+            [str(UFW), "status", "verbose"],
+            capture_output=True,
+            timeout=60,
+            check=False,
+            env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"unreadable ({type(error).__name__})"
+    output = completed.stdout.decode("utf-8", "replace")
+    first = output.splitlines()[:1]
+    if completed.returncode != 0 or first not in (["Status: active"], ["Status: inactive"]):
+        reason = (completed.stderr.decode("utf-8", "replace") or output).strip().splitlines()[:1]
+        return f"unreadable ({(reason or ['exit ' + str(completed.returncode)])[0][:120]})"
+    if first == ["Status: inactive"]:
+        return "inactive"
+    defaults = UFW_DEFAULTS.search(output)
+    if defaults is None or defaults.groups() != ("deny", "allow"):
+        return "active with other defaults (" + (" ".join(defaults.groups()) if defaults else "unreadable") + ")"
+    return "active"
 
 
 def networks_of(words: list[str]) -> list[str]:
@@ -523,6 +553,11 @@ def precheck_refusal(answer: dict[str, Any]) -> str | None:  # noqa: PLR0911 -- 
         return "A PRAHO run is open on the node: " + ", ".join(answer["open_runs"])
     if not SHA.fullmatch(str(answer.get("head", ""))):
         return "The /etc history has no readable HEAD"
+    if answer.get("firewall_state") != "active":
+        return (
+            f"The firewall is {answer.get('firewall_state', 'unread')}, not active with incoming denied and outgoing"
+            " allowed: hardening would enable it or change its defaults, which the dry run cannot show"
+        )
     return None
 
 

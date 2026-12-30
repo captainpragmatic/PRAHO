@@ -239,6 +239,8 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
     be loopback-only;
   - the networks must be the ones the firewall lets reach SSH and Webmin, through full TCP grants as hardening writes
     them (no source port, no interface, no wider port list or range);
+  - the firewall must be running with hardening's defaults (`ufw status verbose`: active, incoming denied, outgoing
+    allowed). Saved rules on an inactive or unreadable firewall stand for nothing the node runs;
   - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
   - no incoming allow or limit rule may let anyone reach SSH or Webmin, in any form: any protocol, a port list or
     range, an application profile;
