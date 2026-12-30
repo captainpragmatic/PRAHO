@@ -257,6 +257,53 @@ def test_the_profile_must_match_whether_the_node_offers_customer_sftp(
         assert refusal is None
 
 
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "limit tcp 9876 0.0.0.0/0 any 0.0.0.0/0 in",
+        "allow any 9876 0.0.0.0/0 any 0.0.0.0/0 in",
+        "allow tcp 9876 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in",
+        "allow tcp 9800,9876 0.0.0.0/0 any 0.0.0.0/0 in",
+        "allow tcp 9000:9999 ::/0 any ::/0 in",
+        "allow_log-all tcp 10000 0.0.0.0/0 any 0.0.0.0/0 in_eth0 comment=7765626d696e",
+        "allow any any 0.0.0.0/0 any 0.0.0.0/0 in",
+    ],
+)
+def test_every_form_of_a_public_rule_on_ssh_or_webmin_refuses_the_values(hardened: Hardened, rule: str) -> None:
+    hardened.unshadow()
+    path = hardened.node.etc / "ufw/user.rules"
+    path.write_text(path.read_text() + f"### tuple ### {rule}\n")
+    refusal = hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876)
+    assert refusal is not None and "lets anyone reach" in refusal
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "deny tcp 9876 0.0.0.0/0 any 0.0.0.0/0 in",
+        "allow tcp 9876 0.0.0.0/0 any 0.0.0.0/0 out",
+        "route:allow tcp 9876 0.0.0.0/0 any 0.0.0.0/0 in",
+        "allow tcp 8000:8100 0.0.0.0/0 any 0.0.0.0/0 in",
+    ],
+)
+def test_a_rule_that_admits_no_one_to_ssh_or_webmin_is_not_a_refusal(hardened: Hardened, rule: str) -> None:
+    hardened.unshadow()
+    path = hardened.node.etc / "ufw/user.rules"
+    path.write_text(path.read_text() + f"### tuple ### {rule}\n")
+    assert hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876) is None
+
+
+def test_firewall_rules_that_cannot_be_read_stop_the_precheck(hardened: Hardened) -> None:
+    hardened.unshadow()
+    rules = hardened.node.etc / "ufw/user.rules"
+    rules.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            hardened.acceptance.precheck()
+    finally:
+        rules.chmod(0o600)
+
+
 def test_an_ssh_rule_the_values_would_remove_refuses_them(hardened: Hardened) -> None:
     # An SSH-only exception: the real activation would delete it, the dry run skips that command.
     hardened.unshadow()

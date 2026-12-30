@@ -79,7 +79,7 @@ CROWDSEC_PROFILES = frozenset(profile for profile in PROFILES if "+crowdsec-" in
 # The profiles whose firewall opens the customer SFTP listener to anyone (#787, ADR-0073).
 SFTP_PROFILES = frozenset(profile for profile in PROFILES if profile.startswith("virtualmin-web-only-v4"))
 SFTP_PORT = "2222"
-ANYWHERE = frozenset({"0.0.0.0/0", "::/0"})
+ANYWHERE = frozenset({"0.0.0.0/0", "::/0", "any"})
 # Only the node's own policy comes from the operator's file. Everything else (the run id, the recording id, the
 # connection and its proof) is the harness's.
 OPERATOR_VALUES = frozenset(
@@ -93,8 +93,14 @@ OPERATOR_VALUES = frozenset(
     }
 )
 WEBMIN_PORT = "10000"
-# ufw keeps each rule's tuple as a comment: "### tuple ### allow tcp <port> <destination> any <source> in".
-UFW_TUPLE = re.compile(r"### tuple ### allow tcp (\S+) \S+ any (\S+) in\b")
+# ufw keeps each rule's tuple as a comment: "### tuple ### <action>[_<log>] <protocol> <ports> <destination>
+# <source ports> <source> [<application> <source application>] in[_<interface>] [comment=<hex>]". Every incoming
+# allow and limit rule counts, whatever its protocol (`ufw allow 22` keeps "any"), port list or range. An application
+# rule (`ufw allow OpenSSH`) keeps its profile's ports.
+UFW_TUPLE = re.compile(
+    r"^### tuple ### (?:allow|limit)(?:_\S+)? \S+ (\S+) \S+ \S+ (\S+)(?: \S+ \S+)? in(?:_\S+)?(?: comment=\S*)?$",
+    re.MULTILINE,
+)
 MAX_WEBMIN_USERS = 64
 
 
@@ -187,6 +193,7 @@ def precheck() -> dict[str, Any]:
     status = git("status", "--porcelain", "-z").split(b"\0")
     pending = [printable(entry[3:], MAX_PATH) or "(unlistable)" for entry in status if entry]
     runs = STATE / "runs"
+    rules = ufw_tuples()
     return {
         "installed": (STATE / "installed").is_file(),
         "helper": os.access(HELPER, os.X_OK),
@@ -197,8 +204,8 @@ def precheck() -> dict[str, Any]:
         "open_runs": sorted(entry.name for entry in runs.iterdir() if entry.is_file()) if runs.is_dir() else [],
         "head": git("rev-parse", "--verify", "HEAD").decode("ascii").strip(),
         "webmin_logins": webmin_logins(),
-        "firewall_networks": firewall_networks(),
-        "public_ports": public_ports(),
+        "firewall_networks": firewall_networks(rules),
+        "public_ports": public_ports(rules),
         "firewall_hooks": firewall_hooks(),
     }
 
@@ -235,28 +242,45 @@ def webmin_logins() -> dict[str, list[str]]:
 
 
 def ufw_tuples() -> list[tuple[str, str]]:
+    """(ports, source) for every incoming allow or limit rule, read once per precheck. A missing user6.rules (no IPv6)
+    holds no rule; a rules file that cannot be read stops the precheck, so no rule goes unseen."""
     found: list[tuple[str, str]] = []
     for name in ("user.rules", "user6.rules"):
         try:
             found.extend(UFW_TUPLE.findall((ETC / "ufw" / name).read_text(errors="replace")))
-        except OSError:
+        except FileNotFoundError:
             continue
     return found
 
 
-def firewall_networks() -> dict[str, list[str]]:
+def covers(ports: str, port: str) -> bool:
+    """Whether a rule's ports ("any", "22", "22,80", "8000:8100") include the port. An expression it cannot read
+    counts as including it, so an unknown rule is refused, never passed."""
+    if ports == "any":
+        return True
+    number = int(port)
+    for part in ports.split(","):
+        low, _, high = part.partition(":")
+        if not low.isdigit() or (high and not high.isdigit()):
+            return True
+        if int(low) <= number <= int(high or low):
+            return True
+    return False
+
+
+def firewall_networks(rules: list[tuple[str, str]]) -> dict[str, list[str]]:
     """The networks ufw lets reach each port it limits to sources: the administrative allowlist the last hardening
     applied, for SSH and for Webmin."""
     by_port: dict[str, set[str]] = {}
-    for port, source in ufw_tuples():
+    for port, source in rules:
         if source not in ANYWHERE:
             by_port.setdefault(port, set()).add(source)
     return {port: networks_of(sorted(sources)) for port, sources in sorted(by_port.items())}
 
 
-def public_ports() -> list[str]:
-    """The ports ufw opens to anyone: the web ports, and customer SFTP where the profile offers it."""
-    return sorted({port for port, source in ufw_tuples() if source in ANYWHERE})
+def public_ports(rules: list[tuple[str, str]]) -> list[str]:
+    """The port expressions ufw opens to anyone: the web ports, and customer SFTP where the profile offers it."""
+    return sorted({port for port, source in rules if source in ANYWHERE})
 
 
 def firewall_hooks() -> dict[str, str]:
@@ -392,10 +416,10 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
     if remote_logins:
         return "Other Webmin logins may sign in from outside the node: " + ", ".join(remote_logins)
     firewall = answer.get("firewall_networks", {})
-    public = set(answer.get("public_ports", []))
+    public = answer.get("public_ports", [])
     for port, service in ((str(ssh_port), "SSH"), (WEBMIN_PORT, "Webmin")):
         # The real run's firewall activation removes such a rule, and --check skips it.
-        if port in public:
+        if any(covers(ports, port) for ports in public):
             return f"the firewall lets anyone reach {service} (port {port}), which hardening would close"
         if firewall.get(port) != wanted:
             return (
@@ -403,7 +427,7 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
                 + ", ".join(firewall.get(port) or ["none"])
             )
     # The firewall activation closes or opens the customer SFTP port by the profile, and --check skips it.
-    offers = SFTP_PORT in answer.get("public_ports", [])
+    offers = any(covers(ports, SFTP_PORT) for ports in public)
     if (values["security_policy_version"] in SFTP_PROFILES) != offers:
         return (
             f"security_policy_version {values['security_policy_version']} "
