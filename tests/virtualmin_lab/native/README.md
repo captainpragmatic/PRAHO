@@ -245,7 +245,8 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
   - the profile must offer customer SFTP exactly when the firewall opens port 2222 to anyone, in both address
     families (a v4 profile). A v4 node opens 2222 only once its allowlist table is confirmed, so on a refusal there,
     run hardening once more first;
-  - no other rule may reach SSH, Webmin or 2222: only the exact grants hardening writes count;
+  - no other rule that admits TCP may reach SSH, Webmin or 2222: only the exact grants hardening writes count. A
+    public UDP rule on 2222 is not checked, and hardening removes it;
   - a dry run (`--check`) with the values must report `changed=0`, or the check stops and names the changed tasks.
 
   The dry run alone cannot tell: the firewall activation and the Webmin login update are commands, which `--check`
