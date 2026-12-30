@@ -7,7 +7,8 @@ GIT_OPTIONAL_LOCKS=0 and print one JSON object. Only commit subjects, file names
 login names with their allowed networks, and firewall networks leave the node, never a diff or a file's contents:
 /etc holds secrets (ADR-0077).
 
-  precheck           whether the node keeps PRAHO history, was hardened, and has every /etc change committed; and
+  precheck           whether the node keeps PRAHO history, was hardened, and has every /etc change committed (but
+                     Virtualmin's own periodic config write, see VIRTUALMIN_PERIODIC); and
                      the access policy its last hardening applied (each Webmin login's allowed networks, and the
                      networks the firewall lets reach Webmin)
   edit <run>         appends one comment line to the web root link guard, a tracked file that hardening owns
@@ -104,6 +105,12 @@ UFW_TUPLE = re.compile(
     re.MULTILINE,
 )
 MAX_WEBMIN_USERS = 64
+# The one uncommitted /etc path the check accepts. Virtualmin 8.3.0 rewrites it every 5 minutes, whatever else runs:
+# collectinfo.pl (webmincron) calls apply_letsencrypt_cert_renewals(), which ends with an unconditional save of
+# last_letsencrypt_mass_renewal (feature-ssl.pl:3540). The dry run and the apt wait take longer than that, so a real
+# node never stays fully committed across them. The file joins the before-commit beside the hand edit, and the verdict
+# judges the guard alone. Every other uncommitted path still stops the check.
+VIRTUALMIN_PERIODIC = frozenset({"webmin/virtual-server/config"})
 # The firewall read after the real run, as the verdict's evidence keeps it: networks and port expressions, no rule text.
 FIREWALL_EVIDENCE = ("firewall_state", "firewall_networks", "public_tcp_ports", "sftp_families")
 
@@ -549,8 +556,9 @@ def precheck_refusal(answer: dict[str, Any]) -> str | None:  # noqa: PLR0911 -- 
         return "Harden the node first: the check needs a completed virtualmin_harden.yml run"
     if not answer.get("guard_tracked"):
         return f"{GUARD} is not tracked in /etc history"
-    if answer.get("uncommitted"):
-        return "Uncommitted /etc changes would join the hand edit: " + ", ".join(answer["uncommitted"])
+    uncommitted = answer.get("uncommitted", [])
+    if any(name not in VIRTUALMIN_PERIODIC for name in uncommitted):
+        return "Uncommitted /etc changes would join the hand edit: " + ", ".join(uncommitted)
     if answer.get("open_runs"):
         return "A PRAHO run is open on the node: " + ", ".join(answer["open_runs"])
     if not SHA.fullmatch(str(answer.get("head", ""))):

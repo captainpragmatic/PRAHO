@@ -221,7 +221,12 @@ tracked file that hardening owns (`/etc/apache2/conf-available/praho-home-symlin
 It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It never creates a VM.
 
 - **An already hardened node:** it refuses unless the node keeps PRAHO history, has a completed hardening run and has
-  every /etc change committed, with no PRAHO run open.
+  every /etc change committed, with no PRAHO run open. One path is exempt, `webmin/virtual-server/config`: Virtualmin
+  8.3.0 rewrites it every 5 minutes, whatever else runs (collectinfo.pl calls `apply_letsencrypt_cert_renewals()`,
+  which ends by saving `last_letsencrypt_mass_renewal`, feature-ssl.pl:3540). The dry run and the apt wait take
+  longer than that, so a real node is never fully committed across them. That file joins the before-commit beside
+  the hand edit, and the verdict judges the guard alone. Any other uncommitted path, with it or without it, still
+  stops the check.
 - **Hardening runs alone, directly:** a Security-page apply runs `virtualmin_security_enroll.yml` first, and that
   run's own before-commit would take the edit. So `provider_vm.py` runs the playbook itself, on the manifest's host
   and trust, under the run id `etchist-<hex>`.

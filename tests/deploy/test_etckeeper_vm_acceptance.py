@@ -602,6 +602,72 @@ def test_the_precheck_refuses_a_node_the_check_cannot_judge(
     assert refusal in acceptance.precheck_refusal(acceptance.precheck())
 
 
+VIRTUALMIN_CONFIG = "webmin/virtual-server/config"
+
+
+def virtualmin_rewrites_its_config(hardened: Hardened) -> None:
+    """What Virtualmin 8.3.0 does to /etc every 5 minutes: collectinfo.pl saves last_letsencrypt_mass_renewal."""
+    config = hardened.node.etc / VIRTUALMIN_CONFIG
+    if not config.exists():
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("home_base=/home\nlast_letsencrypt_mass_renewal=1798657503\n")
+        git(hardened.node.etc, "add", "-A")
+        git(hardened.node.etc, "commit", "-q", "-m", "praho: virtualmin.yml d2")
+    config.write_text("home_base=/home\nlast_letsencrypt_mass_renewal=1798657803\n")
+
+
+def test_virtualmins_periodic_config_write_alone_does_not_stop_the_check(hardened: Hardened) -> None:
+    acceptance = hardened.acceptance
+    hardened.unshadow()
+    virtualmin_rewrites_its_config(hardened)
+    checked = acceptance.precheck()
+    assert checked["uncommitted"] == [VIRTUALMIN_CONFIG]
+    assert acceptance.precheck_refusal(checked) is None
+
+
+@pytest.mark.parametrize(
+    ("other", "named"),
+    [
+        ("manual.conf", "manual.conf"),
+        ("webmin/virtual-server/config.bak", "webmin/virtual-server/config.bak"),
+        ("guard", "apache2/conf-available/praho-home-symlinks.conf"),
+    ],
+)
+def test_any_other_uncommitted_path_beside_it_still_stops_the_check(hardened: Hardened, other: str, named: str) -> None:
+    acceptance = hardened.acceptance
+    hardened.unshadow()
+    virtualmin_rewrites_its_config(hardened)
+    if other == "guard":
+        hardened.guard.write_text(GUARD_TEXT + "# by hand\n")
+    else:
+        (hardened.node.etc / other).write_text("not committed\n")
+    refusal = acceptance.precheck_refusal(acceptance.precheck())
+    assert refusal is not None and refusal.startswith("Uncommitted /etc changes would join the hand edit: "), refusal
+    assert named in refusal and VIRTUALMIN_CONFIG in refusal
+
+
+def test_an_uncommitted_guard_alone_stops_the_check(hardened: Hardened) -> None:
+    hardened.unshadow()
+    hardened.guard.write_text(GUARD_TEXT + "# by hand\n")
+    refusal = hardened.acceptance.precheck_refusal(hardened.acceptance.precheck())
+    assert refusal == f"Uncommitted /etc changes would join the hand edit: {hardened.acceptance.GUARD}"
+
+
+def test_virtualmins_write_joins_the_before_commit_and_the_chain_still_passes(hardened: Hardened) -> None:
+    acceptance = hardened.acceptance
+    hardened.unshadow()
+    virtualmin_rewrites_its_config(hardened)
+    checked = acceptance.precheck()
+    assert acceptance.precheck_refusal(checked) is None
+    run = acceptance.new_run_id()
+    acceptance.edit(run)
+    hardened.harden(run)
+    result = hardened.judge(checked["head"], run)
+    assert result["verdict"] == "pass", result
+    assert result["before"]["files"] == sorted([acceptance.GUARD, VIRTUALMIN_CONFIG])
+    assert result["explainer"] == [f"praho: before virtualmin_harden.yml {run}"]
+
+
 def test_the_before_commit_inventory_lists_every_file_name(hardened: Hardened) -> None:
     for number in range(45):
         (hardened.node.etc / f"stray-{number:02}.conf").write_text("x\n")
@@ -792,6 +858,9 @@ def test_values_the_node_does_not_show_stop_the_check_before_the_dry_run(monkeyp
         ({"head": "b" * 40}, "changed during the dry run"),
         ({"firewall_networks": {"9876": ["198.51.100.7/32", "203.0.113.9/32"], "10000": ["198.51.100.7/32"]}}, "reach SSH"),
         ({"firewall_state": "inactive"}, "The firewall is inactive"),
+        # Virtualmin's own periodic write never hides a head that moved.
+        ({"head": "b" * 40, "uncommitted": ["webmin/virtual-server/config"]}, "changed during the dry run"),
+        ({"uncommitted": ["webmin/virtual-server/config", "manual.conf"]}, "Uncommitted /etc changes"),
     ],
 )
 def test_a_node_that_changed_during_the_dry_run_and_the_wait_is_never_edited(
@@ -803,6 +872,19 @@ def test_a_node_that_changed_during_the_dry_run_and_the_wait_is_never_edited(
     with pytest.raises(ValueError, match=refusal):
         harness.vm.etc_history(Path("vm.json"))
     assert ("probe", "edit") not in harness.calls
+
+
+def test_virtualmins_periodic_config_write_during_the_dry_run_does_not_stop_the_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """collectinfo.pl rewrites it every 5 minutes, and the dry run and the apt wait take longer: on a real node the
+    second precheck always sees it."""
+    harness = Harness(monkeypatch, tmp_path)
+    harness.later["uncommitted"] = ["webmin/virtual-server/config"]
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    with pytest.raises(AssertionError, match="acceptance fail"):
+        harness.vm.etc_history(Path("vm.json"))
+    assert ("probe", "edit") in harness.calls
 
 
 def test_a_manifest_that_names_another_run_than_the_locked_one_is_refused_before_any_step(
