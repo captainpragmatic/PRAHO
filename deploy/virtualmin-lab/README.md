@@ -272,13 +272,41 @@ A failed scheduled run opens or updates the `virtualmin-lab-failure` issue. The 
 ### /etc history (ADR-0077)
 
 The lab images run Debian 12, and the lab drives playbooks through `AnsibleService`, so each run carries a Platform
-run id. The bracket tasks are no-ops on a lab node until `common_base.yml` has installed etckeeper. The lab spike for
-#777 used `praho-virtualmin-lab:8.3.0` to fix the ignore list:
+run id.
+
+**Every Virtualmin lab node already has etckeeper** (vm-a, vm-b and the mixed-source image; the bare Debian node
+from `lab.sh node-up` has no Virtualmin and no etckeeper). virtualmin-core depends on it, and its package committed
+/etc as "Initial commit" (`tests/virtualmin_lab/etc_history.py`). What a lab node lacks is the PRAHO part, which only
+the etckeeper role installs, and the lab never runs `common_base.yml`:
+- **No brackets.** Each before/after task has `removes: /usr/local/sbin/praho-etckeeper-commit`, and that helper is
+  absent, so the tasks are skipped. No `praho:` commit and no journal line is made.
+- **No panel commits.** Since #922 a node with the role and the current PRAHO dispatcher (which the tenant baseline
+  installs) queues each Virtualmin post-change hook, and a root unit then
+  commits the /etc changes still uncommitted as `virtualmin: after <action> <domain> …`, not only in the daily
+  commit. Another writer may commit them first (a PRAHO run's closing commit, an apt hook, the daily commit). The
+  recording is then `clean` if nothing else is uncommitted when it runs. Hardening installs that recording only where `/var/lib/praho-etckeeper/installed`
+  exists. The PRAHO dispatcher queues a hook only when
+  `/var/lib/praho-etckeeper/panel/pending` exists. A lab node has neither, so its Virtualmin changes wait for the
+  package's next apt hook or its daily commit.
+
+So the lab cannot show the real chains: a hand edit recorded by a run's before-commit and reverted by its own commit
+(acceptance 3), or a `create-domain` committed after its hook (acceptance 4). Where they are proven:
+- **The Docker role tests on Ubuntu 24.04 and 26.04,** `make test-deploy-docker FILE=tests/deploy/test_etckeeper_role_docker.py`:
+  the real package, the installed helper and units, a bracketed run read back by the explainer, and a hook recorded
+  through the installed units.
+- **The native VM harness:** acceptance 4 was seen on a real Ubuntu node on 2026-12-29, and acceptance 3 is the
+  opt-in `make test-virtualmin-etc-history` (`tests/virtualmin_lab/native/README.md`). Run it right after a
+  hardening run, before any domain exists: Virtualmin gives each domain owner a Webmin login that only the next
+  hardening limits to loopback, and the check refuses until then.
+- **The lab's own share:** `tests/virtualmin_lab/contract/test_etc_drift_attribution.py` runs the real Security read
+  and the hardening dry run against a test-owned history, which proves the attribution read, not the recording.
+
+The lab spike for #777 used `praho-virtualmin-lab:8.3.0` to fix the ignore list:
 - private keys sit in `ssl.key`, `ssl.everything`, `webmin/miniserv.pem`, `ssl/private/` and the SSH host keys;
 - `ssl.combined` holds none;
-- the rest of Virtualmin's churn sits in tracked files and goes to the daily commit.
-
-The role itself is tested on Ubuntu by `make test-deploy-docker FILE=tests/deploy/test_etckeeper_role_docker.py`.
+- the rest of Virtualmin's churn sits in tracked files. On a node with the role it lands in the next commit (a panel
+  recording, an apt hook's, a run's before- or closing commit, or the daily commit), and on a lab node in the next
+  apt hook's or the daily commit.
 
 ### Tenant isolation (ADR-0078)
 

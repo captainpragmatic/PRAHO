@@ -3,8 +3,8 @@
 ## Status
 
 **Accepted** — 2026-12-18 (#777, the buildable half). Drift attribution added 2026-12-25 (§6). The Virtualmin
-post-change commit added 2026-12-27 (§7). The Node status card reading the history stays open in #777 (see "Not yet
-built").
+post-change commit added 2026-12-27 (§7). The Node status card reading the history moved to #775 on 2026-12-29 (see
+"Moved to #775").
 
 ## Date
 
@@ -264,15 +264,25 @@ else's label.
     open longer than six hours died, and holds nothing back. A deferred claim leaves the watched
     directories, and a five-minute timer queues it again. A claim not recorded within a day, whatever its queue
     state (the units stopped, the host off), moves to `panel/failed` without calling the helper: an old hook never
-    labels today's changes.
+    labels today's changes. A claim with an unjournalled record is not in that case: it was recorded, and only its
+    journal line is still owed.
   - The runner stops a slow helper itself after 270 seconds, inside the unit's 300-second timeout. It sends SIGTERM to
     the helper's whole process group first, then SIGKILL, and keeps the claim. It starts no claim after 180 seconds.
-  - Anything in the queue that is not a regular file named like a marker is moved aside.
+  - Anything in the queue that is not a regular file named like a marker is moved aside, and so is a completion
+    record that is not a regular file. It is never followed or read, and its claim goes on without a record.
   - The service has no start limit, so a burst of hooks never leaves the queue without a consumer.
 - **Recorded once.** The helper writes `panel/done/<event id>` under the lock right after the commit. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. A helper killed between its
   commit and its record, with 50 more commits landing before the replay, records the event twice. `panel/processing`
   is watched, so the replay starts at once.
+- **Journalled before done.** The record is marked `unjournalled` until the event's line is in `panel-journal`, and
+  only a whole unmarked record retires a claim. An empty or cut-short record counts as unjournalled, and the helper
+  stops before it would install one. A failed append is an error. The claim is deferred, and its retry journals
+  the stored outcome as `captured` without reading the tree again, so a clean or raced event never labels a later
+  edit. The runner passes `--recorded` for it: that call never reads the tree or commits, and fails for a later retry
+  if the record is gone. The journals are trimmed after the record is final, so a failed trim never journals an event twice. That
+  retry runs whatever the claim's age, since it reads no tree and commits nothing. A claim a day old without a
+  record never calls the helper: its trailer among the last 50 commits retires it, from any queue.
 - **Where it runs.** The role installs the runner, the queue (root, 0700) and the units, and idles on a host without
   the dispatcher. `virtualmin_harden.yml` imports these tasks on a node where the role is installed.
   - The tenant baseline installs the new dispatcher together with the tenant program that pins its bytes.
@@ -301,14 +311,41 @@ else's label.
   run.
 - native.yml's hold markers (`praho-native/hold-*`) and its operation lock directory are ignored as churn: the last
   hold is cleared after the closing commit, which would otherwise leave an unattributed deletion.
-- Virtualmin's own churn sits inside tracked files and lands in the daily commit: a domain file's
-  `lastsave`/`lastsave_script`, and the IP and Let's Encrypt caches in `virtual-server/config`. Only Webmin's lock
-  and in-flight write files are ignored.
+- Virtualmin's own churn sits inside tracked files: a domain file's `lastsave`/`lastsave_script`, and the IP and Let's
+  Encrypt caches in `virtual-server/config`. It lands in the next commit: a panel recording (§7), an apt hook's, a
+  run's before- or closing commit, or the daily commit. Only Webmin's lock and in-flight write files are ignored.
+- **Host playbooks with no bracket.** These top-level playbooks make no before or after commit, so their /etc changes
+  land in whichever commit comes next: an apt hook's (CrowdSec installs packages after writing its configuration), the
+  daily autocommit, or the next `praho: before native.yml`.
+  - `deploy/ansible/playbooks/crowdsec.yml` and `ssh-hardening.yml`, run standalone. `native.yml` runs the
+    ssh-hardening role inside its own bracket, so only standalone runs are affected.
+  - `native-hold.yml`'s failure recovery: stopping and disabling `praho-qcluster.service` removes its tracked
+    systemd link.
+  - The legacy `native-single-server.yml` entry point. Its `common` role makes a `praho: etckeeper-role` baseline
+    commit of whatever is still uncommitted at that point, with no bracket around it. That can include the run's
+    earlier ssh-hardening changes and any pending edit, unless the package's initial commit or an apt hook took them
+    first.
 
-## Not yet built (stays in #777)
+  They stay unbracketed for now. CrowdSec's policy preview ends the host inside its role, and native-hold must keep
+  working when recording fails, so bracketing them needs its own design.
 
-- **The #775 Node status card reading the history over SSH.** Until it exists, the configuration history is read on
-  the host and is unavailable without SSH, which keeps "API monitoring works without SSH" (ADR-0064).
+## Acceptance (#777)
+
+| # | Criterion | Proven by |
+|---|---|---|
+| 1 | The first run leaves `/etc/.git` 0700 root, a clean tree, the init commit and a `praho: common_base` commit | Docker `test_the_first_deploy_closes_the_run_that_installs_etckeeper` and `test_the_role_keeps_every_private_key_out_and_converges`. A real Ubuntu node on 2026-12-29 had both `praho: common_base` commits and nothing uncommitted |
+| 2 | `apt-get install --reinstall quota` makes etckeeper's own pre/post commits | Exercised, not counted: the Docker key test invokes `apt-get install --reinstall quota` through the real package's hooks (on its fixture this installs quota rather than reinstalling it). The 2026-12-29 node had the apt pre/post commits for the webmin and virtualmin-core installs |
+| 3 | A hand edit, then `virtualmin_harden.yml`, gives a `praho: before` commit with the edit and a hardening commit that reverts it, and the drift annotation names the first | In halves: Docker `test_the_explainer_names_a_bracketed_runs_commits_and_its_journal_boundary` (the brackets and the explainer), and the lab's `test_etc_drift_attribution.py` (the attribution read). As one chain on a real node: the opt-in `make test-virtualmin-etc-history`, whose probe and verdict `tests/deploy/test_etckeeper_vm_acceptance.py` tests. Run it right after a hardening run, before any domain exists: Virtualmin gives a domain owner a Webmin login that only the next hardening limits to loopback, and the check refuses until then. It has not yet run on a VM, and #777 closes once it has |
+| 4 | A `create-domain` gives one commit (in §7's one-commit form, `virtualmin: after create-domain <domain> …`) | Docker `test_a_virtualmin_hook_becomes_one_commit_through_the_installed_units`. On the 2026-12-29 node, three create-domains, a disable, an enable and a delete each gave one commit |
+| 5 | `find /etc/.git /etc/.etckeeper -perm /077` is empty | The role checks it on every run outside check mode. Docker `test_the_role_keeps_every_private_key_out_and_converges`, and the 2026-12-29 node |
+| 6 | The daily timer commits a stray edit within 24 hours, and the Platform card shows it | Moved to #775 with the card |
+| 7 | Running `common_base.yml` twice makes no further commit | For the role and `common_base.yml`'s bracket tasks: Docker `test_the_first_deploy_closes_the_run_that_installs_etckeeper` (the chooser, the brackets and the role, twice) and `test_the_role_keeps_every_private_key_out_and_converges` (the role twice). The whole playbook run twice is not proven |
+
+## Moved to #775
+
+- **The Node status card reading the history over SSH, and acceptance 6.** Both moved to #775 on 2026-12-29, with
+  its health poll and Node status card. Until the card exists, the configuration history is read on the host, and it
+  is unavailable without SSH. That keeps "API monitoring works without SSH" (ADR-0064).
 
 ## Consequences
 

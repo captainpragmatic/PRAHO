@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.deploy.test_etckeeper_role import HELPER, ROLE, ROOT, Node, execute, git
+from tests.deploy.test_etckeeper_role import HELPER, ROLE, ROOT, SH, Node, execute, git
 
 RUNNER = ROLE / "files/praho-etckeeper-panel.py"
 
@@ -109,6 +109,332 @@ def test_a_helper_error_defers_the_claim_and_never_loses_it(panel: Panel) -> Non
     assert f"{name} error" in result.stdout
     assert panel.entries("deferred") == [name]
     assert panel.entries("done") == []
+
+
+def unwritable_panel_journal(panel: Panel) -> Path:
+    """A panel journal no append can reach, root included: a directory where the file goes."""
+    journal = panel.node.state / "panel-journal"
+    journal.mkdir()
+    return journal
+
+
+def record_words(panel: Panel, event: str) -> list[str]:
+    return (panel.queue / "done" / event).read_text().split()
+
+
+def test_a_recording_whose_journal_line_fails_is_not_done_and_its_retry_journals_it_without_a_second_commit(
+    panel: Panel,
+) -> None:
+    node = panel.node
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    event, when = f"{int(time.time())}-4242", str(int(time.time()))
+    journal = unwritable_panel_journal(panel)
+    argv = [SH, str(HELPER), "panel", "CREATE_DOMAIN", "example.com", event, when]
+    failed = execute(argv, env=node.env)
+    assert failed.returncode != 0
+    # The commit landed, but without its journal line the event is not done: the record says so, and the runner
+    # keeps the claim.
+    assert record_words(panel, event)[1:] == ["committed", "unjournalled"]
+    assert "could not append to the panel journal" in failed.stderr
+    commits = node.subjects()
+    assert commits[0].startswith("virtualmin: after create-domain example.com")
+    journal.rmdir()
+    retried = execute(argv, env=node.env)
+    assert retried.stdout.startswith("praho-etckeeper: captured panel"), retried.stdout + retried.stderr
+    assert node.subjects() == commits, "the retry finds the event's trailer and never commits it twice"
+    lines = node.panel_journal()
+    assert len(lines) == 1
+    assert lines[0].split()[1:4] == ["panel", "virtualmin", event]
+    assert lines[0].endswith("result=captured")
+    assert (panel.queue / "done" / event).read_text().split()[1] == "captured"
+
+
+def test_a_claim_whose_journal_line_failed_is_kept_and_a_later_run_journals_it_once(panel: Panel) -> None:
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop(epoch=int(time.time()) + 1)
+    journal = unwritable_panel_journal(panel)
+    assert f"{name} error" in panel.run().stdout
+    assert panel.entries("deferred") == [name]
+    assert record_words(panel, name)[-1] == "unjournalled", "a recording never journalled must not retire its claim"
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    journal.rmdir()
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    assert f"{name} captured" in panel.run().stdout
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+    lines = panel.node.panel_journal()
+    assert [line.split()[3] for line in lines] == [name]
+    assert lines[0].endswith("result=captured")
+    assert all(panel.entries(directory) == [] for directory in ("pending", "processing", "deferred", "failed", "done"))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Records that are not whole: never taken as journalled, whatever left them.
+        "",
+        "garbage\n",
+        "garbage clean\n",
+        "2026-12-26T10:00:00Z\n",
+        "2026-12-26T10:00:00Z committed extra\n",
+        # "<time> clean unjournalled\n", cut short right after its result.
+        "2026-12-26T10:00:00Z clean ",
+        "2026-12-26T10:00:00Z clean",
+    ],
+)
+def test_a_completion_record_that_does_not_read_as_journalled_is_journalled_on_retry(panel: Panel, content: str) -> None:
+    name = panel.drop(directory="processing")
+    (panel.queue / "done" / name).write_text(content)
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    assert f"{name} captured" in panel.run().stdout
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head, "the record says it was recorded: no commit for it"
+    lines = panel.node.panel_journal()
+    assert [line.split()[3] for line in lines] == [name]
+    assert lines[0].endswith("result=captured")
+    assert panel.entries("processing") == panel.entries("done") == []
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_a_completion_record_that_is_not_a_regular_file_is_moved_aside_and_work_continues(panel: Panel, kind: str) -> None:
+    now = int(time.time()) + 1
+    stuck = panel.drop(epoch=now, pid=1, directory="processing")
+    entry = panel.queue / "done" / stuck
+    if kind == "directory":
+        entry.mkdir()
+    else:
+        # Never followed: what it points at reads as journalled, and must not retire the claim.
+        target = panel.node.state / "elsewhere"
+        target.write_text("2026-12-26T10:00:00Z committed\n")
+        entry.symlink_to(target)
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    later = panel.drop(epoch=now, pid=2)
+    result = panel.run()
+    assert f"{stuck} committed" in result.stdout
+    assert f"{later} clean" in result.stdout
+    assert not os.path.lexists(entry)
+    assert [name.startswith("invalid-") for name in panel.entries("failed")] == [True]
+    assert panel.entries("processing") == panel.entries("pending") == panel.entries("deferred") == []
+
+
+def test_a_completion_record_that_cannot_be_written_stops_the_helper_before_its_journal_line(panel: Panel) -> None:
+    # Each step that writes the record stops the helper with its reason, before any journal line.
+    node = panel.node
+    (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    event, when = f"{int(time.time())}-4242", str(int(time.time()))
+    (panel.queue / "done" / f"{event}.tmp").mkdir()
+    result = execute([SH, str(HELPER), "panel", "CREATE_DOMAIN", "example.com", event, when], env=node.env)
+    assert result.returncode != 0
+    assert "could not write the completion record" in result.stderr
+    assert not (panel.queue / "done" / event).exists()
+    assert not (node.state / "panel-journal").exists()
+
+
+def test_a_clean_recording_whose_journal_line_failed_never_commits_a_later_edit_on_its_retry(panel: Panel) -> None:
+    # Nothing to commit, so no trailer: only the stored outcome stops the retry from labelling a later edit with
+    # this hook.
+    name = panel.drop(epoch=int(time.time()) + 1)
+    journal = unwritable_panel_journal(panel)
+    assert f"{name} error" in panel.run().stdout
+    assert record_words(panel, name)[1:] == ["clean", "unjournalled"]
+    journal.rmdir()
+    (panel.node.etc / "unrelated.conf").write_text("a later hand edit\n")
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    assert f"{name} captured" in panel.run().stdout
+    assert panel.subjects() == ["Initial commit"]
+    assert panel.node.panel_journal()[0].endswith("result=captured")
+
+
+def test_a_journal_trim_that_fails_after_the_line_was_written_never_journals_the_event_twice(panel: Panel) -> None:
+    (panel.node.state / "panel-journal").write_text("".join(f"2026-12-26T10:00:0{n}Z earlier line\n" for n in range(3)))
+    (panel.node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    name = panel.drop(epoch=int(time.time()) + 1)
+    trim = panel.node.state / "panel-journal.tmp"
+    trim.mkdir()
+    assert f"{name} error" in panel.run(PRAHO_ETCKEEPER_JOURNAL_LINES="2").stdout
+    trim.rmdir()
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    assert f"{name} was already recorded" in panel.run(PRAHO_ETCKEEPER_JOURNAL_LINES="2").stdout
+    lines = [line for line in panel.node.panel_journal() if f" {name} " in line]
+    assert len(lines) == 1
+    assert lines[0].endswith("result=committed")
+    assert panel.entries("deferred") == panel.entries("done") == []
+
+
+@pytest.mark.parametrize("directory", ["processing", "deferred"])
+def test_a_claim_a_day_old_whose_commit_is_found_by_its_trailer_is_retired_without_the_helper(
+    panel: Panel, tmp_path: Path, directory: str
+) -> None:
+    # No completion record (the helper stopped after its commit): an old claim never calls the helper.
+    called = tmp_path / "helper-called"
+    refusing = tmp_path / "refusing-helper"
+    refusing.write_text(f"#!/bin/sh\ntouch {called}\nexit 1\n")
+    refusing.chmod(0o755)
+    name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
+    (panel.node.etc / "virtualmin.conf").write_text("recorded\n")
+    git(panel.node.etc, "add", "-A")
+    git(panel.node.etc, "commit", "-q", "-m", "virtualmin: after create-domain example.com", "-m", f"PRAHO-Panel-Event: {name}")
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} captured" in panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(refusing)).stdout
+    assert not called.exists(), "a claim a day old without a record never calls the helper"
+    assert not (panel.node.state / "panel-journal").exists()
+    assert panel.entries("failed") == panel.entries(directory) == panel.entries("done") == []
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("directory", ["processing", "deferred"])
+def test_a_claim_a_day_old_with_an_unjournalled_record_is_still_journalled_once(panel: Panel, directory: str) -> None:
+    # Its journal append failed just before the claim turned a day old. The helper journals it from the record and
+    # reads no tree, so today's edit is never committed under the old hook.
+    name = panel.drop(epoch=int(time.time()) - 86401, directory=directory)
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    if directory == "deferred":
+        old = time.time() - 301
+        os.utime(panel.queue / "deferred" / name, (old, old))
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    assert f"{name} captured" in panel.run().stdout
+    lines = panel.node.panel_journal()
+    assert [line.split()[3] for line in lines] == [name]
+    assert lines[0].endswith("result=captured")
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+    assert panel.entries("failed") == panel.entries(directory) == panel.entries("done") == panel.entries("pending") == []
+
+
+def test_a_journal_line_cut_short_by_a_full_disk_never_swallows_the_retry(panel: Panel) -> None:
+    # The failed append wrote part of its line; the retry's line must still stand on its own.
+    name = panel.drop(directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    cut = f"2026-12-26T10:00:00Z panel virtualmin {name} head="
+    (panel.node.state / "panel-journal").write_text(cut)
+    head = git(panel.node.etc, "rev-parse", "HEAD")
+    assert f"{name} captured" in panel.run().stdout
+    lines = panel.node.panel_journal()
+    assert lines[0] == cut
+    assert len(lines) == 2 and lines[1].split()[3] == name and lines[1].endswith("result=captured")
+    assert git(panel.node.etc, "rev-parse", "HEAD") == head
+    assert panel.entries("processing") == panel.entries("done") == []
+
+
+@pytest.mark.parametrize("count", [1, 3, 7])
+def test_notices_beside_a_result_are_logged_one_line_each_and_the_result_stands(
+    panel: Panel, tmp_path: Path, count: int
+) -> None:
+    # Deferred runs left open, say: the event is still retired, and the operator sees which runs stay open.
+    notices = [f"praho-etckeeper: could not journal the end of deferred run r{index}--p.yml; it stays open"
+               for index in range(count)]
+    stub = tmp_path / "noticing-helper"
+    stub.write_text(
+        '#!/bin/sh\necho "praho-etckeeper: clean panel virtualmin $5 head=x"\n'
+        + "".join(f'echo "{notice}" >&2\n' for notice in notices)
+    )
+    stub.chmod(0o755)
+    name = panel.drop()
+    log = panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub)).stdout
+    for notice in notices[:5]:
+        assert f"{name} notice: {notice}" in log
+    assert all(notice not in log for notice in notices[5:])
+    assert (f"{name} notice: {count - 5} more not shown" in log) is (count > 5)
+    assert f"{name} clean" in log
+    assert panel.entries("pending") == panel.entries("processing") == panel.entries("deferred") == []
+
+
+def test_a_journal_only_call_never_commits_even_when_its_record_is_gone(panel: Panel) -> None:
+    # The runner saw an unjournalled record; if the helper then cannot find it, it fails for a retry, never commits.
+    (panel.node.etc / "apache2.conf").write_text("written today\n")
+    event, when = f"{int(time.time()) - 86401}-4242", str(int(time.time()) - 86401)
+    result = execute([SH, str(HELPER), "--recorded", "panel", "CREATE_DOMAIN", "example.com", event, when], env=panel.node.env)
+    assert result.returncode != 0
+    assert "no completion record" in result.stderr
+    assert panel.subjects() == ["Initial commit"]
+    assert not (panel.node.state / "panel-journal").exists()
+
+
+@pytest.mark.parametrize("age", [0, 86401])
+def test_the_runner_asks_only_for_a_journal_line_when_the_record_is_unjournalled(
+    panel: Panel, tmp_path: Path, age: int
+) -> None:
+    seen = tmp_path / "argv"
+    stub = tmp_path / "recording-helper"
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {seen}\necho "praho-etckeeper: captured panel virtualmin $5 head=x"\n')
+    stub.chmod(0o755)
+    # A day-old claim too: only the flag keeps a failed record check in the helper from reaching the tree.
+    name = panel.drop(epoch=int(time.time()) - age, directory="processing")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z clean unjournalled\n")
+    assert f"{name} captured" in panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub)).stdout
+    assert seen.read_text().split("\n")[:2] == ["--recorded", "panel"]
+    # A claim without a record is recorded as usual.
+    fresh = panel.drop(pid=7)
+    panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub))
+    assert seen.read_text().split("\n")[:2] == ["panel", "CREATE_DOMAIN"]
+    assert fresh not in panel.entries("pending")
+
+
+def test_the_expiry_decision_reads_no_record_of_its_own(panel: Panel, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = load_runner(panel, monkeypatch)
+    expired_claim = panel.drop(epoch=int(time.time()) - 86401, pid=1, directory="processing")
+    healthy = panel.drop(pid=2)
+    looked_up: list[str] = []
+
+    def once(name: str) -> None:
+        if name in looked_up:
+            pytest.fail(f"the record of {name} was read twice")
+        looked_up.append(name)
+
+    monkeypatch.setattr(runner, "recorded", once)
+    monkeypatch.setattr(runner, "committed_events", frozenset)
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "committed")
+    assert runner.main() == 0
+    assert panel.entries("failed") == [expired_claim]
+    assert healthy not in panel.entries("pending") + panel.entries("processing")
+
+
+def test_a_day_old_deferred_claim_with_a_journalled_record_is_retired_by_the_sweep_alone(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its journal line is in (a trim failed after it). One read of the record retires it: a second read that failed
+    # would have sent it to the helper, and journalled it again.
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop(epoch=int(time.time()) - 86401, directory="deferred")
+    (panel.queue / "done" / name).write_text("2026-12-26T10:00:00Z committed\n")
+    old = time.time() - 301
+    os.utime(panel.queue / "deferred" / name, (old, old))
+    real, reads = runner.recorded, []
+
+    def read_once(claim: str) -> bool | None:
+        if claim in reads:
+            pytest.fail(f"the record of {claim} was read twice")
+        reads.append(claim)
+        return real(claim)
+
+    monkeypatch.setattr(runner, "recorded", read_once)
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("the helper ran for a journalled record"))
+    assert runner.main() == 0
+    assert panel.entries("deferred") == panel.entries("pending") == panel.entries("done") == panel.entries("failed") == []
+
+
+def test_a_sweep_keeps_a_deferred_claim_whose_record_cannot_be_checked_and_goes_on(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    epoch = int(time.time()) - 86401
+    stuck = panel.drop(epoch=epoch, pid=1, directory="deferred")
+    unrecorded = panel.drop(epoch=epoch, pid=2, directory="deferred")
+    real_lstat = os.lstat
+
+    def failing_lstat(path, *arguments, **options):
+        if Path(path) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_lstat(path, *arguments, **options)
+
+    monkeypatch.setattr(runner.os, "lstat", failing_lstat)
+    monkeypatch.setattr(runner, "committed_events", frozenset)
+    runner.requeue_deferred(time.time())
+    assert panel.entries("deferred") == [stuck]
+    assert panel.entries("failed") == [unrecorded]
 
 
 @pytest.mark.parametrize("directory", ["pending", "processing", "deferred"])
@@ -296,7 +622,7 @@ def test_no_pending_claim_starts_once_a_slow_scan_has_used_up_the_start_window(
         return names
 
     monkeypatch.setattr(runner, "markers", slow_scan)
-    monkeypatch.setattr(runner, "record", lambda _name: pytest.fail("a claim started after the start window"))
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("a claim started after the start window"))
     assert runner.main() == 0
     assert panel.entries("pending") == [name]
 
@@ -315,10 +641,92 @@ def test_the_retry_time_is_stamped_before_a_claim_leaves_the_watched_queue(panel
         raise SystemExit("killed")
 
     monkeypatch.setattr(runner.os, "replace", killed_after_the_move)
-    monkeypatch.setattr(runner, "record", lambda _name: "deferred")
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "deferred")
     with pytest.raises(SystemExit):
         runner.handle(name)
     assert time.time() - (panel.queue / "deferred" / name).stat().st_mtime < 60
+
+
+def test_a_sweep_of_expired_deferred_claims_reads_the_history_once(panel: Panel, monkeypatch) -> None:
+    # The sweep runs before the start window is checked: one slow history read per claim could use up the unit's
+    # timeout before any live claim starts.
+    runner = load_runner(panel, monkeypatch)
+    names = [panel.drop(epoch=int(time.time()) - 86401, pid=pid, directory="deferred") for pid in (1, 2, 3)]
+    reads = []
+    monkeypatch.setattr(runner, "committed_events", lambda: reads.append(1) or frozenset({names[1]}))
+    runner.requeue_deferred(time.time())
+    assert reads == [1]
+    assert panel.entries("failed") == sorted([names[0], names[2]])
+    assert panel.entries("deferred") == []
+
+
+@pytest.mark.parametrize("directory", ["pending", "deferred"])
+def test_a_stale_completion_record_is_kept_while_its_claim_still_waits(
+    panel: Panel, monkeypatch, directory: str
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    name = panel.drop(directory=directory)
+    record = panel.queue / "done" / name
+    record.write_text("2026-12-26T10:00:00Z clean unjournalled\n")
+    old = time.time() - 86401
+    os.utime(record, (old, old))
+    runner.clean_done(time.time())
+    assert record.exists(), "the record is what retires the claim once it is a day old"
+
+
+def test_a_completion_record_that_cannot_be_read_or_moved_aside_never_stops_the_queue(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    unreadable = panel.drop(pid=1, directory="processing")
+    (panel.queue / "done" / unreadable).write_text("2026-12-26T10:00:00Z committed\n")
+    stuck = panel.drop(pid=2, directory="processing")
+    (panel.queue / "done" / stuck).mkdir()
+    real_open, real_replace = os.open, os.replace
+
+    def failing_open(path, *arguments, **options):
+        if Path(path) == runner.DONE / unreadable:
+            raise OSError(5, "Input/output error")
+        return real_open(path, *arguments, **options)
+
+    def failing_replace(source, target):
+        if Path(source) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(runner.os, "open", failing_open)
+    monkeypatch.setattr(runner.os, "replace", failing_replace)
+    # A record that cannot be read is never taken as journalled: the helper journals it from the record.
+    assert runner.recorded(unreadable) is False
+    # One that cannot be moved aside keeps only its own claim waiting.
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: pytest.fail("the helper ran for an unchecked record"))
+    runner.handle(stuck)
+    assert panel.entries("deferred") == [stuck]
+
+
+@pytest.mark.parametrize("age", [0, 86401])
+def test_a_completion_record_whose_metadata_cannot_be_read_never_fails_the_run(
+    panel: Panel, monkeypatch: pytest.MonkeyPatch, age: int
+) -> None:
+    runner = load_runner(panel, monkeypatch)
+    # A day old too: the expiry decision reads no record of its own.
+    stuck = panel.drop(epoch=int(time.time()) - age, pid=1, directory="processing")
+    (panel.queue / "done" / stuck).write_text("2026-12-26T10:00:00Z committed\n")
+    healthy = panel.drop(pid=2)
+    real_lstat = os.lstat
+
+    def failing_lstat(path, *arguments, **options):
+        if Path(path) == runner.DONE / stuck:
+            raise OSError(5, "Input/output error")
+        return real_lstat(path, *arguments, **options)
+
+    monkeypatch.setattr(runner.os, "lstat", failing_lstat)
+    monkeypatch.setattr(runner, "record", lambda _name, **_options: "committed")
+    # The record is checked by the claim, then again by the cleanup at the end of the run: neither stops it.
+    assert runner.main() == 0
+    assert panel.entries("deferred") == [stuck]
+    assert healthy not in panel.entries("pending") + panel.entries("processing")
+    assert (panel.queue / "done" / stuck).exists()
 
 
 def test_a_host_without_the_queue_does_nothing(tmp_path: Path) -> None:

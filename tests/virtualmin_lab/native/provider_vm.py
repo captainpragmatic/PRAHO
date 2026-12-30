@@ -319,14 +319,14 @@ def ssh(path: Path, *, timeout: int = SSH_DEADLINE) -> Any:
             poll.wait(2)
 
 
-def remote(path: Path, command: str, *, payload: str = "", timeout: int = 300) -> str:
+def remote(path: Path, command: str, *, payload: str = "", timeout: int = 300, limit: int = MAX_MANIFEST) -> str:
     connection = ssh(path)
     try:
         stdin, stdout, stderr = connection.exec_command(command, timeout=timeout)
         stdin.write(payload)
         stdin.channel.shutdown_write()
-        result, error = stdout.read(MAX_MANIFEST + 1).decode(), stderr.read(MAX_MANIFEST + 1).decode()
-        if stdout.channel.recv_exit_status() or len(result.encode()) > MAX_MANIFEST:
+        result, error = stdout.read(limit + 1).decode(), stderr.read(MAX_MANIFEST + 1).decode()
+        if stdout.channel.recv_exit_status() or len(result.encode()) > limit:
             raise AssertionError("Native VM operation failed: " + error[-2000:])
         return result.strip()
     finally:
@@ -783,6 +783,239 @@ def sftp_tier(path: Path, run: str | None = None) -> None:
     manifest["sftp_tier_acceptance"] = results
     write_manifest(path, manifest)
     print(f"Customer SFTP acceptance ({phase}) passed on the owned Ubuntu VM; evidence is in the private manifest")
+ETC_HISTORY_FLAG = "PRAHO_NATIVE_ETC_HISTORY"
+ETC_HISTORY_VARS = "PRAHO_NATIVE_ETC_HISTORY_VARS"
+ETC_HISTORY_PROBE = Path(__file__).with_name("etc_history_acceptance.py")
+ETC_HISTORY_EXPLAINER = ROOT / "services/platform/infrastructure/ansible/playbooks/files/praho-etckeeper-explain.py"
+# The before-commit inventory is evidence in its own private file, never in the manifest, so it may be larger.
+INVENTORY_BYTES = 16 * 1024 * 1024
+
+
+def etc_history_module() -> Any:
+    """etc_history_acceptance.py, beside this file: loaded by path, as the node runs the same file."""
+    import importlib.util  # noqa: PLC0415 -- only the /etc history actions need it
+
+    spec = importlib.util.spec_from_file_location("etc_history_acceptance", ETC_HISTORY_PROBE)
+    if spec is None or spec.loader is None:
+        raise ValueError("etc_history_acceptance.py is missing beside provider_vm.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_playbook(path: Path, manifest: dict[str, Any], playbook: str, values: dict[str, Any], *, check: bool = False) -> str:
+    """One playbook run, directly, as provision() runs them: the manifest's exact host, port and trust, the repository
+    roles and group_vars, and the given values in a private file. The firewall's fresh-connection proof gets the same
+    pinned trust and key, as provision() and Platform give it. The output (task names and the recap, no --diff) goes
+    to a private log beside the manifest. Raises when the run fails."""
+    ansible = shutil.which("ansible-playbook")
+    if ansible is None:
+        raise ValueError("The repository Ansible runtime is required")
+    owned_key, owned_trust = paths(path, manifest)
+    root = ROOT / "services/platform/infrastructure/ansible"
+    with tempfile.TemporaryDirectory(prefix="praho-native-ansible-") as directory:
+        # Private copies at a path without whitespace: OpenSSH reads UserKnownHostsFile as a list, so a manifest
+        # directory with a space would otherwise name two files, here and in the firewall's connection proof.
+        if any(character.isspace() for character in directory):
+            raise ValueError("The temporary directory for the Ansible inputs must not contain whitespace")
+        key, trust = Path(directory) / "key", Path(directory) / "known_hosts"
+        for source, target in ((owned_key, key), (owned_trust, trust)):
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o600)
+        inventory, variables = Path(directory) / "inventory.json", Path(directory) / "vars.json"
+        host = {
+            "ansible_host": manifest["ipv4"],
+            "ansible_user": "root",
+            "ansible_port": manifest["ssh_port"],
+            "ansible_python_interpreter": "/usr/bin/python3",
+        }
+        inventory.write_text(json.dumps({"all": {"hosts": {"quota-lab": host}}}))
+        variables.write_text(
+            json.dumps({**values, "ssh_probe_known_hosts_file": str(trust), "ssh_probe_identity_file": str(key)})
+        )
+        inventory.chmod(0o600)
+        variables.chmod(0o600)
+        # The whole play, under the repository's own ansible.cfg: an inherited tag filter or configuration would let
+        # a dry run report no change for tasks it never selected.
+        inherited = {
+            name: value
+            for name, value in os.environ.items()
+            if name not in {"ANSIBLE_RUN_TAGS", "ANSIBLE_SKIP_TAGS", "ANSIBLE_CONFIG", "ANSIBLE_SSH_COMMON_ARGS"}
+        }
+        environment = {
+            **inherited,
+            "ANSIBLE_HOST_KEY_CHECKING": "True",
+            # Never a shared connection: an inherited master to another host would take these commands.
+            "ANSIBLE_SSH_ARGS": "-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes"
+            " -o ControlMaster=no -o ControlPath=none -o UserKnownHostsFile=" + str(trust),
+            "ANSIBLE_SSH_COMMON_ARGS": "",
+            "ANSIBLE_SSH_EXTRA_ARGS": "",
+            "ANSIBLE_SCP_EXTRA_ARGS": "",
+            "ANSIBLE_SFTP_EXTRA_ARGS": "",
+            "ANSIBLE_DIFF_ALWAYS": "False",
+        }
+        result = subprocess.run(  # noqa: S603 -- Fixed Ansible argv, exact owned host and private generated inputs.
+            [
+                ansible,
+                "-i",
+                str(inventory),
+                "--private-key",
+                str(key),
+                "-e",
+                "@" + str(root / "group_vars/all.yml"),
+                "-e",
+                "@" + str(variables),
+                str(root / "playbooks" / playbook),
+                *(["--check"] if check else []),
+            ],
+            cwd=root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=2400,
+            check=False,
+        )
+    log = path.parent / (manifest["run"] + "-etc-history-" + ("check-" if check else "") + playbook + ".log")
+    log.write_text(result.stdout + result.stderr)
+    log.chmod(0o600)
+    if result.returncode:
+        raise AssertionError(f"{playbook} failed on the owned VM; private diagnostics in {log.name}")
+    return result.stdout
+
+
+def node_python(
+    path: Path, script: Path, *arguments: str, timeout: int = 120, limit: int = MAX_MANIFEST
+) -> dict[str, Any]:
+    """A repository script run as root on the node from stdin: nothing is left there, and no other caller can swap
+    the copy a run uses."""
+    command = " ".join(shlex.quote(part) for part in ("/usr/bin/python3", "-", *arguments))
+    return dict(json.loads(remote(path, command, payload=script.read_text(), timeout=timeout, limit=limit)))
+
+
+def probe(path: Path, *arguments: str, timeout: int = 120, limit: int = MAX_MANIFEST) -> dict[str, Any]:
+    return node_python(path, ETC_HISTORY_PROBE, *arguments, timeout=timeout, limit=limit)
+
+
+def evidence(path: Path, manifest: dict[str, Any], name: str, content: dict[str, Any]) -> str:
+    """A private evidence file beside the manifest, which keeps only its name: the manifest stays within the bound
+    read_manifest() accepts, so cleanup can always read it."""
+    target = path.parent / (manifest["run"] + "-" + name + ".json")
+    write_manifest(target, content)
+    return target.name
+
+
+def etc_history_read(path: Path) -> None:
+    """Read-only: every "praho: before ..." commit on the owned VM, by subject and file names, never a diff. A
+    before-commit holds /etc changes made outside a recorded writer, so this names unknown writers."""
+    manifest, _server = owned_server(path)
+    found = probe(path, "before-commits", limit=INVENTORY_BYTES)
+    # Its own private file, never the manifest: this runs without the controller lock.
+    evidence(path, manifest, "etc-history-before-commits", found)
+    for entry in found["commits"]:
+        print(entry["sha"], entry["subject"], "|", ", ".join(entry["files"]) + (f" (+{entry['unlisted']})" if entry["unlisted"] else ""))
+    if found["truncated"]:
+        print("(the history reached the inventory's sanity bound: some before-commits or names are left out)")
+
+
+def record_etc_history(path: Path, result: dict[str, Any]) -> None:
+    """The verdict in the manifest, its evidence in its own private file."""
+    manifest = read_manifest(path)
+    manifest["etc_history_acceptance"] = {
+        **{key: result[key] for key in ("run", "verdict", "reason")},
+        "evidence": evidence(path, manifest, result["run"] + "-acceptance", result),
+    }
+    write_manifest(path, manifest)
+
+
+def edit_harden_and_judge(path: Path, manifest: dict[str, Any], values: dict[str, Any], run: str, pre: str) -> dict[str, Any]:
+    """The edit, the direct hardening run, its chain and the explainer: the verdict. Once the edit may be on the node,
+    any failure, an interrupt included, is recorded as a fail naming what the node may still hold, then raised."""
+    acceptance = etc_history_module()
+    try:
+        probe(path, "edit", run)
+        run_playbook(path, manifest, "virtualmin_harden.yml", {**values, "praho_run_id": run})
+        facts = probe(path, "chain", pre, run)
+        explained = node_python(
+            path, ETC_HISTORY_EXPLAINER, "explain", "--since-head=" + pre, "--journal-playbook", acceptance.PLAYBOOK
+        )
+        return acceptance.verdict(run, pre, facts, explained)
+    except BaseException as error:
+        failed = {
+            "run": run,
+            "pre": pre[:12],
+            "edited": acceptance.GUARD,
+            "verdict": "fail",
+            "reason": (
+                f"{type(error).__name__}: {str(error)[:400]}. The node may hold an uncommitted edit to"
+                f" /etc/{acceptance.GUARD} and an open {acceptance.PLAYBOOK} run {run} until its next hardening run"
+            ),
+        }
+        try:
+            record_etc_history(path, failed)
+        except Exception as recording:  # the check's own failure is the one raised
+            print(f"The fail verdict could not be recorded: {type(recording).__name__}: {recording}", file=sys.stderr)
+        raise
+
+
+def record_before_commits(path: Path, run: str) -> None:
+    """The before-commit inventory, named by this run (a standalone etc-history-read never replaces it), beside the
+    recorded verdict. Its failure is recorded there too, and the verdict stands."""
+    try:
+        listed = probe(path, "before-commits", limit=INVENTORY_BYTES)
+        inventory = {"before_commits": evidence(path, read_manifest(path), run + "-before-commits", listed)}
+    except Exception as error:  # recorded beside the verdict, which stands
+        inventory = {"before_commits_error": f"{type(error).__name__}: {str(error)[:400]}"}
+        print("The before-commit inventory failed:", inventory["before_commits_error"], file=sys.stderr)
+    manifest = read_manifest(path)
+    manifest["etc_history_acceptance"] = {**manifest.get("etc_history_acceptance", {}), **inventory}
+    write_manifest(path, manifest)
+
+
+def etc_history(path: Path, run: str | None = None) -> None:
+    """#777 acceptance 3 on the owned, already hardened VM: a hand edit to a tracked file hardening owns, then a direct
+    virtualmin_harden.yml run, its before and after commits, and the drift explainer naming the before-commit.
+
+    Opt-in: it writes /etc. A Security-page apply would run virtualmin_security_enroll.yml first, whose own
+    before-commit would take the edit, so hardening runs alone here, with the node's own values. A dry run with those
+    values must change nothing before anything is edited.
+    """
+    if os.environ.get(ETC_HISTORY_FLAG) != "1":
+        raise ValueError(
+            f"Set {ETC_HISTORY_FLAG}=1 to run the /etc history acceptance: it edits /etc and runs virtualmin_harden.yml"
+        )
+    acceptance = etc_history_module()
+    values = acceptance.harden_values(Path(os.environ.get(ETC_HISTORY_VARS, "")))
+    manifest, _server = owned_server(path)
+    # The run read before the lock was taken, as sftp-tier binds it: a manifest that names another run by now is
+    # refused, never adopted.
+    if run is not None and manifest["run"] != run:
+        raise RunChangedError(run)
+    if manifest["phase"] not in {"prepared", "verifying", "verified"}:
+        raise ValueError("Prepare and harden the exact owned Ubuntu VM before the /etc history acceptance")
+    checked = probe(path, "precheck")
+    if refusal := acceptance.precheck_refusal(checked) or acceptance.policy_refusal(values, checked, manifest["ssh_port"]):
+        raise ValueError(refusal + "; nothing was changed")
+    run = acceptance.new_run_id()
+    dry = run_playbook(path, manifest, "virtualmin_harden.yml", {**values, "praho_run_id": run + "-check"}, check=True)
+    if acceptance.recap_changed(dry) != 0:
+        tasks = acceptance.changed_tasks(dry)
+        raise AssertionError(
+            "A dry run with the supplied hardening values would change this node, so they are not its own; nothing was"
+            " edited. Changed tasks: " + (", ".join(tasks) or "unreadable recap")
+        )
+    remote(path, "/bin/sh -s", payload=apt_pause_wait_script(), timeout=1900)
+    before = probe(path, "precheck")
+    if refusal := acceptance.precheck_refusal(before) or acceptance.policy_refusal(values, before, manifest["ssh_port"]):
+        raise ValueError(refusal + "; nothing was changed")
+    if before["head"] != checked["head"]:
+        raise ValueError("/etc changed during the dry run, which no longer stands for it; nothing was changed")
+    result = edit_harden_and_judge(path, manifest, values, run, before["head"])
+    # The verdict first: a before-commit inventory that fails (too large, or SSH) never takes it with it.
+    record_etc_history(path, result)
+    record_before_commits(path, run)
+    if result["verdict"] != "pass":
+        raise AssertionError(f"/etc history acceptance {result['verdict']}: {result['reason']}")
+    print("/etc history acceptance 3 passed on the owned Ubuntu VM:", result["reason"])
 
 
 @contextmanager
@@ -821,6 +1054,8 @@ def main() -> None:
             "kernel-tier",
             "sftp-tier",
             "expiry-watchdog",
+            "etc-history",
+            "etc-history-read",
             "fresh-proof",
             "destroy",
         ),
@@ -845,25 +1080,38 @@ def main() -> None:
         "verify": verify,
         "kernel-tier": kernel_tier,
         "sftp-tier": sftp_tier,
+        "etc-history": etc_history,
+        "etc-history-read": etc_history_read,
         "fresh-proof": fresh_deployment_proof,
         "destroy": destroy,
     }[arguments.action]
     path = arguments.manifest.absolute()
-    if arguments.action in {"verify", "kernel-tier", "destroy"}:
+    if arguments.action == "etc-history-read":
+        # Read-only, so it never takes the controller lock: it can run beside a workflow, before teardown.
+        authorize(path)
+        action(path)
+    elif arguments.action == "etc-history":
+        run = str(read_manifest(path)["run"])
+        locked_action(path, lambda locked: etc_history(locked, run), authority=True)
+    elif arguments.action in {"verify", "kernel-tier", "destroy"}:
         locked_action(path, action, authority=arguments.action != "destroy")
     else:
         action(path)
 
 
+def authorize(path: Path) -> None:
+    """SSH actions refuse a key that is not a private, locally owned, parseable file (native_authority); destroy stays
+    authority-free so an expired run can still be cleaned up."""
+    sys.path.insert(0, str(ROOT / "services/platform"))
+    from apps.infrastructure.native_lab import native_authority  # noqa: PLC0415 -- CLI bootstrap
+
+    native_authority(path)
+
+
 def locked_action(path: Path, action: Callable[[Path], None], *, authority: bool) -> None:
     with run_lock(path):
         if authority:
-            # SSH actions refuse a key that is not a private, locally owned, parseable file (native_authority);
-            # destroy stays authority-free so an expired run can still be cleaned up.
-            sys.path.insert(0, str(ROOT / "services/platform"))
-            from apps.infrastructure.native_lab import native_authority  # noqa: PLC0415 -- CLI bootstrap
-
-            native_authority(path)
+            authorize(path)
         action(path)
 
 

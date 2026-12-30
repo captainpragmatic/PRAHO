@@ -2,7 +2,7 @@
 # Record /etc changes around a PRAHO playbook run (#777, ADR-0077).
 #
 #   praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
-#   praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>
+#   praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>
 #
 # --generated says the playbook made the id up (no praho_run_id was given); --explicit (the default) says it was given.
 # before     commits changes made before this run (anything not ours), then opens the run's record. A record left by an
@@ -17,8 +17,12 @@
 #            "virtualmin: after <action> <domain> (every /etc change since <previous commit>)". It names what triggered
 #            the commit, never what is in it: another writer may have committed the hook's change already. <action>
 #            and <domain> are the hook's raw VIRTUALSERVER_ACTION and VIRTUALSERVER_DOM, checked here; anything else
-#            is "unknown". "captured" means this event was already recorded (its trailer is in a commit). Every
-#            result but "deferred" leaves a completion record, panel/done/<event id>, for the runner.
+#            is "unknown". "captured" means this event was already recorded: its trailer is in a commit, or its
+#            completion record says so. Every result but "deferred" leaves a completion record,
+#            panel/done/<event id>, for the runner. It is marked "unjournalled" until the event's journal line is
+#            written: a failed append leaves it so, and the runner calls again to journal it. --recorded says the
+#            runner saw that record: the call only journals the event, never reads the tree or commits, and fails for
+#            a retry if the record is gone.
 #
 # Every call appends a boundary (HEAD and result) to the journal, committed or not, so a run's change set is
 # <before head>..<after head> even when apt hooks or the daily timer made the commits in between. Other open runs are
@@ -51,29 +55,46 @@ JOURNAL_LINES=${PRAHO_ETCKEEPER_JOURNAL_LINES:-5000}
 # Panel events keep their own journal: on a busy panel they would otherwise push the PRAHO runs' lines, which the drift
 # explainer reads as its boundary, out of the run journal.
 journal_file=$STATE/journal
+journal_name=journal
 
 die() {
 	printf 'praho-etckeeper: error: %s\n' "$*" >&2
 	exit 2
 }
 
+# Every line either journal gets goes through here: journal_append <file> <line>. A last line an earlier append cut
+# short (a full disk) is ended first, so the new line is never glued onto it. Returns non-zero when the file's end
+# cannot be read or a write fails; the caller decides whether that stops the helper.
+journal_append() {
+	if [ -s "$1" ]; then
+		journal_last_byte=$(tail -c 1 "$1") || return 1
+		if [ -n "$journal_last_byte" ]; then
+			printf '\n' >>"$1" || return 1
+		fi
+	fi
+	printf '%s\n' "$2" >>"$1"
+}
+
 # Leading options. The hook argv contract is append-only: new flags are optional, and an unknown one (from a newer
 # playbook than this helper) is ignored with a notice, never an abort.
 provenance=explicit
+journal_only=""
 while :; do
 	case "${1:-}" in
 	--generated) provenance=generated ;;
 	--explicit) provenance=explicit ;;
+	--recorded) journal_only=1 ;;
 	--?*) printf 'praho-etckeeper: ignoring unknown option %s\n' "$1" >&2 ;;
 	*) break ;;
 	esac
 	shift
 done
 if [ "${1:-}" = panel ]; then
-	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>"
+	[ "$#" -eq 5 ] || die "usage: praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>"
 	mode=panel
 	playbook=virtualmin
 	journal_file=$STATE/panel-journal
+	journal_name="panel journal"
 	run=$4
 	panel_epoch=$5
 	case "$panel_epoch" in
@@ -119,8 +140,9 @@ if [ -z "$run" ]; then
 	after)
 		message="praho-etckeeper: error after $playbook (no run id: resumed past the id chooser), the play continues and nothing is recorded"
 		if [ -d "$STATE" ]; then
-			printf '%s after %s - head=%s result=error\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$playbook" \
-				"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" || true
+			journal_append "$STATE/journal" "$(date -u +%Y-%m-%dT%H:%M:%SZ) after $playbook - head=$(
+				git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none
+			) result=error" || true
 		fi
 		command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message" || true
 		echo "$message"
@@ -168,7 +190,11 @@ trim() {
 }
 
 journal() {
-	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file"
+	journal_append "$journal_file" "$now $mode $playbook $run head=$(head_sha) result=$1" ||
+		die "could not append to the $journal_name $journal_file"
+}
+
+trim_journals() {
 	trim "$journal_file"
 	# A panel recording may have closed deferred runs in the run journal.
 	if [ "$journal_file" != "$STATE/journal" ] && [ -f "$STATE/journal" ]; then
@@ -246,12 +272,21 @@ run_in_progress() {
 
 # Deferred after-commits are named in the commit (or clean check) that follows them here, which ends their wait. Each
 # closes with its own journal line, so the deferred run's span ends at this HEAD.
+#
+# A panel event's own outcome never waits on these lines: without its line a deferred run stays open, and the next
+# commit names it and closes it. A clean or raced event has no trailer, so failing here would send its retry back to
+# the tree, where a later edit would be labelled with this event.
 close_deferred() {
 	for other in "$STATE"/runs/*; do
 		[ -f "$other" ] || continue
 		grep -q '^deferred=' "$other" || continue
-		printf '%s closed %s %s head=%s result=deferred-closed\n' "$now" \
-			"$(sed -n 's/^playbook=//p' "$other")" "$(sed -n 's/^run=//p' "$other")" "$(head_sha)" >>"$STATE/journal"
+		if ! journal_append "$STATE/journal" "$now closed $(sed -n 's/^playbook=//p' "$other") $(
+			sed -n 's/^run=//p' "$other"
+		) head=$(head_sha) result=deferred-closed"; then
+			[ "$mode" = panel ] || die "could not append to the journal $STATE/journal"
+			printf 'praho-etckeeper: could not journal the end of deferred run %s; it stays open\n' "${other##*/}" >&2
+			continue
+		fi
 		rm -f "$other"
 	done
 }
@@ -297,10 +332,16 @@ panel_captured() {
 	printf '%s\n' "$recorded" | grep -qxF "$run"
 }
 
+# The completion record, in two steps: "<time> <result> unjournalled" as soon as the outcome is known, then
+# "<time> <result>" once the journal line is written. The runner retires a claim only on the second. On the first it
+# calls again, and the helper journals the stored outcome without reading the tree again. Each step stops the helper
+# itself, with its reason: a record cut short must never be installed.
 panel_done() {
-	mkdir -p "$STATE/panel/done"
-	printf '%s %s\n' "$now" "$1" >"$STATE/panel/done/$run.tmp"
-	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run"
+	mkdir -p "$STATE/panel/done" || die "could not write the completion record: no $STATE/panel/done"
+	printf '%s %s%s\n' "$now" "$1" "${2:+ $2}" >"$STATE/panel/done/$run.tmp" ||
+		die "could not write the completion record $STATE/panel/done/$run.tmp"
+	mv -f "$STATE/panel/done/$run.tmp" "$STATE/panel/done/$run" ||
+		die "could not write the completion record $STATE/panel/done/$run"
 }
 
 # The subject never exceeds the 100 characters the drift explainer shows, and its qualifier always survives: a long
@@ -337,6 +378,7 @@ open_record() {
 find "$STATE/runs" -type f -mtime +7 -exec rm -f {} + 2>/dev/null || true
 
 result=clean
+finished_record=""
 case "$mode" in
 before)
 	# The same id is still open: a run that failed or was interrupted (most often `cli`). Keep it named in this
@@ -358,7 +400,8 @@ before)
 		close_deferred
 	fi
 	if [ -n "$superseded" ]; then
-		printf '%s superseded %s %s head=%s result=superseded\n' "$now" "$playbook" "$run" "$(head_sha)" >>"$STATE/journal"
+		journal_append "$STATE/journal" "$now superseded $playbook $run head=$(head_sha) result=superseded" ||
+			die "could not append to the journal $STATE/journal"
 		rm -f "$superseded"
 	fi
 	open_record
@@ -375,7 +418,8 @@ after)
 		else
 			close_deferred
 		fi
-		rm -f "$record"
+		# Removed once its journal line is written: until then the run stays open, and named.
+		finished_record=$record
 	fi
 	;;
 baseline)
@@ -386,7 +430,13 @@ baseline)
 	fi
 	;;
 panel)
-	if panel_captured; then
+	# Recorded by an earlier call whose journal line was never written (the runner calls only then, or without a
+	# record): journal it now, and never commit for it again.
+	if [ -n "$journal_only" ]; then
+		# Whatever the claim's age: nothing here can read the tree or commit.
+		[ -f "$STATE/panel/done/$run" ] || die "no completion record for $run: nothing to journal, nothing committed"
+		result=captured
+	elif [ -f "$STATE/panel/done/$run" ] || panel_captured; then
 		result=captured
 	elif writer_busy || run_in_progress; then
 		result=deferred
@@ -395,7 +445,7 @@ panel)
 	else
 		close_deferred
 	fi
-	[ "$result" = deferred ] || panel_done "$result"
+	[ "$result" = deferred ] || panel_done "$result" unjournalled
 	;;
 bootstrap)
 	if [ -e "$record" ]; then
@@ -418,6 +468,12 @@ if [ -s "$STATE/refused-keys" ]; then
 	refused=" refused-keys=$(wc -l <"$STATE/refused-keys" | tr -d ' ')"
 fi
 journal "$result$refused"
+[ -z "$finished_record" ] || rm -f "$finished_record"
+# A panel event is done once its journal line is written. A failed append exits above, its record still unjournalled.
+if [ "$mode" = panel ] && [ "$result" != deferred ]; then
+	panel_done "$result"
+fi
+trim_journals
 printf 'praho-etckeeper: %s %s %s %s head=%s%s\n' "$result" "$mode" "$playbook" "$run" "$(head_sha)" "$refused"
 }
 
@@ -453,9 +509,9 @@ fi
 [ "$status" -ne 0 ] || exit 0
 [ -n "$reason" ] || reason="exited $status"
 if [ -d "$STATE" ]; then
-	printf '%s after %s %s head=%s result=error\n' "$now" "$playbook" "$run" \
-		"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" 2>/dev/null ||
-		echo "praho-etckeeper: could not journal the error" >&2
+	journal_append "$STATE/journal" "$now after $playbook $run head=$(
+		git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none
+	) result=error" 2>/dev/null || echo "praho-etckeeper: could not journal the error" >&2
 fi
 message="praho-etckeeper: error after $playbook $run, the play continues and its record stays open: $reason"
 command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message"

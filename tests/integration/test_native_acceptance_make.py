@@ -94,6 +94,23 @@ def test_commercial_commands_use_primary_authority_and_closed_actions(tmp_path: 
 
 
 @pytest.mark.parametrize(
+    ("target", "action"),
+    [("test-virtualmin-etc-history", "etc-history"), ("native-vm-etc-history-read", "etc-history-read")],
+)
+def test_etc_history_commands_pass_the_owned_manifest_literally(tmp_path: Path, target: str, action: str) -> None:
+    result, records = _invoke(tmp_path, target)
+    assert result.returncode == 0, result.stderr
+    assert [record["argv"] for record in records] == [
+        [
+            "tests/virtualmin_lab/native/provider_vm.py",
+            action,
+            "--manifest",
+            str(tmp_path / "primary authority ' $(not-a-command).json"),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
     ("target", "script", "authority_flag", "authority_name"),
     [
         ("native-smtp-serve", "smtp_capture.py", "--smtp-manifest", "smtp authority.json"),

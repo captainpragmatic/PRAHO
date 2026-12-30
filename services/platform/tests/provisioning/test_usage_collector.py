@@ -16,6 +16,10 @@ from unittest.mock import patch
 from django.test import SimpleTestCase
 
 SOURCE = Path(__file__).resolve().parents[2] / "infrastructure/ansible/playbooks/files/praho_usage.py"
+# The collector's own clock for every call a test does not date itself. The fixtures are dated 2026-10-01 and the
+# collector prunes data older than RETENTION_SECONDS (90 days) against utc_now(), so on the real clock they expired at
+# 2026-12-30T00:00Z and the rotation tests failed from then on.
+NOW = "2026-10-01T02:00:00+00:00"
 
 
 class UsageCollectorTests(SimpleTestCase):
@@ -25,6 +29,7 @@ class UsageCollectorTests(SimpleTestCase):
         spec.loader.exec_module(self.collector)
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(self.collector, "STATE_ROOT", Path(self.directory)))
+        self.enterContext(patch.object(self.collector, "utc_now", return_value=NOW))
 
     def node_fixture(self):
         root = Path(self.directory)
@@ -443,7 +448,7 @@ class UsageCollectorTests(SimpleTestCase):
         with patch.object(self.collector.os, "ftruncate", side_effect=OSError("fixture")), self.assertRaises(OSError):
             self.collector.discard_current_for_pressure(ledger, log)
         self.assertEqual(ledger.value("pending_pressure_loss"), "1")
-        now = self.collector.utc_now()
+        now = "2026-10-01T02:01:00+00:00"  # after the interrupted discard's own loss, which NOW dates
         with patch.object(self.collector, "LOG_ROOT", logs):
             self.collector.enforce_retention(ledger, deadline=time.monotonic() + 2, now=now)
         self.assertIsNone(ledger.value("pending_pressure_loss"))
