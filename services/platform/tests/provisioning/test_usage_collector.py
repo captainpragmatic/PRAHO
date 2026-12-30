@@ -448,7 +448,7 @@ class UsageCollectorTests(SimpleTestCase):
         with patch.object(self.collector.os, "ftruncate", side_effect=OSError("fixture")), self.assertRaises(OSError):
             self.collector.discard_current_for_pressure(ledger, log)
         self.assertEqual(ledger.value("pending_pressure_loss"), "1")
-        now = self.collector.utc_now()
+        now = "2026-10-01T02:01:00+00:00"  # after the interrupted discard's own loss, which NOW dates
         with patch.object(self.collector, "LOG_ROOT", logs):
             self.collector.enforce_retention(ledger, deadline=time.monotonic() + 2, now=now)
         self.assertIsNone(ledger.value("pending_pressure_loss"))
