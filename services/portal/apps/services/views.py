@@ -17,6 +17,7 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.vary import vary_on_cookie
 
+from apps.api_client.services import StepUpRequiredError
 from apps.common.decorators import _get_user_role_for_customer, _render_role_check_degraded
 from apps.common.localisation_services import get_request_localisation
 from apps.common.pagination import PaginatorData, pagination_query
@@ -348,6 +349,8 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
             "can_view_billing": role in {"owner", "billing"},
             "can_change_plan": can_change_plan,
             "can_review_plan_change": role in {"owner", "billing"} and bool(service.get("plan_change")),
+            # A cancellation scheduled for the period end can be undone by owners and billing members (#787).
+            "can_undo_cancellation": role in {"owner", "billing"} and bool(service.get("ends_on")),
             "usage_period": "30d",
             "usage_history_period_options": [
                 {"value": "7d", "label": _("Last 7 days")},
@@ -631,6 +634,64 @@ def service_request_action(request: HttpRequest, service_id: int) -> HttpRespons
         return render(request, "services/service_request_action.html", context, status=context.get("form_status", 200))
     except PlatformAPIError as exc:
         return _service_request_load_error(request, exc, context)
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def service_cancellation_undo(request: HttpRequest, service_id: int) -> HttpResponse:  # noqa: PLR0911  # one per outcome
+    """Keep a service whose cancellation is scheduled for the end of its paid period (#787).
+
+    GET asks for confirmation (and is where an identity check returns to); POST undoes it on Platform.
+    Owners and billing members only, as on Platform.
+    """
+    customer_id, user_id = _get_session_identity(request)
+    if not customer_id or not user_id:
+        return redirect("/login/")
+    try:
+        role = _get_user_role_for_customer(request, str(customer_id))
+    except PlatformAPIError as exc:  # the membership refresh is throttled or Platform is down
+        return _render_role_check_degraded(request, exc)
+    if role not in {"owner", "billing"}:
+        messages.error(request, _("Only owners and billing members can change a cancellation."))
+        return redirect("services:detail", service_id=service_id)
+    try:
+        service = services_api.get_service_detail(customer_id, user_id, service_id)
+    except PlatformAPIError as exc:
+        if is_rate_limited_error(exc):
+            return _render_role_check_degraded(request, exc)
+        if is_unavailable_error(exc):
+            return render_platform_unavailable(request, exc)
+        _report_platform_failure(
+            request, exc, subject=f"Service {service_id}", fallback=_("Service not found or access denied.")
+        )
+        return redirect("services:list")
+    if not service.get("ends_on"):
+        messages.info(request, _("No cancellation is scheduled for this service."))
+        return redirect("services:detail", service_id=service_id)
+    if request.method == "GET":
+        return render(request, "services/cancellation_undo.html", {"service": service, "service_id": service_id})
+    return _undo_cancellation(request, customer_id, user_id, service_id)
+
+
+def _undo_cancellation(request: HttpRequest, customer_id: int, user_id: int, service_id: int) -> HttpResponse:
+    """Ask Platform to undo the scheduled cancellation, and say what happened on the service page."""
+    try:
+        services_api.undo_scheduled_cancellation(customer_id, user_id, service_id)
+    except StepUpRequiredError:
+        # The middleware sends the browser to confirm its identity, then back to this page.
+        return redirect("services:cancellation_undo", service_id=service_id)
+    except PlatformAPIError as exc:
+        if is_rate_limited_error(exc):
+            return _render_role_check_degraded(request, exc)  # keeps Retry-After; nothing was changed
+        if is_unavailable_error(exc):
+            return render_platform_unavailable(request, exc)
+        logger.warning("⚠️ [Services View] Undo of a scheduled cancellation for %s refused: %s", service_id, exc)
+        messages.error(request, _("The cancellation could not be undone. The service may have already ended."))
+        return redirect("services:detail", service_id=service_id)
+    logger.info("✅ [Services View] Scheduled cancellation undone for service %s", service_id)
+    # No date is promised: an automatic payment can be taken before the period ends, a manual one may be due.
+    messages.success(request, _("The cancellation is undone. The service renews and is billed as before."))
+    return redirect("services:detail", service_id=service_id)
 
 
 def services_dashboard_widget(request: HttpRequest) -> HttpResponse:

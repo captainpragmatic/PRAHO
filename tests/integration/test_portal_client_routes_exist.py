@@ -113,6 +113,7 @@ METHOD_ROUTES = {
     "ServicesAPIClient.get_services_summary": "api:services:customer_services_summary",
     "ServicesAPIClient.get_service_domains": "api:services:customer_service_domains",
     "ServicesAPIClient.request_service_action": "api:services:request_service_action",
+    "ServicesAPIClient.undo_scheduled_cancellation": "api:services:undo_service_cancellation",
     "ServicesAPIClient.get_available_plans": "api:services:available_service_plans",
     "DnsAPIClient.zone_list": "api:dns:zone_list",
     "DnsAPIClient.zone_detail": "api:dns:zone_detail",
@@ -301,6 +302,7 @@ methods = {
     "ServicesAPIClient.request_service_action": lambda: services.request_service_action(
         1, 1, 5, "upgrade_request", submission_id=SUBMISSION_ID
     ),
+    "ServicesAPIClient.undo_scheduled_cancellation": lambda: services.undo_scheduled_cancellation(1, 1, 5),
     "ServicesAPIClient.get_available_plans": lambda: services.get_available_plans(1, "shared"),
     "DnsAPIClient.zone_list": lambda: dns.zone_list(1, 1),
     "DnsAPIClient.zone_detail": lambda: dns.zone_detail(1, 1, UUID(EXPORT_ID)),

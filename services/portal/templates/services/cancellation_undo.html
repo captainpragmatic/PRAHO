@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% load i18n ui_components localisation_tags %}
+
+{% block title %}{% trans "Keep your service" %} - {{ company.brand_name }}{% endblock %}
+
+{% block content %}
+{# Undo a cancellation scheduled for the end of the paid period (#787). An identity check returns here. #}
+<div class="max-w-xl mx-auto px-4 sm:px-6 space-y-6">
+  <a href="{% url 'services:detail' service_id=service_id %}" class="inline-flex min-h-11 items-center text-slate-400 hover:text-white transition-colors">
+    {% icon "chevron-left" size="md" css_class="mr-2" %}{% trans "Back to the service" %}
+  </a>
+  {% trans "Keep your service" as keep_title %}
+  {% section_card title=keep_title html_id="keep-service" %}
+    <p class="text-sm text-slate-300">
+      {% localised_date service.ends_on "date" as end_day %}
+      {% blocktrans with day=end_day %}This service is set to end on {{ day }}. Keep it, and its renewal is billed again as before: the renewal invoice comes a few days before the period ends, and is paid automatically only if automatic payments are on.{% endblocktrans %}
+    </p>
+    <form method="post" action="{% url 'services:cancellation_undo' service_id=service_id %}" class="mt-4 flex flex-wrap gap-3">
+      {% csrf_token %}
+      {% trans "Keep my service" as keep_label %}{% button keep_label type="submit" variant="primary" css_class="min-h-11" %}
+      {% trans "Not now" as later_label %}{% url 'services:detail' service_id=service_id as detail_url %}{% button later_label href=detail_url variant="ghost" css_class="min-h-11" %}
+    </form>
+  {% end_section_card %}
+</div>
+{% endblock %}

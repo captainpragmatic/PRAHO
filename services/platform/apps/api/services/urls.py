@@ -4,6 +4,7 @@
 
 from django.urls import path
 
+from .cancellation_views import undo_service_cancellation_api
 from .dns_views import service_dns_recheck_api, service_dns_status_api
 from .plan_change_views import plan_change_action_api, plan_change_status_api
 from .request_views import service_request_api
@@ -65,5 +66,10 @@ urlpatterns = [
         name="plan_change_safety_refresh",
     ),
     path("<int:service_id>/auto-renew/", update_service_auto_renew_api, name="update_service_auto_renew"),
+    path(
+        "<int:service_id>/cancellation/undo/",
+        undo_service_cancellation_api,
+        name="undo_service_cancellation",
+    ),
     path("<int:service_id>/usage/", service_usage_stats_api, name="service_usage_stats"),
 ]

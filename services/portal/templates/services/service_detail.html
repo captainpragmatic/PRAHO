@@ -31,7 +31,7 @@
             {% trans "Visit site" %}<span class="sr-only">: </span><span class="ml-2 text-xs">{% if primary_domain %}{% trans "(the domain isn't connected yet)" %}{% else %}{% trans "(no domain yet)" %}{% endif %}</span>
           </span>
         {% endif %}
-        {% if can_review_plan_change or can_change_plan or can_manage %}
+        {% if can_review_plan_change or can_change_plan or can_manage or can_undo_cancellation %}
         <details class="relative" data-testid="service-manage">
           <summary class="inline-flex min-h-11 cursor-pointer list-none items-center rounded-lg bg-slate-700 px-4 text-sm font-medium text-slate-100 hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-500">
             {% trans "Manage" %} {% icon "chevron-down" size="sm" css_class="ml-2" %}
@@ -41,6 +41,9 @@
               <a href="{% url 'services:plan_change_detail' service_id=service_id change_id=service.plan_change.id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Review plan change" %}</a>
             {% elif can_change_plan %}
               <a href="{% url 'services:change_plan' service_id=service_id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Change plan" %}</a>
+            {% endif %}
+            {% if can_undo_cancellation %}
+              <a href="{% url 'services:cancellation_undo' service_id=service_id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Keep this service (undo the cancellation)" %}</a>
             {% endif %}
             {% if can_manage %}
               <a href="{% url 'services:request_action' service_id=service_id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Cancel or request a change" %}</a>

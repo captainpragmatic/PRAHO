@@ -24,6 +24,7 @@ urlpatterns = [
     path("plans/", views.service_plans, name="plans"),
     # Service management
     path("<int:service_id>/request-action/", views.service_request_action, name="request_action"),
+    path("<int:service_id>/cancellation/undo/", views.service_cancellation_undo, name="cancellation_undo"),
     # HTMX endpoints
     path("<int:service_id>/usage/", views.service_usage, name="usage"),
     path("<int:service_id>/maintenance/", views.service_maintenance, name="maintenance"),

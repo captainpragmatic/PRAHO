@@ -537,6 +537,20 @@ class ServicesAPIClient(PlatformAPIClient):
             )
             raise
 
+    def undo_scheduled_cancellation(self, customer_id: int, user_id: int, service_id: int) -> dict[str, Any]:
+        """Undo a cancellation scheduled for the end of the paid period (#787).
+
+        Platform answers only owners and billing members after a recent identity check, and refuses
+        (409) anything but a scheduled cancellation within a paid period. Returns {"renews_on": ...}.
+        """
+        data = {"customer_id": customer_id, "user_id": user_id}
+        # A write: never retried automatically.
+        response = self._make_request("POST", f"/services/{service_id}/cancellation/undo/", user_id=user_id, data=data)
+        payload = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(payload, dict):
+            raise PlatformAPIError("Invalid cancellation undo response")
+        return payload
+
     def get_available_plans(self, customer_id: int, service_type: str = "") -> list[dict[str, Any]]:
         """
         Get available hosting plans for customer (for upgrades/downgrades).

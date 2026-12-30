@@ -406,3 +406,95 @@ class BannerExclusionTests(SimpleTestCase):
         request.session.update({"account_health_data": None})
         html = render_to_string("base.html", request=request)
         self.assertIn('hx-get="/dashboard/account-status/?exclude_service=5"', html)
+
+
+@override_settings(
+    SESSION_ENGINE="django.contrib.sessions.backends.cache",
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    MIDDLEWARE=[
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "django.contrib.messages.middleware.MessageMiddleware",
+    ],
+)
+class UndoCancellationTests(SimpleTestCase):
+    """Manage offers to keep a service whose cancellation is scheduled; owners and billing members only."""
+
+    def setUp(self) -> None:
+        session = self.client.session
+        session.update(SESSION)
+        session.save()
+        self.url = reverse("services:cancellation_undo", kwargs={"service_id": 5})
+
+    def call(self, method: str, *, role: str = "owner", ends_on: str | None = "2026-11-30", undo: Any = None):
+        with (
+            patch("apps.services.views.services_api") as api,
+            patch("apps.services.views._get_user_role_for_customer", return_value=role),
+        ):
+            api.get_service_detail.return_value = service_payload(ends_on=ends_on)
+            if isinstance(undo, Exception):
+                api.undo_scheduled_cancellation.side_effect = undo
+            else:
+                api.undo_scheduled_cancellation.return_value = undo or {"renews_on": "2026-11-30"}
+            response = getattr(self.client, method)(self.url)
+        return response, api
+
+    def test_manage_offers_it_only_for_a_scheduled_end_and_a_billing_role(self) -> None:
+        page = ServicePageTests.page
+        owner = page(self._page_case(), service_payload(ends_on="2026-11-30"))
+        self.assertIn(self.url, owner)
+        self.assertNotIn(self.url, page(self._page_case(), service_payload()))
+        self.assertNotIn(self.url, page(self._page_case(), service_payload(ends_on="2026-11-30"), role="tech"))
+
+    def _page_case(self) -> ServicePageTests:
+        case = ServicePageTests()
+        case.client = self.client
+        return case
+
+    def test_get_asks_for_confirmation_and_post_undoes_it(self) -> None:
+        response, api = self.call("get")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Keep my service")
+        api.undo_scheduled_cancellation.assert_not_called()
+        response, api = self.call("post")
+        self.assertRedirects(
+            response, reverse("services:detail", kwargs={"service_id": 5}), fetch_redirect_response=False
+        )
+        api.undo_scheduled_cancellation.assert_called_once_with(42, 7, 5)
+
+    def test_a_refusal_is_reported_and_nothing_else_happens(self) -> None:
+        from apps.api_client.services import PlatformAPIError  # noqa: PLC0415
+
+        response, _api = self.call("post", undo=PlatformAPIError("refused", status_code=409))
+        self.assertRedirects(
+            response, reverse("services:detail", kwargs={"service_id": 5}), fetch_redirect_response=False
+        )
+
+    def test_an_identity_check_returns_to_the_confirmation_page(self) -> None:
+        from apps.api_client.services import StepUpRequiredError  # noqa: PLC0415
+
+        response, _api = self.call("post", undo=StepUpRequiredError("reauth", status_code=403))
+        self.assertRedirects(response, self.url, fetch_redirect_response=False)
+
+    def test_throttling_keeps_its_retry_advice_and_changes_nothing(self) -> None:
+        from apps.api_client.services import PlatformAPIError  # noqa: PLC0415
+
+        throttled = PlatformAPIError("slow down", status_code=429, retry_after=30)
+        response, _api = self.call("post", undo=throttled)
+        self.assertEqual(response.status_code, 429)
+        with (
+            patch("apps.services.views.services_api") as api,
+            patch("apps.services.views._get_user_role_for_customer", side_effect=throttled),
+        ):
+            response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 429)
+        api.undo_scheduled_cancellation.assert_not_called()
+
+    def test_other_roles_and_services_without_a_scheduled_end_never_reach_platform(self) -> None:
+        for role in ("tech", "viewer"):
+            with self.subTest(role=role):
+                response, api = self.call("post", role=role)
+                self.assertEqual(response.status_code, 302)
+                api.undo_scheduled_cancellation.assert_not_called()
+        response, api = self.call("post", ends_on=None)
+        self.assertEqual(response.status_code, 302)
+        api.undo_scheduled_cancellation.assert_not_called()
