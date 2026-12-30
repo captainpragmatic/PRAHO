@@ -1516,9 +1516,15 @@ class GDPRDeletionService:
             deletion_request.status = "processing"
             deletion_request.save(update_fields=["status"])
 
+            # The person's row, then their customers in pk order (the User -> Customer order), before anything about
+            # them is read or scrubbed. A writer that locks a customer to change it or to store something naming the
+            # person (a contact edit, a queued email) either commits first, and is read and scrubbed below, or waits
+            # and then sees the erasure. The anonymisation's own customer lock is then already held.
+            locked_user = User.objects.select_for_update().get(pk=user.pk)
+            cls._lock_erasure_customers(user)
             # Who the person is and which compliance records are theirs, before the erasure
-            # overwrites or deletes them. The lock keeps them still until the transaction ends.
-            subject = capture_subject(User.objects.select_for_update().get(pk=user.pk))
+            # overwrites or deletes them. The locks keep them still until the transaction ends.
+            subject = capture_subject(locked_user)
             earlier_logs = list(compliance_logs_concerning(subject).values_list("pk", flat=True))
 
             # One savepoint: a sweep that fails rolls the erasure back with it, instead of the

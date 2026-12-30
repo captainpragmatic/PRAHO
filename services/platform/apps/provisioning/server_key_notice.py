@@ -164,22 +164,39 @@ def _queue_email(account: VirtualminAccount, decision: _Decision) -> Any:
 
 
 def deliver(notice_id: Any) -> bool:
-    """Queue the notice's email if the predicate allows it now. True when queued."""
+    """Queue the notice's email if the predicate allows it now. True when queued.
+
+    The customer row is locked before it is read, as a GDPR erasure locks it before scrubbing stored emails: an
+    erasure in progress is waited for and then seen, and one that starts later scrubs this email. The email's
+    foreign key is no help: Django defers its check to COMMIT.
+    """
+    from apps.customers.models import Customer  # noqa: PLC0415  # Cross-app (ADR-0007)
+
     from .account_locks import lock_account  # noqa: PLC0415 -- app cycle
 
     account_id = ServerKeyNotice.objects.filter(pk=notice_id).values_list("account_id", flat=True).first()
     if account_id is None:
         return False
     with transaction.atomic():
-        # The account, then the notice, then its email: the order the dispatch gate takes them in.
+        # The account, then the notice, then the customer, then its email. The dispatch gate takes the same order
+        # without the customer: it stores no email.
         locked = lock_account(account_id)
         notice = (
             ServerKeyNotice.objects.select_for_update(of=("self",)).filter(pk=notice_id, status__in=_WAITING).first()
         )
         if notice is None or locked is None:
             return False
+        # By pk alone: a locking read that also filtered on anonymized_at would skip, without waiting, the row an
+        # uncommitted erasure is changing. After a wait it returns the row as the erasure left it.
+        customer = (
+            Customer.all_objects.select_for_update(of=("self",))
+            .filter(pk=locked.customer_id)
+            .values("anonymized_at")
+            .first()
+        )
         now = timezone.now()
-        decision = _decide(notice, locked.account, now)
+        erased = customer is None or customer["anonymized_at"] is not None
+        decision = _Decision(NoticeStatus.EXPIRED) if erased else _decide(notice, locked.account, now)
         rows = ServerKeyNotice.objects.filter(pk=notice.pk)
         if decision is None or decision.status != NoticeStatus.QUEUED:
             # A waiting row touches updated_at too, so the next pass tries the others first.
