@@ -707,8 +707,15 @@ def _undo_cancellation(request: HttpRequest, customer_id: int, user_id: int, ser
         messages.error(request, _("The cancellation could not be undone. The service may have already ended."))
         return redirect("services:detail", service_id=service_id)
     logger.info("✅ [Services View] Scheduled cancellation undone for service %s", service_id)
-    # No date is promised: an automatic payment can be taken before the period ends, a manual one may be due.
-    messages.success(request, _("The cancellation is undone. The service renews and is billed as before."))
+    # No date is promised: an automatic payment can be taken before the period ends, a manual one may be due. The
+    # cancellation ended any unused renewal discount, and undoing it does not restore one (promotions.end_benefits).
+    messages.success(
+        request,
+        _(
+            "The cancellation is undone, and the service renews. "
+            "A renewal discount that the cancellation ended does not come back."
+        ),
+    )
     return redirect("services:detail", service_id=service_id)
 
 

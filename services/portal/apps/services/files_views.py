@@ -231,6 +231,7 @@ def _render_section(  # noqa: PLR0913 -- the section's whole state
             "address": address,
             "network": suggested_network(address) or address,
             "covered": bool(covered.get(address)),
+            "ipv6": ":" in address,
             "html_id": f"file-access-address-{index}",
         }
         for index, address in enumerate(addresses, start=1)
@@ -248,6 +249,8 @@ def _render_section(  # noqa: PLR0913 -- the section's whole state
         "poll_url": section_url(service_id, poll=str(poll + 1), client_address=addresses),
         "addresses": addresses,
         "detected": detected,
+        # An IPv6 suggestion is the whole /64: the section says so wherever it offers one.
+        "ipv6_offered": any(row["ipv6"] and not row["covered"] for row in detected),
         # Back from the identity check: what the customer asked for, shown again, nothing added by itself.
         "allow_ticked": list(allow.get("addresses") or [])
         if allow is not None
@@ -375,7 +378,7 @@ def files_network(request: HttpRequest, service_id: int, operation: str, entry_i
         refusals = [_platform_message(error)]
     done = {
         "add": _("Allowed. The server applies it in a minute."),
-        "extend": _("Kept for another 90 days."),
+        "extend": _("Kept for 90 days from today."),  # Platform counts from now, not from the current end
         "remove": _("Removed. The server confirms it shortly; until then this address may still connect."),
     }
     notice = " ".join(refusals) if refusals else done.get(operation, "")

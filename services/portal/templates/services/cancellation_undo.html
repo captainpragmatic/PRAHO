@@ -13,7 +13,7 @@
   {% section_card title=keep_title html_id="keep-service" %}
     <p class="text-sm text-slate-300">
       {% localised_date service.ends_on "date" as end_day %}
-      {% blocktrans with day=end_day %}This service is set to end on {{ day }}. Keep it, and its renewal is billed again as before: the renewal invoice comes a few days before the period ends, and is paid automatically only if automatic payments are on.{% endblocktrans %}
+      {% blocktrans with day=end_day %}This service is set to end on {{ day }}. Keep it, and it renews. A renewal discount that the cancellation ended does not come back. If the renewal is already due, its invoice may already exist, or it comes soon after you confirm. If automatic payments are on, it can be paid soon after.{% endblocktrans %}
     </p>
     <form method="post" action="{% url 'services:cancellation_undo' service_id=service_id %}" class="mt-4 flex flex-wrap gap-3">
       {% csrf_token %}

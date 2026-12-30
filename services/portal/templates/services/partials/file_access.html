@@ -48,7 +48,7 @@
             {% csrf_token %}
             {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
             <input type="hidden" name="address" value="{{ row.network }}">
-            <p class="text-sm text-amber-200">{% blocktrans with network=row.network %}You're on {{ network }}, which isn't allowed.{% endblocktrans %}</p>
+            <p class="text-sm text-amber-200">{% blocktrans with network=row.network %}You're on {{ network }}, which isn't allowed.{% endblocktrans %}{% if row.ipv6 %} {% trans "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one." %}{% endif %}</p>
             {% trans "Allow it" as allow_it_label %}{% button allow_it_label type="submit" variant="secondary" size="sm" css_class="min-h-11" %}
           </form>
         {% endif %}
@@ -67,7 +67,7 @@
                 <form hx-post="{% url 'services:files_network_extend' service_id row.id %}" hx-target="#file-access-body" hx-swap="innerHTML">
                   {% csrf_token %}
                   {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
-                  {% trans "Keep 90 more days" as extend_label %}{% button extend_label type="submit" variant="ghost" size="sm" css_class="min-h-11" %}
+                  {% trans "Keep for 90 days from today" as extend_label %}{% button extend_label type="submit" variant="ghost" size="sm" css_class="min-h-11" %}
                 </form>
               {% endif %}
               <form hx-post="{% url 'services:files_network_remove' service_id row.id %}" hx-target="#file-access-body" hx-swap="innerHTML" hx-confirm="{% trans "Remove this address? The server then ends open connections from it." %}">
@@ -109,6 +109,7 @@
           {% endif %}
         {% endfor %}
         {% if detected %}<p class="text-xs text-slate-400">{% trans "This browser connects from these addresses." %}</p>{% endif %}
+        {% if ipv6_offered %}<p class="text-xs text-slate-400">{% trans "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one." %}</p>{% endif %}
         <p class="text-xs text-slate-400">{% trans "On mobile data your address is shared with other people on the same network and changes often, so an office or home connection is better." %}</p>
         {% trans "Or type an address or range" as typed_field_label %}
         {% input_field "network" label=typed_field_label placeholder="203.0.113.7" value=typed_network html_id="file-access-network" %}

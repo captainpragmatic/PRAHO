@@ -8926,8 +8926,8 @@ msgid "Allowed. The server applies it in a minute."
 msgstr "Permisă. Serverul o aplică într-un minut."
 
 #: apps/services/files_views.py:378
-msgid "Kept for another 90 days."
-msgstr "Păstrată încă 90 de zile."
+msgid "Kept for 90 days from today."
+msgstr "Păstrată 90 de zile, începând de astăzi."
 
 #: apps/services/files_views.py:379
 msgid "Removed. The server confirms it shortly; until then this address may still connect."
@@ -9022,8 +9022,8 @@ msgid "The cancellation could not be undone. The service may have already ended.
 msgstr "Anularea nu a putut fi revocată. Este posibil ca serviciul să se fi încheiat deja."
 
 #: apps/services/views.py:710
-msgid "The cancellation is undone. The service renews and is billed as before."
-msgstr "Anularea a fost revocată. Serviciul se reînnoiește și se facturează ca înainte."
+msgid "The cancellation is undone, and the service renews. A renewal discount that the cancellation ended does not come back."
+msgstr "Anularea a fost revocată, iar serviciul se reînnoiește. O reducere la reînnoire pe care anularea a încheiat-o nu revine."
 
 #: templates/services/cancellation_undo.html:4 templates/services/cancellation_undo.html:12
 msgid "Keep your service"
@@ -9035,8 +9035,8 @@ msgstr "Înapoi la serviciu"
 
 #: templates/services/cancellation_undo.html:16
 #, python-format
-msgid "This service is set to end on %(day)s. Keep it, and its renewal is billed again as before: the renewal invoice comes a few days before the period ends, and is paid automatically only if automatic payments are on."
-msgstr "Acest serviciu se va încheia pe %(day)s. Dacă îl păstrați, reînnoirea se facturează din nou ca înainte: factura de reînnoire vine cu câteva zile înainte de sfârșitul perioadei și se plătește automat doar dacă plățile automate sunt activate."
+msgid "This service is set to end on %(day)s. Keep it, and it renews. A renewal discount that the cancellation ended does not come back. If the renewal is already due, its invoice may already exist, or it comes soon after you confirm. If automatic payments are on, it can be paid soon after."
+msgstr "Acest serviciu se va încheia pe %(day)s. Dacă îl păstrați, se reînnoiește. O reducere la reînnoire pe care anularea a încheiat-o nu revine. Dacă reînnoirea este deja scadentă, factura poate exista deja sau se emite la scurt timp după ce confirmați. Dacă plățile automate sunt activate, aceasta se poate plăti la scurt timp după."
 
 #: templates/services/cancellation_undo.html:20
 msgid "Keep my service"
@@ -9101,8 +9101,8 @@ msgid "until"
 msgstr "până la"
 
 #: templates/services/partials/file_access.html:70
-msgid "Keep 90 more days"
-msgstr "Păstrați încă 90 de zile"
+msgid "Keep for 90 days from today"
+msgstr "Păstrați 90 de zile, începând de astăzi"
 
 #: templates/services/partials/file_access.html:73
 msgid "Remove this address? The server then ends open connections from it."
@@ -9131,6 +9131,11 @@ msgstr "deja permisă"
 #: templates/services/partials/file_access.html:111
 msgid "This browser connects from these addresses."
 msgstr "Acest browser se conectează de la aceste adrese."
+
+#: templates/services/partials/file_access.html:51
+#: templates/services/partials/file_access.html:112
+msgid "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one."
+msgstr "O adresă IPv6 se permite ca întreaga sa rețea /64, așa că se pot conecta toate dispozitivele din acea rețea, nu doar acesta."
 
 #: templates/services/partials/file_access.html:112
 msgid "On mobile data your address is shared with other people on the same network and changes often, so an office or home connection is better."

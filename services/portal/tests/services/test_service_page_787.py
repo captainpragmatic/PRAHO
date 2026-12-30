@@ -12,6 +12,7 @@ import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from django.contrib.messages import get_messages
 from django.core.cache import cache
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, override_settings
@@ -454,12 +455,24 @@ class UndoCancellationTests(SimpleTestCase):
         response, api = self.call("get")
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Keep my service")
+        # What undoing does: a discount the cancellation ended stays ended, and a renewal already due is billed now.
+        self.assertContains(response, "A renewal discount that the cancellation ended does not come back.")
+        self.assertContains(response, "its invoice may already exist, or it comes soon after you confirm.")
+        self.assertContains(response, "If automatic payments are on, it can be paid soon after.")
+        self.assertNotContains(response, "as before")
+        self.assertNotContains(response, "a few days before the period ends")
         api.undo_scheduled_cancellation.assert_not_called()
         response, api = self.call("post")
         self.assertRedirects(
             response, reverse("services:detail", kwargs={"service_id": 5}), fetch_redirect_response=False
         )
         api.undo_scheduled_cancellation.assert_called_once_with(42, 7, 5)
+        (message,) = [str(item) for item in get_messages(response.wsgi_request)]
+        self.assertEqual(
+            message,
+            "The cancellation is undone, and the service renews. "
+            "A renewal discount that the cancellation ended does not come back.",
+        )
 
     def test_a_refusal_is_reported_and_nothing_else_happens(self) -> None:
         from apps.api_client.services import PlatformAPIError  # noqa: PLC0415

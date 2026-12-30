@@ -423,6 +423,39 @@ class FileAccessFlowTests(_SignedIn):
         self.assertContains(removed, "may still connect")
         self.assertNotContains(removed, "end in a minute")
 
+    def test_keeping_an_address_says_it_counts_90_days_from_today(self) -> None:
+        """Platform sets the end to 90 days from now, not 90 days past the current end."""
+        body, _api = self.section()
+        self.assertContains(body, "Keep for 90 days from today")
+        self.assertNotContains(body, "90 more days")
+        with patch("apps.services.files_views.services_api") as api:
+            api.get_service_files.return_value = FILES
+            kept = self.client.post(
+                reverse(
+                    "services:files_network_extend", kwargs={"service_id": 5, "entry_id": FILES["networks"][0]["id"]}
+                )
+            )
+        self.assertContains(kept, "Kept for 90 days from today.")
+
+    def test_an_ipv6_suggestion_says_it_allows_the_whole_network(self) -> None:
+        scope = "An IPv6 address is allowed as its whole /64 network"
+        query = "?client_address=9.9.9.9&client_address=2a01:4f8:1:2:3:4:5:6"
+        for covered, shown in (
+            ({"9.9.9.9": False, "2a01:4f8:1:2:3:4:5:6": False}, True),
+            ({"9.9.9.9": False, "2a01:4f8:1:2:3:4:5:6": True}, False),  # only IPv4 is offered
+        ):
+            with self.subTest(covered=covered):
+                body, _api = self.section(query, files={**FILES, "covered": covered})
+                html = body.content.decode()
+                (allow,) = re.findall(r'<details[^>]*data-testid="file-access-allow"[^>]*>(.*?)</details>', html, re.S)
+                self.assertEqual(scope in allow, shown)  # the checkbox step says it on its own
+                uncovered = re.findall(r'<form[^>]*data-testid="file-access-uncovered"[^>]*>(.*?)</form>', html, re.S)
+                self.assertEqual(len(uncovered), 2 if shown else 1)
+                for row in uncovered:
+                    self.assertEqual(scope in row, "2a01:4f8:1:2::/64" in row)
+        body, _api = self.section("?client_address=9.9.9.9", files={**FILES, "covered": {"9.9.9.9": False}})
+        self.assertNotContains(body, scope)
+
     def test_allowing_sends_the_suggestion_and_the_typed_range(self) -> None:
         with patch("apps.services.files_views.services_api") as api:
             api.get_service_files.return_value = FILES
