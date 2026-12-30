@@ -256,6 +256,12 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
   native action, it trusts the manifest not to be replaced while it runs.
 - **Inconclusive, not failed:** another writer committed the edit first (an apt run, the daily commit, a panel
   recording), or a step deferred.
+- **The firewall the run left:** after the real run the check reads the node again and keeps a pass only while the
+  firewall still holds the node's policy, by the same rules as before the edit (active with hardening's defaults,
+  the administrative networks, and 2222 in both families exactly when the profile offers it). The activation keeps
+  2222 closed, and the playbook still succeeds, when its helper cannot confirm the allowlist table, and `--check`
+  skips the activation. So a clean /etc chain on a node the run left without customer SFTP is a `fail`. The
+  firewall it read goes into the evidence file either way.
 - **On a failure** the comment line stays in the file until the next hardening run. Any failure after the edit, an
   interrupt included, is recorded as `fail`, with its reason and what the node may still hold.
 
