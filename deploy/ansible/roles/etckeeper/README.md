@@ -77,7 +77,8 @@ with a notice. A newer playbook therefore never aborts on an older installed hel
 - **Open runs:** commits made while other runs are open list them in the body as possibly included.
 - **The journal:** every call appends `head=<sha> result=…` to `/var/lib/praho-etckeeper/journal`, so a run's change
   set is `<before head>..<after head>`, including the apt and daily commits made during it. It keeps the newest 5,000
-  lines. Panel recordings write to `panel-journal` instead, so a busy panel never pushes a run's lines out.
+  lines. Panel recordings write to `panel-journal` instead, so a busy panel never pushes a run's lines out. Every
+  append to either journal first ends a last line cut short by an earlier failed append, so each line stands whole.
 - **Other writers:** while a package run or the daily autocommit is in progress, the helper records `deferred` and
   doesn't commit. It never waits. A deferred `after` keeps its record, and the next commit made here names it, then
   closes it. When another writer commits the same changes first, the result is `raced`, not an error.

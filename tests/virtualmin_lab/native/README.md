@@ -239,6 +239,8 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
     be loopback-only;
   - the networks must be the ones the firewall lets reach SSH and Webmin;
   - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
+  - no incoming allow or limit rule may let anyone reach SSH or Webmin, in any form: any protocol, a port list or
+    range, an application profile;
   - the profile must offer customer SFTP exactly when the firewall opens port 2222 (a v4 profile). A v4 node opens
     2222 only once its allowlist table is confirmed, so on a refusal there, run hardening once more first;
   - a dry run (`--check`) with the values must report `changed=0`, or the check stops and names the changed tasks.
@@ -248,11 +250,13 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
   native action, it trusts the manifest not to be replaced while it runs.
 - **Inconclusive, not failed:** another writer committed the edit first (an apt run, the daily commit, a panel
   recording), or a step deferred.
-- **On a failure** the comment line stays in the file until the next hardening run.
+- **On a failure** the comment line stays in the file until the next hardening run. Any failure after the edit, an
+  interrupt included, is recorded as `fail`, with its reason and what the node may still hold.
 
 The node-side probe and the drift explainer go to the node on stdin, so nothing is left there. The verdict goes into
 the manifest as `etc_history_acceptance`, with subjects and file names only, and the ansible output goes to
-`<run>-etc-history-*.log` beside it.
+`<run>-etc-history-*.log` beside it. The verdict is written before the before-commit inventory, whose failure is
+recorded beside it.
 
 `make native-vm-etc-history-read` is read-only and runs beside any workflow, before teardown. It lists every
 `praho: before …` commit by subject and file names, never a diff, into `<run>-etc-history-before-commits.json`. A
