@@ -29,7 +29,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ETC = Path(os.environ.get("PRAHO_ETC_HISTORY_ETC", "/etc"))
 STATE = Path(os.environ.get("PRAHO_ETC_HISTORY_STATE", "/var/lib/praho-etckeeper"))
@@ -98,7 +98,7 @@ WEBMIN_PORT = "10000"
 # allow and limit rule is read, whatever its protocol (`ufw allow 22` keeps "any"), port list or range. An application
 # rule (`ufw allow OpenSSH`) keeps its profile's ports.
 UFW_TUPLE = re.compile(
-    r"^### tuple ### (?:allow|limit)(?:_\S+)? (\S+) (\S+) \S+ (\S+) (\S+)(?: \S+ \S+)? in(_\S+)?(?: comment=\S*)?$",
+    r"^### tuple ### ((?:allow|limit)\S*) (\S+) (\S+) (\S+) (\S+) (\S+)( \S+ \S+)? in(_\S+)?(?: comment=\S*)?$",
     re.MULTILINE,
 )
 MAX_WEBMIN_USERS = 64
@@ -206,7 +206,8 @@ def precheck() -> dict[str, Any]:
         "webmin_logins": webmin_logins(),
         "firewall_networks": firewall_networks(rules),
         "public_ports": public_ports(rules),
-        "public_tcp_ports": public_ports(rules, tcp=True),
+        "public_tcp_ports": public_ports(rules, full=True),
+        "inexact_ports": inexact_ports(rules),
         "firewall_hooks": firewall_hooks(),
     }
 
@@ -242,16 +243,31 @@ def webmin_logins() -> dict[str, list[str]]:
     return logins
 
 
-def ufw_tuples() -> list[tuple[str, str, str, str, str]]:
-    """(protocol, ports, source ports, source, interface) for every incoming allow or limit rule, read once per
-    precheck. A missing user6.rules (no IPv6) holds no rule; a rules file that cannot be read stops the precheck, so no
-    rule goes unseen."""
-    found: list[tuple[str, str, str, str, str]] = []
+class Rule(NamedTuple):
+    """One incoming allow or limit rule, as the firewall check needs it."""
+
+    ports: str
+    source: str
+    tcp: bool  # it admits TCP: "tcp" or "any"
+    # Exactly the form hardening writes (`ufw allow [from <network> to any] port <port> proto tcp`): allow, TCP, to any
+    # destination, from any source port, on every interface, no application. Only such a grant is evidence of access.
+    full: bool
+
+
+def ufw_tuples() -> list[Rule]:
+    """Every incoming allow or limit rule, read once per precheck. A missing user6.rules (no IPv6) holds no rule; a
+    rules file that cannot be read stops the precheck, so no rule goes unseen."""
+    found: list[Rule] = []
     for name in ("user.rules", "user6.rules"):
         try:
-            found.extend(UFW_TUPLE.findall((ETC / "ufw" / name).read_text(errors="replace")))
+            text = (ETC / "ufw" / name).read_text(errors="replace")
         except FileNotFoundError:
             continue
+        for action, protocol, ports, destination, source_ports, source, application, interface in UFW_TUPLE.findall(text):
+            full = (action, protocol, source_ports, application, interface) == ("allow", "tcp", "any", "", "") and (
+                destination in ANYWHERE
+            )
+            found.append(Rule(ports, source, protocol in {"tcp", "any"}, full))
     return found
 
 
@@ -270,27 +286,26 @@ def covers(ports: str, port: str) -> bool:
     return False
 
 
-def firewall_networks(rules: list[tuple[str, str, str, str, str]]) -> dict[str, list[str]]:
-    """The networks ufw lets reach each port it limits to sources: the administrative allowlist the last hardening
-    applied, for SSH and for Webmin. Only a grant as hardening writes it is evidence of that access: TCP ("tcp" or
-    "any"), from any source port, on every interface. A narrower grant is kept apart, under its own key, so it never
-    stands for the full one."""
+def firewall_networks(rules: list[Rule]) -> dict[str, list[str]]:
+    """The networks ufw lets reach each port through a full grant limited to sources: the administrative allowlist
+    the last hardening applied, for SSH and for Webmin."""
     by_port: dict[str, set[str]] = {}
-    for protocol, port, source_ports, source, interface in rules:
-        if source in ANYWHERE or protocol not in {"tcp", "any"}:
-            continue
-        key = port if source_ports == "any" and not interface else f"{port} narrowed"
-        by_port.setdefault(key, set()).add(source)
+    for rule in rules:
+        if rule.full and rule.source not in ANYWHERE:
+            by_port.setdefault(rule.ports, set()).add(rule.source)
     return {port: networks_of(sorted(sources)) for port, sources in sorted(by_port.items())}
 
 
-def public_ports(rules: list[tuple[str, str, str, str, str]], *, tcp: bool = False) -> list[str]:
-    """The port expressions ufw opens to anyone, any protocol, or only those that admit TCP: the web ports, and
-    customer SFTP where the profile offers it."""
-    return sorted(
-        {port for protocol, port, _sports, source, _interface in rules
-         if source in ANYWHERE and (not tcp or protocol in {"tcp", "any"})}
-    )
+def public_ports(rules: list[Rule], *, full: bool = False) -> list[str]:
+    """The port expressions ufw opens to anyone: any rule, any protocol, or only full TCP grants (the web ports, and
+    customer SFTP where the profile offers it)."""
+    return sorted({rule.ports for rule in rules if rule.source in ANYWHERE and (rule.full or not full)})
+
+
+def inexact_ports(rules: list[Rule]) -> list[str]:
+    """The port expressions of every rule that admits TCP in a form hardening never writes: limit, logging, a
+    destination, a source port, an interface or an application. Hardening replaces such a rule on its ports."""
+    return sorted({rule.ports for rule in rules if rule.tcp and not rule.full})
 
 
 def firewall_hooks() -> dict[str, str]:
@@ -399,6 +414,50 @@ def harden_values(path: Path) -> dict[str, Any]:
     return {**values, "security_hardening_approved": True}
 
 
+def firewall_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int) -> str | None:  # noqa: PLR0911 -- one refusal per check
+    """Whether the firewall the real run's activation converges differs from the node's, which --check cannot tell:
+    a rule it would replace or close, other administrative networks, or another customer SFTP state."""
+    wanted = sorted(values["node_admin_allowed_cidrs"])
+    firewall = answer.get("firewall_networks", {})
+    public = answer.get("public_ports", [])
+    # The real run's firewall activation replaces any rule on these ports that is not its own, and --check skips it.
+    for port, service in ((str(ssh_port), "SSH"), (WEBMIN_PORT, "Webmin"), (SFTP_PORT, "customer SFTP")):
+        inexact = sorted(ports for ports in answer.get("inexact_ports", []) if covers(ports, port))
+        if inexact:
+            return (
+                f"a firewall rule hardening never writes reaches {service} (port {port}) through ports"
+                f" {', '.join(inexact)}, and hardening would replace it"
+            )
+    for port, service in ((str(ssh_port), "SSH"), (WEBMIN_PORT, "Webmin")):
+        if any(covers(ports, port) for ports in public):
+            return f"the firewall lets anyone reach {service} (port {port}), which hardening would close"
+        # Hardening keeps one full rule per network and port: a list, range or any-port grant would go too.
+        wider = sorted(key for key in firewall if key != port and covers(key, port))
+        if wider:
+            return (
+                f"the firewall lets networks reach {service} (port {port}) through ports {', '.join(wider)},"
+                " which hardening would remove"
+            )
+        if firewall.get(port) != wanted:
+            return (
+                f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
+                + ", ".join(firewall.get(port) or ["none"])
+            )
+    # The firewall activation closes or opens the customer SFTP port by the profile, and --check skips it.
+    full_public = answer.get("public_tcp_ports", [])
+    wider_public = sorted(ports for ports in full_public if ports != SFTP_PORT and covers(ports, SFTP_PORT))
+    if wider_public:
+        return f"the firewall opens customer SFTP (port {SFTP_PORT}) through ports {', '.join(wider_public)}, which hardening would replace"
+    offers = SFTP_PORT in full_public
+    if (values["security_policy_version"] in SFTP_PROFILES) != offers:
+        return (
+            f"security_policy_version {values['security_policy_version']} "
+            + ("does not offer" if offers else "offers")
+            + f" customer SFTP, but the firewall {'opens' if offers else 'keeps closed'} port {SFTP_PORT}"
+        )
+    return None
+
+
 def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int) -> str | None:  # noqa: PLR0911 -- one refusal per check
     """Whether the values are the ones the node's last hardening applied, as far as the node shows it.
 
@@ -425,33 +484,8 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
     )
     if remote_logins:
         return "Other Webmin logins may sign in from outside the node: " + ", ".join(remote_logins)
-    firewall = answer.get("firewall_networks", {})
-    public = answer.get("public_ports", [])
-    for port, service in ((str(ssh_port), "SSH"), (WEBMIN_PORT, "Webmin")):
-        # The real run's firewall activation removes such a rule, and --check skips it.
-        if any(covers(ports, port) for ports in public):
-            return f"the firewall lets anyone reach {service} (port {port}), which hardening would close"
-        # Hardening keeps one full rule per network and port: a list, range or any-port grant from a network, or one
-        # narrowed to a source port or an interface, would go too.
-        wider = sorted(key for key in firewall if key != port and covers(key.removesuffix(" narrowed"), port))
-        if wider:
-            return (
-                f"the firewall lets networks reach {service} (port {port}) through ports {', '.join(wider)},"
-                " which hardening would remove"
-            )
-        if firewall.get(port) != wanted:
-            return (
-                f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
-                + ", ".join(firewall.get(port) or ["none"])
-            )
-    # The firewall activation closes or opens the customer SFTP port by the profile, and --check skips it.
-    offers = any(covers(ports, SFTP_PORT) for ports in answer.get("public_tcp_ports", []))
-    if (values["security_policy_version"] in SFTP_PROFILES) != offers:
-        return (
-            f"security_policy_version {values['security_policy_version']} "
-            + ("does not offer" if offers else "offers")
-            + f" customer SFTP, but the firewall {'opens' if offers else 'keeps closed'} port {SFTP_PORT}"
-        )
+    if refusal := firewall_refusal(values, answer, ssh_port):
+        return refusal
     approved = values.get("security_reviewed_firewall_hooks") or {}
     unapproved = sorted(hook for hook, digest in answer.get("firewall_hooks", {}).items() if approved.get(hook) != digest)
     if unapproved:

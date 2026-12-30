@@ -276,7 +276,7 @@ def test_every_form_of_a_public_rule_on_ssh_or_webmin_refuses_the_values(hardene
     path = hardened.node.etc / "ufw/user.rules"
     path.write_text(path.read_text() + f"### tuple ### {rule}\n")
     refusal = hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876)
-    assert refusal is not None and "lets anyone reach" in refusal
+    assert refusal is not None and ("lets anyone reach" in refusal or "hardening never writes" in refusal), refusal
 
 
 @pytest.mark.parametrize(
@@ -316,15 +316,19 @@ def test_a_node_without_ipv6_rules_is_read_from_its_ipv4_rules_alone(hardened: H
     ("replace", "by", "refusal"),
     [
         # Only UDP reaches Webmin from the administrative network: no evidence of the TCP grant hardening keeps.
-        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow udp 10000 0.0.0.0/0 any 198.51.100.7 in", "reach Webmin"),
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow udp 10000 0.0.0.0/0 any 198.51.100.7 in", "Webmin (port 10000)"),
         # A grant to a list, a range or any port also reaches SSH or Webmin, and hardening would remove it.
         (None, "allow tcp 9876,10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9876,10000"),
         (None, "allow tcp 9000:10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9000:10000"),
         (None, "allow any any 0.0.0.0/0 any 192.0.2.44 in", "through ports any"),
         # Narrowed to a source port or an interface, the grant is not the one hardening keeps.
-        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 1234 198.51.100.7 in", "reach Webmin"),
-        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "reach Webmin"),
-        (None, "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "through ports 10000 narrowed"),
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 1234 198.51.100.7 in", "Webmin (port 10000)"),
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "Webmin (port 10000)"),
+        (None, "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "Webmin (port 10000)"),
+        # To one destination, or rate limited: not the grant hardening writes, which would replace it.
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 10.0.0.5 any 198.51.100.7 in", "Webmin (port 10000)"),
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "limit tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "Webmin (port 10000)"),
+        (None, "limit tcp 9876 0.0.0.0/0 any 198.51.100.7 in", "SSH (port 9876)"),
     ],
 )
 def test_administrative_grants_are_read_as_tcp_and_by_every_port_they_cover(
@@ -337,6 +341,27 @@ def test_administrative_grants_are_read_as_tcp_and_by_every_port_they_cover(
     path.write_text(text)
     found = hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876)
     assert found is not None and refusal in found, found
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "allow tcp 2222 0.0.0.0/0 any 0.0.0.0/0 in_lo",
+        "allow tcp 2222 0.0.0.0/0 1234 0.0.0.0/0 in",
+        "allow tcp 2222 10.0.0.5 any 0.0.0.0/0 in",
+        "allow tcp 2000:3000 0.0.0.0/0 any 0.0.0.0/0 in",
+    ],
+)
+def test_a_customer_sftp_rule_hardening_would_replace_refuses_the_values(hardened: Hardened, rule: str) -> None:
+    # Only `ufw allow 2222/tcp` is customer SFTP as hardening opens it; anything narrower or wider would be replaced.
+    hardened.unshadow()
+    rules = hardened.node.etc / "ufw/user.rules"
+    rules.write_text(rules.read_text() + f"### tuple ### {rule}\n")
+    for profile in ("virtualmin-web-only-v4", "virtualmin-web-only-v3"):
+        refusal = hardened.acceptance.policy_refusal(
+            {**OWN_VALUES, "security_policy_version": profile}, hardened.acceptance.precheck(), 9876
+        )
+        assert refusal is not None and "customer SFTP (port 2222)" in refusal, refusal
 
 
 def test_a_public_udp_rule_on_the_sftp_port_is_no_customer_sftp(hardened: Hardened) -> None:
