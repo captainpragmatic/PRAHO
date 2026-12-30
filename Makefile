@@ -1617,7 +1617,7 @@ $(PYTHON_PLATFORM_MANAGE) hosting_native_acceptance $(1) --manifest "$$NATIVE_VM
     --boundary-minutes "$$NATIVE_BOUNDARY_MINUTES" --settings=config.settings.native
 endef
 
-.PHONY: native-peer-manifest native-smtp-manifest native-ui-authority native-commercial-staff-setup native-commercial-setup native-peer-intent native-peer-create native-peer-export native-commercial-verify native-peer-destroy test-virtualmin-peer-quotas native-smtp-serve native-smtp-verify native-overage-acceptance native-overage-run native-portal-serve native-virtualmin-schedules native-billing-schedules native-worker
+.PHONY: native-peer-manifest native-smtp-manifest native-ui-authority native-commercial-staff-setup native-commercial-setup native-peer-intent native-peer-create native-peer-export native-commercial-verify native-peer-destroy test-virtualmin-peer-quotas native-smtp-serve native-smtp-verify native-server-key-check native-overage-acceptance native-overage-run native-portal-serve native-virtualmin-schedules native-billing-schedules native-worker
 native-peer-manifest:
 	@test -n "$$NATIVE_PEER_MANIFEST" || { echo 'Set NATIVE_PEER_MANIFEST to the private approved child manifest path.' >&2; exit 2; }
 
@@ -1667,6 +1667,14 @@ native-portal-serve: native-vm-manifest native-ui-authority
 	@$(NATIVE_ACCEPTANCE_ENV) unset PRAHO_NATIVE_CLEANUP_ONLY; \
 	$(PYTHON_SHARED) tests/virtualmin_lab/native/portal_runner.py serve --manifest "$$NATIVE_VM_MANIFEST" \
 	    --ui-authority "$$NATIVE_UI_AUTHORITY" --lifetime-seconds "$$NATIVE_ACCEPTANCE_LIFETIME_SECONDS"
+
+# After a committed move onto a v4 node (#787): the File access fingerprint, the move's notice and its email, and
+# the key the account's host presents on 2222 must all be one key. Read-only.
+native-server-key-check: native-vm-manifest
+	@test -n "$$NATIVE_SERVER_KEY_DOMAIN" || { echo 'Set NATIVE_SERVER_KEY_DOMAIN to the moved account domain.' >&2; exit 2; }
+	@$(NATIVE_ACCEPTANCE_ENV) unset PRAHO_NATIVE_CLEANUP_ONLY; \
+	$(PYTHON_SHARED) tests/virtualmin_lab/native/server_key_notice_check.py check --manifest "$$NATIVE_VM_MANIFEST" \
+	    --domain "$$NATIVE_SERVER_KEY_DOMAIN"
 
 # Database-overage end-to-end acceptance (#776). Resumable: exit 75 means real time must pass, run it again.
 native-overage-acceptance: native-vm-manifest native-smtp-manifest

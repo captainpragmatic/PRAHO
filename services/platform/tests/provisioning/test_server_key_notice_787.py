@@ -403,3 +403,60 @@ class CauseCallersTests(SftpCase):
             ],
             passing,
         )
+
+
+def _native_check() -> Any:
+    """The native acceptance's read-only server-key check (#787 commit 11b), loaded as the operator runs it."""
+    import importlib.util  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    path = Path(__file__).resolve().parents[4] / "tests/virtualmin_lab/native/server_key_notice_check.py"
+    spec = importlib.util.spec_from_file_location("server_key_notice_check_in_platform", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class NativeCheckTests(NoticeCase):
+    """The check reads what the section shows and the email as stored (sealed), never a raw column."""
+
+    def test_it_passes_on_a_sent_notice_whose_sealed_email_carries_the_key(self) -> None:
+        check = _native_check()
+        self.move(self.target)
+        self.dispatch()
+        self.assertNotIn(fingerprint(KEY), EmailLog.objects.get(template_key="site_moved_server_key").body_text)
+        with patch.object(check, "scan", return_value=fingerprint(KEY)) as scan:
+            result = check.evidence(self.account.domain)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["file_access"], fingerprint(KEY))
+        scan.assert_called_once_with(result["host"])
+        with patch.object(check, "scan", return_value=fingerprint(OTHER_KEY)):
+            self.assertTrue(check.evidence(self.account.domain)["problems"])
+
+    def test_it_refuses_when_the_section_would_show_no_key(self) -> None:
+        check = _native_check()
+        self.move(self.target)
+        self.dispatch()
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
+        with (
+            patch.object(check, "scan", return_value=fingerprint(KEY)),
+            self.assertRaisesMessage(ValueError, "File access"),
+        ):
+            check.evidence(self.account.domain)
+
+
+class NativeCheckEvidenceTests(NoticeCase):
+    def test_a_failed_email_is_refused_and_the_evidence_names_the_email(self) -> None:
+        check = _native_check()
+        self.move(self.target)
+        self.dispatch()
+        log = EmailLog.objects.get(template_key="site_moved_server_key")
+        with patch.object(check, "scan", return_value=fingerprint(KEY)):
+            result = check.evidence(self.account.domain)
+        self.assertEqual((result["email"], result["email_status"]), (str(log.pk), "sent"))
+        EmailLog.objects.filter(pk=log.pk).update(status="failed")
+        with patch.object(check, "scan", return_value=fingerprint(KEY)), self.assertRaisesMessage(ValueError, "failed"):
+            check.evidence(self.account.domain)
