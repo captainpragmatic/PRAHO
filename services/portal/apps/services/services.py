@@ -419,19 +419,25 @@ class ServicesAPIClient(PlatformAPIClient):
             # Not raising keeps the page up; the marker is what stops it lying about the numbers.
             return _unavailable_usage(period)
 
-    def get_services_summary(self, customer_id: int, user_id: int) -> dict[str, Any]:
+    def get_services_summary(
+        self, customer_id: int, user_id: int, *, exclude_service_id: int | None = None
+    ) -> dict[str, Any]:
         """
         Get services summary statistics for customer dashboard.
 
         Args:
             customer_id: Customer ID for statistics
             user_id: User ID for HMAC authentication
+            exclude_service_id: leave this service's suspension and warnings out of the banner counts: the
+                service page shows them itself (#787). Platform refuses a service that isn't the customer's.
 
         Returns:
             Dict containing service counts by status and type
         """
         try:
-            data = {"customer_id": customer_id, "user_id": user_id}
+            data: dict[str, Any] = {"customer_id": customer_id, "user_id": user_id}
+            if exclude_service_id is not None:
+                data["exclude_service_id"] = exclude_service_id
             response = self._make_request("POST", "/services/summary/", user_id=user_id, data=data, idempotent=True)
 
             # Extract summary data from nested response structure

@@ -72,7 +72,8 @@ class _AccountHealthRequest(HttpRequest):
     """Typed request-local presentation state, shared by the partial and context processor."""
 
     maintenance_unavailable: bool
-    _account_health_identity: tuple[object, object]
+    account_health_exclude_service: int | None
+    _account_health_identity: tuple[object, object, object]
     _account_health_banner: AccountHealthBanner | None
 
 
@@ -290,6 +291,66 @@ def blend_banner(conditions: list[AccountCondition]) -> AccountHealthBanner | No
     )
 
 
+@dataclass(frozen=True)
+class _Summaries:
+    """The three summaries and which reads succeeded. A read that failed gives its empty shape."""
+
+    invoice: dict[str, Any]
+    services: dict[str, Any]
+    tickets: dict[str, Any]
+    invoice_ok: bool
+    services_ok: bool
+    tickets_ok: bool  # an account with no tickets reads exactly like a failed read: unknown, not failed
+
+
+def _read_summaries(
+    customer_id: int, user_id: int, *, exclude_service_id: int | None = None, billing: bool = True
+) -> _Summaries:
+    """Read the summaries; `billing=False` skips the invoice read, which Platform refuses to non-billing roles."""
+    invoice_summary: dict[str, Any] = {}
+    services_summary: dict[str, Any] = {}
+    tickets_summary: dict[str, Any] = {}
+    invoice_ok = services_ok = tickets_ok = True
+
+    if billing:
+        invoice_service = InvoiceViewService()
+        try:
+            invoice_summary = invoice_service.get_invoice_summary(
+                customer_id, user_id, exclude_service_id=exclude_service_id
+            )
+        except (PlatformAPIError, Exception) as e:
+            logger.warning("⚠️ [AccountHealth] Failed to fetch invoice summary: %s", e)
+            invoice_ok = False
+        else:
+            # The underlying client swallows non-rate-limit errors and returns the
+            # empty fallback. Comparing against the canonical empty shape lets us
+            # detect that swallowed failure here so we don't cache zeros.
+            if invoice_summary == invoice_service._empty_summary():
+                invoice_ok = False
+
+    try:
+        services_summary = ServicesAPIClient().get_services_summary(
+            customer_id, user_id, exclude_service_id=exclude_service_id
+        )
+    except (PlatformAPIError, Exception) as e:
+        logger.warning("⚠️ [AccountHealth] Failed to fetch services summary: %s", e)
+        services_ok = False
+    else:
+        if services_summary == _empty_services_summary():
+            services_ok = False
+
+    try:
+        tickets_summary = TicketsAPIClient().get_tickets_summary(customer_id, user_id)
+    except (PlatformAPIError, Exception) as e:
+        logger.warning("⚠️ [AccountHealth] Failed to fetch tickets summary: %s", e)
+        tickets_ok = False
+    else:
+        if tickets_summary == _empty_tickets_summary():
+            tickets_ok = False
+
+    return _Summaries(invoice_summary, services_summary, tickets_summary, invoice_ok, services_ok, tickets_ok)
+
+
 def _fetch_summaries(
     customer_id: int,
     user_id: int,
@@ -304,43 +365,8 @@ def _fetch_summaries(
     suspended / waiting banners for ACCOUNT_HEALTH_CACHE_TTL (300s)
     even after the platform recovers (PR #164 review finding H2b).
     """
-    invoice_summary: dict[str, Any] = {}
-    services_summary: dict[str, Any] = {}
-    tickets_summary: dict[str, Any] = {}
-    all_succeeded = True
-
-    invoice_service = InvoiceViewService()
-    try:
-        invoice_summary = invoice_service.get_invoice_summary(customer_id, user_id)
-    except (PlatformAPIError, Exception) as e:
-        logger.warning("⚠️ [AccountHealth] Failed to fetch invoice summary: %s", e)
-        all_succeeded = False
-    else:
-        # The underlying client swallows non-rate-limit errors and returns the
-        # empty fallback. Comparing against the canonical empty shape lets us
-        # detect that swallowed failure here so we don't cache zeros.
-        if invoice_summary == invoice_service._empty_summary():
-            all_succeeded = False
-
-    try:
-        services_summary = ServicesAPIClient().get_services_summary(customer_id, user_id)
-    except (PlatformAPIError, Exception) as e:
-        logger.warning("⚠️ [AccountHealth] Failed to fetch services summary: %s", e)
-        all_succeeded = False
-    else:
-        if services_summary == _empty_services_summary():
-            all_succeeded = False
-
-    try:
-        tickets_summary = TicketsAPIClient().get_tickets_summary(customer_id, user_id)
-    except (PlatformAPIError, Exception) as e:
-        logger.warning("⚠️ [AccountHealth] Failed to fetch tickets summary: %s", e)
-        all_succeeded = False
-    else:
-        if tickets_summary == _empty_tickets_summary():
-            all_succeeded = False
-
-    return invoice_summary, services_summary, tickets_summary, all_succeeded
+    read = _read_summaries(customer_id, user_id)
+    return read.invoice, read.services, read.tickets, read.invoice_ok and read.services_ok and read.tickets_ok
 
 
 def remember_account_health(
@@ -367,13 +393,69 @@ def cached_account_health(session: Any, customer_id: object) -> dict[str, Any] |
         return None
     if time.time() - session.get("account_health_fetched_at", 0) > ACCOUNT_HEALTH_CACHE_TTL:
         return None
-    services = cached.get("services", {})
+    return cached if _warning_counts_current(cached.get("services", {})) else None
+
+
+def _warning_counts_current(services: object) -> bool:
+    """False once the services summary's hosting warning counts have passed their own deadline."""
     deadline = services.get("hosting_warning_counts_valid_until") if isinstance(services, dict) else None
     if isinstance(deadline, str):
         expires_at = parse_datetime(deadline)
         if expires_at is None or timezone.is_naive(expires_at) or expires_at <= timezone.now():
-            return None
-    return cached
+            return False
+    return True
+
+
+def account_health_exclusion(request: HttpRequest) -> int | None:
+    """The service whose own conditions this request's banner leaves out (#787): set by its page or its poll."""
+    service_id = getattr(request, "account_health_exclude_service", None)
+    return service_id if isinstance(service_id, int) and not isinstance(service_id, bool) else None
+
+
+def _excluding_cache_key(customer_id: object, user_id: object, service_id: int, billing: bool) -> str:
+    # The billing access is part of the key: a member who loses it never reads the invoice counts cached before.
+    return f"account-health:excluding:{customer_id}:{user_id}:{service_id}:{'billing' if billing else 'service'}"
+
+
+def _summaries_excluding(
+    customer_id: int, user_id: int, service_id: int, *, billing: bool
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
+    """The summaries without the service page's own conditions (#787), or None when they can't be had.
+
+    Kept apart from the account-wide session entry, so the dashboard never shows the trimmed banner, and
+    in the cache rather than the session, so a poll never writes the session. A member without billing
+    access gets no invoice read (Platform refuses it to them). A failed or refused excluded read (Platform
+    answers 404 for a service that isn't the customer's) gives None: the caller then shows the
+    account-wide banner, repeating a condition rather than hiding one. The tickets read is not part of
+    the exclusion, and an account with no tickets reads like a failed read, so it only decides caching.
+    """
+    key = _excluding_cache_key(customer_id, user_id, service_id, billing)
+    cached = cache.get(key)
+    if isinstance(cached, dict) and _warning_counts_current(cached.get("services", {})):
+        return cached.get("invoice", {}), cached.get("services", {}), cached.get("tickets", {})
+    read = _read_summaries(customer_id, user_id, exclude_service_id=service_id, billing=billing)
+    if not (read.services_ok and read.invoice_ok):
+        return None
+    if read.tickets_ok:
+        cache.set(
+            key, {"invoice": read.invoice, "services": read.services, "tickets": read.tickets}, ACCOUNT_HEALTH_CACHE_TTL
+        )
+    return read.invoice, read.services, read.tickets
+
+
+def _billing_visible(request: HttpRequest, customer_id: object) -> bool:
+    """Whether the member may see billing: Platform's invoice summary answers only BILLING_ROLES."""
+    from apps.common.decorators import BILLING_ROLES, _get_user_role_for_customer  # noqa: PLC0415  # import cycle
+
+    return _get_user_role_for_customer(request, str(customer_id)) in BILLING_ROLES
+
+
+def _without_service_maintenance(summary: MaintenanceSummary | None, service_id: int) -> MaintenanceSummary | None:
+    """Maintenance windows affecting only the excluded service leave the banner: its page shows them."""
+    if summary is None:
+        return None
+    windows = [window for window in summary["windows"] if list(window.get("service_ids") or []) != [service_id]]
+    return {**summary, "windows": windows}
 
 
 def _build_account_health(request: HttpRequest) -> AccountHealthBanner | None:
@@ -397,8 +479,16 @@ def _build_account_health(request: HttpRequest) -> AccountHealthBanner | None:
     if not customer_id or not user_id:
         return None
 
-    cached = cached_account_health(request.session, customer_id)
-    if cached is not None:
+    exclude = account_health_exclusion(request)
+    excluded = (
+        _summaries_excluding(int(customer_id), int(user_id), exclude, billing=_billing_visible(request, customer_id))
+        if exclude is not None
+        else None
+    )
+    cached = cached_account_health(request.session, customer_id) if excluded is None else None
+    if excluded is not None:
+        invoice_summary, services_summary, tickets_summary = excluded
+    elif cached is not None:
         invoice_summary = cached.get("invoice", {})
         services_summary = cached.get("services", {})
         tickets_summary = cached.get("tickets", {})
@@ -414,6 +504,8 @@ def _build_account_health(request: HttpRequest) -> AccountHealthBanner | None:
             remember_account_health(request.session, customer_id, invoice_summary, services_summary, tickets_summary)
 
     maintenance = _current_maintenance(request, int(customer_id), int(user_id))
+    if excluded is not None and exclude is not None:
+        maintenance = _without_service_maintenance(maintenance, exclude)
     conditions = evaluate_conditions(
         invoice_summary,
         services_summary,
@@ -457,7 +549,11 @@ def _current_maintenance(request: HttpRequest, customer_id: int, user_id: int) -
 
 def get_account_health(request: HttpRequest) -> AccountHealthBanner | None:
     """Share one snapshot between the view and its context processor, never between polls."""
-    identity = (getattr(request, "customer_id", None), request.session.get("user_id"))
+    identity = (
+        getattr(request, "customer_id", None),
+        request.session.get("user_id"),
+        account_health_exclusion(request),
+    )
     if getattr(request, "_account_health_identity", None) == identity:
         return cast(AccountHealthBanner | None, getattr(request, "_account_health_banner", None))
     banner = _build_account_health(request)

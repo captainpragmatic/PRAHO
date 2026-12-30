@@ -1,5 +1,6 @@
-"""The full service name remains readable on a mobile service detail page."""
+"""The service page stays readable on a phone: its full title, its sections in order, the usage swap (#787)."""
 
+import re
 from collections.abc import Callable
 from typing import TypedDict
 
@@ -32,12 +33,15 @@ def test_service_detail_shows_the_full_name_on_mobile(
         assert response is not None and response.status == 200
         heading = page.locator("#main-content h1")
         expect(heading).to_be_visible()
-        expect(heading).to_have_text(owner["service_name"])
+        # #787: the page title is the site's primary domain, the service name its fallback.
+        expect(heading).to_have_text(
+            re.compile(r"^request-[a-z0-9]+\.example$|^" + re.escape(owner["service_name"]) + "$")
+        )
         expect(heading).to_have_js_property("scrollWidth", heading.evaluate("el => el.clientWidth"))
         assert heading.evaluate("el => el.getBoundingClientRect().right <= window.innerWidth")
 
-        page.get_by_role("tab", name="Usage & Performance", exact=True).click()
-        usage = page.locator("#service-panel-usage")
+        page.locator('[data-testid="usage-details"] summary').click()
+        usage = page.locator("#service-usage-content")
         expect(usage).to_be_visible()
         period = page.get_by_role("combobox", name="Usage history period", exact=True)
         expect(period).to_be_visible()
@@ -54,8 +58,17 @@ def test_service_detail_shows_the_full_name_on_mobile(
         expect(page.locator("[data-before-usage-refresh]")).to_have_count(0)
         expect(period).to_have_value("90d")
         expect(page.locator("#service-usage-content")).to_contain_text("No disk usage history is available yet.")
-        page.get_by_role("tab", name="Billing", exact=True).click()
-        expect(page.locator("#service-panel-billing")).to_be_visible()
-        expect(usage).to_be_hidden()
-        page.get_by_role("tab", name="Overview", exact=True).click()
-        expect(page.locator("#service-panel-overview")).to_be_visible()
+        # The sections reflow into one column on a phone, in the issue's order, inside the viewport.
+        tops = [
+            page.locator(selector).evaluate("el => el.getBoundingClientRect().top + window.scrollY")
+            for selector in ('[data-testid="service-header"]', "#website", "#billing", "#plan")
+        ]
+        assert tops == sorted(tops), tops
+        for selector in ("#website", "#billing", "#plan"):
+            assert page.locator(selector).evaluate("el => el.getBoundingClientRect().right <= window.innerWidth")
+        # The Manage menu opens inside the screen on a phone, whichever row its button wraps to.
+        page.locator('[data-testid="service-manage"] summary').click()
+        menu = page.locator('[data-testid="service-manage-menu"]')
+        expect(menu).to_be_visible()
+        left, right = menu.evaluate("el => [el.getBoundingClientRect().left, el.getBoundingClientRect().right]")
+        assert left >= 0 and right <= page.evaluate("window.innerWidth"), (left, right)

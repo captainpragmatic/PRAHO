@@ -44,9 +44,18 @@ class HostingWarningApiTests(WarningFixture, HMACTestMixin, TestCase):
                 summary = self.summary()
                 self.assertEqual(summary.get("hosting_warning_counts"), {"critical": 0, "warning": 0})
 
-    def summary(self):
+    def test_the_service_pages_own_warning_leaves_the_banner_counts_and_their_deadline(self) -> None:
+        self.publish(0, bandwidth_bytes=1024**3, owner_start_known=False)
+        self.assertEqual(self.summary().get("hosting_warning_counts"), {"critical": 1, "warning": 0})
+        excluded = self.summary(exclude_service_id=self.service.pk)
+        self.assertEqual(excluded.get("hosting_warning_counts"), {"critical": 0, "warning": 0})
+        self.assertIsNone(excluded.get("hosting_warning_counts_valid_until"))
+
+    def summary(self, **extra):
         user, _ = User.objects.get_or_create(email="warning-dashboard@example.test")
         CustomerMembership.objects.get_or_create(user=user, customer=self.customer, role="owner", is_active=True)
-        response = self.portal_post("/api/services/summary/", {"customer_id": self.customer.pk, "user_id": user.pk})
+        response = self.portal_post(
+            "/api/services/summary/", {"customer_id": self.customer.pk, "user_id": user.pk, **extra}
+        )
         self.assertEqual(response.status_code, 200)
         return response.json()["data"]["summary"]

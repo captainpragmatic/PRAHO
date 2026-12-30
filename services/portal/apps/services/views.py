@@ -30,6 +30,7 @@ from apps.common.rate_limit_feedback import (
     render_platform_unavailable,
 )
 
+from . import service_page
 from .maintenance import maintenance_presentation, maintenance_receipt
 from .services import PlatformAPIError, services_api
 
@@ -308,7 +309,7 @@ def service_search_api(request: HttpRequest) -> HttpResponse:
 
 def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
     """
-    Customer service detail view - shows service info, usage, and management options.
+    The customer's service page (#787): one short scroll, every fact in one place, no tabs.
     Only accessible by service owner (customer).
     """
     # Check authentication via Django session
@@ -317,26 +318,35 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
         return redirect("/login/")
 
     try:
-        # Get service details
         service = services_api.get_service_detail(customer_id, user_id, service_id)
-
-        # Get service usage statistics
         usage = services_api.get_service_usage(customer_id, user_id, service_id, period="30d")
-
-        # Get associated domains
-        domains = services_api.get_service_domains(customer_id, user_id, service_id)
         role = _get_user_role_for_customer(request, str(customer_id))
-
+        display = get_request_localisation(request)
+        # The service's domain rows come with the detail (Platform's `domains`): no separate call.
+        domains = service_page.domain_rows(service.get("domains"), display)
+        can_change_plan = (
+            role in {"owner", "billing"}
+            and service.get("status") == "active"
+            and service.get("plan_changes_enabled") is True
+        )
         context = {
             "service": service,
             "service_id": service_id,  # Add service_id explicitly for URL reversing
             "usage": usage,
             "domains": domains,
+            "page_title": service_page.page_title(service, domains, service_id),
+            "plan_title": service_page.plan_title(service),
+            "meter_conditions": service_page.current_conditions(service),
+            "primary_domain": service_page.primary_domain(domains),
+            "site_reachable": service_page.site_reachable(domains),
+            "setting_up": service.get("status") in service_page.SETTING_UP,
+            "attention": service_page.attention_rows(
+                service, domains, service_id=service_id, can_pay=role in {"owner", "billing"}, display=display
+            ),
             "can_manage": service.get("status") in {"active", "suspended"} and role in {"owner", "billing", "tech"},
             "can_manage_dns": role in {"owner", "tech"},
-            "can_change_plan": role in {"owner", "billing"}
-            and service.get("status") == "active"
-            and service.get("plan_changes_enabled") is True,
+            "can_view_billing": role in {"owner", "billing"},
+            "can_change_plan": can_change_plan,
             "can_review_plan_change": role in {"owner", "billing"} and bool(service.get("plan_change")),
             "usage_period": "30d",
             "usage_history_period_options": [
@@ -346,6 +356,9 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
             ],
             **_service_maintenance_context(request, customer_id, user_id, service_id),
         }
+        # The account banner leaves out what this page's attention region shows (#787); Platform has just
+        # confirmed the service is this customer's.
+        request.account_health_exclude_service = service_id  # read by account health
 
         logger.info(f"✅ [Services View] Loaded service {service_id} details for customer {customer_id}")
 

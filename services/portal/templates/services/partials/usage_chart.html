@@ -9,7 +9,7 @@
       <p class="text-slate-400">{% trans "Unable to load usage data" %}</p>
     </div>
   {% else %}
-    {% include "services/partials/usage_resources.html" with current=usage.current_usage disk_limit=usage.current_usage.disk_limit_gb bandwidth_limit=usage.current_usage.bandwidth_limit_gb email_limit=usage.current_usage.email_accounts_limit databases_limit=usage.current_usage.databases_limit usage_grid="sm:grid-cols-2 lg:grid-cols-4" compact=False %}
+    {% include "services/partials/usage_resources.html" with current=usage.current_usage disk_limit=usage.current_usage.disk_limit_gb bandwidth_limit=usage.current_usage.bandwidth_limit_gb databases_limit=usage.current_usage.databases_limit usage_grid="sm:grid-cols-3" compact=False %}
     {% if usage.alerts %}
       <div class="space-y-2">
         {% for alert in usage.alerts %}

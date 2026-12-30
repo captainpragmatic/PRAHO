@@ -9,6 +9,8 @@ from django.views.decorators.vary import vary_on_cookie
 from apps.common.account_health import get_account_health
 from apps.services.views import _get_session_identity
 
+MAX_ID_DIGITS = 18  # ASCII digits in a bigint's range: str.isdigit() alone also accepts "²", which int() refuses
+
 
 @never_cache
 @vary_on_cookie
@@ -22,6 +24,11 @@ def account_status_banner_partial(request: HttpRequest) -> HttpResponse:
                 status=401, headers={"HX-Redirect": "/login/"}, content_type="text/plain; charset=utf-8"
             )
         return redirect("/login/")
+    # The service page's poll names its service, so the banner keeps leaving that service's conditions out
+    # (#787). Only a plain id is taken; Platform checks it is the customer's own service.
+    exclude = request.GET.get("exclude_service", "")
+    if exclude.isascii() and exclude.isdigit() and len(exclude) <= MAX_ID_DIGITS:
+        request.account_health_exclude_service = int(exclude)  # type: ignore[attr-defined]  # read by get_account_health
     return render(
         request,
         "components/account_status_content.html",

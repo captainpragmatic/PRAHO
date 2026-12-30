@@ -254,6 +254,29 @@ def customer_service_domains_api(request: HttpRequest, customer: Customer, servi
         return Response({"success": False, "error": _("Unable to fetch service domains")}, status=500)
 
 
+MAX_ID_DIGITS = 18  # a positive bigint has at most 19 digits; 18 keeps every value in range
+
+
+def summary_excluded_service(request: HttpRequest, customer: Customer) -> Service | Response | None:
+    """The service a summary leaves out (#787), or the refusal: 400 when malformed, 404 when not this customer's.
+
+    The service page shows its own suspension, warnings and overdue invoices in its attention region, so the
+    account banner beside it asks the summaries to leave that service's conditions out. Only the customer's
+    own service can be named; any other id gets the same 404 a missing one does.
+    """
+    raw = request.data.get("exclude_service_id") if hasattr(request, "data") else None
+    if raw is None:
+        return None
+    text = str(raw) if isinstance(raw, int | str) and not isinstance(raw, bool) else ""
+    # ASCII digits only, and short: str.isdigit() also accepts "²", which int() refuses.
+    if not (text.isascii() and text.isdigit() and len(text) <= MAX_ID_DIGITS):
+        return Response({"success": False, "error": "Invalid exclude_service_id"}, status=400)
+    service = Service.objects.filter(pk=int(text), customer=customer).first()
+    if service is None:
+        return Response({"success": False, "error": "Service not found"}, status=404)
+    return service
+
+
 @api_view(["POST"])
 @authentication_classes([])  # No DRF authentication - HMAC handled by middleware + secure_auth
 @permission_classes([AllowAny])  # HMAC auth handled by secure_auth
@@ -283,11 +306,16 @@ def customer_services_summary_api(request: HttpRequest, customer: Customer) -> R
     - HMAC authentication required (customer passed by decorator)
     - No enumeration attacks possible
     """
+    excluded = summary_excluded_service(request, customer)
+    if isinstance(excluded, Response):
+        return excluded
     try:
         # Get services for the authenticated customer
         services = Service.objects.filter(customer=customer).select_related(
             "customer", "service_plan", "currency", "hosting_limits", "subscription"
         )
+        # The banner's conditions leave the excluded service out (#787); the totals still count it.
+        banner_services = services.exclude(pk=excluded.pk) if excluded is not None else services
 
         # Calculate stats
         now = timezone.now()
@@ -328,6 +356,7 @@ def customer_services_summary_api(request: HttpRequest, customer: Customer) -> R
 
         # Calculate usage statistics
         values = ServiceListSerializer(services, many=True).data
+        banner_values = [item for item in values if excluded is None or item["id"] != excluded.pk]
         warning_conditions = [
             max(
                 (
@@ -337,12 +366,12 @@ def customer_services_summary_api(request: HttpRequest, customer: Customer) -> R
                 ),
                 default=0,
             )
-            for item in values
+            for item in banner_values
             if item["status"] == "active"
         ]
         warning_month_ends = [
             item["hosting_warnings"]["bandwidth"]["period_end"]
-            for item in values
+            for item in banner_values
             if item["status"] == "active"
             and (item["hosting_warnings"]["bandwidth"]["condition"] or 0) >= WarningLevel.HIGH
             and item["hosting_warnings"]["bandwidth"]["availability"] in {"fresh", "partial", "stale"}
@@ -368,7 +397,7 @@ def customer_services_summary_api(request: HttpRequest, customer: Customer) -> R
         summary_data = {
             "total_services": stats["total"] or 0,
             "active_services": stats["active"] or 0,
-            "suspended_services": stats["suspended"] or 0,
+            "suspended_services": banner_services.filter(status="suspended").count(),
             "pending_services": stats["pending"] or 0,
             "overdue": stats["overdue"] or 0,
             "expiring_soon": stats["expiring_soon"] or 0,

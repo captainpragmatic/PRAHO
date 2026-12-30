@@ -776,6 +776,12 @@ def customer_invoice_summary_api(request: HttpRequest, customer: Customer) -> Re
 
     Used for customer dashboard billing widget.
     """
+    from apps.api.services.serializers import overdue_invoices_only_for  # noqa: PLC0415  # ADR-0007
+    from apps.api.services.views import summary_excluded_service  # noqa: PLC0415  # ADR-0007
+
+    excluded = summary_excluded_service(request, customer)
+    if isinstance(excluded, Response):
+        return excluded
     try:
         # Build summary data for the authenticated customer
         # Deliberately NOT filtered on number: this is a financial summary, and an
@@ -783,7 +789,12 @@ def customer_invoice_summary_api(request: HttpRequest, customer: Customer) -> Re
         # document LISTINGS hide it, because it is not yet a document.
         invoices_qs = Invoice.objects.filter(customer=customer)
 
-        summary_data = {"customer": customer, "invoices_queryset": invoices_qs}
+        summary_data = {
+            "customer": customer,
+            "invoices_queryset": invoices_qs,
+            # The service page's own overdue invoices leave the banner's count (#787); nothing else changes.
+            "overdue_excluded_ids": overdue_invoices_only_for(excluded) if excluded is not None else set(),
+        }
 
         serializer = InvoiceSummarySerializer(summary_data)
 

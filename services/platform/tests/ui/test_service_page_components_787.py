@@ -116,6 +116,14 @@ class UsageMeterTests(SimpleTestCase):
         )
         self.assertIn('<time datetime="2026-07-01T14:00:00+00:00">14:00</time>', page)
 
+    def test_readings_are_written_without_trailing_zeros_in_the_locales_form(self) -> None:
+        from django.utils import translation  # noqa: PLC0415
+
+        self.assertIn("0.12 of 10 GB", self._meter(used=0.12, limit=10.0))
+        self.assertIn("7.1 of 10 GB", self._meter(used=7.10, limit=10))
+        with translation.override("ro"):
+            self.assertIn("0,12 din 10 GB", self._meter(used=0.12, limit=10.0))
+
 
 class DetailListTests(SimpleTestCase):
     def test_rows_render_label_value_and_a_copy_action_only_where_asked(self) -> None:

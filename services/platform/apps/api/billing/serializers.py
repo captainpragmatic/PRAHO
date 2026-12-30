@@ -257,7 +257,9 @@ class InvoiceSummarySerializer(serializers.Serializer):
         total_invoices = invoices_qs.count()
         draft_invoices = invoices_qs.filter(status="draft").count()
         issued_invoices = invoices_qs.filter(status="issued").count()
-        overdue_invoices = invoices_qs.filter(status="overdue").count()
+        overdue_invoices = (
+            invoices_qs.filter(status="overdue").exclude(pk__in=instance.get("overdue_excluded_ids", ())).count()
+        )
         paid_invoices = invoices_qs.filter(status="paid").count()
 
         # The document owns its currency; partial cash and gift payments reduce its

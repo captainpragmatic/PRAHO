@@ -124,6 +124,33 @@ def _overdue_invoices(service: Service, subscription: Subscription | None) -> li
     return documents
 
 
+def overdue_invoices_only_for(service: Service) -> set[int]:
+    """The overdue invoices the service page shows that bill this service and nothing else (#787).
+
+    The page's attention region shows each overdue invoice linked to the service (`_overdue_invoices`). The
+    account banner leaves out only those whose every line is this service's: a line naming the service, or
+    a line naming none on the post-paid usage invoice of this service's own subscription. An invoice that
+    also bills another service, or carries an unattributed line, stays in the banner.
+    """
+    subscription = _subscription_of(service)
+    belongs = Q(lines__service=service)
+    if subscription is not None:
+        belongs |= Q(usage_billing_cycles__subscription=subscription)
+    candidates = Invoice.objects.filter(belongs, customer_id=service.customer_id, status="overdue").distinct()
+    only: set[int] = set()
+    for invoice in candidates.prefetch_related("lines", "usage_billing_cycles"):
+        usage_subscriptions = {cycle.subscription_id for cycle in invoice.usage_billing_cycles.all()}
+        own_usage = subscription is not None and usage_subscriptions == {subscription.pk}
+        if usage_subscriptions and not own_usage:
+            continue
+        only_this = all(
+            line.service_id == service.pk or (line.service_id is None and own_usage) for line in invoice.lines.all()
+        )
+        if only_this and invoice.get_remaining_amount() > 0:  # the page shows only what is still owed
+            only.add(invoice.pk)
+    return only
+
+
 def _unpaid_renewal_proformas(subscription: Subscription) -> list[dict[str, object]]:
     """The renewal proformas a grace period waits on: the subscription's prepared or past-due cycles' unpaid ones.
 

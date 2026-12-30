@@ -71,14 +71,19 @@ class ServiceAPIContracts(SimpleTestCase):
         with patch.object(api, "_make_request", return_value={"success": True, "data": {"service": service}}):
             detail = api.get_service_detail(101, 7, 55)
         self.assertEqual(detail["created_at"], datetime(2026, 9, 18, tzinfo=UTC))
+        # #787: the page shows the renewal date (the paid period's end), not next_billing_date, and the
+        # service's start date in its footer; the list keeps next_billing_date.
+        detail["renews_on"] = "2026-10-18"
         with override("en"):
             html = render_to_string("services/service_detail.html", {"service": detail, "service_id": 55})
             table = render_to_string("services/partials/services_table.html", {"services": [detail]})
-        self.assertIn("Sep 19, 2026", html)
+        renews = html[html.index('data-testid="service-renews-on"') :]
+        self.assertRegex(renews[: renews.index("</dd>")], r"18\D+10\D+2026|Oct 18, 2026")
         self.assertIn("Sep 19, 2026", table)
-        self.assertIn("0 days", html)
+        footer = html[html.index('data-testid="service-footer"') :]
+        self.assertRegex(footer, r"18\D+09\D+2026|Sep 18, 2026")
         self.assertNotIn("Calculating...", html)
-        detail["next_billing_date"] = None
+        detail["renews_on"] = None
         html = render_to_string("services/service_detail.html", {"service": detail, "service_id": 55})
         self.assertIn("Not scheduled", html)
         self.assertNotIn("Calculating...", html)

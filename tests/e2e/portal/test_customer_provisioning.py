@@ -22,7 +22,7 @@ def _no_management(page: Page) -> None:
 def test_customer_can_view_own_services_but_not_manage(monitored_customer_page: Page, e2e_baseline) -> None:
     page = monitored_customer_page
     page.goto(f"{BASE_URL}/services/{e2e_baseline['customers'][0]['service_id']}/")
-    expect(page.locator("#main-content h1")).to_contain_text("E2E Hosting 1-01")
+    expect(page.locator("#main-content h1")).to_contain_text("hosting-1-01.example")  # titled by its domain (#787)
     _no_management(page)
 
 
@@ -76,5 +76,5 @@ def test_customer_provisioning_security_mobile_compatibility(monitored_customer_
     page = monitored_customer_page
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(f"{BASE_URL}/services/{e2e_baseline['customers'][0]['service_id']}/")
-    expect(page.locator("#main-content h1")).to_contain_text("E2E Hosting 1-01")
+    expect(page.locator("#main-content h1")).to_contain_text("hosting-1-01.example")  # titled by its domain (#787)
     _no_management(page)

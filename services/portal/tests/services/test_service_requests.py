@@ -160,22 +160,24 @@ class ServiceRequestViewTests(SimpleTestCase):
         return service_request_action(request, service_id=55), request
 
     def test_detail_lists_domains_from_the_signed_platform_response(self) -> None:
-        domains = [{"name": "blog.wp8-example.com", "status": "active", "domain_type": "subdomain"}]
-        self.api.get_service_domains.side_effect = ServicesAPIClient().get_service_domains
+        # The domain rows come with the signed service detail (#787): the page makes no separate domains call.
+        domains = [{"name": "blog.wp8-example.com", "domain_type": "subdomain", "is_primary": False, "dns": "unknown"}]
+        service = {**self.api.get_service_detail.return_value, "domains": domains}
+        self.api.get_service_detail.side_effect = ServicesAPIClient().get_service_detail
         with patch.object(
-            ServicesAPIClient, "_make_request", return_value={"success": True, "data": {"domains": domains}}
+            ServicesAPIClient, "_make_request", return_value={"success": True, "data": {"service": service}}
         ) as send:
             response = service_detail(self._request(), service_id=55)
 
-        self.assertContains(response, "blog.wp8-example.com")
-        self.assertContains(response, "Associated Domains")
+        self.assertContains(response, 'data-domain="blog.wp8-example.com"')
         send.assert_called_once_with(
             "POST",
-            "/services/55/domains/",
+            "/services/55/",
             user_id=7,
             data={"customer_id": 101, "user_id": 7},
             idempotent=True,
         )
+        self.api.get_service_domains.assert_not_called()
 
     def test_get_keeps_same_submission_id_until_a_request_is_accepted(self) -> None:
         first, _ = self._open_form()

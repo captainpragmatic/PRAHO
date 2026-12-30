@@ -1,5 +1,6 @@
 {% load i18n ui_components formatting %}
-<div class="grid grid-cols-1 {{ usage_grid|default:'sm:grid-cols-2 lg:grid-cols-4' }} gap-4">
+{# No email row (#787): nodes are web-only (#768), so an email limit would advertise something that cannot be used. #}
+<div class="grid grid-cols-1 {{ usage_grid|default:'sm:grid-cols-3' }} gap-4">
   <section class="{% if compact %}text-center{% else %}bg-slate-700/30 rounded-lg p-4{% endif %}" data-usage-resource="disk">
     <h4 class="text-xs font-medium text-slate-400 uppercase tracking-wide mb-2">{% trans "Disk Usage" %}</h4>
     {% if current.disk_usage_gb is not None %}
@@ -39,21 +40,6 @@
       <p class="text-sm text-slate-400">{% trans "Not available" %}</p>
     {% endif %}
     {% include "services/partials/usage_timestamp.html" with as_of=current.bandwidth_as_of state=current.bandwidth_state age_hours=current.bandwidth_age_hours %}
-  </section>
-
-  <section class="{% if compact %}text-center{% else %}bg-slate-700/30 rounded-lg p-4{% endif %}" data-usage-resource="email">
-    <h4 class="text-xs font-medium text-slate-400 uppercase tracking-wide mb-2">{% trans "Email Accounts" %}</h4>
-    {% if current.email_accounts_used is not None %}
-      <div class="text-2xl font-bold text-purple-400 mb-1">{{ current.email_accounts_used }}</div> {# tmpl-allow TMPL005: nullable resource metric value #}
-      {% if email_limit %}
-        <div class="text-xs text-slate-400">{% trans "of" %} {{ email_limit }} {% trans "emails" %}</div>
-        <div class="w-full bg-slate-600 rounded-full h-2 mt-2">
-          <div class="bg-purple-500 h-2 rounded-full w-0" data-width-pct="{% widthratio current.email_accounts_used email_limit 100 %}"></div> {# tmpl-allow TMPL005: nullable usage progress bar #}
-        </div>
-      {% endif %}
-    {% else %}
-      <p class="text-sm text-slate-400">{% trans "Not available" %}</p>
-    {% endif %}
   </section>
 
   <section class="{% if compact %}text-center{% else %}bg-slate-700/30 rounded-lg p-4{% endif %}" data-usage-resource="databases">

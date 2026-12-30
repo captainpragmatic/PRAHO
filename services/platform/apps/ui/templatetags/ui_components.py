@@ -20,6 +20,7 @@ from django.conf import settings
 from django.forms import BoundField, CheckboxInput, PasswordInput, Select, Textarea
 from django.template.base import FilterExpression
 from django.template.base import token_kwargs as django_token_kwargs
+from django.utils.formats import number_format
 from django.utils.html import format_html, format_html_join
 from django.utils.translation import gettext_lazy as _
 
@@ -1291,6 +1292,16 @@ def _reading(value: object) -> float | None:
     return float(value)
 
 
+def _meter_number(value: float | None) -> str:
+    """A reading as people write it: at most two decimals, no trailing zeros ("10", "7.1"), in the locale's form."""
+    if value is None:
+        return ""
+    number = Decimal(str(round(value, 2))).normalize()
+    if number == number.to_integral():
+        number = number.quantize(Decimal(1))
+    return number_format(number, use_l10n=True)
+
+
 @register.inclusion_tag("components/usage_meter.html", takes_context=True)
 def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
     context: template.Context,
@@ -1332,8 +1343,8 @@ def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
     return {
         "request": context.get("request"),
         "label": label,
-        "used": used,
-        "limit": limit,
+        "used": _meter_number(reading),
+        "limit": _meter_number(allowance),
         "unit": unit,
         "known": known,
         "limit_kind": limit_kind,

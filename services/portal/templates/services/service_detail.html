@@ -1,709 +1,191 @@
 {% extends "base.html" %}
 {% load localisation_tags i18n ui_components formatting %}
 
-{% block title %}{{ service.service_name }} - {% trans "Service Details" %} - {{ company.brand_name }}{% endblock %}
+{% block title %}{{ page_title }} - {% trans "Service Details" %} - {{ company.brand_name }}{% endblock %}
 
 {% block content %}
-<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-  <!-- Hero Section -->
-  <div class="mb-8">
-    <!-- Back Button -->
-    <div class="mb-4">
-      <a href="{% url 'services:list' %}"
-         class="inline-flex items-center text-slate-400 hover:text-white transition-colors">
-        {% icon "chevron-left" size="md" css_class="mr-2" %}
-        {% trans "Back to Services" %}
-      </a>
-    </div>
+{# The service page (#787): one short scroll, no tabs, one home per fact. #}
+{# Mobile order: header, attention, Website, Billing, Plan, footer. Cards a link opens carry a scroll margin for the fixed mobile header. #}
+<div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6" data-testid="service-page">
+  <a href="{% url 'services:list' %}" class="inline-flex min-h-11 items-center text-slate-400 hover:text-white transition-colors">
+    {% icon "chevron-left" size="md" css_class="mr-2" %}{% trans "Services" %}
+  </a>
 
-    <!-- Service Header -->
-    <div class="bg-gradient-to-r from-slate-800 to-slate-900 rounded-lg p-6 border border-slate-700">
-      <div class="flex flex-col space-y-4">
-        <!-- Service Header -->
-        <div class="flex flex-col space-y-4 lg:space-y-0 lg:flex-row lg:items-start lg:justify-between">
-          <div class="flex items-center space-x-4">
-            <!-- Service Type Icon -->
-            <div class="flex-shrink-0">
-              {% if service.service_plan.plan_type == "shared_hosting" %}
-                <div class="w-16 h-16 bg-blue-600/20 rounded-lg flex items-center justify-center border border-blue-600/30"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  {% icon "globe" size="2xl" css_class="text-blue-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                </div>
-              {% elif service.service_plan.plan_type == "vps" %}
-                <div class="w-16 h-16 bg-purple-600/20 rounded-lg flex items-center justify-center border border-purple-600/30"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  {% icon "server" size="2xl" css_class="text-purple-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                </div>
-              {% elif service.service_plan.plan_type == "dedicated" %}
-                <div class="w-16 h-16 bg-red-600/20 rounded-lg flex items-center justify-center border border-red-600/30"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  {% icon "building" size="2xl" css_class="text-red-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                </div>
-              {% else %}
-                <div class="w-16 h-16 bg-slate-600/20 rounded-lg flex items-center justify-center border border-slate-600/30">
-                  {% icon "orders" size="2xl" css_class="text-slate-400" %}
-                </div>
-              {% endif %}
-            </div>
-
-            <!-- Service Info -->
-            <div class="flex-1 min-w-0">
-              <h1 class="text-2xl sm:text-3xl font-bold text-white break-words">
-                {% if service.service_name %}
-                  {{ service.service_name|cut:" [Active]"|cut:" [Suspended]"|cut:" [Pending]" }}
-                {% else %}
-                  {% trans "Service" %} #{{ service_id }}
-                {% endif %}
-              </h1>
-
-              <div class="flex flex-wrap items-center gap-2 mt-2">
-                <!-- Service Plan -->
-                {% if service.service_plan.name %}
-                {% badge service.service_plan.name variant="primary" icon="orders" size="lg" rounded="full" %}
-                {% endif %}
-
-                <!-- Status Badge -->
-                {% badge service.status|status_label variant=service.status|status_variant icon=service.status|status_icon %}
-
-                <!-- Service Type Badge -->
-                {% if service.service_plan.plan_type_display %}
-                {# tmpl-allow TMPL005: needs badge purple variant #}
-                <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-purple-500/20 text-purple-300 border border-purple-500/30"> {# tmpl-allow TMPL005: needs badge purple variant #}
-                  {{ service.service_plan.plan_type_display }}
-                </span>
-                {% endif %}
-              </div>
-
-              <!-- Domain Info -->
-              {% if service.domain %}
-                <div class="flex items-center mt-2 text-slate-400">
-                  {% icon "globe" size="sm" css_class="mr-2" %}
-                  <span class="text-sm">{{ service.domain }}</span>
-                </div>
-              {% endif %}
-            </div>
-          </div>
-
-          <!-- Quick Actions -->
-          <div class="flex flex-col sm:flex-row sm:flex-wrap gap-2 mt-4 lg:mt-0 lg:ml-6">
+  {# Header: the site's name, the plan and the hosting status, and the two actions. #}
+  <header class="rounded-lg border border-slate-700 bg-slate-800 p-4 sm:p-6" data-testid="service-header">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <div class="min-w-0">
+        <h1 class="text-2xl font-semibold text-white break-words">{{ page_title }}</h1>
+        <p class="mt-2 flex flex-wrap items-center gap-2 text-sm text-slate-300">
+          {% if service.service_plan.name %}<span>{{ service.service_plan.name }}</span><span aria-hidden="true">·</span>{% endif %}
+          {% with base=service.status|status_variant %}{% with variant="soft-"|add:base %}{% badge service.status|status_label variant=variant %}{% endwith %}{% endwith %}
+          {% if service.ends_on %}<span aria-hidden="true">·</span><span data-testid="service-ends-on">{% trans "Ends on" %} {% localised_date service.ends_on "date" %}</span>{% endif %}
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        {% if site_reachable %}
+          {% trans "Visit site" as visit_label %}
+          {% with site_url="https://"|add:primary_domain.name %}{% button visit_label href=site_url variant="secondary" icon="external-link" new_tab=True css_class="min-h-11" %}{% endwith %}
+        {% else %}
+          <span class="inline-flex min-h-11 items-center rounded-lg border border-slate-700 px-4 text-sm text-slate-400" data-testid="visit-site-disabled">
+            {% trans "Visit site" %}<span class="sr-only">: </span><span class="ml-2 text-xs">{% if primary_domain %}{% trans "(the domain isn't connected yet)" %}{% else %}{% trans "(no domain yet)" %}{% endif %}</span>
+          </span>
+        {% endif %}
+        {% if can_review_plan_change or can_change_plan or can_manage %}
+        <details class="relative" data-testid="service-manage">
+          <summary class="inline-flex min-h-11 cursor-pointer list-none items-center rounded-lg bg-slate-700 px-4 text-sm font-medium text-slate-100 hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-500">
+            {% trans "Manage" %} {% icon "chevron-down" size="sm" css_class="ml-2" %}
+          </summary>
+          <div class="absolute left-0 sm:left-auto sm:right-0 z-20 mt-2 w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-slate-700 bg-slate-800 py-1 shadow-lg" data-testid="service-manage-menu">
             {% if can_review_plan_change %}
-              {% url 'services:plan_change_detail' service_id=service_id change_id=service.plan_change.id as plan_change_url %}
-              {% trans "Review plan change" as plan_change_label %}{% button plan_change_label href=plan_change_url variant="primary" %}
+              <a href="{% url 'services:plan_change_detail' service_id=service_id change_id=service.plan_change.id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Review plan change" %}</a>
             {% elif can_change_plan %}
-              {% url 'services:change_plan' service_id=service_id as plan_change_url %}
-              {% trans "Change plan" as plan_change_label %}{% button plan_change_label href=plan_change_url variant="primary" %}
+              <a href="{% url 'services:change_plan' service_id=service_id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Change plan" %}</a>
             {% endif %}
-            <!-- Service Actions -->
             {% if can_manage %}
-            <a href="{% url 'services:request_action' service_id=service_id %}"
-               class="inline-flex items-center px-4 py-2 text-sm font-medium rounded-lg text-slate-300 bg-slate-700 hover:bg-slate-600 hover:text-white transition-colors">
-              {% icon "adjustments" size="sm" css_class="mr-2" %}
-              {% trans "Actions" %}
-            </a>
+              <a href="{% url 'services:request_action' service_id=service_id %}" class="flex min-h-11 items-center px-4 text-sm text-slate-200 hover:bg-slate-700">{% trans "Cancel or request a change" %}</a>
             {% endif %}
-
-            <!-- Contact Support — opens ticket form with service pre-linked -->
-            <a href="{% url 'tickets:create' %}?service_id={{ service_id }}"
-               class="inline-flex items-center px-4 py-2 text-sm font-medium rounded-lg text-slate-300 border border-slate-600 hover:text-white hover:border-slate-500 transition-colors">
-              {% icon "chat" size="sm" css_class="mr-2" %}
-              {% trans "Support" %}
-            </a>
           </div>
-        </div>
-      </div>
-
-      <!-- Key Service Information - Enhanced Stats -->
-      <div class="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <!-- Monthly Cost -->
-        {% if service.monthly_price %}
-          {% trans 'Monthly' as st1_label %}
-          {% with cur=service.currency_code %}{% with val=service.monthly_price|romanian_currency:cur %}{% stat_tile st1_label val icon="currency" variant="success" %}{% endwith %}{% endwith %}
-        {% else %}
-          {% trans 'Monthly' as st1_label %}{% trans 'N/A' as st1_val %}
-          {% stat_tile st1_label st1_val icon="currency" variant="default" %}
-        {% endif %}
-
-        <!-- Next Billing -->
-        {% trans 'Next Bill' as st2_label %}
-        {% if service.next_billing_date %}
-          {% stat_tile st2_label service.next_billing_date|date:"M d" icon="clock" variant="primary" meta=service.billing_cycle_display %}
-        {% elif service.expires_at %}
-          {% stat_tile st2_label service.expires_at|date:"M d" icon="clock" variant="warning" meta=service.billing_cycle_display %}
-        {% else %}
-          {% trans 'Not scheduled' as st2_val %}{% stat_tile st2_label st2_val icon="clock" variant="default" %}
-        {% endif %}
-
-        <!-- Service Age -->
-        {% trans 'Age' as st3_label %}
-        {% if service.service_age_days != None %}
-          {% with days=service.service_age_days %}
-            {% blocktrans count days=days asvar st3_age_val %}{{ days }} day{% plural %}{{ days }} days{% endblocktrans %}
-            {% stat_tile st3_label|force_escape st3_age_val|force_escape icon="clock" variant="info" %}
-          {% endwith %}
-        {% else %}
-          {% trans 'New' as st3_val %}{% stat_tile st3_label|force_escape st3_val|force_escape icon="clock" variant="default" %}
-        {% endif %}
-
-        <!-- Auto Renew -->
-        {% trans 'Auto Renew' as st4_label %}
-        {% if service.auto_renew %}
-          {% trans 'Enabled' as st4_val %}{% stat_tile st4_label st4_val icon="refresh" variant="success" %}
-        {% elif service.auto_renew == False %}
-          {% trans 'Disabled' as st4_val %}{% stat_tile st4_label st4_val icon="refresh" variant="danger" %}
-        {% else %}
-          {% trans 'N/A' as st4_val %}{% stat_tile st4_label st4_val icon="refresh" variant="default" %}
+        </details>
         {% endif %}
       </div>
     </div>
-  </div>
+  </header>
 
-  <div id="maintenance-attention" hx-get="{% url 'services:maintenance' service_id %}" hx-trigger="every 30s" hx-swap="innerHTML" hx-sync="this:replace" aria-live="polite">
+  {# Maintenance keeps its own live region: it refreshes every 30 seconds (#780). #}
+  <div id="maintenance-attention" class="scroll-mt-20 lg:scroll-mt-6" hx-get="{% url 'services:maintenance' service_id %}" hx-trigger="every 30s" hx-swap="innerHTML" hx-sync="this:replace" aria-live="polite">
     {% include "services/partials/maintenance_attention.html" %}
   </div>
 
-  <!-- Main Content -->
-  {% include "services/partials/hosting_limits.html" with limits=service.hosting_limits %}
-  {% include "services/partials/hosting_raise.html" with relief=service.hosting_raise %}
-  {% include "services/partials/hosting_warnings.html" with warnings=service.hosting_warnings limits=service.hosting_limits %}
-  <div class="space-y-8" x-data="tabs">
-      <!-- Navigation Tabs -->
-      <div class="bg-slate-800 rounded-lg border border-slate-700">
-        <div class="border-b border-slate-700 overflow-x-auto">
-          {% include "components/service_detail_tabs.html" with service_status=service.status show_domains=domains only %}
-        </div>
+  {% attention_list attention html_id="attention" %}
 
-        <!-- Tab Content -->
-        <div class="p-6">
-          <!-- Overview Tab -->
-          <div {% tab_panel_attrs "overview" group="service" selected=True %} x-transition>
-            <div class="space-y-6">
-              <!-- Quick Service Status -->
-              <div class="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6">
-                <!-- Service Health -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-green-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% if service.status == 'active' %}
-                        {% icon "check" size="sm" css_class="text-green-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% elif service.status == 'pending' %}
-                        {% icon "clock" size="sm" css_class="text-yellow-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% else %}
-                        {% icon "warning" size="sm" css_class="text-red-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% endif %}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Service Health" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Current status overview" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Status" %}</span>
-                      <span class="text-white">{{ service.status_display|default:"Active" }}</span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Service Age" %}</span>
-                      <span class="text-white">
-                        {% if service.service_age_days != None %}
-                          {% with days=service.service_age_days %}
-                            {% blocktrans count days=days asvar uptime_text %}{{ days }} day{% plural %}{{ days }} days{% endblocktrans %}{{ uptime_text|force_escape }}
-                          {% endwith %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "Unavailable" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Access Information -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-blue-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% icon "lock" size="sm" css_class="text-blue-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Access Details" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Login information" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Username" %}</span>
-                      <span class="text-white font-mono truncate max-w-[200px] inline-block align-bottom" title="{{ service.username }}">
-                        {% if service.username %}
-                          {{ service.username }}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "Being set up..." %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Primary Domain" %}</span>
-                      <span class="text-white">
-                        {% if service.domain %}
-                          {{ service.domain }}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "Not configured" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {% if service.hosting %}
-                  {% include "services/partials/dns_instructions.html" with hosting=service.hosting only %}
-                  {% include "dns/partials/service_link.html" %}
-                  <div id="service-dns-status" hx-get="{% url 'services:dns' service_id %}" hx-trigger="load" hx-swap="outerHTML" aria-live="polite">
-                    <p class="text-sm text-slate-400">{% trans "Loading DNS checks…" %}</p>
-                  </div>
-                {% endif %}
-
-                <!-- Contact Information -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-purple-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% icon "phone" size="sm" css_class="text-purple-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Support Contact" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Get help when needed" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <a href="mailto:{{ company.email_support }}" class="flex items-center justify-between text-slate-300 hover:text-white transition-colors">
-                      <span>{% trans "Email Support" %}</span>
-                      <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </a>
-                    {% if can_manage %}
-                    <a href="{% url 'services:request_action' service_id=service_id %}" class="flex items-center justify-between text-slate-300 hover:text-white transition-colors">
-                      <span>{% trans "Service Request" %}</span>
-                      <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </a>
-                    {% endif %}
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Service ID" %}</span>
-                      <span class="text-white font-mono">#{{ service_id }}</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Current Resource Usage Summary -->
-              {% if service.status == 'active' %}
-              <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                <h3 class="text-lg font-semibold text-white mb-4">{% trans "Resource Usage Summary" %}</h3>
-                {% include "services/partials/usage_resources.html" with current=service disk_limit=service.service_plan.disk_space_gb bandwidth_limit=service.service_plan.bandwidth_gb email_limit=service.service_plan.email_accounts databases_limit=service.service_plan.databases usage_grid="sm:grid-cols-2 lg:grid-cols-4" compact=True %}
-              </div>
-              {% endif %}
-
-              <!-- Service Configuration - Enhanced Layout -->
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <!-- Service Plan Details -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-2 mb-4">
-                    {% icon "orders" size="sm" css_class="text-blue-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    <h3 class="text-lg font-semibold text-white">{% trans "Service Plan" %}</h3>
-                    {% trans "Web Hosting" as default_plan_type %}
-                    {% badge service.service_plan.plan_type_display|default:default_plan_type variant="primary" rounded="full" %}
-                  </div>
-
-                  <div class="space-y-4">
-                    <div>
-                      <div class="text-sm font-medium text-slate-300">{{ service.service_plan.name }}</div>
-                      {% if service.service_plan.description %}
-                      <div class="text-xs text-slate-400 mt-1">{{ service.service_plan.description|truncatewords:20 }}</div>
-                      {% endif %}
-                    </div>
-
-                    <!-- Resource Limits -->
-                    <div class="grid grid-cols-2 gap-4">
-                      {% if service.service_plan.disk_space_gb %}
-                      <div class="text-center p-3 bg-slate-600/30 rounded-lg">
-                        <div class="text-lg font-bold text-blue-400">{{ service.service_plan.disk_space_gb }}</div> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                        <div class="text-xs text-slate-400">GB {% trans "Storage" %}</div>
-                      </div>
-                      {% endif %}
-
-                      {% if service.service_plan.bandwidth_gb %}
-                      <div class="text-center p-3 bg-slate-600/30 rounded-lg">
-                        <div class="text-lg font-bold text-green-400">{{ service.service_plan.bandwidth_gb }}</div> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                        <div class="text-xs text-slate-400">GB {% trans "Bandwidth" %}</div>
-                      </div>
-                      {% endif %}
-
-                      {% if service.service_plan.email_accounts %}
-                      <div class="text-center p-3 bg-slate-600/30 rounded-lg">
-                        <div class="text-lg font-bold text-purple-400">{{ service.service_plan.email_accounts }}</div> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                        <div class="text-xs text-slate-400">{% trans "Email Accounts" %}</div>
-                      </div>
-                      {% endif %}
-
-                      {% if service.service_plan.databases %}
-                      <div class="text-center p-3 bg-slate-600/30 rounded-lg">
-                        <div class="text-lg font-bold text-yellow-400">{{ service.service_plan.databases }}</div> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                        <div class="text-xs text-slate-400">{% trans "Databases" %}</div>
-                      </div>
-                      {% endif %}
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Configuration Details -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-2 mb-4">
-                    {% icon "settings" size="sm" css_class="text-orange-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    <h3 class="text-lg font-semibold text-white">{% trans "Configuration" %}</h3>
-                  </div>
-
-                  <div class="space-y-4">
-                    <!-- Domain Configuration -->
-                    <div>
-                      <h4 class="text-sm font-medium text-slate-300 mb-2">{% trans "Domain" %}</h4>
-                      <div class="bg-slate-600/30 rounded-lg p-3">
-                        <div class="text-xs text-slate-400 mb-1">{% trans "Primary Domain" %}</div>
-                        <div class="text-sm text-white font-mono">
-                          {% if service.domain %}
-                            {% icon "globe" size="sm" css_class="mr-1" %} {{ service.domain }}
-                          {% else %}
-                            <span class="text-slate-500">{% trans "Not configured" %}</span>
-                          {% endif %}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Service Timeline -->
-              <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                <div class="flex items-center space-x-2 mb-4">
-                  {% icon "chart" size="sm" css_class="text-indigo-400" %}
-                  <h3 class="text-lg font-semibold text-white">{% trans "Service Timeline" %}</h3>
-                </div>
-
-                <div class="space-y-4">
-                  <!-- Current Status -->
-                  <div class="bg-slate-600/30 rounded-lg p-4">
-                    <div class="flex items-center justify-between mb-2">
-                      <div class="text-sm font-medium text-slate-300">{% trans "Current Status" %}</div>
-                      {% badge service.status|status_label variant=service.status|status_variant icon=service.status|status_icon size="xs" rounded="full" %}
-                    </div>
-                    <div class="text-xs text-slate-400">
-                      {% trans "Last updated" %} {% localised_date service.updated_at "datetime" %}
-                    </div>
-                  </div>
-
-                  <!-- Timeline Events -->
-                  <div class="space-y-3">
-                    {% if service.activated_at %}
-                    <div class="flex items-center space-x-3">
-                      <div class="w-2 h-2 bg-green-400 rounded-full flex-shrink-0"></div> {# tmpl-allow TMPL005: needs badge dot_only #}
-                      <div class="flex-1">
-                        <div class="text-sm text-white font-medium">{% trans "Service Activated" %}</div>
-                        <div class="text-xs text-slate-400">{% localised_date service.activated_at "datetime" %}</div>
-                      </div>
-                    </div>
-                    {% endif %}
-
-                    <div class="flex items-center space-x-3">
-                      <div class="w-2 h-2 bg-blue-400 rounded-full flex-shrink-0"></div> {# tmpl-allow TMPL005: needs badge dot_only #}
-                      <div class="flex-1">
-                        <div class="text-sm text-white font-medium">{% trans "Service Created" %}</div>
-                        <div class="text-xs text-slate-400">{% localised_date service.created_at "datetime" %}</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
+  <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+    {# Website: one row per domain; this replaces Access Details, Configuration and the Domains tab. #}
+    {% trans "Website" as website_title %}
+    {% section_card title=website_title html_id="website" css_class="scroll-mt-20 lg:scroll-mt-6" %}
+      {% if domains %}
+      <ul class="divide-y divide-slate-700" data-testid="service-domains">
+        {% for domain in domains %}
+        <li class="py-3" data-domain="{{ domain.name }}">
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <span class="font-medium text-white break-all">{{ domain.name }}</span>
+            <span class="text-sm text-slate-300" data-dns="{{ domain.dns }}">
+              {% if domain.dns == "connected" %}{% trans "Connected" %}
+              {% elif domain.dns == "problem" %}{% trans "Not connected yet" as dns_problem %}{% badge dns_problem variant="soft-warning" %}
+              {% elif domain.dns == "stale" %}{% trans "Not checked recently" %}
+              {% else %}{% trans "Not checked" %}{% endif %}
+            </span>
           </div>
-
-          <!-- Usage Tab -->
-          {% if service.status == 'active' %}
-          <div {% tab_panel_attrs "usage" group="service" %} x-transition>
-            <div class="space-y-6">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <h3 class="text-lg font-semibold text-white">{% trans "Current Usage" %}</h3>
-                {% trans "Usage history period" as usage_history_period_label %}
-                {% url 'services:usage' service_id as usage_url %}
-                {% input_field "period" input_type="select" options=usage_history_period_options value=usage_period aria_label=usage_history_period_label css_class="text-sm rounded-lg px-3 py-1" hx_get=usage_url hx_trigger="change" hx_target="#service-usage-content" hx_swap="innerHTML" %}
-              </div>
-              <div id="service-usage-content" class="space-y-6">
-                {% include "services/partials/usage_resources.html" with current=service disk_limit=service.service_plan.disk_space_gb bandwidth_limit=service.service_plan.bandwidth_gb email_limit=service.service_plan.email_accounts databases_limit=service.service_plan.databases usage_grid="md:grid-cols-2" compact=False %}
-                {% include "services/partials/usage_history.html" %}
-              </div>
-            </div>
-          </div>
+          {% if domain.registration_text %}
+          <p class="mt-1 text-xs">
+            {% if domain.registration_expired %}{% badge domain.registration_text variant="soft-danger" %}{% else %}{% badge domain.registration_text variant="soft-warning" %}{% endif %}
+          </p>
           {% endif %}
-
-          <!-- Billing Tab -->
-          <div {% tab_panel_attrs "billing" group="service" %} x-transition>
-            <div class="space-y-6">
-              <!-- Billing Overview Cards -->
-              <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
-                <!-- Current Billing -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-green-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% icon "credit-card" size="sm" css_class="text-green-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Current Bill" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Monthly charges" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Base Price" %}</span>
-                      <span class="text-white font-mono">
-                        {% if service.monthly_price %}
-                          {% with cur=service.currency_code %}{{ service.monthly_price|romanian_currency:cur }}{% endwith %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "VAT" %}</span>
-                      <span class="text-white font-mono">
-                        {% if service.vat_amount %}
-                          + {% with cur=service.currency_code %}{{ service.vat_amount|romanian_currency:cur }}{% endwith %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    <div class="border-t border-slate-600 pt-2 flex justify-between">
-                      <span class="text-white font-medium">{% trans "Total" %}</span>
-                      <span class="text-green-400 font-bold font-mono"> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                        {% if service.total_monthly_cost %}
-                          {% with cur=service.currency_code %}{{ service.total_monthly_cost|romanian_currency:cur }}{% endwith %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Billing Schedule -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-blue-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% icon "clock" size="sm" css_class="text-blue-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Billing Schedule" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Payment timing" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Billing Cycle" %}</span>
-                      <span class="text-white">{{ service.billing_cycle_display|default:"Monthly" }}</span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Next Bill Date" %}</span>
-                      <span class="text-white">
-                        {% if service.next_billing_date %}
-                          {{ service.next_billing_date|date:"M d, Y" }}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Auto Renew" %}</span>
-                      <span class="text-white">
-                        {% if service.auto_renew %}
-                          {% trans "Enabled" as status_label %}
-                          {% badge status_label variant="success" icon="check" %}
-                        {% elif service.auto_renew == False %}
-                          {% trans "Disabled" as status_label %}
-                          {% badge status_label variant="danger" icon="x" rounded="full" %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Account Status -->
-                <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                  <div class="flex items-center space-x-3 mb-4">
-                    <div class="w-10 h-10 bg-purple-600/20 rounded-lg flex items-center justify-center"> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      {% icon "chart" size="sm" css_class="text-purple-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                    </div>
-                    <div>
-                      <h3 class="text-lg font-semibold text-white">{% trans "Account Status" %}</h3>
-                      <p class="text-sm text-slate-400">{% trans "Payment history" %}</p>
-                    </div>
-                  </div>
-                  <div class="space-y-3">
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Setup Fee" %}</span>
-                      <span class="text-white">
-                        {% if service.setup_fee_paid %}
-                          {% trans "Paid" as status_label %}
-                          {% badge status_label variant="success" icon="check" %}
-                        {% elif service.setup_fee_paid == False %}
-                          {% trans "Pending" as status_label %}
-                          {% badge status_label variant="danger" icon="x" rounded="full" %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Service Age" %}</span>
-                      <span class="text-white">
-                        {% if service.service_age_days != None %}
-                          {% with days=service.service_age_days %}
-                            {% blocktrans count days=days asvar uptime_text %}{{ days }} day{% plural %}{{ days }} days{% endblocktrans %}{{ uptime_text|force_escape }}
-                          {% endwith %}
-                        {% else %}
-                          <span class="text-slate-500">{% trans "N/A" %}</span>
-                        {% endif %}
-                      </span>
-                    </div>
-                    {% if service.is_overdue %}
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Status" %}</span>
-                      {% trans "Overdue" as status_label %}
-                      {% badge status_label variant="danger" icon="warning" rounded="full" %}
-                    </div>
-                    {% else %}
-                    <div class="flex justify-between">
-                      <span class="text-slate-400">{% trans "Status" %}</span>
-                      {% trans "Current" as status_label %}
-                      {% badge status_label variant="success" icon="check" rounded="full" %}
-                    </div>
-                    {% endif %}
-                  </div>
-                </div>
-              </div>
-
-              <!-- Billing Actions -->
-              <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                <h3 class="text-lg font-semibold text-white mb-4">{% trans "Billing Management" %}</h3>
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <a href="{% url 'billing:invoices_list' %}" class="flex items-center justify-between p-4 bg-slate-600/30 rounded-lg hover:bg-slate-600/50 transition-colors">
-                    <div class="flex items-center space-x-3">
-                      {% icon "document" size="sm" css_class="text-blue-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      <span class="text-white">{% trans "View Invoices" %}</span>
-                    </div>
-                    <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  </a>
-
-                  <a href="{% url 'billing:recurring_payments' %}" class="flex items-center justify-between p-4 bg-slate-600/30 rounded-lg hover:bg-slate-600/50 transition-colors">
-                    <div class="flex items-center space-x-3">
-                      {% icon "credit-card" size="sm" css_class="text-green-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      <span class="text-white">{% trans "Payment Methods and Auto-Renewal" %}</span>
-                    </div>
-                    <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  </a>
-
-                  {% if can_manage %}
-                  <a href="{% url 'services:request_action' service_id=service_id %}" class="flex items-center justify-between p-4 bg-slate-600/30 rounded-lg hover:bg-slate-600/50 transition-colors">
-                    <div class="flex items-center space-x-3">
-                      {% icon "settings" size="sm" css_class="text-yellow-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      <span class="text-white">{% trans "Change Plan" %}</span>
-                    </div>
-                    <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  </a>
-                  {% endif %}
-
-                  {% if company.email_finance %}
-                  <a href="mailto:{{ company.email_finance }}" class="flex items-center justify-between p-4 bg-slate-600/30 rounded-lg hover:bg-slate-600/50 transition-colors">
-                    <div class="flex items-center space-x-3">
-                      {% icon "question" size="sm" css_class="text-red-400" %} {# tmpl-allow TMPL005: needs badge unframed variant #}
-                      <span class="text-white">{% trans "Billing Support" %}</span>
-                    </div>
-                    <span class="text-blue-400">→</span> {# tmpl-allow TMPL005: needs badge unframed variant #}
-                  </a>
-                  {% endif %}
-                </div>
-              </div>
-
-              <!-- VAT Information -->
-              <div class="bg-slate-700/30 rounded-lg p-6 border border-slate-600/50">
-                <h3 class="text-lg font-semibold text-white mb-4">{% trans "VAT Information" %}</h3>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  <div>
-                    <h4 class="text-sm font-medium text-slate-300 mb-3">{% trans "VAT Details" %}</h4>
-                    <div class="space-y-2 text-sm">
-                      <div class="flex justify-between">
-                        <span class="text-slate-400">{% trans "VAT Rate" %}</span>
-                        <span class="text-white">{% trans "Shown on each invoice" %}</span>
-                      </div>
-                      <div class="flex justify-between">
-                        <span class="text-slate-400">{% trans "Invoice Currency" %}</span>
-                        <span class="text-white">{{ service.currency_code }}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <div>
-                    <h4 class="text-sm font-medium text-slate-300 mb-3">{% trans "Next Invoice Details" %}</h4>
-                    <div class="space-y-2 text-sm">
-                      {% if service.monthly_price and service.vat_amount %}
-                      <div class="flex justify-between">
-                        <span class="text-slate-400">{% trans "Base Amount" %}</span>
-                        <span class="text-white">{% with cur=service.currency_code %}{{ service.monthly_price|romanian_currency:cur }}{% endwith %}</span>
-                      </div>
-                      <div class="flex justify-between">
-                        <span class="text-slate-400">{% trans "VAT Amount" %}</span>
-                        <span class="text-white">{% with cur=service.currency_code %}{{ service.vat_amount|romanian_currency:cur }}{% endwith %}</span>
-                      </div>
-                      <div class="flex justify-between border-t border-slate-600 pt-2">
-                        <span class="text-white font-medium">{% trans "Total Amount" %}</span>
-                        <span class="text-green-400 font-bold">{% with cur=service.currency_code %}{{ service.total_monthly_cost|romanian_currency:cur }}{% endwith %}</span> {# tmpl-allow TMPL005: needs stat_tile value_class #}
-                      </div>
-                      {% else %}
-                      <div class="text-slate-400 text-center py-4">{% trans "No billing information available" %}</div>
-                      {% endif %}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Domains Tab -->
-          {% if domains %}
-          <div {% tab_panel_attrs "domains" group="service" %}>
-            <div class="space-y-6">
-              <h3 class="text-lg font-semibold text-white">{% trans "Associated Domains" %}</h3>
-
-              <div class="space-y-3">
-                {% for domain in domains %}
-                <div class="flex items-center justify-between p-4 bg-slate-700/30 rounded-lg">
-                  <div class="flex items-center space-x-3">
-                    {% icon "globe" size="sm" %}
-                    <div>
-                      <div class="text-white font-medium">{{ domain.name }}</div>
-                      {% if domain.status %}
-                      <div class="text-xs text-slate-400">{{ domain.status|title }}</div>
-                      {% endif %}
-                    </div>
-                  </div>
-                  <div class="flex space-x-2">
-                    {% badge domain.status|status_label variant=domain.status|status_variant size="xs" rounded="full" %}
-                  </div>
-                </div>
-                {% endfor %}
-              </div>
-            </div>
-          </div>
-          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="text-sm text-slate-400">{% if setting_up %}{% trans "Your domain appears here once the hosting is set up." %}{% else %}{% trans "No domain yet." %}{% endif %}</p>
+      {% endif %}
+      {% if service.hosting %}
+      <div class="mt-4 space-y-3">
+        {% if not site_reachable %}{% include "services/partials/dns_instructions.html" with hosting=service.hosting only %}{% endif %}
+        {% include "dns/partials/service_link.html" %}
+        <div id="service-dns-status" hx-get="{% url 'services:dns' service_id %}" hx-trigger="load" hx-swap="outerHTML" aria-live="polite">
+          <p class="text-sm text-slate-400">{% trans "Loading DNS checks…" %}</p>
         </div>
       </div>
+      {% endif %}
+    {% end_section_card %}
+
+    {# Billing: the renewal date, the price for the actual cycle with its VAT, and auto-renew. The amount due is in the attention region. #}
+    {% trans "Billing" as billing_title %}
+    {% section_card title=billing_title html_id="billing" css_class="scroll-mt-20 lg:scroll-mt-6" %}
+      <dl class="divide-y divide-slate-700 text-sm" data-testid="service-billing">
+        <div class="flex items-baseline justify-between gap-4 py-3">
+          <dt class="text-slate-400">{% trans "Renews" %}</dt>
+          <dd class="text-slate-100" data-testid="service-renews-on">
+            {% if service.ends_on %}{% trans "No: a cancellation is scheduled" %}
+            {% elif service.renews_on %}{% localised_date service.renews_on "date" %}
+            {% else %}{% trans "Not scheduled" %}{% endif %}
+          </dd>
+        </div>
+        <div class="flex items-baseline justify-between gap-4 py-3">
+          <dt class="text-slate-400">{% trans "Price" %}</dt>
+          <dd class="text-right" data-testid="service-price">
+            {% with price=service.cycle_price %}
+            {% if price %}
+              <span class="block text-lg font-semibold text-white">
+                {{ price.total_cents|format_currency:price.currency }}
+                {% if price.cycle == "monthly" %}{% trans "/ month incl. VAT" %}{% elif price.cycle == "quarterly" %}{% trans "/ quarter incl. VAT" %}{% elif price.cycle == "semi_annual" %}{% trans "/ 6 months incl. VAT" %}{% elif price.cycle == "annual" %}{% trans "/ year incl. VAT" %}{% else %}{% trans "incl. VAT" %}{% endif %}
+              </span>
+              <span class="block text-xs text-slate-400">{% blocktrans with net=price.net_cents|format_currency:price.currency vat=price.vat_cents|format_currency:price.currency %}{{ net }} + {{ vat }} VAT{% endblocktrans %}</span>
+            {% else %}—{% endif %}
+            {% endwith %}
+          </dd>
+        </div>
+        <div class="flex items-baseline justify-between gap-4 py-3">
+          <dt class="text-slate-400">{% trans "Auto-renew" %}</dt>
+          <dd class="text-slate-100">{% if service.auto_renew %}{% trans "On" %}{% elif service.auto_renew == False %}{% trans "Off" %}{% else %}—{% endif %}</dd>
+        </div>
+      </dl>
+      {% if can_view_billing %}
+      <p class="mt-3 flex flex-wrap gap-x-6 text-sm">
+        <a href="{% url 'billing:invoices_list' %}" class="inline-flex min-h-11 items-center text-slate-200 underline underline-offset-2 hover:text-white">{% trans "Invoices" %} ›</a>
+        <a href="{% url 'billing:recurring_payments' %}" class="inline-flex min-h-11 items-center text-slate-200 underline underline-offset-2 hover:text-white">{% trans "Automatic payments" %} ›</a>
+      </p>
+      {% endif %}
+    {% end_section_card %}
   </div>
+
+  {# Plan and usage: one card, one meter per limit with its value written out; this replaces Service Plan, Resource Usage Summary and the Usage tab. #}
+  {% section_card title=plan_title html_id="plan" css_class="scroll-mt-20 lg:scroll-mt-6" %}
+    {% section_card_actions %}
+      {% if can_review_plan_change %}
+        <a href="{% url 'services:plan_change_detail' service_id=service_id change_id=service.plan_change.id %}" class="inline-flex min-h-11 items-center text-sm text-slate-200 underline underline-offset-2 hover:text-white">{% trans "Review plan change" %} ›</a>
+      {% elif can_change_plan %}
+        <a href="{% url 'services:change_plan' service_id=service_id %}" class="inline-flex min-h-11 items-center text-sm text-slate-200 underline underline-offset-2 hover:text-white">{% trans "Change plan" %} ›</a>
+      {% endif %}
+    {% end_section_card_actions %}
+    {% with current=usage.current_usage levels=meter_conditions %}
+    <div class="space-y-4" data-testid="service-meters">
+      {% trans "Disk" as disk_label %}{% trans "Bandwidth this month" as bandwidth_label %}{% trans "Databases" as databases_label %}{% trans "databases" as databases_unit %}
+      {% usage_meter disk_label current.disk_usage_gb current.disk_limit_gb "GB" resource="disk" condition=levels.disk as_of=current.usage_as_of html_id="meter-disk" %}
+      {% if current.bandwidth_state == "partial" %}
+        {% usage_meter bandwidth_label current.bandwidth_usage_gb current.bandwidth_limit_gb "GB" resource="bandwidth" condition=levels.bandwidth available=False html_id="meter-bandwidth" %}
+      {% else %}
+        {% usage_meter bandwidth_label current.bandwidth_usage_gb current.bandwidth_limit_gb "GB" resource="bandwidth" condition=levels.bandwidth as_of=current.bandwidth_as_of html_id="meter-bandwidth" %}
+      {% endif %}
+      {% usage_meter databases_label current.databases_used current.databases_limit databases_unit html_id="meter-databases" %}
+    </div>
+    {% endwith %}
+    <div class="mt-4 space-y-4">
+      {% include "services/partials/hosting_limits.html" with limits=service.hosting_limits %}
+      {% include "services/partials/hosting_raise.html" with relief=service.hosting_raise %}
+      {% include "services/partials/hosting_warnings.html" with warnings=service.hosting_warnings limits=service.hosting_limits %}
+    </div>
+    {% if service.status == "active" %}
+    {# #782's breakdown and history, closed by default so the card stays calm. #}
+    <details class="mt-4 rounded-lg border border-slate-700" data-testid="usage-details">
+      <summary class="flex min-h-11 cursor-pointer items-center px-4 text-sm font-medium text-slate-200">{% trans "Usage details and history" %}</summary>
+      <div class="space-y-4 p-4">
+        {% trans "Usage history period" as usage_history_period_label %}
+        {% url 'services:usage' service_id as usage_url %}
+        {% input_field "period" input_type="select" options=usage_history_period_options value=usage_period aria_label=usage_history_period_label css_class="text-sm rounded-lg px-3 py-2" hx_get=usage_url hx_trigger="change" hx_target="#service-usage-content" hx_swap="innerHTML" %}
+        <div id="service-usage-content">
+          {% include "services/partials/usage_chart.html" with period=usage_period %}
+        </div>
+      </div>
+    </details>
+    {% endif %}
+  {% end_section_card %}
+
+  {# Footer: the service's number and start date, and one way to ask for help about it. #}
+  <p class="flex flex-wrap items-center gap-x-2 text-sm text-slate-400" data-testid="service-footer">
+    <span>{% blocktrans with id=service_id %}Service #{{ id }}{% endblocktrans %}</span>
+    {% if service.activated_at or service.created_at %}<span aria-hidden="true">·</span><span>{% trans "since" %} {% if service.activated_at %}{% localised_date service.activated_at "date" %}{% else %}{% localised_date service.created_at "date" %}{% endif %}</span>{% endif %}
+    <span aria-hidden="true">·</span>
+    <a href="{% url 'tickets:create' %}?service_id={{ service_id }}" class="inline-flex min-h-11 items-center text-slate-200 underline underline-offset-2 hover:text-white">{% trans "Need help? Open a ticket about this service" %} ›</a>
+  </p>
 </div>
-
-<!-- Alpine.js for tab functionality -->
-
-
-<style nonce="{{ csp_nonce }}">
-[x-cloak] { display: none !important; }
-</style>
-
 {% endblock %}
