@@ -1,0 +1,34 @@
+{% load i18n localisation_tags %}
+{# One allowance (#787): the value is text, the state has its word, missing data reads "Unavailable". #}
+{# limit_kind: finite (a bar), unlimited (0 from the API), unknown (None). The words are #783's warning texts. #}
+<div {% if html_id %}id="{{ html_id }}" {% endif %}class="space-y-1">
+  <div class="flex items-baseline justify-between gap-3 text-sm">
+    <span class="text-slate-300">{{ label }}</span>
+    {% if not known %}
+    <span class="text-slate-400">{% trans "Unavailable" %}</span>
+    {% elif limit_kind == "finite" %}
+    <span class="text-slate-100 tabular-nums">{% blocktrans with used=used limit=limit unit=unit %}{{ used }} of {{ limit }} {{ unit }}{% endblocktrans %}</span>
+    {% elif limit_kind == "unlimited" %}
+    <span class="text-slate-100 tabular-nums">{% blocktrans with used=used unit=unit %}{{ used }} {{ unit }} used, no limit{% endblocktrans %}</span>
+    {% else %}
+    <span class="text-slate-100 tabular-nums">{% blocktrans with used=used unit=unit %}{{ used }} {{ unit }} used{% endblocktrans %}</span>
+    {% endif %}
+  </div>
+  {% if percent is not None %}
+  <div role="meter" aria-label="{{ label }}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ percent }}" aria-valuetext="{% blocktrans with used=used limit=limit unit=unit %}{{ used }} of {{ limit }} {{ unit }}{% endblocktrans %}" class="h-2 w-full rounded-full bg-slate-700 overflow-hidden">
+    <div class="h-full w-0 rounded-full {% if tone == 'danger' %}bg-red-500{% elif tone == 'warning' %}bg-amber-500{% else %}bg-slate-400{% endif %}" data-width-pct="{{ percent }}"></div>
+  </div>
+  {% endif %}
+  {% if level %}
+  <p class="text-xs {% if tone == 'danger' %}text-red-300{% else %}text-amber-300{% endif %}">
+    {% if resource == "bandwidth" %}
+      {% if level == 100 %}{% trans "Monthly bandwidth allowance reached" %}{% elif level == 95 %}{% trans "Monthly bandwidth allowance almost used up" %}{% else %}{% trans "Monthly bandwidth usage is high" %}{% endif %}
+    {% else %}
+      {% if level == 100 %}{% trans "Disk allowance reached" %}{% elif level == 95 %}{% trans "Disk allowance almost used up" %}{% else %}{% trans "Disk usage is high" %}{% endif %}
+    {% endif %}
+  </p>
+  {% endif %}
+  {% if known and as_of %}
+  <p class="text-xs text-slate-500">{% trans "as of" %} <time datetime="{{ as_of_iso }}">{% localised_date as_of "time" %}</time></p>
+  {% endif %}
+</div>

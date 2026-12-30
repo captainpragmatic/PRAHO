@@ -43,13 +43,15 @@ def _entries(path: Path) -> dict[MessageKey, polib.POEntry]:
 class SharedCatalogTests(SimpleTestCase):
     def test_catalog_covers_every_shared_template_msgid(self) -> None:
         messages = _shared_msgids()
-        self.assertEqual(len(list((ROOT / "shared/ui/templates").rglob("*.html"))), 30)
+        # 33 with the service page's usage_meter, detail_list and attention_list (#787).
+        self.assertEqual(len(list((ROOT / "shared/ui/templates").rglob("*.html"))), 33)
         # badge "Close" shares the modal msgid. PRAHO ships no legal prose (ADR-0062).
-        self.assertEqual(len(messages), 34)
+        self.assertEqual(len(messages), 52)
         self.assertTrue(SHARED_PO.is_file(), "Shared Romanian catalog is missing")
         self.assertIn((None, _BLOCK_MESSAGE), messages)
         self.assertIn(("form action", "Save"), messages)
         self.assertIn((None, "Toggle section"), messages)
+        self.assertIn((None, "%(used)s of %(limit)s %(unit)s"), messages)
         entries = _entries(SHARED_PO)
         for message in sorted(messages, key=lambda key: (key[0] or "", key[1])):
             with self.subTest(message=message):

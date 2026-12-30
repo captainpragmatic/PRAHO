@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PRAHO shared UI\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-30 01:17+0200\n"
+"POT-Creation-Date: 2026-12-30 04:18+0200\n"
 "PO-Revision-Date: 2026-10-06 00:00+0300\n"
 "Last-Translator: PRAHO contributors\n"
 "Language-Team: Romanian\n"
@@ -13,7 +13,23 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=3; plural=(n == 1 ? 0 : (n == 0 || (n % 100 > 0 && n % 100 < 20)) ? 1 : 2);\n"
 
-#: templates/components/badge.html:50 templates/components/modal.html:36
+#: templates/components/attention_list.html:5
+msgid "Needs your attention"
+msgstr "Necesită atenția dumneavoastră"
+
+#: templates/components/attention_list.html:10
+msgid "Critical:"
+msgstr "Critic:"
+
+#: templates/components/attention_list.html:10
+msgid "Warning:"
+msgstr "Avertisment:"
+
+#: templates/components/attention_list.html:10
+msgid "Note:"
+msgstr "Notă:"
+
+#: templates/components/badge.html:56 templates/components/modal.html:36
 msgid "Close"
 msgstr "Închideți"
 
@@ -21,18 +37,15 @@ msgstr "Închideți"
 msgid "Breadcrumb"
 msgstr "Cale de navigare"
 
-#: templates/components/dangerous_action_modal.html:23
-#: templates/components/dangerous_action_modal.html:59
+#: templates/components/dangerous_action_modal.html:23 templates/components/dangerous_action_modal.html:59
 msgid "Dangerous Action"
 msgstr "Acțiune periculoasă"
 
-#: templates/components/dangerous_action_modal.html:24
-#: templates/components/dangerous_action_modal.html:68
+#: templates/components/dangerous_action_modal.html:24 templates/components/dangerous_action_modal.html:68
 msgid "This action cannot be undone."
 msgstr "Această acțiune nu poate fi anulată."
 
-#: templates/components/dangerous_action_modal.html:25
-#: templates/components/dangerous_action_modal.html:77
+#: templates/components/dangerous_action_modal.html:25 templates/components/dangerous_action_modal.html:77
 msgid "I really am sure I want to do this!"
 msgstr "Sunt sigur că vreau să fac acest lucru!"
 
@@ -48,29 +61,37 @@ msgstr "Introduceți textul următor pentru a confirma:"
 msgid "Type confirmation text here..."
 msgstr "Introduceți aici textul de confirmare..."
 
-#: templates/components/dangerous_action_modal.html:95
-#: templates/components/form_actions.html:24
-#: templates/components/form_actions.html:25 templates/components/modal.html:70
+#: templates/components/dangerous_action_modal.html:95 templates/components/form_actions.html:24 templates/components/form_actions.html:25 templates/components/modal.html:70
 msgid "Cancel"
 msgstr "Anulează"
 
-#: templates/components/dangerous_action_modal.html:102
-#: templates/components/modal.html:79
+#: templates/components/dangerous_action_modal.html:102 templates/components/modal.html:79
 msgid "Confirm"
 msgstr "Confirmă"
+
+#: templates/components/detail_list.html:12
+msgid "Copied"
+msgstr "Copiat"
+
+#: templates/components/detail_list.html:12
+#, python-format
+msgid "Copy %(label)s"
+msgstr "Copiați %(label)s"
+
+#: templates/components/detail_list.html:12
+msgid "Copy"
+msgstr "Copiați"
 
 #: templates/components/form_actions.html:42
 msgctxt "form action"
 msgid "Save"
 msgstr "Salvează"
 
-#: templates/components/list_page_filters.html:46
-#: templates/components/list_page_filters.html:59
+#: templates/components/list_page_filters.html:46 templates/components/list_page_filters.html:59
 msgid "Filters"
 msgstr "Filtre"
 
-#: templates/components/list_page_filters.html:76
-#: templates/components/list_page_filters.html:100
+#: templates/components/list_page_filters.html:76 templates/components/list_page_filters.html:100
 msgid "Search"
 msgstr "Căutare"
 
@@ -93,8 +114,7 @@ msgstr "Paginare"
 msgid "Go to previous page"
 msgstr "Mergeți la pagina anterioară"
 
-#: templates/components/pagination.html:80
-#: templates/components/pagination.html:87 templates/components/table.html:148
+#: templates/components/pagination.html:80 templates/components/pagination.html:87 templates/components/table.html:148
 msgid "Previous"
 msgstr "Anterior"
 
@@ -102,8 +122,7 @@ msgstr "Anterior"
 msgid "Previous page (unavailable)"
 msgstr "Pagina anterioară (indisponibilă)"
 
-#: templates/components/pagination.html:119
-#: templates/components/pagination.html:164
+#: templates/components/pagination.html:119 templates/components/pagination.html:164
 msgid "More pages"
 msgstr "Mai multe pagini"
 
@@ -111,8 +130,7 @@ msgstr "Mai multe pagini"
 msgid "Go to next page"
 msgstr "Mergeți la pagina următoare"
 
-#: templates/components/pagination.html:207
-#: templates/components/pagination.html:214 templates/components/table.html:156
+#: templates/components/pagination.html:207 templates/components/pagination.html:214 templates/components/table.html:156
 msgid "Next"
 msgstr "Următorul"
 
@@ -120,7 +138,7 @@ msgstr "Următorul"
 msgid "Next page (unavailable)"
 msgstr "Pagina următoare (indisponibilă)"
 
-#: templates/components/section_card.html:12
+#: templates/components/section_card.html:20
 msgid "Toggle section"
 msgstr "Comută secțiunea"
 
@@ -128,14 +146,11 @@ msgstr "Comută secțiunea"
 msgid "Progress steps"
 msgstr "Etapele procesului"
 
-#: templates/components/step_progress.html:72
-#: templates/components/step_progress.html:151
-#: templates/components/step_progress.html:191
+#: templates/components/step_progress.html:72 templates/components/step_progress.html:151 templates/components/step_progress.html:191
 msgid "(current step)"
 msgstr "(etapa curentă)"
 
-#: templates/components/step_progress.html:231
-#: templates/components/step_progress.html:237
+#: templates/components/step_progress.html:231 templates/components/step_progress.html:237
 msgid "Back"
 msgstr "Înapoi"
 
@@ -170,6 +185,53 @@ msgstr "rezultate"
 #: templates/components/toast.html:51
 msgid "Close notification"
 msgstr "Închide notificarea"
+
+#: templates/components/usage_meter.html:8
+msgid "Unavailable"
+msgstr "Indisponibil"
+
+#: templates/components/usage_meter.html:10 templates/components/usage_meter.html:18
+#, python-format
+msgid "%(used)s of %(limit)s %(unit)s"
+msgstr "%(used)s din %(limit)s %(unit)s"
+
+#: templates/components/usage_meter.html:12
+#, python-format
+msgid "%(used)s %(unit)s used, no limit"
+msgstr "%(used)s %(unit)s folosiți, fără limită"
+
+#: templates/components/usage_meter.html:14
+#, python-format
+msgid "%(used)s %(unit)s used"
+msgstr "%(used)s %(unit)s folosiți"
+
+#: templates/components/usage_meter.html:25
+msgid "Monthly bandwidth allowance reached"
+msgstr "Limita traficului lunar inclus a fost atinsă"
+
+#: templates/components/usage_meter.html:25
+msgid "Monthly bandwidth allowance almost used up"
+msgstr "Traficul lunar inclus este aproape epuizat"
+
+#: templates/components/usage_meter.html:25
+msgid "Monthly bandwidth usage is high"
+msgstr "Utilizarea traficului lunar este ridicată"
+
+#: templates/components/usage_meter.html:27
+msgid "Disk allowance reached"
+msgstr "Limita spațiului pe disc inclus a fost atinsă"
+
+#: templates/components/usage_meter.html:27
+msgid "Disk allowance almost used up"
+msgstr "Spațiul pe disc inclus este aproape epuizat"
+
+#: templates/components/usage_meter.html:27
+msgid "Disk usage is high"
+msgstr "Utilizarea spațiului pe disc este ridicată"
+
+#: templates/components/usage_meter.html:32
+msgid "as of"
+msgstr "la ora"
 
 #~ msgid "Privacy Policy"
 #~ msgstr "Politică de confidențialitate"

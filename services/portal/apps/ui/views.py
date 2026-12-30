@@ -44,6 +44,36 @@ SOFT_BADGE_VARIANTS = [
     ("Primary", "soft-primary"),
 ]
 
+# The service page's components (#787): meters at each warning level and with no data, a label-and-value
+# list, and the attention list.
+USAGE_METER_SAMPLES = [
+    {"label": "Storage", "used": 3.2, "limit": 10, "unit": "GB", "resource": "disk", "condition": None},
+    {"label": "Storage", "used": 8.4, "limit": 10, "unit": "GB", "resource": "disk", "condition": 80},
+    {"label": "Bandwidth", "used": 96, "limit": 100, "unit": "GB", "resource": "bandwidth", "condition": 95},
+    {"label": "Storage", "used": 10, "limit": 10, "unit": "GB", "resource": "disk", "condition": 100},
+    {"label": "Storage", "used": None, "limit": 10, "unit": "GB", "resource": "disk", "condition": None},
+    {"label": "Bandwidth", "used": 42, "limit": 0, "unit": "GB", "resource": "bandwidth", "condition": None},
+    {"label": "Storage", "used": 4, "limit": None, "unit": "GB", "resource": "disk", "condition": None},
+]
+
+DETAIL_LIST_SAMPLE = [
+    {"label": "Host", "value": "acme.example", "mono": True, "copyable": True},
+    {"label": "Port", "value": "2222", "mono": True},
+    {"label": "Username", "value": "acme", "mono": True, "copyable": True},
+    {"label": "Server key", "value": ""},
+]
+
+ATTENTION_SAMPLE = [
+    {
+        "severity": "critical",
+        "message": "Your hosting is suspended because an invoice is unpaid.",
+        "consequence": "Your sites are offline.",
+        "cta_text": "Pay now",
+        "cta_url": "#attention",
+    },
+    {"severity": "warning", "message": "Storage is almost full.", "cta_text": "Review usage", "cta_url": "#cards"},
+]
+
 ALERT_SAMPLES = [
     {"message": "Invoice has been issued successfully!", "variant": "success", "title": "Success"},
     {"message": "Payment is due to expire in 3 days.", "variant": "warning", "title": "Warning"},
@@ -120,6 +150,9 @@ def _build_context() -> dict[str, object]:
         "button_variants": BUTTON_VARIANTS,
         "badge_variants": BADGE_VARIANTS,
         "soft_badge_variants": SOFT_BADGE_VARIANTS,
+        "usage_meter_samples": USAGE_METER_SAMPLES,
+        "detail_list_sample": DETAIL_LIST_SAMPLE,
+        "attention_sample": ATTENTION_SAMPLE,
         "input_attrs_sample": {"aria-details": "styleguide-attrs-help", "data-confirm-name": "shop_db"},
         "alert_samples": ALERT_SAMPLES,
         "status_samples": STATUS_SAMPLES,

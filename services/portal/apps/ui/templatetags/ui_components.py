@@ -10,7 +10,9 @@ import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any
+from datetime import datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from django import template
@@ -1193,6 +1195,7 @@ class SectionCardNode(template.Node):
                 "sc_title": resolved.get("title", ""),
                 "sc_icon": resolved.get("icon", ""),
                 "sc_collapsible": resolved.get("collapsible", False),
+                "sc_open": resolved.get("open"),  # True or False sets the first state; unset keeps it open
                 "sc_padding": resolved.get("padding", "p-6"),
                 "sc_css_class": resolved.get("css_class", ""),
                 "sc_html_id": resolved.get("html_id", ""),
@@ -1268,6 +1271,121 @@ def stat_tile(  # noqa: PLR0913
         "variant": variant,
         "css_class": css_class,
     }
+
+
+# ===============================================================================
+# SERVICE PAGE COMPONENTS (#787): USAGE METER, LABEL-AND-VALUE LIST, ATTENTION LIST
+# ===============================================================================
+
+# The meter's tone per #783 warning level; the words live in usage_meter.html (the shared catalog).
+_METER_TONES = {80: "warning", 95: "danger", 100: "danger"}
+
+
+def _reading(value: object) -> float | None:
+    """A measured number, or None for a missing one ("" from an absent key, None, text). Zero is a reading."""
+    if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
+        return None
+    return float(value)
+
+
+@register.inclusion_tag("components/usage_meter.html", takes_context=True)
+def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
+    context: template.Context,
+    label: str,
+    used: object,
+    limit: object,
+    unit: str,
+    *,
+    resource: str = "disk",
+    condition: int | None = None,
+    available: bool = True,
+    as_of: object = None,
+    html_id: str = "",
+) -> dict[str, Any]:
+    """
+    One allowance as a meter: label, "used of limit unit", and #783's state word at 80, 95 and 100%.
+
+    The limit follows the hosting API: a positive number is the allowance, 0 is unlimited, and None
+    (or no value) is unknown. A missing reading shows "Unavailable", never zero; a measured 0 is shown.
+    The state comes from the API's `condition` (#783's level), so colour never stands alone and this
+    component keeps no thresholds. The request is passed on so the reading time uses its time zone.
+
+    Usage:
+        {% usage_meter _("Storage") 7.1 10 "GB" resource="disk" condition=80 as_of=reading_time %}
+    """
+    reading = _reading(used)
+    allowance = _reading(limit)
+    known = bool(available) and reading is not None
+    if allowance is None or allowance < 0:
+        limit_kind = "unknown"
+    elif allowance == 0:
+        limit_kind = "unlimited"
+    else:
+        limit_kind = "finite"
+    percent = None
+    if known and limit_kind == "finite":
+        percent = max(0, min(100, round(cast(float, reading) / cast(float, allowance) * 100)))
+    level = condition if known and limit_kind == "finite" and condition in (80, 95, 100) else None
+    return {
+        "request": context.get("request"),
+        "label": label,
+        "used": used,
+        "limit": limit,
+        "unit": unit,
+        "known": known,
+        "limit_kind": limit_kind,
+        "percent": percent,
+        "resource": "bandwidth" if resource == "bandwidth" else "disk",
+        "level": level,
+        "tone": _METER_TONES.get(level or 0, "neutral"),
+        "as_of": as_of,
+        # The <time datetime> attribute needs ISO 8601; a datetime would render in the display format.
+        "as_of_iso": as_of.isoformat() if isinstance(as_of, datetime) else as_of,
+        "html_id": html_id,
+    }
+
+
+@register.inclusion_tag("components/detail_list.html")
+def detail_list(rows: list[Mapping[str, Any]], *, css_class: str = "") -> dict[str, Any]:
+    """
+    Rows of label and value, with an optional copy action, aligned the same wherever they are used.
+
+    Each row: {"label": ..., "value": ..., "mono": bool, "copyable": bool, "html_id": str}. A row whose
+    value is empty shows a dash. Values are escaped; nothing here renders HTML from data. (Not "copy":
+    a template reads a missing key as the dict's own copy method, which is always true.)
+
+    Usage:
+        {% detail_list rows %}
+    """
+    return {"rows": rows, "css_class": css_class}
+
+
+@register.inclusion_tag("components/attention_list.html")
+def attention_list(conditions: list[Any], *, title: str = "", html_id: str = "attention") -> dict[str, Any]:
+    """
+    The "Needs your attention" region: one row per condition, in the order given; nothing when empty.
+
+    A condition has severity ("critical", "warning", "info"), message, an optional consequence, and one
+    action (cta_text, cta_url): an `AccountCondition` or a mapping with those names. The severity is
+    also written as text for screen readers.
+
+    Usage:
+        {% attention_list conditions %}
+    """
+    rows = []
+    for condition in conditions or []:
+        read = condition.get if isinstance(condition, Mapping) else lambda name, c=condition: getattr(c, name, "")
+        rows.append(
+            {
+                "severity": read("severity") or "info",
+                "message": read("message") or "",
+                "consequence": read("consequence") or "",
+                "cta_text": read("cta_text") or "",
+                "cta_url": read("cta_url") or "",
+            }
+        )
+    # An empty title shows the template's "Needs your attention" (the shared catalog translates it).
+    return {"rows": rows, "title": title, "html_id": html_id}
 
 
 @register.inclusion_tag("components/empty_state.html")
@@ -2197,7 +2315,7 @@ _TAG_ARGUMENTS: dict[str, frozenset[str]] = {
     "badge": _fields(BadgeConfig),
     "data_table": _fields(DataTableConfig) | {"pagination_obj", "show_actions"},
     "page_header": frozenset({"title", "subtitle", "icon", "css_class"}),
-    "section_card": frozenset({"title", "icon", "collapsible", "padding", "css_class", "html_id"}),
+    "section_card": frozenset({"title", "icon", "collapsible", "open", "padding", "css_class", "html_id"}),
     "form_field": frozenset(
         {
             "autocomplete",

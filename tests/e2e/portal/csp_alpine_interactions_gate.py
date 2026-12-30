@@ -18,7 +18,8 @@ import pytest
 from playwright.sync_api import Page
 
 from tests.e2e.helpers import BASE_URL
-from tests.e2e.helpers.auth import wait_for_alpine
+from tests.e2e.helpers.auth import login_user, wait_for_alpine
+from tests.e2e.helpers.constants import CUSTOMER_EMAIL, CUSTOMER_PASSWORD
 from tests.e2e.helpers.csp import (
     install_csp_violation_capture,
     read_csp_violations,
@@ -84,3 +85,51 @@ def test_cookie_consent_alpine_survives_strict_csp(page: Page) -> None:
     assert violations == [], (
         f"Strict CSP was violated during the Alpine interaction: {violations!r}"
     )
+
+
+def test_a_collapsible_section_opens_from_a_link_and_toggles_under_strict_csp(page: Page) -> None:
+    """section_card open=False starts closed; its fragment opens it and focuses its heading; the toggle
+    and the header divider follow the state; the usage meter's width is applied; zero CSP violations (#787)."""
+    _require_strict_profile()
+    install_csp_violation_capture(page)
+    # The portal sends anonymous visitors to the login page; the styleguide is a DEBUG-only page behind it.
+    assert login_user(page, CUSTOMER_EMAIL, CUSTOMER_PASSWORD), "customer login failed on the e2e stack"
+
+    page.goto(f"{BASE_URL}/styleguide/", wait_until="domcontentloaded")
+    card = page.locator("#styleguide-collapsible")
+    body = card.locator("p", has_text="Starts closed")
+    page.wait_for_function("() => window.Alpine !== undefined")
+    body.wait_for(state="hidden", timeout=5000)
+
+    # A link to the card opens it, scrolls to it and moves focus to its heading.
+    page.locator('a[href="#styleguide-collapsible"]').click()
+    body.wait_for(state="visible", timeout=5000)
+    page.wait_for_function(
+        "() => document.activeElement && document.activeElement.id === 'styleguide-collapsible-heading'"
+    )
+    header = card.locator("div.justify-between").first
+    assert "border-b" in (header.get_attribute("class") or ""), "the open card lost its header divider"
+    assert card.locator("button[aria-expanded]").get_attribute("aria-expanded") == "true"
+
+    # The toggle closes it again, and the divider goes with the open state.
+    card.locator("button[aria-expanded]").click()
+    body.wait_for(state="hidden", timeout=5000)
+    assert "border-b" not in (header.get_attribute("class") or ""), "a closed card kept its header divider"
+    assert card.locator("button[aria-expanded]").get_attribute("aria-expanded") == "false"
+
+    # Following the same link again reopens it: closing dropped the fragment, so the hash changes again.
+    page.locator('a[href="#styleguide-collapsible"]').click()
+    body.wait_for(state="visible", timeout=5000)
+    page.wait_for_function(
+        "() => document.activeElement && document.activeElement.id === 'styleguide-collapsible-heading'"
+    )
+
+    # A meter's server-computed width goes through the CSSOM, which style-src-attr does not govern.
+    bar = page.locator("#styleguide-meters [data-width-pct='84']")
+    page.wait_for_function(
+        "() => document.querySelector(\"#styleguide-meters [data-width-pct='84']\").style.width === '84%'"
+    )
+    assert bar.count() == 1
+
+    violations = read_csp_violations(page)
+    assert violations == [], f"Strict CSP was violated by the section or meter: {violations!r}"

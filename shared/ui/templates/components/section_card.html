@@ -3,11 +3,11 @@
 
 {# Standardized section card with optional titled header, icon, header actions, and content slot. #}
 {# A collapsible card shows only its header row while closed: the divider and gap belong to the open state. #}
-<div {% if sc_html_id %}id="{{ sc_html_id }}"{% endif %} class="bg-slate-800 rounded-lg border border-slate-700 {{ sc_padding }} {{ sc_css_class }}"{% if sc_collapsible %} x-data="collapsibleSection"{% endif %}>
-  {% if sc_title or sc_actions %}
+<div {% if sc_html_id %}id="{{ sc_html_id }}"{% endif %} class="bg-slate-800 rounded-lg border border-slate-700 {{ sc_padding }} {{ sc_css_class }}"{% if sc_collapsible %} x-data="collapsibleSection"{% if sc_open is True %} data-open="true"{% elif sc_open is False %} data-open="false"{% endif %} @hashchange.window="openFromHash()"{% endif %}>
+  {% if sc_title or sc_actions or sc_collapsible %}
   <div class="flex items-center justify-between gap-3{% if not sc_collapsible %} border-b border-slate-600 pb-3 mb-4{% endif %}"{% if sc_collapsible %} x-bind:class="headerClass"{% endif %}>
     {% if sc_title %}
-    <h3 class="text-lg font-semibold text-white">
+    <h3 {% if sc_html_id %}id="{{ sc_html_id }}-heading" tabindex="-1" {% endif %}class="text-lg font-semibold text-white focus:outline-none">
       {% if sc_icon %}{% icon sc_icon size="md" css_class="text-white" %} {% endif %}{{ sc_title }}
     </h3>
     {% else %}

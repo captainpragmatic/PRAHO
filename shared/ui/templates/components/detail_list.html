@@ -1,0 +1,17 @@
+{% load i18n ui_components %}
+{# Label-and-value rows (#787): one alignment, one wrapping rule, monospace values where asked. #}
+{# A missing, None or empty value is a dash; 0 is a value. #}
+<dl class="divide-y divide-slate-700 {{ css_class }}">
+  {% for row in rows %}
+  <div class="grid grid-cols-1 gap-1 py-3 sm:grid-cols-3 sm:gap-4">
+    <dt class="text-sm text-slate-400">{{ row.label }}</dt>
+    <dd class="flex items-center justify-between gap-3 text-sm text-slate-100 sm:col-span-2">
+      <span {% if row.html_id %}id="{{ row.html_id }}" {% endif %}class="break-all{% if row.mono %} font-mono{% endif %}">{% if row.value is None or row.value == "" %}—{% else %}{{ row.value }}{% endif %}</span>
+      {% if row.copyable and row.value is not None and row.value != "" %}
+      {# Both services' click handlers: data-action="copy" reads data-copy-value in the portal, data-copy in the platform. #}
+      <button type="button" data-action="copy" data-copy="{{ row.value }}" data-copy-value="{{ row.value }}" data-copy-feedback="{% trans 'Copied' %}" aria-label="{% blocktrans with label=row.label %}Copy {{ label }}{% endblocktrans %}" class="shrink-0 rounded-md px-3 py-2 text-sm font-medium text-slate-300 hover:bg-slate-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-slate-500">{% trans "Copy" %}</button>
+      {% endif %}
+    </dd>
+  </div>
+  {% endfor %}
+</dl>
