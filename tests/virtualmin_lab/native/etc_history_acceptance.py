@@ -201,7 +201,9 @@ def blob(revision: str) -> str | None:
 
 def precheck() -> dict[str, Any]:
     lines = journal()
-    status = git("status", "--porcelain", "-z").split(b"\0")
+    # Every untracked file whatever the repository's own status settings, and a rename as its two paths: a rename
+    # record's second path has no status prefix, and could otherwise read as the exempt path.
+    status = git("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames").split(b"\0")
     pending = [printable(entry[3:], MAX_PATH) or "(unlistable)" for entry in status if entry]
     runs = STATE / "runs"
     rules = ufw_tuples()

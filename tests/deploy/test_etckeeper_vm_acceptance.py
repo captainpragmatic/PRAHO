@@ -630,7 +630,11 @@ def test_virtualmins_periodic_config_write_alone_does_not_stop_the_check(hardene
     [
         ("manual.conf", "manual.conf"),
         ("webmin/virtual-server/config.bak", "webmin/virtual-server/config.bak"),
+        # The same file name in another module is another file.
+        ("webmin/config", "webmin/config"),
         ("guard", "apache2/conf-available/praho-home-symlinks.conf"),
+        # More than the precheck lists: the list it keeps names some of them, and that is enough to stop.
+        ("many", "manual-00.conf"),
     ],
 )
 def test_any_other_uncommitted_path_beside_it_still_stops_the_check(hardened: Hardened, other: str, named: str) -> None:
@@ -639,11 +643,38 @@ def test_any_other_uncommitted_path_beside_it_still_stops_the_check(hardened: Ha
     virtualmin_rewrites_its_config(hardened)
     if other == "guard":
         hardened.guard.write_text(GUARD_TEXT + "# by hand\n")
+    elif other == "many":
+        for index in range(acceptance.MAX_NAMES + 5):
+            (hardened.node.etc / f"manual-{index:02d}.conf").write_text("not committed\n")
     else:
         (hardened.node.etc / other).write_text("not committed\n")
     refusal = acceptance.precheck_refusal(acceptance.precheck())
     assert refusal is not None and refusal.startswith("Uncommitted /etc changes would join the hand edit: "), refusal
     assert named in refusal and VIRTUALMIN_CONFIG in refusal
+
+
+def test_the_nodes_git_configuration_never_hides_an_untracked_file_beside_it(hardened: Hardened) -> None:
+    """A node whose /etc repository hides untracked files from `git status` still shows them to the check."""
+    hardened.unshadow()
+    git(hardened.node.etc, "config", "status.showUntrackedFiles", "no")
+    virtualmin_rewrites_its_config(hardened)
+    (hardened.node.etc / "manual.conf").write_text("not committed\n")
+    refusal = hardened.acceptance.precheck_refusal(hardened.acceptance.precheck())
+    assert refusal is not None and "manual.conf" in refusal, refusal
+
+
+def test_a_staged_rename_onto_the_exempt_path_stops_the_check(hardened: Hardened) -> None:
+    """Rename records carry a second, unprefixed path: read as names, they must not both become the exempt one."""
+    hardened.unshadow()
+    source = hardened.node.etc / "bk" / VIRTUALMIN_CONFIG
+    source.parent.mkdir(parents=True)
+    source.write_text("home_base=/home\n")
+    git(hardened.node.etc, "add", "-A")
+    git(hardened.node.etc, "commit", "-q", "-m", "a copy kept by hand")
+    (hardened.node.etc / VIRTUALMIN_CONFIG).parent.mkdir(parents=True, exist_ok=True)
+    git(hardened.node.etc, "mv", f"bk/{VIRTUALMIN_CONFIG}", VIRTUALMIN_CONFIG)
+    refusal = hardened.acceptance.precheck_refusal(hardened.acceptance.precheck())
+    assert refusal is not None and f"bk/{VIRTUALMIN_CONFIG}" in refusal, refusal
 
 
 def test_an_uncommitted_guard_alone_stops_the_check(hardened: Hardened) -> None:
