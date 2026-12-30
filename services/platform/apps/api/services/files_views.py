@@ -19,6 +19,7 @@ import logging
 from typing import Any
 
 from django.db import transaction
+from django.http import HttpResponse
 from django.views.decorators.cache import never_cache
 from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny
@@ -41,7 +42,8 @@ from apps.provisioning.service_models import Service
 from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork
 from apps.provisioning.sftp_push import customer_file_access, node_takes_sftp
 from apps.provisioning.virtualmin_models import VirtualminAccount
-from apps.users.models import User
+from apps.users import portal_sessions
+from apps.users.models import PortalSession, User
 
 logger = logging.getLogger(__name__)
 
@@ -74,14 +76,20 @@ def _actor(request: Request) -> User | None:
     return actor if isinstance(actor, User) and actor.is_active else None
 
 
-def _authority_refusal(request: Request, customer: Customer, service_id: int, actor: User) -> Response | None:
+def _authority_refusal(
+    request: Request, customer: Customer, service_id: int, actor: User
+) -> Response | HttpResponse | None:
     """Read again once the caller holds the account lock: authentication and the window were read before the wait.
 
-    The service must still be this customer's, the requester still an active owner or technical member, and the
-    confirmed window still open, so a transfer, a demotion or an ended session committed meanwhile wins.
+    The service must still be this customer's, the requester still an active owner or technical member, the session
+    still live for the person's current credentials, and the confirmed window still open. So a transfer, a demotion,
+    an ended session or a password or second factor changed elsewhere, committed meanwhile, wins.
     """
     from apps.users.models import CustomerMembership  # noqa: PLC0415 -- cross-app at call time (ADR-0007)
 
+    # First: the session row's lock is a second wait (a confirmation in this session holds it while it checks the
+    # password), so the service and the membership are read after both.
+    ended = _session_ended(request, actor)
     if not Service.objects.filter(customer_id=customer.pk, pk=service_id).exists():
         return _not_found()
     member = CustomerMembership.objects.filter(
@@ -89,7 +97,25 @@ def _authority_refusal(request: Request, customer: Customer, service_id: int, ac
     )
     if not member.exists():
         return _response({"success": False, "error": "Access denied"}, status=403)
+    if ended:
+        return portal_sessions.session_refused()
     return step_up_refusal(request, confirmed=True)
+
+
+def _session_ended(request: Request, actor: User) -> bool:
+    """Whether the request's session ended, or no longer matches the person's credentials, while it waited.
+
+    The window check re-reads the session's liveness but not its credentials. The row is locked after the account
+    (the confirm page takes it the same way) and joined to nothing, since a waited lock re-reads only the locked
+    row. The person is read fresh, not locked: `actor` holds the password and credential version read before the
+    wait. A change that commits after this read orders after the action.
+    """
+    row = getattr(request, "portal_session", None)
+    if row is None:
+        return False  # the window check refuses a request with no session
+    session = PortalSession.objects.select_for_update().filter(pk=row.pk).first()
+    person = User.objects.filter(pk=actor.pk).first()
+    return session is None or person is None or not portal_sessions.still_live(session, person)
 
 
 def _lock_account(service_id: int) -> VirtualminAccount | None:

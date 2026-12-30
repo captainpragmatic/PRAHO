@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
 from django.core.cache import cache
 from django.db import DatabaseError
+from django.db.models import F
 from django.test import override_settings
 from django.utils import timezone
 
@@ -17,7 +19,7 @@ from apps.provisioning import sftp_allowlist, sftp_push
 from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.users import portal_sessions
-from apps.users.models import CustomerMembership, PortalSession, User
+from apps.users.models import CustomerMembership, PortalSession, User, UserCredentialVersion
 from tests.helpers.portal_session import BoundSessionMixin, bound_fields, fresh_session
 from tests.helpers.service_domains import ServiceDomainsFixture
 from tests.provisioning.sftp_fixtures import make_server
@@ -306,3 +308,100 @@ class NetworkWriteTests(FilesCase):
         foreign = f"/api/services/{self.other_service.pk}/files/networks/{entry.pk}/remove/"
         self.assertEqual(self.portal_post(foreign, self.confirmed()).status_code, 404)
         self.assertTrue(SftpAllowedNetwork.objects.filter(pk=entry.pk).exists())
+
+
+class SessionChangedDuringTheWaitTests(FilesCase):
+    """The session and the person's credentials are read again once the account lock is held (ADR-0017 section 7).
+
+    The window check re-reads the session's liveness, but not its credentials: a password or a second factor changed
+    from another session while this request waited on a transfer left the window open.
+    """
+
+    ENDED = {"active": False, "error": "Session validation failed"}  # noqa: RUF012 -- read-only expected body
+
+    def meanwhile(self, change: Callable[[], None]) -> Any:
+        from apps.api.services import files_views  # noqa: PLC0415
+
+        real = files_views._lock_account
+
+        def changed_during_the_wait(service_id: int) -> Any:
+            change()
+            return real(service_id)
+
+        return patch.object(files_views, "_lock_account", side_effect=changed_during_the_wait)
+
+    def changes(self, session_id: str) -> dict[str, Callable[[], None]]:
+        def ended() -> None:
+            PortalSession.objects.filter(pk=session_id).update(
+                revoked_at=timezone.now(), revoke_reason=portal_sessions.REASON_LOGOUT
+            )
+
+        def password_changed() -> None:
+            user = User.objects.get(pk=self.user.pk)
+            user.set_password("Changed-elsewhere-787!")  # a test fixture
+            user.save(update_fields=["password"])
+
+        def second_factor_changed() -> None:
+            version, _ = UserCredentialVersion.objects.get_or_create(user_id=self.user.pk)
+            UserCredentialVersion.objects.filter(pk=version.pk).update(version=F("version") + 1)
+
+        return {"ended": ended, "password": password_changed, "second factor": second_factor_changed}
+
+    def test_the_fixture_shows_and_adds_when_nothing_changes_meanwhile(self) -> None:
+        with self.meanwhile(lambda: None):
+            shown = self.portal_post(self.base + "password/", self.confirmed())
+            added = self.portal_post(self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9"})
+        self.assertEqual((shown.status_code, shown.json()["data"]["password"]), (200, PASSWORD))
+        self.assertEqual(added.status_code, 200, added.content)
+
+    def live_body(self) -> dict[str, Any]:
+        """A confirmed body for the user as stored now, checked live before the request (an earlier case changed it)."""
+        self.user = User.objects.get(pk=self.user.pk)
+        body = self.confirmed()
+        self.assertTrue(portal_sessions.still_live(PortalSession.objects.get(pk=body["session_id"]), self.user))
+        return body
+
+    def test_the_password_is_not_shown_to_a_session_ended_or_re_credentialed_meanwhile(self) -> None:
+        for name in ("ended", "password", "second factor"):
+            with self.subTest(change=name):
+                body = self.live_body()
+                shown_before = AuditEvent.objects.filter(action="sftp_password_shown").count()
+                with self.meanwhile(self.changes(body["session_id"])[name]):
+                    response = self.portal_post(self.base + "password/", body)
+                self.assertEqual((response.status_code, response.json()), (401, self.ENDED), response.content)
+                self.assertNotIn(PASSWORD, response.content.decode())
+                self.assertEqual(AuditEvent.objects.filter(action="sftp_password_shown").count(), shown_before)
+
+    def test_no_network_is_written_for_a_session_ended_or_re_credentialed_meanwhile(self) -> None:
+        for name in ("ended", "password", "second factor"):
+            with self.subTest(change=name):
+                body = {**self.live_body(), "network": "9.9.9.9"}
+                with self.meanwhile(self.changes(body["session_id"])[name]):
+                    response = self.portal_post(self.base + "networks/add/", body)
+                written = SftpAllowedNetwork.objects.filter(network="9.9.9.9/32")
+                was_written = written.exists()
+                written.delete()  # so each case starts without it, whatever this one did
+                self.assertFalse(was_written)
+                self.assertEqual((response.status_code, response.json()), (401, self.ENDED), response.content)
+
+    def test_a_member_demoted_while_the_session_lock_waited_gets_nothing(self) -> None:
+        """The session's lock is a second wait: a confirmation in the same session holds it while it checks."""
+        from apps.api.services import files_views  # noqa: PLC0415
+
+        real = files_views._session_ended
+        tech = self.member("tech")
+
+        def demoted_during_the_session_wait(*args: Any) -> bool:
+            CustomerMembership.objects.filter(user=tech, customer=self.customer).update(role="viewer")
+            return real(*args)
+
+        for path, extra in (("password/", {}), ("networks/add/", {"network": "9.9.9.9"})):
+            with self.subTest(path=path):
+                CustomerMembership.objects.filter(user=tech, customer=self.customer).update(role="tech")
+                body = {**self.confirmed(tech), **extra}
+                with patch.object(files_views, "_session_ended", side_effect=demoted_during_the_session_wait):
+                    response = self.portal_post(self.base + path, body)
+                self.assertEqual(response.status_code, 403, response.content)
+                self.assertNotIn(PASSWORD, response.content.decode())
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+        self.assertFalse(SftpAllowedNetwork.objects.filter(network="9.9.9.9/32").exists())
