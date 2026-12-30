@@ -242,8 +242,10 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
   - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
   - no incoming allow or limit rule may let anyone reach SSH or Webmin, in any form: any protocol, a port list or
     range, an application profile;
-  - the profile must offer customer SFTP exactly when the firewall opens port 2222 (a v4 profile). A v4 node opens
-    2222 only once its allowlist table is confirmed, so on a refusal there, run hardening once more first;
+  - the profile must offer customer SFTP exactly when the firewall opens port 2222 to anyone, in both address
+    families (a v4 profile). A v4 node opens 2222 only once its allowlist table is confirmed, so on a refusal there,
+    run hardening once more first;
+  - no other rule may reach SSH, Webmin or 2222: only the exact grants hardening writes count;
   - a dry run (`--check`) with the values must report `changed=0`, or the check stops and names the changed tasks.
 
   The dry run alone cannot tell: the firewall activation and the Webmin login update are commands, which `--check`

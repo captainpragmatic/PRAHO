@@ -231,6 +231,14 @@ def test_an_administrative_port_open_to_anyone_refuses_the_values(
     assert refusal is not None and "lets anyone reach" in refusal and port in refusal
 
 
+def open_customer_sftp(hardened: Hardened, files: tuple[str, ...]) -> None:
+    """`ufw allow 2222/tcp`, as hardening writes it, in the given rules files."""
+    for name, anywhere in (("user.rules", "0.0.0.0/0"), ("user6.rules", "::/0")):
+        if name in files:
+            path = hardened.node.etc / "ufw" / name
+            path.write_text(path.read_text() + f"### tuple ### allow tcp 2222 {anywhere} any {anywhere} in\n")
+
+
 @pytest.mark.parametrize(
     ("profile", "sftp_open", "refused"),
     [
@@ -246,8 +254,7 @@ def test_the_profile_must_match_whether_the_node_offers_customer_sftp(
 ) -> None:
     hardened.unshadow()
     if sftp_open:
-        rules = hardened.node.etc / "ufw/user.rules"
-        rules.write_text(rules.read_text() + "### tuple ### allow tcp 2222 0.0.0.0/0 any 0.0.0.0/0 in\n")
+        open_customer_sftp(hardened, ("user.rules", "user6.rules"))
     refusal = hardened.acceptance.policy_refusal(
         {**OWN_VALUES, "security_policy_version": profile}, hardened.acceptance.precheck(), 9876
     )
@@ -357,6 +364,33 @@ def test_a_customer_sftp_rule_hardening_would_replace_refuses_the_values(hardene
     hardened.unshadow()
     rules = hardened.node.etc / "ufw/user.rules"
     rules.write_text(rules.read_text() + f"### tuple ### {rule}\n")
+    for profile in ("virtualmin-web-only-v4", "virtualmin-web-only-v3"):
+        refusal = hardened.acceptance.policy_refusal(
+            {**OWN_VALUES, "security_policy_version": profile}, hardened.acceptance.precheck(), 9876
+        )
+        assert refusal is not None and "customer SFTP (port 2222)" in refusal, refusal
+
+
+@pytest.mark.parametrize(
+    ("families", "rule"),
+    [
+        # Open in one address family only: hardening opens it in both, or closes it in both.
+        (("user.rules",), None),
+        (("user6.rules",), None),
+        # From some networks only, alone or beside the public grant: hardening removes it.
+        ((), "allow tcp 2222 0.0.0.0/0 any 192.0.2.44 in"),
+        ((), "allow tcp 2200:2250 0.0.0.0/0 any 192.0.2.44 in"),
+        (("user.rules", "user6.rules"), "allow tcp 2222 0.0.0.0/0 any 192.0.2.44 in"),
+    ],
+)
+def test_customer_sftp_open_partly_refuses_either_profile(
+    hardened: Hardened, families: tuple[str, ...], rule: str | None
+) -> None:
+    hardened.unshadow()
+    open_customer_sftp(hardened, families)
+    if rule:
+        rules = hardened.node.etc / "ufw/user.rules"
+        rules.write_text(rules.read_text() + f"### tuple ### {rule}\n")
     for profile in ("virtualmin-web-only-v4", "virtualmin-web-only-v3"):
         refusal = hardened.acceptance.policy_refusal(
             {**OWN_VALUES, "security_policy_version": profile}, hardened.acceptance.precheck(), 9876

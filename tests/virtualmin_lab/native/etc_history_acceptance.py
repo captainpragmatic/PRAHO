@@ -208,6 +208,7 @@ def precheck() -> dict[str, Any]:
         "public_ports": public_ports(rules),
         "public_tcp_ports": public_ports(rules, full=True),
         "inexact_ports": inexact_ports(rules),
+        "sftp_families": sftp_families(rules),
         "firewall_hooks": firewall_hooks(),
     }
 
@@ -248,6 +249,7 @@ class Rule(NamedTuple):
 
     ports: str
     source: str
+    family: str  # "4" from user.rules, "6" from user6.rules
     tcp: bool  # it admits TCP: "tcp" or "any"
     # Exactly the form hardening writes (`ufw allow [from <network> to any] port <port> proto tcp`): allow, TCP, to any
     # destination, from any source port, on every interface, no application. Only such a grant is evidence of access.
@@ -258,7 +260,7 @@ def ufw_tuples() -> list[Rule]:
     """Every incoming allow or limit rule, read once per precheck. A missing user6.rules (no IPv6) holds no rule; a
     rules file that cannot be read stops the precheck, so no rule goes unseen."""
     found: list[Rule] = []
-    for name in ("user.rules", "user6.rules"):
+    for name, family in (("user.rules", "4"), ("user6.rules", "6")):
         try:
             text = (ETC / "ufw" / name).read_text(errors="replace")
         except FileNotFoundError:
@@ -267,7 +269,7 @@ def ufw_tuples() -> list[Rule]:
             full = (action, protocol, source_ports, application, interface) == ("allow", "tcp", "any", "", "") and (
                 destination in ANYWHERE
             )
-            found.append(Rule(ports, source, protocol in {"tcp", "any"}, full))
+            found.append(Rule(ports, source, family, protocol in {"tcp", "any"}, full))
     return found
 
 
@@ -300,6 +302,12 @@ def public_ports(rules: list[Rule], *, full: bool = False) -> list[str]:
     """The port expressions ufw opens to anyone: any rule, any protocol, or only full TCP grants (the web ports, and
     customer SFTP where the profile offers it)."""
     return sorted({rule.ports for rule in rules if rule.source in ANYWHERE and (rule.full or not full)})
+
+
+def sftp_families(rules: list[Rule]) -> list[str]:
+    """The address families with the customer SFTP grant hardening writes (`ufw allow 2222/tcp`): it writes it in
+    both, or in neither."""
+    return sorted({rule.family for rule in rules if rule.full and rule.source in ANYWHERE and rule.ports == SFTP_PORT})
 
 
 def inexact_ports(rules: list[Rule]) -> list[str]:
@@ -443,12 +451,20 @@ def firewall_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: i
                 f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
                 + ", ".join(firewall.get(port) or ["none"])
             )
-    # The firewall activation closes or opens the customer SFTP port by the profile, and --check skips it.
+    # Customer SFTP admits anyone (its own allowlist table narrows it): a grant from some networks would be removed.
+    restricted = sorted(key for key in firewall if covers(key, SFTP_PORT))
+    if restricted:
+        return f"the firewall lets networks reach customer SFTP (port {SFTP_PORT}) through ports {', '.join(restricted)}, which hardening would remove"
+    # The firewall activation closes or opens the customer SFTP port by the profile, in both address families, and
+    # --check skips it.
+    families = answer.get("sftp_families", [])
+    if families not in ([], ["4", "6"]):
+        return f"customer SFTP (port {SFTP_PORT}) is open on IPv{families[0]} only; hardening opens or closes it on both"
     full_public = answer.get("public_tcp_ports", [])
     wider_public = sorted(ports for ports in full_public if ports != SFTP_PORT and covers(ports, SFTP_PORT))
     if wider_public:
         return f"the firewall opens customer SFTP (port {SFTP_PORT}) through ports {', '.join(wider_public)}, which hardening would replace"
-    offers = SFTP_PORT in full_public
+    offers = families == ["4", "6"]
     if (values["security_policy_version"] in SFTP_PROFILES) != offers:
         return (
             f"security_policy_version {values['security_policy_version']} "
