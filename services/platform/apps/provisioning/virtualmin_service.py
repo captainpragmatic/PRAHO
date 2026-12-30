@@ -2670,6 +2670,7 @@ class VirtualminServerManagementService:
 
             # Customer domains only: the name-only listing cannot tell an account name (its
             # customer's sub-server) from a domain, and counting it would halve a node's capacity.
+            # Virtualmin's own host-default domain is the node's, not a customer's.
             domains_result = gateway.list_domains_with_owners()
             if domains_result.is_err():
                 return Err(
@@ -2677,7 +2678,9 @@ class VirtualminServerManagementService:
                     retriability=retriability_of(domains_result),
                 )
 
-            domain_count = sum(1 for row in domains_result.unwrap() if is_customer_domain_row(row))
+            domain_count = sum(
+                1 for row in domains_result.unwrap() if is_customer_domain_row(row, server_hostname=server.hostname)
+            )
 
             # Update server statistics
             server.current_domains = domain_count

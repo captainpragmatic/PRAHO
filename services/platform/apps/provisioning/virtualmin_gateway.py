@@ -557,16 +557,38 @@ class VirtualminQuotaExceededError(VirtualminAPIError):
 
 
 TOP_LEVEL_SERVER = "Top-level server"
+# The reserved owner of Virtualmin's own host-default domain (create_default_hostname_domain).
+HOST_DEFAULT_USERNAME = "_hostname"
 
 
-def is_customer_domain_row(row: dict[str, Any]) -> bool:
+def is_host_default_row(row: dict[str, Any], server_hostname: str) -> bool:
+    """Whether a listing row is Virtualmin's own host-default domain on this node, not a customer's.
+
+    The installer creates it for the node's hostname, to carry the panel certificate (#436). A listing shows it as a
+    top-level server owned by `_hostname` and named the node's FQDN; all three must hold. A row that matches only
+    partly (`_hostname` owning another name, or a customer owning the node's name) stays a customer domain, as the
+    node's own tenant policy fails closed (praho-tenant-policy.pl `tenant_host_default`).
+    """
+    hostname = server_hostname.strip().lower()
+    return (
+        bool(hostname)
+        and str(row.get("type") or "").strip() == TOP_LEVEL_SERVER
+        and row.get("username") == HOST_DEFAULT_USERNAME
+        and str(row.get("domain") or "").lower() == hostname
+    )
+
+
+def is_customer_domain_row(row: dict[str, Any], *, server_hostname: str = "") -> bool:
     """Whether a listing row is a customer domain rather than a sub-server or alias (ADR-0061).
 
     An account name is a sub-server of its customer domain and has its own row. A row with no type
-    (an older listing, a test payload) counts as a customer domain, as every row did before.
+    (an older listing, a test payload) counts as a customer domain, as every row did before. Given the
+    server's hostname, Virtualmin's own host-default domain is left out too (`is_host_default_row`).
     """
     kind = str(row.get("type") or "").strip()
-    return not kind or kind == TOP_LEVEL_SERVER
+    if kind and kind != TOP_LEVEL_SERVER:
+        return False
+    return not (server_hostname and is_host_default_row(row, server_hostname))
 
 
 def listing_attribute(values: dict[str, Any], label: str) -> str:
@@ -1579,7 +1601,8 @@ class VirtualminGateway:
         """Every row of the multiline listing, with its owner, type and parent.
 
         Sub-servers and aliases are kept: collision and ownership checks need every name on the
-        node. Callers that show or count customer domains filter with `is_customer_domain_row`.
+        node. Callers that show or count customer domains filter with `is_customer_domain_row`, given the
+        server's hostname so that Virtualmin's own host-default domain is left out.
         """
         result = self.call("list-domains", {"multiline": ""})
         if result.is_err():
