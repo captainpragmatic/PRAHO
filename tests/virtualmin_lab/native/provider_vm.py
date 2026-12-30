@@ -917,6 +917,30 @@ def etc_history_read(path: Path) -> None:
         print("(the history reached the inventory's sanity bound: some before-commits or names are left out)")
 
 
+def record_etc_history(path: Path, result: dict[str, Any]) -> None:
+    """The verdict in the manifest, its evidence in its own private file."""
+    manifest = read_manifest(path)
+    manifest["etc_history_acceptance"] = {
+        **{key: result[key] for key in ("run", "verdict", "reason")},
+        "evidence": evidence(path, manifest, result["run"] + "-acceptance", result),
+    }
+    write_manifest(path, manifest)
+
+
+def record_before_commits(path: Path, run: str) -> None:
+    """The before-commit inventory, named by this run (a standalone etc-history-read never replaces it), beside the
+    recorded verdict. Its failure is recorded there too, and the verdict stands."""
+    try:
+        listed = probe(path, "before-commits", limit=INVENTORY_BYTES)
+        inventory = {"before_commits": evidence(path, read_manifest(path), run + "-before-commits", listed)}
+    except Exception as error:  # recorded beside the verdict, which stands
+        inventory = {"before_commits_error": f"{type(error).__name__}: {str(error)[:400]}"}
+        print("The before-commit inventory failed:", inventory["before_commits_error"], file=sys.stderr)
+    manifest = read_manifest(path)
+    manifest["etc_history_acceptance"] = {**manifest.get("etc_history_acceptance", {}), **inventory}
+    write_manifest(path, manifest)
+
+
 def etc_history(path: Path, run: str | None = None) -> None:
     """#777 acceptance 3 on the owned, already hardened VM: a hand edit to a tracked file hardening owns, then a direct
     virtualmin_harden.yml run, its before and after commits, and the drift explainer naming the before-commit.
@@ -963,16 +987,9 @@ def etc_history(path: Path, run: str | None = None) -> None:
         path, ETC_HISTORY_EXPLAINER, "explain", "--since-head=" + pre, "--journal-playbook", acceptance.PLAYBOOK
     )
     result = acceptance.verdict(run, pre, facts, explained)
-    manifest = read_manifest(path)
-    # Named by this run: a standalone read (etc-history-read) never replaces them.
-    result["before_commits"] = evidence(
-        path, manifest, run + "-before-commits", probe(path, "before-commits", limit=INVENTORY_BYTES)
-    )
-    manifest["etc_history_acceptance"] = {
-        **{key: result[key] for key in ("run", "verdict", "reason")},
-        "evidence": evidence(path, manifest, run + "-acceptance", result),
-    }
-    write_manifest(path, manifest)
+    # The verdict first: a before-commit inventory that fails (too large, or SSH) never takes it with it.
+    record_etc_history(path, result)
+    record_before_commits(path, run)
     if result["verdict"] != "pass":
         raise AssertionError(f"/etc history acceptance {result['verdict']}: {result['reason']}")
     print("/etc history acceptance 3 passed on the owned Ubuntu VM:", result["reason"])

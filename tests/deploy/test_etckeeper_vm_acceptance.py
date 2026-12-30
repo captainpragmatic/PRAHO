@@ -543,8 +543,16 @@ class Harness:
         head = "a" * 40
         monkeypatch.setenv(self.vm.ETC_HISTORY_VARS, str(private(tmp_path, VALUES)))
         monkeypatch.setattr(self.vm, "owned_server", lambda _path: (dict(manifest), object()))
-        monkeypatch.setattr(self.vm, "read_manifest", lambda _path: dict(manifest))
-        monkeypatch.setattr(self.vm, "write_manifest", lambda _path, data: self.written.append(data))
+        # Each file reads back what was last written to it, as on disk.
+        stored: dict[str, dict[str, Any]] = {}
+        monkeypatch.setattr(self.vm, "read_manifest", lambda path: dict(stored.get(str(path), manifest)))
+
+        def write_manifest(path: Path, data: dict[str, Any]) -> None:
+            self.calls.append(("write", Path(path).name))
+            self.written.append(data)
+            stored[str(path)] = dict(data)
+
+        monkeypatch.setattr(self.vm, "write_manifest", write_manifest)
         clean = {"installed": True, "helper": True, "hardened": True, "guard_tracked": True, "uncommitted": [],
                  "open_runs": [], "head": head, "webmin_logins": {API_USER: ["198.51.100.7/32"], "root": ["127.0.0.1/32"]},
                  "firewall_networks": {"9876": ["198.51.100.7/32"], "10000": ["198.51.100.7/32"]}}
@@ -657,7 +665,7 @@ def test_the_check_dry_runs_waits_for_apt_edits_hardens_then_reads(monkeypatch: 
     monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
     with pytest.raises(AssertionError, match="acceptance fail"):
         harness.vm.etc_history(Path("vm.json"))
-    steps = [call[:3] if call[0] == "playbook" else call for call in harness.calls]
+    steps = [call[:3] if call[0] == "playbook" else call for call in harness.calls if call[0] != "write"]
     assert steps == [
         ("probe", "precheck"),
         ("playbook", "virtualmin_harden.yml", True),
@@ -674,7 +682,30 @@ def test_the_check_dry_runs_waits_for_apt_edits_hardens_then_reads(monkeypatch: 
     # The verdict is kept in the manifest even when it fails; its evidence goes to its own files.
     kept = harness.written[-1]["etc_history_acceptance"]
     assert (kept["run"], kept["verdict"], kept["evidence"]) == (run, "fail", f"r1-{run}-acceptance.json")
-    assert harness.written[-2]["before_commits"] == f"r1-{run}-before-commits.json"
+    assert kept["before_commits"] == f"r1-{run}-before-commits.json"
+    # The verdict is in the manifest before the inventory is asked for.
+    assert harness.calls.index(("write", "vm.json")) < harness.calls.index(("probe", "before-commits"))
+
+
+def test_a_before_commit_inventory_that_fails_keeps_the_verdict_and_says_why(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    harness = Harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    real = harness.vm.probe
+
+    def probe(path: Path, *arguments: str, **options: Any) -> dict[str, Any]:
+        if arguments[0] == "before-commits":
+            raise ValueError("The node's answer is larger than the bound")
+        return real(path, *arguments, **options)
+
+    monkeypatch.setattr(harness.vm, "probe", probe)
+    with pytest.raises(AssertionError, match="acceptance fail"):
+        harness.vm.etc_history(Path("vm.json"))
+    kept = harness.written[-1]["etc_history_acceptance"]
+    assert kept["verdict"] == "fail" and kept["evidence"].endswith("-acceptance.json")
+    assert kept["before_commits_error"] == "ValueError: The node's answer is larger than the bound"
+    assert "before_commits" not in kept
 
 
 def test_a_direct_run_gets_the_pinned_trust_and_key_for_the_firewalls_connection_proof(
