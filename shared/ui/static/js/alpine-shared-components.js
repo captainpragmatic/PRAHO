@@ -49,6 +49,9 @@ document.addEventListener('alpine:init', function () {
     return {
       open: true,
       toggle: function () { this.open = !this.open; },
+      // A closed card shows only its header row: the divider and the gap below it belong to the open state.
+      get headerClass() { return this.open ? 'border-b border-slate-600 pb-3 mb-4' : ''; },
+      get expanded() { return this.open ? 'true' : 'false'; },
     };
   });
 

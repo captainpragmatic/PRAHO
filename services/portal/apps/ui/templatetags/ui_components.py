@@ -189,6 +189,8 @@ class InputConfig:
     rows: int | None = None
     multiple: bool = False
     data_attrs: Mapping[str, object] | None = None
+    # Extra inert attributes (aria-*, data-*), as {% button %} takes them (#787).
+    attrs: Mapping[str, object] | str | None = None
     # file inputs need both - neither was read by the plain <input> branch (multiple was only
     # wired for <select>) or had a dataclass field at all (accept, aria_label).
     accept: str | None = None
@@ -239,6 +241,7 @@ class ModalConfig:
     size: str = "md"
     closeable: bool = True
     show_footer: bool = True
+    show_cancel: bool = True
     content: str | None = None
     css_class: str = ""
     html_id: str | None = None
@@ -679,6 +682,42 @@ def tab_panel_attrs(name: str, *, group: str, selected: bool = False) -> str:
     return attributes if selected else format_html("{} x-cloak", attributes)
 
 
+# The attributes input.html writes itself from its own arguments: `attrs` never adds a second copy.
+_INPUT_OWNED_ATTRIBUTES = frozenset(
+    {
+        "id",
+        "name",
+        "value",
+        "type",
+        "placeholder",
+        "required",
+        "disabled",
+        "readonly",
+        "maxlength",
+        "rows",
+        "min",
+        "max",
+        "step",
+        "pattern",
+        "autocomplete",
+        "autofocus",
+        "multiple",
+        "accept",
+        "aria-label",
+        "aria-invalid",
+        "aria-describedby",
+    }
+)
+
+
+def _input_owned_attributes(htmx: HTMXAttributes, data_attrs: Mapping[str, object]) -> frozenset[str]:
+    """What the field writes itself this call: the fixed set, its hx-include, and each data_attrs name."""
+    owned = set(_INPUT_OWNED_ATTRIBUTES) | {f"data-{str(key).lower()}" for key in data_attrs}
+    if htmx.hx_include:
+        owned.add("hx-include")
+    return frozenset(owned)
+
+
 @register.inclusion_tag("components/input.html")
 def input_field(
     name: str, *, config: InputConfig | None = None, htmx: HTMXAttributes | None = None, **kwargs: Any
@@ -702,6 +741,7 @@ def input_field(
     # Auto-generate ID if not provided
     if not config.html_id:
         config.html_id = f"input-{name}"
+    data_attrs = sanitize_data_attrs(config.data_attrs)
 
     return {
         "name": name,
@@ -741,7 +781,8 @@ def input_field(
         "autofocus": config.autofocus,
         "rows": config.rows,
         "multiple": config.multiple,
-        "data_attrs": sanitize_data_attrs(config.data_attrs),
+        "data_attrs": data_attrs,
+        "attrs": serialize_button_attributes(config.attrs, _input_owned_attributes(htmx, data_attrs)),
         "accept": config.accept,
         "aria_label": config.aria_label,
         "container_class": config.container_class,
@@ -1020,6 +1061,9 @@ def modal(modal_id: str, title: str, *, config: ModalConfig | None = None, **kwa
         {% modal "invoice-modal" "Factură Nouă" size="lg" %}
         {% modal "confirm-delete" "Confirmare Ștergere" size="sm" %}
 
+    The dialog element's id is ``modal-<modal_id>`` unless ``html_id`` names one: an opener passes that
+    id (``data-modal-id="modal-confirm-delete"``). The heading is ``<id>-title`` and labels the dialog.
+
     Args:
         modal_id: Unique identifier for the modal
         title: Modal title (Romanian text)
@@ -1043,6 +1087,7 @@ def modal(modal_id: str, title: str, *, config: ModalConfig | None = None, **kwa
         "size": config.size,
         "closeable": config.closeable,
         "show_footer": config.show_footer,
+        "show_cancel": config.show_cancel,
         "content": config.content,
         "css_class": config.css_class,
         "html_id": resolved_html_id,
@@ -1124,19 +1169,22 @@ def do_page_header(parser: template.base.Parser, token: template.base.Token) -> 
 class SectionCardNode(template.Node):
     """Renders a section card with a content slot between opening and closing tags."""
 
-    child_nodelists = ("nodelist_content",)
+    child_nodelists = ("nodelist_content", "nodelist_actions")
 
     def __init__(
         self,
         kwargs: dict[str, FilterExpression],
         nodelist_content: template.NodeList,
+        nodelist_actions: template.NodeList | None = None,
     ) -> None:
         self.kwargs = kwargs
         self.nodelist_content = nodelist_content
+        self.nodelist_actions = nodelist_actions or template.NodeList()
 
     def render(self, context: template.Context) -> str:
         resolved: dict[str, Any] = {k: v.resolve(context) for k, v in self.kwargs.items()}
         content_html = self.nodelist_content.render(context)
+        actions_html = self.nodelist_actions.render(context)
 
         assert context.template is not None, "section_card tag requires a template context"
         t = context.template.engine.get_template("components/section_card.html")
@@ -1148,6 +1196,7 @@ class SectionCardNode(template.Node):
                 "sc_padding": resolved.get("padding", "p-6"),
                 "sc_css_class": resolved.get("css_class", ""),
                 "sc_html_id": resolved.get("html_id", ""),
+                "sc_actions": actions_html,  # NodeList.render() already returns SafeString
                 "sc_content": mark_safe(content_html),  # noqa: S308
             }
         ):
@@ -1164,6 +1213,12 @@ def do_section_card(parser: template.base.Parser, token: template.base.Token) ->
           <p>Card content here...</p>
         {% end_section_card %}
 
+        {# Header actions beside the title (#787): #}
+        {% section_card title="Plan" %}
+          {% section_card_actions %}<a href="...">Change plan</a>{% end_section_card_actions %}
+          <p>Card content here...</p>
+        {% end_section_card %}
+
         {% section_card title="Line Items" icon="clipboard" collapsible=True padding="p-4 sm:p-6" %}
           <table>...</table>
         {% end_section_card %}
@@ -1175,9 +1230,14 @@ def do_section_card(parser: template.base.Parser, token: template.base.Token) ->
         raise template.TemplateSyntaxError(f"{bits[0]} received an invalid argument: {remaining_bits[0]}")
     _reject_unknown("section_card", kwargs)
 
-    nodelist = parser.parse(("end_section_card",))
-    parser.delete_first_token()
-    return SectionCardNode(kwargs, nodelist)
+    content = parser.parse(("section_card_actions", "end_section_card"))
+    actions = template.NodeList()
+    if parser.next_token().contents == "section_card_actions":
+        actions = parser.parse(("end_section_card_actions",))
+        parser.delete_first_token()
+        content.extend(parser.parse(("end_section_card",)))
+        parser.delete_first_token()
+    return SectionCardNode(kwargs, content, actions)
 
 
 @register.inclusion_tag("components/stat_tile.html")

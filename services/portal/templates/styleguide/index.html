@@ -107,6 +107,14 @@
           </div>
         </div>
         <div>
+          <p class="text-xs text-slate-500 mb-2">Dark theme (soft)</p>
+          <div class="flex flex-wrap gap-2">
+            {% for label, variant in soft_badge_variants %}
+            {% badge label variant=variant %}
+            {% endfor %}
+          </div>
+        </div>
+        <div>
           <p class="text-xs text-slate-500 mb-2">With icons</p>
           <div class="flex flex-wrap gap-2">
             {% badge "Active" variant="success" icon="check" %}
@@ -290,6 +298,17 @@
           {% section_card title="Card with Actions" icon="edit" %}
             <p class="text-slate-300 text-sm">Card with action buttons in the footer area.</p>
             {% form_actions submit_label="Save" cancel_url="#" %}
+          {% end_section_card %}
+          {% section_card title="Card with Header Actions" icon="grid" html_id="styleguide-header-actions" %}
+            {% section_card_actions %}{% button "Change plan" variant="ghost" size="sm" %}{% end_section_card_actions %}
+            <p class="text-slate-300 text-sm">Actions sit beside the title, as page_header's do.</p>
+          {% end_section_card %}
+          {% section_card title="Collapsible Card" icon="grid" collapsible=True %}
+            <p class="text-slate-300 text-sm">Closed, only the header row shows.</p>
+          {% end_section_card %}
+          {% section_card title="Input with attrs" icon="edit" %}
+            {% input_field "styleguide_attrs" label="Database name" attrs=input_attrs_sample %}
+            <p id="styleguide-attrs-help" class="text-xs text-slate-400 mt-2">attrs passes aria-* and data-* through.</p>
           {% end_section_card %}
         </div>
       </div>

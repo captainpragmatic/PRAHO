@@ -19,6 +19,12 @@
         {% elif variant == 'warning' %}bg-yellow-100 text-yellow-800 border border-yellow-200
         {% elif variant == 'danger' %}bg-red-100 text-red-800 border border-red-200
         {% elif variant == 'info' %}bg-cyan-100 text-cyan-800 border border-cyan-200
+        {% elif variant == 'soft-primary' %}bg-blue-500/10 text-blue-300 border border-blue-500/30
+        {% elif variant == 'soft-secondary' %}bg-slate-500/10 text-slate-300 border border-slate-500/30
+        {% elif variant == 'soft-success' %}bg-green-500/10 text-green-300 border border-green-500/30
+        {% elif variant == 'soft-warning' %}bg-amber-500/10 text-amber-300 border border-amber-500/30
+        {% elif variant == 'soft-danger' %}bg-red-500/10 text-red-300 border border-red-500/30
+        {% elif variant == 'soft-info' %}bg-cyan-500/10 text-cyan-300 border border-cyan-500/30
         {% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}
         {{ css_class }}"
 >

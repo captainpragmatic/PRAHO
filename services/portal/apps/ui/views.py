@@ -23,7 +23,7 @@ from apps.ui.templatetags.ui_components import _ICON_PATHS
 # ===============================================================================
 
 
-BUTTON_VARIANTS = ["primary", "secondary", "success", "warning", "danger", "info"]
+BUTTON_VARIANTS = ["primary", "secondary", "success", "warning", "danger", "info", "ghost"]
 
 BADGE_VARIANTS = [
     ("Active", "success"),
@@ -32,6 +32,16 @@ BADGE_VARIANTS = [
     ("Draft", "secondary"),
     ("Info", "info"),
     ("Default", "default"),
+]
+
+# The dark-theme badges (tinted background, light text) the service page uses for statuses (#787).
+SOFT_BADGE_VARIANTS = [
+    ("Active", "soft-success"),
+    ("Pending", "soft-warning"),
+    ("Suspended", "soft-danger"),
+    ("Draft", "soft-secondary"),
+    ("Info", "soft-info"),
+    ("Primary", "soft-primary"),
 ]
 
 ALERT_SAMPLES = [
@@ -109,6 +119,8 @@ def _build_context() -> dict[str, object]:
     return {
         "button_variants": BUTTON_VARIANTS,
         "badge_variants": BADGE_VARIANTS,
+        "soft_badge_variants": SOFT_BADGE_VARIANTS,
+        "input_attrs_sample": {"aria-details": "styleguide-attrs-help", "data-confirm-name": "shop_db"},
         "alert_samples": ALERT_SAMPLES,
         "status_samples": STATUS_SAMPLES,
         "icon_names": ICON_NAMES,
