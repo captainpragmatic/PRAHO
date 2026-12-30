@@ -7,8 +7,10 @@ package runs in test_etckeeper_role_docker.py.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -627,6 +629,92 @@ def test_a_panel_change_another_writer_committed_first_is_done(node: Node) -> No
     result = panel(node, FAKE_ETCKEEPER_RACE="1")
     assert result.stdout.startswith("praho-etckeeper: raced panel")
     assert (node.state / "panel" / "done" / EVENT).read_text().split()[1] == "raced"
+
+
+# Every line the helper journals, whatever its mode, and the run journal's lines as the drift explainer reads them.
+HELPER_LINE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z [a-z]+ \S+ \S+ head=(?:[0-9a-f]{40}|none) result=\S+"
+)
+CUT_SHORT = "2026-12-26T10:00:00Z before virtualmin_harden.yml deadbeef head="
+
+
+def explainer_journal_line() -> re.Pattern[str]:
+    spec = importlib.util.spec_from_file_location("praho_etckeeper_explain_under_test", EXPLAINER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.JOURNAL_LINE
+
+
+def defer_a_run(node: Node) -> None:
+    node.pkglock.write_text("")
+    assert node.record("before").stdout.startswith("praho-etckeeper: deferred before")
+    assert node.record("after").stdout.startswith("praho-etckeeper: deferred after")
+    node.pkglock.unlink()
+
+
+def set_up_writer(node: Node, writer: str) -> tuple[str, Any]:
+    """The journal the writer appends to, and the call that makes it write; any earlier lines are written here."""
+    if writer in {"closed", "closed in panel mode"}:
+        defer_a_run(node)
+    if writer in {"journal", "closed in panel mode", "panel"}:
+        (node.etc / "apache2.conf").write_text("written\n")
+    if writer == "superseded":
+        assert node.record("before", run="cli").returncode == 0
+    calls = {
+        "journal": lambda: node.record("before"),
+        "closed": lambda: node.record("before", run="feedc0de"),
+        "closed in panel mode": lambda: panel(node),
+        "superseded": lambda: node.record("before", run="cli"),
+        "after error": lambda: node.record("after", run="feedc0de"),
+        "no run id": lambda: node.record("after", run=""),
+        "panel": lambda: panel(node),
+    }
+    return ("panel-journal" if writer == "panel" else "journal"), calls[writer]
+
+
+@pytest.mark.parametrize(
+    ("writer", "written"),
+    [
+        ("journal", "before"),
+        ("closed", "closed"),
+        ("closed in panel mode", "closed"),
+        ("superseded", "superseded"),
+        ("after error", "after"),
+        ("no run id", "after"),
+        ("panel", "panel"),
+    ],
+)
+def test_every_journal_writer_ends_a_line_cut_short_before_its_own(node: Node, writer: str, written: str) -> None:
+    # A full disk cut an earlier append short. Every writer's line still stands whole, as the explainer reads it.
+    name, write = set_up_writer(node, writer)
+    path = node.state / name
+    earlier = path.read_text() if path.exists() else ""
+    path.write_text(earlier + CUT_SHORT)
+    result = write()
+    assert result.returncode == 0, result.stderr
+    lines = path.read_text().splitlines()
+    after = lines[lines.index(CUT_SHORT) + 1 :]
+    assert after, "nothing was journalled"
+    assert all(HELPER_LINE.fullmatch(line) for line in after), after
+    assert written in [line.split()[1] for line in after]
+    explained = explainer_journal_line()
+    assert all(explained.fullmatch(line) for line in after if line.split()[1] in {"before", "after", "closed"})
+
+
+def test_a_journal_whose_end_cannot_be_read_is_never_appended_to(node: Node, tmp_path: Path) -> None:
+    # Unsure whether the last line is whole, the helper stops; the record stays unjournalled for the retry.
+    tail = Path(node.env["PRAHO_ETCKEEPER_BIN_DIR"]) / "tail"
+    tail.write_text('#!/bin/sh\n[ "$1" != -c ] || exit 1\nexec /usr/bin/tail "$@"\n')
+    tail.chmod(0o755)
+    (node.state / "panel" / "done").mkdir(parents=True)
+    (node.state / "panel" / "done" / EVENT).write_text("2026-12-26T10:00:00Z committed unjournalled\n")
+    (node.state / "panel-journal").write_text(CUT_SHORT)
+    result = panel(node)
+    assert result.returncode != 0
+    assert "could not append" in result.stderr
+    assert (node.state / "panel-journal").read_text() == CUT_SHORT
+    assert (node.state / "panel" / "done" / EVENT).read_text().endswith(" unjournalled\n"), "the retry journals it"
 
 
 def test_a_failed_panel_recording_is_an_error_and_not_done(node: Node) -> None:

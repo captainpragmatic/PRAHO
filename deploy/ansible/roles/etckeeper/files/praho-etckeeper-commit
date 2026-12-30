@@ -62,6 +62,19 @@ die() {
 	exit 2
 }
 
+# Every line either journal gets goes through here: journal_append <file> <line>. A last line an earlier append cut
+# short (a full disk) is ended first, so the new line is never glued onto it. Returns non-zero when the file's end
+# cannot be read or a write fails; the caller decides whether that stops the helper.
+journal_append() {
+	if [ -s "$1" ]; then
+		journal_last_byte=$(tail -c 1 "$1") || return 1
+		if [ -n "$journal_last_byte" ]; then
+			printf '\n' >>"$1" || return 1
+		fi
+	fi
+	printf '%s\n' "$2" >>"$1"
+}
+
 # Leading options. The hook argv contract is append-only: new flags are optional, and an unknown one (from a newer
 # playbook than this helper) is ignored with a notice, never an abort.
 provenance=explicit
@@ -127,8 +140,9 @@ if [ -z "$run" ]; then
 	after)
 		message="praho-etckeeper: error after $playbook (no run id: resumed past the id chooser), the play continues and nothing is recorded"
 		if [ -d "$STATE" ]; then
-			printf '%s after %s - head=%s result=error\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$playbook" \
-				"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" || true
+			journal_append "$STATE/journal" "$(date -u +%Y-%m-%dT%H:%M:%SZ) after $playbook - head=$(
+				git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none
+			) result=error" || true
 		fi
 		command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message" || true
 		echo "$message"
@@ -176,11 +190,7 @@ trim() {
 }
 
 journal() {
-	# A line an earlier append cut short (a full disk) is ended first, so this one is never glued onto it.
-	if [ -s "$journal_file" ] && [ -n "$(tail -c 1 "$journal_file")" ]; then
-		printf '\n' >>"$journal_file" || die "could not append to the $journal_name $journal_file"
-	fi
-	printf '%s %s %s %s head=%s result=%s\n' "$now" "$mode" "$playbook" "$run" "$(head_sha)" "$1" >>"$journal_file" ||
+	journal_append "$journal_file" "$now $mode $playbook $run head=$(head_sha) result=$1" ||
 		die "could not append to the $journal_name $journal_file"
 }
 
@@ -266,8 +276,9 @@ close_deferred() {
 	for other in "$STATE"/runs/*; do
 		[ -f "$other" ] || continue
 		grep -q '^deferred=' "$other" || continue
-		printf '%s closed %s %s head=%s result=deferred-closed\n' "$now" \
-			"$(sed -n 's/^playbook=//p' "$other")" "$(sed -n 's/^run=//p' "$other")" "$(head_sha)" >>"$STATE/journal"
+		journal_append "$STATE/journal" "$now closed $(sed -n 's/^playbook=//p' "$other") $(
+			sed -n 's/^run=//p' "$other"
+		) head=$(head_sha) result=deferred-closed" || die "could not append to the journal $STATE/journal"
 		rm -f "$other"
 	done
 }
@@ -380,7 +391,8 @@ before)
 		close_deferred
 	fi
 	if [ -n "$superseded" ]; then
-		printf '%s superseded %s %s head=%s result=superseded\n' "$now" "$playbook" "$run" "$(head_sha)" >>"$STATE/journal"
+		journal_append "$STATE/journal" "$now superseded $playbook $run head=$(head_sha) result=superseded" ||
+			die "could not append to the journal $STATE/journal"
 		rm -f "$superseded"
 	fi
 	open_record
@@ -486,9 +498,9 @@ fi
 [ "$status" -ne 0 ] || exit 0
 [ -n "$reason" ] || reason="exited $status"
 if [ -d "$STATE" ]; then
-	printf '%s after %s %s head=%s result=error\n' "$now" "$playbook" "$run" \
-		"$(git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none)" >>"$STATE/journal" 2>/dev/null ||
-		echo "praho-etckeeper: could not journal the error" >&2
+	journal_append "$STATE/journal" "$now after $playbook $run head=$(
+		git -C "$ETC" rev-parse --verify -q HEAD 2>/dev/null || echo none
+	) result=error" 2>/dev/null || echo "praho-etckeeper: could not journal the error" >&2
 fi
 message="praho-etckeeper: error after $playbook $run, the play continues and its record stays open: $reason"
 command -v logger >/dev/null 2>&1 && logger -t praho-etckeeper -p daemon.warning -- "$message"
