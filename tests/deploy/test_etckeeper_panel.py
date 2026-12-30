@@ -319,17 +319,25 @@ def test_a_journal_line_cut_short_by_a_full_disk_never_swallows_the_retry(panel:
     assert panel.entries("processing") == panel.entries("done") == []
 
 
-def test_a_notice_beside_a_result_is_logged_and_the_result_stands(panel: Panel, tmp_path: Path) -> None:
-    # A deferred run left open, say: the event is still retired, and the operator sees why the run stays open.
+@pytest.mark.parametrize("count", [1, 3, 7])
+def test_notices_beside_a_result_are_logged_one_line_each_and_the_result_stands(
+    panel: Panel, tmp_path: Path, count: int
+) -> None:
+    # Deferred runs left open, say: the event is still retired, and the operator sees which runs stay open.
+    notices = [f"praho-etckeeper: could not journal the end of deferred run r{index}--p.yml; it stays open"
+               for index in range(count)]
     stub = tmp_path / "noticing-helper"
     stub.write_text(
         '#!/bin/sh\necho "praho-etckeeper: clean panel virtualmin $5 head=x"\n'
-        'echo "praho-etckeeper: could not journal the end of deferred run r1--p.yml; it stays open" >&2\n'
+        + "".join(f'echo "{notice}" >&2\n' for notice in notices)
     )
     stub.chmod(0o755)
     name = panel.drop()
     log = panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub)).stdout
-    assert f"{name} notice: praho-etckeeper: could not journal the end of deferred run r1--p.yml; it stays open" in log
+    for notice in notices[:5]:
+        assert f"{name} notice: {notice}" in log
+    assert all(notice not in log for notice in notices[5:])
+    assert (f"{name} notice: {count - 5} more not shown" in log) is (count > 5)
     assert f"{name} clean" in log
     assert panel.entries("pending") == panel.entries("processing") == panel.entries("deferred") == []
 

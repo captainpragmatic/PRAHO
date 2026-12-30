@@ -59,6 +59,8 @@ STALE_DONE_AFTER = 86400
 # systemd never stops a commit half way. After SIGTERM the helper gets STOP_GRACE seconds before SIGKILL.
 STOP_AFTER = int(os.environ.get("PRAHO_ETCKEEPER_PANEL_STOP_AFTER", "270"))
 STOP_GRACE = 10
+# A helper's notices beside its result, logged one line each.
+MAX_NOTICES = 5
 # No claim starts in the last third: the helper's own lock and index waits (60 and 10 seconds) fit in it.
 LAST_START = STOP_AFTER * 2 // 3
 STARTED = time.monotonic()
@@ -170,9 +172,12 @@ def record(name: str, *, journal_only: bool = False) -> str:
     if process.returncode != 0 or answer is None:
         log(f"{name} error: {(stderr.strip() or stdout.strip())[:300]}")
         return "error"
-    if stderr.strip():
-        # A notice beside a result, such as a deferred run left open: logged, and the result stands.
-        log(f"{name} notice: {stderr.strip()[:300]}")
+    # Notices beside a result, such as a deferred run left open: each logged with the event, and the result stands.
+    notices = [line.strip() for line in stderr.splitlines() if line.strip()]
+    for line in notices[:MAX_NOTICES]:
+        log(f"{name} notice: {line[:300]}")
+    if len(notices) > MAX_NOTICES:
+        log(f"{name} notice: {len(notices) - MAX_NOTICES} more not shown")
     return answer.group(1)
 
 
