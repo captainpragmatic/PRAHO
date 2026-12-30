@@ -928,8 +928,9 @@ def record_etc_history(path: Path, result: dict[str, Any]) -> None:
 
 
 def edit_harden_and_judge(path: Path, manifest: dict[str, Any], values: dict[str, Any], run: str, pre: str) -> dict[str, Any]:
-    """The edit, the direct hardening run, its chain and the explainer: the verdict. Once the edit may be on the node,
-    any failure, an interrupt included, is recorded as a fail naming what the node may still hold, then raised."""
+    """The edit, the direct hardening run, its chain, the explainer and the firewall it left: the verdict. Once the edit
+    may be on the node, any failure, an interrupt included, is recorded as a fail naming what the node may still hold,
+    then raised."""
     acceptance = etc_history_module()
     try:
         probe(path, "edit", run)
@@ -938,7 +939,9 @@ def edit_harden_and_judge(path: Path, manifest: dict[str, Any], values: dict[str
         explained = node_python(
             path, ETC_HISTORY_EXPLAINER, "explain", "--since-head=" + pre, "--journal-playbook", acceptance.PLAYBOOK
         )
-        return acceptance.verdict(run, pre, facts, explained)
+        # The firewall the real run left: the dry run never saw its activation, which can close customer SFTP.
+        after = probe(path, "precheck")
+        return acceptance.with_firewall_after(acceptance.verdict(run, pre, facts, explained), values, after, manifest["ssh_port"])
     except BaseException as error:
         failed = {
             "run": run,
