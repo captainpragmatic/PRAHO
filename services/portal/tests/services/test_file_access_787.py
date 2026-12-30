@@ -178,6 +178,21 @@ class FileAccessFlowTests(_SignedIn):
             body, _api = self.section(query)
             self.assertNotContains(body, 'data-testid="sftp-password-reveal"')
 
+    def test_back_cannot_bring_a_shown_password_back(self) -> None:
+        """The page is never stored, so Back reloads it; and a shown password leaves the page when it is hidden."""
+        with patch("apps.services.views.services_api") as api:
+            api.get_service_detail.return_value = service_payload()
+            api.get_service_usage.return_value = USAGE
+            api.get_service_maintenance.return_value = {"windows": [], "last_completed": None}
+            page = self.client.get(DETAIL)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("no-store", page["Cache-Control"])
+        attempt = self.ask_and_confirm()
+        self.section(f"?attempt={attempt}")
+        shown, _api = self.reveal({"attempt": attempt})
+        self.assertContains(shown, PASSWORD)
+        self.assertRegex(shown.content.decode(), r'<div [^>]*data-clear-on-pagehide[^>]*data-testid="sftp-password"')
+
     @override_settings(CSRF_COOKIE_NAME="__Host-portal_csrftoken")
     def test_the_return_reveal_carries_its_csrf_token_whatever_the_cookie_is_called(self) -> None:
         attempt = self.ask_and_confirm()
@@ -632,7 +647,7 @@ HARNESS = r"""
 const fs = require("node:fs");
 const vm = require("node:vm");
 const source = JSON.parse(fs.readFileSync(0, "utf8"));
-const window = {};
+const window = {addEventListener() {}};
 vm.runInNewContext(source, {window, document: {addEventListener() {}}, Number, String, parseInt, Array, console});
 const cases = JSON.parse(process.argv[1]);
 process.stdout.write(JSON.stringify(cases.map(([text, family]) => window.prahoClientAddress(text, family))));
@@ -645,7 +660,7 @@ const vm = require("node:vm");
 const source = JSON.parse(fs.readFileSync(0, "utf8"));
 let register = null;
 const factories = {};
-const window = {};
+const window = {addEventListener() {}};
 const timers = [];
 const context = {
   window, Number, String, parseInt, Array, console, Promise,
@@ -696,6 +711,42 @@ async function run(answers) {
   process.stdout.write(JSON.stringify(out));
 })();
 """
+
+
+PAGEHIDE_HARNESS = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = JSON.parse(fs.readFileSync(0, "utf8"));
+const listeners = {};
+const removed = [];
+const selectors = [];
+const window = {addEventListener(name, callback) { (listeners[name] = listeners[name] || []).push(callback); }};
+const element = (name) => ({remove() { removed.push(name); }});
+const document = {
+  addEventListener() {},
+  querySelectorAll(selector) { selectors.push(selector); return [element("password"), element("another")]; },
+};
+vm.runInNewContext(source, {window, document, Number, String, parseInt, Array, console});
+const registered = (listeners.pagehide || []).length;
+for (const callback of listeners.pagehide || []) callback({persisted: true});
+process.stdout.write(JSON.stringify({registered, selectors, removed}));
+"""
+
+
+class PagehideTests(SimpleTestCase):
+    def test_a_hidden_page_drops_every_shown_secret(self) -> None:
+        """What the back-forward cache keeps of the page has no secret in it (#787: the SFTP password)."""
+        node = shutil.which("node")
+        if node is None:
+            self.fail("Node.js is required to exercise the portal's pagehide cleanup.")
+        source = (Path(settings.BASE_DIR) / "static/js/alpine-components.js").read_text(encoding="utf-8")
+        result = subprocess.run(  # noqa: S603 -- fixed local harness; no shell or remote input
+            [node, "-e", PAGEHIDE_HARNESS], input=json.dumps(source), text=True, capture_output=True, check=True
+        )
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"registered": 1, "selectors": ["[data-clear-on-pagehide]"], "removed": ["password", "another"]},
+        )
 
 
 class BrowserAddressTests(SimpleTestCase):

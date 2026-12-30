@@ -320,6 +320,7 @@ def service_search_api(request: HttpRequest) -> HttpResponse:
         return render(request, "services/partials/services_table.html", context)
 
 
+@never_cache  # Back reloads it, never restoring a password shown on it (#787)
 def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
     """
     The customer's service page (#787): one short scroll, every fact in one place, no tabs.

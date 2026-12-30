@@ -411,3 +411,11 @@ document.addEventListener('alpine:init', function () {
     return g.map(function (n) { return n.toString(16); }).join(':');
   };
 })();
+
+// A secret shown on a page (#787: the SFTP password) leaves it when the page is hidden, so a page the browser keeps
+// for Back never shows it again. The pages themselves are no-store, which keeps most browsers from keeping them.
+window.addEventListener('pagehide', function () {
+  document.querySelectorAll('[data-clear-on-pagehide]').forEach(function (element) {
+    element.remove();
+  });
+});
