@@ -14,7 +14,9 @@ import inspect
 import textwrap
 import threading
 import time
+from collections.abc import Callable
 from datetime import timedelta
+from typing import Any
 
 from django.db import connection
 from django.test import TestCase, TransactionTestCase
@@ -47,6 +49,22 @@ def _erase(person: User) -> None:
     request = GDPRDeletionService.create_deletion_request(user=person, deletion_type="anonymize").unwrap()
     result = GDPRDeletionService.process_deletion_request(request)
     assert result.is_ok(), result
+
+
+def _wait_behind(pid: int, blocker: int, pending: Any) -> None:
+    """Until the worker `pid` waits on a lock that `blocker` holds."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_stat_clear_snapshot()")
+            cursor.execute("SELECT wait_event_type, pg_blocking_pids(pid) FROM pg_stat_activity WHERE pid = %s", [pid])
+            sample = cursor.fetchone()
+        if sample and sample[0] == "Lock" and blocker in sample[1]:
+            return
+        if pending.done():
+            raise AssertionError(f"Worker completed without waiting: {pending.result()!r}")
+        time.sleep(0.01)
+    raise AssertionError(f"Worker {pid} did not wait behind {blocker}")
 
 
 class StaleWritersAreRefusedTests(TestCase):
@@ -244,3 +262,177 @@ class ErasureLockTests(TransactionTestCase):
         thread.join(10)
         self.assertEqual(outcome, ["refused"])
         self.assertIsNotNone(person.pk)
+
+    def test_a_new_row_waits_for_an_erasure_in_progress_and_is_then_refused(self) -> None:
+        """A new order or address is guarded by the customer's lock alone: it must wait for the erasure, then see it.
+
+        The check locks the customer by pk and then reads anonymized_at. A locking read that also filtered on
+        anonymized_at would skip the row an uncommitted erasure is changing without waiting, and the new row would
+        land once the erasure committed (its foreign key is checked only at COMMIT).
+        """
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        from contextlib import ExitStack  # noqa: PLC0415
+
+        from django.db import transaction  # noqa: PLC0415
+
+        from tests.common.postgres_locking import backend_pid, database_worker, wait_for_blocker  # noqa: PLC0415
+
+        _person, customer = _make_person()
+        currency = create_currency()
+        stale = Customer.all_objects.get(pk=customer.pk)
+        writers = {
+            "order": lambda: Order.objects.create(
+                customer=stale,
+                currency=currency,
+                customer_email=EMAIL,
+                customer_name="Ioana Rowe",
+                billing_address={"address_line1": "Str. Rowe 7", "city": "Cluj-Napoca"},
+            ),
+            "address": lambda: CustomerAddress.objects.create(
+                customer=stale, address_line1="Str. Rowe 7", city="Cluj-Napoca", county="Cluj", postal_code="400001"
+            ),
+        }
+        for name, write in writers.items():
+            with self.subTest(row=name):
+                Customer.all_objects.filter(pk=customer.pk).update(anonymized_at=None)
+
+                def writer(write: Callable[[], object] = write) -> str:  # binds this loop's writer
+                    try:
+                        with transaction.atomic():
+                            write()
+                    except CustomerErasedError:
+                        return "refused"
+                    return "written"
+
+                with ExitStack() as workers:
+                    with transaction.atomic():
+                        erasure = backend_pid()
+                        Customer.all_objects.select_for_update().get(pk=customer.pk)  # the erasure's customer lock
+                        Customer.all_objects.filter(pk=customer.pk).update(
+                            name="Anonymized User", anonymized_at=timezone.now()
+                        )
+                        pid, pending = workers.enter_context(database_worker(writer))
+                        waited = wait_for_blocker(
+                            pid, erasure, pending, table=(Customer._meta.db_table, "COMMIT"), operation=""
+                        )
+                    outcome = pending.result(timeout=10)
+                self.assertEqual(outcome, "refused")
+                self.assertFalse(Order.objects.filter(customer_id=customer.pk).exists())
+                self.assertFalse(CustomerAddress.objects.filter(customer_id=customer.pk, city="Cluj-Napoca").exists())
+                # It waited on the customer row before reading it, not at its commit.
+                self.assertTrue(waited.lstrip().startswith("SELECT"), waited)
+
+    def test_a_new_row_does_not_wait_for_a_billing_lock_on_the_customer(self) -> None:
+        """Billing locks the customer FOR NO KEY UPDATE, then a proforma sequence. An order path holds the sequence
+        first, then saves a guarded row: its check must not wait on billing's lock, or the two deadlock."""
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        from concurrent.futures import TimeoutError as FutureTimeoutError  # noqa: PLC0415
+        from contextlib import ExitStack  # noqa: PLC0415
+
+        from django.db import transaction  # noqa: PLC0415
+
+        from tests.common.postgres_locking import database_worker  # noqa: PLC0415
+
+        _person, customer = _make_person()
+        currency = create_currency()
+
+        def writer() -> str:
+            with transaction.atomic():
+                Order.objects.create(
+                    customer=customer,
+                    currency=currency,
+                    customer_email=EMAIL,
+                    customer_name="Ioana Rowe",
+                    billing_address={"address_line1": "Str. Rowe 7", "city": "Cluj-Napoca"},
+                )
+            return "written"
+
+        with ExitStack() as workers:
+            with transaction.atomic():
+                Customer.all_objects.select_for_update(no_key=True).get(pk=customer.pk)  # recurring billing's lock
+                _pid, pending = workers.enter_context(database_worker(writer))
+                try:
+                    while_held = pending.result(timeout=5)
+                except FutureTimeoutError:
+                    while_held = "waited"
+            after = pending.result(timeout=10)
+        self.assertEqual((while_held, after), ("written", "written"))
+
+    def test_an_address_edit_does_not_wait_for_a_staff_lock_on_the_customer(self) -> None:
+        """A staff edit locks the customer FOR UPDATE, then saves its address. A portal edit of that address locks the
+        address first: its check must not then wait on the customer, or the two deadlock. An existing row needs no
+        customer lock: the erasure scrubs it by an UPDATE that waits for its row."""
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        from concurrent.futures import TimeoutError as FutureTimeoutError  # noqa: PLC0415
+        from contextlib import ExitStack  # noqa: PLC0415
+
+        from django.db import transaction  # noqa: PLC0415
+
+        from tests.common.postgres_locking import database_worker  # noqa: PLC0415
+
+        _person, customer = _make_person()
+        address = CustomerAddress.objects.create(
+            customer=customer, address_line1="Str. Rowe 7", city="Cluj-Napoca", county="Cluj", postal_code="400001"
+        )
+
+        def portal_edit() -> str:
+            with transaction.atomic():
+                current = CustomerAddress.objects.get(pk=address.pk)
+                current.city = "Turda"
+                current.save(update_fields=["city"])
+            return "written"
+
+        with ExitStack() as workers:
+            with transaction.atomic():
+                Customer.all_objects.select_for_update().get(pk=customer.pk)  # the staff form's full customer save
+                _pid, pending = workers.enter_context(database_worker(portal_edit))
+                try:
+                    while_held = pending.result(timeout=5)
+                except FutureTimeoutError:
+                    while_held = "waited"
+            after = pending.result(timeout=10)
+        self.assertEqual((while_held, after), ("written", "written"))
+        self.assertEqual(CustomerAddress.objects.get(pk=address.pk).city, "Turda")
+
+    def test_a_cnp_given_while_the_erasure_runs_is_cleared(self) -> None:
+        """An edit that gives the person's CNP holds its own row and takes no customer lock. The erasure's CNP
+        clear locks the customer's tax profiles by customer, never by the CNP, so it waits for that edit and then
+        clears the CNP it committed."""
+        if connection.vendor != "postgresql":
+            self.skipTest("row locks need PostgreSQL")
+        from contextlib import ExitStack  # noqa: PLC0415
+
+        from django.db import transaction  # noqa: PLC0415
+
+        from tests.common.postgres_locking import database_worker  # noqa: PLC0415
+
+        person, customer = _make_person()
+        profile, _created = CustomerTaxProfile.all_objects.get_or_create(customer=customer)
+        CustomerTaxProfile.all_objects.filter(pk=profile.pk).update(cnp=None)
+        entered, release = threading.Event(), threading.Event()
+
+        def edit() -> str:
+            with transaction.atomic():
+                row = CustomerTaxProfile.objects.get(pk=profile.pk)
+                row.cnp = "1850101123451"
+                row.save()
+                entered.set()
+                if not release.wait(10):
+                    raise AssertionError("the test never released the edit")
+            return "saved"
+
+        with ExitStack() as workers:
+            edit_pid, edited = workers.enter_context(database_worker(edit))
+            self.assertTrue(entered.wait(10), "the edit never saved")
+            erasure_pid, erased = workers.enter_context(database_worker(lambda: _erase(person)))
+            try:
+                _wait_behind(erasure_pid, edit_pid, erased)
+            finally:
+                release.set()
+            self.assertEqual(edited.result(timeout=10), "saved")
+            erased.result(timeout=20)
+        self.assertIsNotNone(Customer.all_objects.get(pk=customer.pk).anonymized_at)
+        self.assertFalse(CustomerTaxProfile.all_objects.filter(pk=profile.pk, cnp__isnull=False).exists())

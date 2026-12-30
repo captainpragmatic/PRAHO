@@ -2013,8 +2013,19 @@ class GDPRDeletionService:
 
     @staticmethod
     def _clear_cnp(rows: models.QuerySet[Any], field: str, *, id_key: str, where: str) -> None:
-        """Clear the CNP `field` on `rows`, and audit each cleared row without the value."""
-        selected = list(rows.filter(**{f"{field}__isnull": False}).values_list("pk", "customer_id"))
+        """Clear the CNP `field` on `rows`, and audit each cleared row without the value.
+
+        The rows are locked by the caller's filter, never by the CNP, and only then is it read which
+        have one. A locking read filtered on the CNP would skip, without waiting, a row a writer is
+        giving a CNP right now, and that CNP would survive. The value itself is never read, so an
+        unreadable CNP cannot block the erasure.
+        """
+        locked = list(rows.select_for_update(of=("self",)).order_by("pk").values_list("pk", flat=True))
+        selected = list(
+            rows.model._base_manager.filter(pk__in=locked, **{f"{field}__isnull": False}).values_list(
+                "pk", "customer_id"
+            )
+        )
         selected_pks = [pk for pk, _customer_id in selected]
         rows.filter(pk__in=selected_pks).update(**{field: None})
         # Audit only what the update cleared. A row that left `rows` in between (an invoice issued

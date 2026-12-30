@@ -8,11 +8,16 @@ from an address read earlier, a new member. Reloading cannot help when the stale
 the caller, so the write is refused instead.
 
 Each guarded save checks the customer only when it would add identity: a new row, or a change to
-an identity field. It then reads `anonymized_at` under the same row lock, so it waits for an
-erasure in progress, and refuses with `CustomerErasedError` once the customer is erased. Whichever
-commits first, the person is gone: the erasure's updates scrub a row the writer committed before
-it, and a writer that comes after is refused. Saves that touch no identity (credit, status,
-totals) never take the lock.
+an identity field. It refuses with `CustomerErasedError` once the customer is erased. Whichever
+commits first, the person is gone:
+- A new row, or one moved to this customer, takes the customer row's KEY SHARE lock, the lock its
+  foreign key check takes at COMMIT anyway, so it waits for an erasure in progress and is then
+  refused. The erasure cannot scrub a row it cannot see yet.
+- An edit of an existing row takes no customer lock (a staff form holds the customer and then
+  saves its rows, so one would deadlock). It has locked its own row: the erasure scrubs it by an
+  update, or a read locked by customer, that waits for this commit, or the edit waited for the
+  erasure's scrub and then reads the customer erased.
+Saves that touch no identity (credit, status, totals) never take a lock.
 
 Invoices are not guarded: their creation is payment convergence (ADR-0038), and a refusal there
 would roll a recorded payment back. Conversion copies the buyer from the proforma row it locks,
@@ -86,14 +91,44 @@ def _customer_id(instance: models.Model) -> int | None:
     return cast("int | None", stored)
 
 
-def customer_is_erased(customer_id: int) -> bool:
-    """Whether the customer was erased, read under its row lock when inside a transaction."""
+def _stored_customer_id(instance: models.Model) -> int | None:
+    """The customer the stored row belongs to now, before this save."""
+    stored = type(instance)._base_manager.filter(pk=instance.pk).values_list("customer_id", flat=True).first()
+    return cast("int | None", stored)
+
+
+def customer_is_erased(customer_id: int, *, wait: bool = True) -> bool:
+    """Whether the customer was erased; with ``wait``, read under a row lock on PostgreSQL inside a transaction.
+
+    The lock names the row by pk alone, and the marker is read from the locked row. READ COMMITTED evaluates a locking
+    read's filter on the statement's snapshot first: a filter on anonymized_at would skip, without waiting, the row an
+    uncommitted erasure is changing, so a new row would land once the erasure committed (its foreign key is checked
+    only at COMMIT).
+
+    The lock is FOR KEY SHARE, the one that foreign key check takes anyway. It conflicts only with FOR UPDATE, which
+    the erasure holds on the customer, so it waits for an erasure and then sees it, and the erasure waits for this
+    writer's commit and then scrubs its row. It never waits on the FOR NO KEY UPDATE that billing takes, so a guarded
+    save behind a billing lock (a proforma sequence, then the customer) adds no deadlock. Django has no FOR KEY SHARE.
+
+    Only a NEW row (or one moved to this customer) needs to wait: the erasure's scrub cannot see a row that is not
+    committed yet, or not yet this customer's. A change to an existing row has already locked that row
+    (``_changes_identity``): the erasure scrubs it by an UPDATE that waits for this commit, or this save waited for
+    the erasure's scrub and then reads it committed. So ``wait=False`` reads without a lock and adds no customer lock
+    to an edit, which would otherwise invert a staff edit's customer-first order (the customer, then its address).
+    """
     from .customer_models import Customer  # noqa: PLC0415  # Deferred: models import this module's app
 
-    rows = Customer.all_objects.filter(pk=customer_id)
-    if connection.in_atomic_block:
-        rows = rows.select_for_update(of=("self",))
-    return rows.filter(anonymized_at__isnull=False).exists()
+    if wait and connection.in_atomic_block and connection.vendor == "postgresql":
+        table, key = (
+            connection.ops.quote_name(Customer._meta.db_table),
+            connection.ops.quote_name(Customer._meta.pk.column),
+        )
+        with connection.cursor() as cursor:
+            sql = f"SELECT anonymized_at FROM {table} WHERE {key} = %s FOR KEY SHARE"  # noqa: S608 -- quoted names
+            cursor.execute(sql, [customer_id])
+            row = cursor.fetchone()
+        return row is not None and row[0] is not None
+    return Customer.all_objects.filter(pk=customer_id).values_list("anonymized_at", flat=True).first() is not None
 
 
 def _changes_identity(instance: models.Model, fields: tuple[str, ...], update_fields: Any) -> bool:
@@ -125,7 +160,9 @@ def refuse_identity_for_erased_customer(
     if not adding and not _changes_identity(instance, _IDENTITY_FIELDS[label], update_fields):
         return
     customer_id = _customer_id(instance)
-    if customer_id is not None and customer_is_erased(customer_id):
+    # A new row, or one moved to another customer, is one the erasure's scrub cannot have seen: it waits.
+    wait = adding or (label != "customers.Customer" and _stored_customer_id(instance) != customer_id)
+    if customer_id is not None and customer_is_erased(customer_id, wait=wait):
         logger.warning("⚠️ [GDPR] Refused a %s write that would restore erased customer %s", label, customer_id)
         raise CustomerErasedError(customer_id)
 
