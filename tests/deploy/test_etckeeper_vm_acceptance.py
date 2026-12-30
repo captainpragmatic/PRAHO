@@ -216,6 +216,22 @@ def test_a_firewall_that_lets_other_networks_reach_webmin_refuses_the_values(har
 
 
 @pytest.mark.parametrize(
+    ("rules", "port", "anyone"),
+    [("user.rules", "9876", "0.0.0.0/0"), ("user6.rules", "9876", "::/0"), ("user.rules", "10000", "0.0.0.0/0"),
+     ("user6.rules", "10000", "::/0")],
+)
+def test_an_administrative_port_open_to_anyone_refuses_the_values(
+    hardened: Hardened, rules: str, port: str, anyone: str
+) -> None:
+    # Beside the allowlisted rules: the real run's firewall activation would remove it, and --check cannot tell.
+    hardened.unshadow()
+    path = hardened.node.etc / "ufw" / rules
+    path.write_text(path.read_text() + f"### tuple ### allow tcp {port} {anyone} any {anyone} in\n")
+    refusal = hardened.acceptance.policy_refusal(OWN_VALUES, hardened.acceptance.precheck(), 9876)
+    assert refusal is not None and "lets anyone reach" in refusal and port in refusal
+
+
+@pytest.mark.parametrize(
     ("profile", "sftp_open", "refused"),
     [
         # Stale v3 values on a v4 node: the real run would close the customer SFTP port, the dry run cannot tell.

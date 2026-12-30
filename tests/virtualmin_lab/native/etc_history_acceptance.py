@@ -392,7 +392,11 @@ def policy_refusal(values: dict[str, Any], answer: dict[str, Any], ssh_port: int
     if remote_logins:
         return "Other Webmin logins may sign in from outside the node: " + ", ".join(remote_logins)
     firewall = answer.get("firewall_networks", {})
+    public = set(answer.get("public_ports", []))
     for port, service in ((str(ssh_port), "SSH"), (WEBMIN_PORT, "Webmin")):
+        # The real run's firewall activation removes such a rule, and --check skips it.
+        if port in public:
+            return f"the firewall lets anyone reach {service} (port {port}), which hardening would close"
         if firewall.get(port) != wanted:
             return (
                 f"node_admin_allowed_cidrs differ from the networks the firewall lets reach {service} (port {port}): "
