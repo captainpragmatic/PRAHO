@@ -129,7 +129,12 @@ class AccountSyncTests(VirtualminViewsFixture):
         self.assertEqual(self.account.domains, [self.account.domain])
         self.assertIn("'accounts_updated': 1,", completed)
 
-    def test_a_hostname_owned_row_with_another_name_is_still_reported(self) -> None:
-        self.payload["data"] = _enabled([_host_default_row("parked.example.com")])
+    def test_without_a_service_only_a_hostname_owned_row_with_another_name_is_reported(self) -> None:
+        self.payload["data"] = _enabled(
+            [_host_default_row(self.server.hostname), _host_default_row("parked.example.com")]
+        )
         response = self.client.post(reverse("provisioning:virtualmin_accounts_sync"), follow=True)
-        self.assertIn("_hostname (parked.example.com", self.messages(response))
+        shown = self.messages(response)
+        self.assertIn("1 unassigned account(s)", shown)
+        self.assertIn("_hostname (parked.example.com", shown)
+        self.assertNotIn(self.server.hostname, shown)
