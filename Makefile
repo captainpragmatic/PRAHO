@@ -1750,6 +1750,17 @@ test-virtualmin-kernel-tier: native-vm-manifest
 test-virtualmin-sftp-tier: native-vm-manifest
 	@$(NATIVE_WORKFLOW_ENV) $(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py sftp-tier --manifest "$$NATIVE_VM_MANIFEST"
 
+# #777 acceptance 3 (ADR-0077) on the owned, already hardened Ubuntu VM: a hand edit, a direct virtualmin_harden.yml run
+# with the node's own values (PRAHO_NATIVE_ETC_HISTORY_VARS), its before and after commits and the drift explainer.
+# Opt-in with PRAHO_NATIVE_ETC_HISTORY=1, because it edits /etc. Never creates a VM.
+.PHONY: test-virtualmin-etc-history native-vm-etc-history-read
+test-virtualmin-etc-history: native-vm-manifest
+	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py etc-history --manifest "$$NATIVE_VM_MANIFEST"
+
+# Read-only: every "praho: before ..." commit on the owned VM by subject and file names, never a diff.
+native-vm-etc-history-read: native-vm-manifest
+	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py etc-history-read --manifest "$$NATIVE_VM_MANIFEST"
+
 native-vm-destroy: native-vm-manifest
 	@$(PYTHON_SHARED) tests/virtualmin_lab/native/provider_vm.py destroy --manifest "$$NATIVE_VM_MANIFEST"
 

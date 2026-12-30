@@ -64,7 +64,7 @@ The history is as sensitive as `/etc` itself.
 
 ```
 praho-etckeeper-commit [--generated|--explicit|--other...] before|after|baseline|bootstrap <playbook> <run id>
-praho-etckeeper-commit panel <action> <domain> <event id> <event epoch>
+praho-etckeeper-commit [--recorded] panel <action> <domain> <event id> <event epoch>
 ```
 
 The argv contract is append-only: new flags must be optional, and the helper ignores an unknown leading `--option`
@@ -77,7 +77,8 @@ with a notice. A newer playbook therefore never aborts on an older installed hel
 - **Open runs:** commits made while other runs are open list them in the body as possibly included.
 - **The journal:** every call appends `head=<sha> result=…` to `/var/lib/praho-etckeeper/journal`, so a run's change
   set is `<before head>..<after head>`, including the apt and daily commits made during it. It keeps the newest 5,000
-  lines. Panel recordings write to `panel-journal` instead, so a busy panel never pushes a run's lines out.
+  lines. Panel recordings write to `panel-journal` instead, so a busy panel never pushes a run's lines out. Every
+  append to either journal first ends a last line cut short by an earlier failed append, so each line stands whole.
 - **Other writers:** while a package run or the daily autocommit is in progress, the helper records `deferred` and
   doesn't commit. It never waits. A deferred `after` keeps its record, and the next commit made here names it, then
   closes it. When another writer commits the same changes first, the result is `raced`, not an error.
@@ -112,10 +113,18 @@ that queue exists, and never waits (ADR-0077 §7).
   - `committed`, `clean`, `raced`, or `captured` (the event is already recorded) retire the marker;
   - `deferred` (a package run, the daily commit, or a PRAHO run in progress that opened in the last six hours) or an
     error moves it to `deferred`, which the timer queues again after five minutes;
-  - a marker a day old moves to `failed`, and so does anything in the queue that is not a marker.
-- **Recorded once:** the helper writes `panel/done/<event id>` right after its commit, under the lock. A claim replayed
+  - a marker a day old that was never recorded moves to `failed`, and so does anything in the queue that is not a
+    marker. A completion record that is not a regular file is moved aside too, never followed or read.
+- **Recorded once:** the helper writes `panel/done/<event id>` under the lock, right after its commit. A claim replayed
   after a crash is retired by that record, or by its trailer among the last 50 commits. Only a helper killed between
   its commit and its record, with 50 more commits before the replay, records an event twice (ADR-0077 §7).
+- **Journalled before done:** the record reads `<time> <result> unjournalled` until the event's line is in
+  `panel-journal`, then `<time> <result>`. Only that whole second form retires a claim: an empty or cut-short record
+  counts as unjournalled, and the helper stops before it would install one. A failed append is an error: the claim is
+  deferred, and the retry (`--recorded`) journals the stored outcome as `captured`. It never reads the tree or
+  commits, and fails for a later retry if the record is gone. That retry runs whatever the claim's age, since it
+  commits nothing. A claim a day old without a record never calls the helper: its trailer among the last 50 commits
+  retires it, and otherwise it moves to `failed`.
 - **Never held up:** the runner stops a slow helper after 270 seconds (SIGTERM to its process group, then SIGKILL),
   keeps the claim, and starts no claim after 180 seconds.
 
