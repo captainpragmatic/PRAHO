@@ -145,6 +145,24 @@ class StaleWritersAreRefusedTests(TestCase):
                     proforma.save(update_fields=update_fields)
                 self.assertEqual(ProformaInvoice.objects.get(pk=proforma.pk).customer_id, other.pk)
 
+    def test_a_stale_partial_save_checks_the_customer_the_row_has_now(self) -> None:
+        """A proforma loaded on another customer, then moved to the person's: a stale save of only its buyer name
+        keeps the stored customer, so it is the erased one that counts, not the one the instance remembers."""
+        other = create_individual_customer(first_name="Mihai", last_name="Dobre", email="mihai.dobre@example.test")
+        proforma = ProformaInvoice.objects.create(
+            customer=other,
+            number="PRO-STALE-MOVE-1",
+            currency=self.currency,
+            valid_until=timezone.now() + timedelta(days=30),
+        )
+        stale = ProformaInvoice.objects.get(pk=proforma.pk)
+        ProformaInvoice.objects.filter(pk=proforma.pk).update(customer=self.customer)  # moved meanwhile
+        _erase(self.person)
+        stale.bill_to_name = "Ioana Rowe"
+        with self.assertRaises(CustomerErasedError):
+            stale.save(update_fields=["bill_to_name"])
+        self.assertNotIn("Ioana", ProformaInvoice.objects.get(pk=proforma.pk).bill_to_name)
+
     def test_a_stale_address_edit_and_a_new_address_are_refused(self) -> None:
         self.assertIsNotNone(self.stale_address)
         _erase(self.person)
