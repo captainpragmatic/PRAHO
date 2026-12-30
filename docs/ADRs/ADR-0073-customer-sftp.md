@@ -144,6 +144,10 @@ empty list: access fails closed and the reconcile retries.
   listener sessions through the helper's `drop-user`; it refuses to report itself held without the marker, while the
   helper's applied list still names the owner, while the loaded sets differ from what the remaining users grant, or
   while any process of the owner survives. A node without the helper keeps the earlier barrier.
+  - **Known limit (the barrier verify window).** `praho-write-barrier.sh`'s verify kills the owner's processes once
+    at apply, then accepts any php-fpm or fcgiwrap process started within a second of the kill, and reads a failing
+    `ps` as "no processes" (:497-502, :600). So a tenant program that renames itself and keeps re-forking can survive
+    while the barrier reports that it holds.
 - **Restores:** the same synchronous fence runs before the destructive dispatch; a refusal fails the job, an uncertain
   outcome parks it.
 - **Component moves:** the source is fenced the same way before the read-only bind.
