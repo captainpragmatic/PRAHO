@@ -319,6 +319,21 @@ def test_a_journal_line_cut_short_by_a_full_disk_never_swallows_the_retry(panel:
     assert panel.entries("processing") == panel.entries("done") == []
 
 
+def test_a_notice_beside_a_result_is_logged_and_the_result_stands(panel: Panel, tmp_path: Path) -> None:
+    # A deferred run left open, say: the event is still retired, and the operator sees why the run stays open.
+    stub = tmp_path / "noticing-helper"
+    stub.write_text(
+        '#!/bin/sh\necho "praho-etckeeper: clean panel virtualmin $5 head=x"\n'
+        'echo "praho-etckeeper: could not journal the end of deferred run r1--p.yml; it stays open" >&2\n'
+    )
+    stub.chmod(0o755)
+    name = panel.drop()
+    log = panel.run(PRAHO_ETCKEEPER_PANEL_HELPER=str(stub)).stdout
+    assert f"{name} notice: praho-etckeeper: could not journal the end of deferred run r1--p.yml; it stays open" in log
+    assert f"{name} clean" in log
+    assert panel.entries("pending") == panel.entries("processing") == panel.entries("deferred") == []
+
+
 def test_a_journal_only_call_never_commits_even_when_its_record_is_gone(panel: Panel) -> None:
     # The runner saw an unjournalled record; if the helper then cannot find it, it fails for a retry, never commits.
     (panel.node.etc / "apache2.conf").write_text("written today\n")

@@ -170,6 +170,9 @@ def record(name: str, *, journal_only: bool = False) -> str:
     if process.returncode != 0 or answer is None:
         log(f"{name} error: {(stderr.strip() or stdout.strip())[:300]}")
         return "error"
+    if stderr.strip():
+        # A notice beside a result, such as a deferred run left open: logged, and the result stands.
+        log(f"{name} notice: {stderr.strip()[:300]}")
     return answer.group(1)
 
 
