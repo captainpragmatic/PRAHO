@@ -1848,6 +1848,10 @@ class GDPRDeletionService:
         records nothing. The provider id stays as a tombstone: a late callback finds the erased row and
         writes nothing, instead of being buffered with the address. Buffered callbacks for the person's
         addresses are deleted. Only counts are logged.
+
+        A message sent for an individual customer the person owns alone is theirs too, whatever address it
+        went to: the customer's contact may have changed since, and the addresses are read as they are now.
+        One addressed to another member of that customer is that member's, and is left alone.
         """
         from apps.notifications.models import (  # noqa: PLC0415  # Deferred: import cycle
             EmailAttachment,
@@ -1856,14 +1860,37 @@ class GDPRDeletionService:
             recipient_digest,
             recipient_digest_term,
         )
+        from apps.users.models import CustomerMembership  # noqa: PLC0415  # Deferred: import cycle
 
         emails, _left_for_staff = cls._persons_addresses(subject)
-        if not emails:
+        person = User.objects.filter(pk=subject.user_pk).first()
+        # Ownership established now, under the erasure's locks: the customers it anonymises.
+        own_customers = set(cls._solely_owned_individuals(person)) if person is not None else set()
+        if not emails and not own_customers:
             return
-        names = Q()
-        for email in emails:
-            names |= Q(recipient_hashes__contains=recipient_digest_term(email)) | Q(to_addr__iexact=email)
-        ids = list(EmailLog.objects.filter(names).values_list("pk", flat=True))
+        found: set[Any] = set()
+        if emails:
+            names = Q()
+            for email in emails:
+                names |= Q(recipient_hashes__contains=recipient_digest_term(email)) | Q(to_addr__iexact=email)
+            found.update(EmailLog.objects.filter(names).values_list("pk", flat=True))
+        if own_customers:
+            # A message for one of these customers is the person's unless its recipient is another member of
+            # that same customer, compared as the recipient digests normalise addresses (a display name, case).
+            members: dict[int, set[str]] = {}
+            for customer_id, member_email in (
+                CustomerMembership.objects.filter(customer_id__in=own_customers)
+                .exclude(user_id=subject.user_pk)
+                .values_list("customer_id", "user__email")
+            ):
+                if member_email:
+                    members.setdefault(customer_id, set()).add(recipient_digest(member_email))
+            for pk, customer_id, to_addr in EmailLog.objects.filter(customer_id__in=own_customers).values_list(
+                "pk", "customer_id", "to_addr"
+            ):
+                if recipient_digest(to_addr or "") not in members.get(customer_id, set()):
+                    found.add(pk)
+        ids = sorted(found)
         # Locked in pk order, as a worker locks one row at a time: its claim and record writes then wait.
         locked = list(
             EmailLog.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", "status")
