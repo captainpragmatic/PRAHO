@@ -708,6 +708,47 @@ def test_a_before_commit_inventory_that_fails_keeps_the_verdict_and_says_why(
     assert "before_commits" not in kept
 
 
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [("edit", OSError), ("harden", RuntimeError), ("chain", OSError), ("explain", ValueError), ("harden", KeyboardInterrupt)],
+)
+def test_a_failure_after_the_edit_records_a_fail_naming_what_the_node_may_hold(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str, error: type[BaseException]
+) -> None:
+    harness = Harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(harness.vm.ETC_HISTORY_FLAG, "1")
+    probe, playbook, python = harness.vm.probe, harness.vm.run_playbook, harness.vm.node_python
+
+    def failing_probe(path: Path, *arguments: str, **options: Any) -> dict[str, Any]:
+        if arguments[0] == step:
+            raise error("the connection dropped")
+        return probe(path, *arguments, **options)
+
+    def failing_playbook(path: Path, manifest: dict[str, Any], name: str, values: dict[str, Any], *, check: bool = False) -> str:
+        if step == "harden" and not check:
+            raise error("the connection dropped")
+        return playbook(path, manifest, name, values, check=check)
+
+    def failing_python(path: Path, script: Path, *arguments: str, **options: Any) -> dict[str, Any]:
+        if step == "explain":
+            raise error("the connection dropped")
+        return python(path, script, *arguments, **options)
+
+    monkeypatch.setattr(harness.vm, "probe", failing_probe)
+    monkeypatch.setattr(harness.vm, "run_playbook", failing_playbook)
+    monkeypatch.setattr(harness.vm, "node_python", failing_python)
+    with pytest.raises(error, match="the connection dropped"):
+        harness.vm.etc_history(Path("vm.json"))
+    kept = harness.written[-1]["etc_history_acceptance"]
+    run = next(call[3] for call in harness.calls if call[0] == "playbook")[: -len("-check")]
+    assert (kept["run"], kept["verdict"]) == (run, "fail")
+    assert kept["reason"].startswith(f"{error.__name__}: the connection dropped")
+    assert "uncommitted edit to /etc/apache2/conf-available/praho-home-symlinks.conf" in kept["reason"]
+    assert f"open virtualmin_harden.yml run {run}" in kept["reason"]
+    assert harness.written[-2]["verdict"] == "fail", "its evidence file is written too"
+    assert ("probe", "before-commits") not in harness.calls
+
+
 def test_a_direct_run_gets_the_pinned_trust_and_key_for_the_firewalls_connection_proof(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

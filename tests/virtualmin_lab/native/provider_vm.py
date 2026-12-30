@@ -927,6 +927,36 @@ def record_etc_history(path: Path, result: dict[str, Any]) -> None:
     write_manifest(path, manifest)
 
 
+def edit_harden_and_judge(path: Path, manifest: dict[str, Any], values: dict[str, Any], run: str, pre: str) -> dict[str, Any]:
+    """The edit, the direct hardening run, its chain and the explainer: the verdict. Once the edit may be on the node,
+    any failure, an interrupt included, is recorded as a fail naming what the node may still hold, then raised."""
+    acceptance = etc_history_module()
+    try:
+        probe(path, "edit", run)
+        run_playbook(path, manifest, "virtualmin_harden.yml", {**values, "praho_run_id": run})
+        facts = probe(path, "chain", pre, run)
+        explained = node_python(
+            path, ETC_HISTORY_EXPLAINER, "explain", "--since-head=" + pre, "--journal-playbook", acceptance.PLAYBOOK
+        )
+        return acceptance.verdict(run, pre, facts, explained)
+    except BaseException as error:
+        failed = {
+            "run": run,
+            "pre": pre[:12],
+            "edited": acceptance.GUARD,
+            "verdict": "fail",
+            "reason": (
+                f"{type(error).__name__}: {str(error)[:400]}. The node may hold an uncommitted edit to"
+                f" /etc/{acceptance.GUARD} and an open {acceptance.PLAYBOOK} run {run} until its next hardening run"
+            ),
+        }
+        try:
+            record_etc_history(path, failed)
+        except Exception as recording:  # the check's own failure is the one raised
+            print(f"The fail verdict could not be recorded: {type(recording).__name__}: {recording}", file=sys.stderr)
+        raise
+
+
 def record_before_commits(path: Path, run: str) -> None:
     """The before-commit inventory, named by this run (a standalone etc-history-read never replaces it), beside the
     recorded verdict. Its failure is recorded there too, and the verdict stands."""
@@ -979,14 +1009,7 @@ def etc_history(path: Path, run: str | None = None) -> None:
         raise ValueError(refusal + "; nothing was changed")
     if before["head"] != checked["head"]:
         raise ValueError("/etc changed during the dry run, which no longer stands for it; nothing was changed")
-    pre = before["head"]
-    probe(path, "edit", run)
-    run_playbook(path, manifest, "virtualmin_harden.yml", {**values, "praho_run_id": run})
-    facts = probe(path, "chain", pre, run)
-    explained = node_python(
-        path, ETC_HISTORY_EXPLAINER, "explain", "--since-head=" + pre, "--journal-playbook", acceptance.PLAYBOOK
-    )
-    result = acceptance.verdict(run, pre, facts, explained)
+    result = edit_harden_and_judge(path, manifest, values, run, before["head"])
     # The verdict first: a before-commit inventory that fails (too large, or SSH) never takes it with it.
     record_etc_history(path, result)
     record_before_commits(path, run)
