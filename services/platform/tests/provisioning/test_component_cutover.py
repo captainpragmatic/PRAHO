@@ -72,6 +72,16 @@ class ComponentCutoverTests(ComponentAdmissionTestBase):
         self.assertEqual(bridge.target_server_id, self.target.pk)
         self.assertTrue(bridge.evidence["component_source_retained"])
 
+    def test_component_publication_writes_one_move_notice(self):
+        from tests.provisioning.server_key_notice_helpers import assert_one_move_notice  # noqa: PLC0415
+
+        # The admitted target's profile is part of its pinned connection, so it stays without customer SFTP here:
+        # the notice is the no-file-access one, with no key.
+        self.publish()
+        self.migration.refresh_from_db()
+        self.assertIsNotNone(self.migration.cutover_committed_at)
+        assert_one_move_notice(self, self.account, self.migration, key=None)
+
     def test_cancel_before_intent_never_seals_a_native_copy(self):
         VirtualminMigration.objects.filter(pk=self.migration.pk).update(cancel_requested=True)
         with self.assertRaisesRegex(ValueError, "cancel"):

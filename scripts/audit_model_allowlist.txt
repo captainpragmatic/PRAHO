@@ -89,6 +89,7 @@ provisioning.ServiceRelationship # child of Service
 provisioning.ServiceRequest     # submissions and decisions audited via service_request_service; model signals would duplicate these events
 provisioning.SftpAllowedNetwork # every add, extend, removal and expiry is audited explicitly by sftp_allowlist (sftp_network_* events) in the writing transaction
 provisioning.SftpNodeState      # push bookkeeping (generations, revisions, retry time); failed pushes audited explicitly (sftp_push_failed)
+provisioning.ServerKeyNotice    # delivery bookkeeping for one move's customer message; the move is audited on its migration and EmailLog owns transport history
 tickets.TicketAttachment        # child of Ticket
 tickets.TicketComment           # child of Ticket
 tickets.TicketWorklog           # child of Ticket

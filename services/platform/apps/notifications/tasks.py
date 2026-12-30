@@ -106,7 +106,7 @@ def send_email_task(email_log_id: str, *legacy_args: object, **legacy_kwargs: ob
         }
 
 
-def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] | None:
+def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] | None:  # noqa: PLR0911 -- one per final policy
     """Keep token renewal and maintenance policy immediately before the provider boundary."""
     if not renew_claim(email_log_id, token):
         return {"success": False, "error": "Claim lost before sending", "retry_scheduled": False}
@@ -134,6 +134,12 @@ def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] |
 
     if not plan_change_dispatch_allowed(email_log_id, token):
         return {"success": False, "error": "Plan-change delivery is no longer permitted", "retry_scheduled": False}
+    from apps.provisioning.server_key_notice import (  # noqa: PLC0415  # Source-specific final policy.
+        server_key_dispatch_allowed,
+    )
+
+    if not server_key_dispatch_allowed(email_log_id, token):
+        return {"success": False, "error": "Move notice delivery is no longer permitted", "retry_scheduled": False}
     return None
 
 

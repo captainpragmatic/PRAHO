@@ -1422,6 +1422,92 @@ class Command(BaseCommand):
                 },
             },
             {
+                "key": "site_moved_server_key",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "Site-ul dumneavoastră a fost mutat pe un server nou - {{brand_name}}",
+                "body_html": """
+                <h2>Site-ul a fost mutat pe un server nou</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>Am mutat <strong>{{domain}}</strong> pe un server nou.</p>
+                <p>Dacă vă conectați prin SFTP, la prima conectare programul vă va avertiza că cheia serverului
+                s-a schimbat. Este de așteptat, o singură dată. Conectați-vă la <code>{{host}}</code>, portul
+                <code>{{port}}</code>, și verificați că amprenta cheii este:</p>
+                <p><code>{{fingerprint}}</code></p>
+                <p>Dacă amprenta nu se potrivește, nu vă conectați și scrieți-ne.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare: site-ul a fost mutat, cu amprenta noii chei SFTP",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                    "host": "Serverul la care vă conectați prin SFTP",
+                    "port": "Portul SFTP",
+                    "fingerprint": "Amprenta cheii serverului",
+                },
+            },
+            {
+                "key": "site_moved_server_key",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "Your site moved to a new server - {{brand_name}}",
+                "body_html": """
+                <h2>Your site moved to a new server</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>We moved <strong>{{domain}}</strong> to a new server.</p>
+                <p>If you connect over SFTP, your program will warn you once that the server's key changed. This is
+                expected. Connect to <code>{{host}}</code>, port <code>{{port}}</code>, and check that the key
+                fingerprint is:</p>
+                <p><code>{{fingerprint}}</code></p>
+                <p>If the fingerprint doesn't match, don't connect, and write to us.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Notification: the site moved, with the new SFTP key fingerprint",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                    "host": "The server to connect to over SFTP",
+                    "port": "The SFTP port",
+                    "fingerprint": "The server key fingerprint",
+                },
+            },
+            {
+                "key": "site_moved_no_file_access",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "Site-ul dumneavoastră a fost mutat pe un server nou - {{brand_name}}",
+                "body_html": """
+                <h2>Site-ul a fost mutat pe un server nou</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>Am mutat <strong>{{domain}}</strong> pe un server nou.</p>
+                <p>Accesul la fișiere prin SFTP nu este disponibil pe acest server.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare: site-ul a fost mutat pe un server fără acces la fișiere",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                },
+            },
+            {
+                "key": "site_moved_no_file_access",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "Your site moved to a new server - {{brand_name}}",
+                "body_html": """
+                <h2>Your site moved to a new server</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>We moved <strong>{{domain}}</strong> to a new server.</p>
+                <p>File access over SFTP isn't available on this server.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Notification: the site moved to a server without file access",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                },
+            },
+            {
                 "key": "provisioning_failed",
                 "locale": "ro",
                 "category": "provisioning",

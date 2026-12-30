@@ -610,14 +610,26 @@ def sftp_access_changed(*server_ids: UUID | str | None, revoke: bool = True) -> 
 
 
 def sftp_account_changed(
-    account: VirtualminAccount, *, previous_server_id: UUID | str | None = None, identity_changed: bool = False
+    account: VirtualminAccount,
+    *,
+    previous_server_id: UUID | str | None = None,
+    identity_changed: bool = False,
+    cause: tuple[str, object] | None = None,
 ) -> None:
     """A lifecycle write changed who may log in: request the affected nodes' pushes in the caller's transaction.
 
     identity_changed: the account's native owner may differ from the one recorded (it moved, was restored, deleted
     or created again), so the recorded owner is cleared until a passing tenant check on its node records it anew.
+
+    cause: (contract, migration id) of a committed move of a serving site. Only the move contracts pass one; the
+    customer is then told about the new server's key (server_key_notice), if the account's server really changed.
     """
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
+
+    if cause is not None:
+        from .server_key_notice import record_move  # noqa: PLC0415 -- app cycle
+
+        record_move(account, previous_server_id, cause)
 
     if identity_changed:
         # A new generation, so a check that read the old owner can no longer record it (record_sftp_identity).
@@ -772,4 +784,11 @@ def reconcile(servers: Iterable[VirtualminServer] | None = None) -> dict[str, in
 
 
 def reconcile_task() -> dict[str, int]:
-    return reconcile()
+    counts = reconcile()
+    from .server_key_notice import reconcile_notices  # noqa: PLC0415 -- app cycle
+
+    try:
+        counts["notices"] = reconcile_notices()  # retries, deferred keys and expiry of the move notices
+    except Exception:  # the allowlist pass above never depends on the notices
+        logger.exception("🔥 [SFTP] The move notice pass raised; the next pass tries again")
+    return counts
