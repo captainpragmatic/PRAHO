@@ -272,13 +272,21 @@ run_in_progress() {
 
 # Deferred after-commits are named in the commit (or clean check) that follows them here, which ends their wait. Each
 # closes with its own journal line, so the deferred run's span ends at this HEAD.
+#
+# A panel event's own outcome never waits on these lines: without its line a deferred run stays open, and the next
+# commit names it and closes it. A clean or raced event has no trailer, so failing here would send its retry back to
+# the tree, where a later edit would be labelled with this event.
 close_deferred() {
 	for other in "$STATE"/runs/*; do
 		[ -f "$other" ] || continue
 		grep -q '^deferred=' "$other" || continue
-		journal_append "$STATE/journal" "$now closed $(sed -n 's/^playbook=//p' "$other") $(
+		if ! journal_append "$STATE/journal" "$now closed $(sed -n 's/^playbook=//p' "$other") $(
 			sed -n 's/^run=//p' "$other"
-		) head=$(head_sha) result=deferred-closed" || die "could not append to the journal $STATE/journal"
+		) head=$(head_sha) result=deferred-closed"; then
+			[ "$mode" = panel ] || die "could not append to the journal $STATE/journal"
+			printf 'praho-etckeeper: could not journal the end of deferred run %s; it stays open\n' "${other##*/}" >&2
+			continue
+		fi
 		rm -f "$other"
 	done
 }
@@ -370,6 +378,7 @@ open_record() {
 find "$STATE/runs" -type f -mtime +7 -exec rm -f {} + 2>/dev/null || true
 
 result=clean
+finished_record=""
 case "$mode" in
 before)
 	# The same id is still open: a run that failed or was interrupted (most often `cli`). Keep it named in this
@@ -409,7 +418,8 @@ after)
 		else
 			close_deferred
 		fi
-		rm -f "$record"
+		# Removed once its journal line is written: until then the run stays open, and named.
+		finished_record=$record
 	fi
 	;;
 baseline)
@@ -458,6 +468,7 @@ if [ -s "$STATE/refused-keys" ]; then
 	refused=" refused-keys=$(wc -l <"$STATE/refused-keys" | tr -d ' ')"
 fi
 journal "$result$refused"
+[ -z "$finished_record" ] || rm -f "$finished_record"
 # A panel event is done once its journal line is written. A failed append exits above, its record still unjournalled.
 if [ "$mode" = panel ] && [ "$result" != deferred ]; then
 	panel_done "$result"

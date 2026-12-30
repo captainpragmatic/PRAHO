@@ -717,6 +717,48 @@ def test_a_journal_whose_end_cannot_be_read_is_never_appended_to(node: Node, tmp
     assert (node.state / "panel" / "done" / EVENT).read_text().endswith(" unjournalled\n"), "the retry journals it"
 
 
+def fail_reading_the_run_journals_end(node: Node) -> None:
+    """tail -c fails on the run journal only; the panel journal and trimming still work."""
+    tail = Path(node.env["PRAHO_ETCKEEPER_BIN_DIR"]) / "tail"
+    tail.write_text('#!/bin/sh\ncase "$1 $3" in "-c "*/journal) exit 1 ;; esac\nexec /usr/bin/tail "$@"\n')
+    tail.chmod(0o755)
+
+
+@pytest.mark.parametrize("raced", [False, True])
+def test_a_panel_event_keeps_its_outcome_when_a_deferred_runs_line_cannot_be_written(node: Node, raced: bool) -> None:
+    # A clean or raced event has no trailer: had it failed here, its retry would label a later edit with this event.
+    defer_a_run(node)
+    fail_reading_the_run_journals_end(node)
+    if raced:
+        # Another writer commits the change between the dirty check and the commit.
+        etckeeper = Path(node.env["PRAHO_ETCKEEPER_BIN_DIR"]) / "etckeeper"
+        etckeeper.write_text(
+            f'#!/bin/sh\n[ "$1" = commit ] || exit 0\n'
+            f'/usr/bin/git -C "{node.etc}" add -A && /usr/bin/git -C "{node.etc}" commit -q -m apt\nexit 1\n'
+        )
+        etckeeper.chmod(0o755)
+        (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
+    head = git(node.etc, "rev-parse", "HEAD")
+    result = panel(node)
+    assert result.returncode == 0, result.stderr
+    expected = "raced" if raced else "clean"
+    assert result.stdout.startswith(f"praho-etckeeper: {expected} panel")
+    assert f"could not journal the end of deferred run {RUN}--virtualmin_quota.yml; it stays open" in result.stderr
+    assert (node.state / "panel" / "done" / EVENT).read_text().endswith(f" {expected}\n")
+    assert (node.state / "runs" / f"{RUN}--virtualmin_quota.yml").exists(), "the deferred run stays open"
+    assert node.subjects()[0] == "apt" if raced else git(node.etc, "rev-parse", "HEAD") == head
+
+
+def test_an_after_record_stays_open_until_its_journal_line_is_written(node: Node) -> None:
+    assert node.record("before").returncode == 0
+    fail_reading_the_run_journals_end(node)
+    result = node.record("after")
+    assert result.returncode == 0
+    assert result.stdout.startswith("praho-etckeeper: error after virtualmin_quota.yml")
+    assert "its record stays open" in result.stdout
+    assert (node.state / "runs" / f"{RUN}--virtualmin_quota.yml").exists(), "the run is still named by later commits"
+
+
 def test_a_failed_panel_recording_is_an_error_and_not_done(node: Node) -> None:
     (node.etc / "apache2.conf").write_text("written by Virtualmin\n")
     result = panel(node, FAKE_ETCKEEPER_REFUSE="1")
