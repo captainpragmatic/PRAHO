@@ -267,6 +267,8 @@ def test_the_profile_must_match_whether_the_node_offers_customer_sftp(
         "allow tcp 9000:9999 ::/0 any ::/0 in",
         "allow_log-all tcp 10000 0.0.0.0/0 any 0.0.0.0/0 in_eth0 comment=7765626d696e",
         "allow any any 0.0.0.0/0 any 0.0.0.0/0 in",
+        # Hardening removes a public UDP rule on these ports too.
+        "allow udp 9876 0.0.0.0/0 any 0.0.0.0/0 in",
     ],
 )
 def test_every_form_of_a_public_rule_on_ssh_or_webmin_refuses_the_values(hardened: Hardened, rule: str) -> None:
@@ -319,6 +321,10 @@ def test_a_node_without_ipv6_rules_is_read_from_its_ipv4_rules_alone(hardened: H
         (None, "allow tcp 9876,10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9876,10000"),
         (None, "allow tcp 9000:10000 0.0.0.0/0 any 192.0.2.44 in", "through ports 9000:10000"),
         (None, "allow any any 0.0.0.0/0 any 192.0.2.44 in", "through ports any"),
+        # Narrowed to a source port or an interface, the grant is not the one hardening keeps.
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 1234 198.51.100.7 in", "reach Webmin"),
+        ("allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in", "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "reach Webmin"),
+        (None, "allow tcp 10000 0.0.0.0/0 any 198.51.100.7 in_lo", "through ports 10000 narrowed"),
     ],
 )
 def test_administrative_grants_are_read_as_tcp_and_by_every_port_they_cover(

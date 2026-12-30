@@ -237,7 +237,8 @@ It edits /etc, so it refuses unless `PRAHO_NATIVE_ETC_HISTORY=1` is set. It neve
   would converge another policy. So before anything is edited:
   - the API login must be the only Webmin login allowed in from those networks, and every other login must already
     be loopback-only;
-  - the networks must be the ones the firewall lets reach SSH and Webmin;
+  - the networks must be the ones the firewall lets reach SSH and Webmin, through full TCP grants as hardening writes
+    them (no source port, no interface, no wider port list or range);
   - executable ufw reload hooks must be approved, by digest, in `security_reviewed_firewall_hooks`;
   - no incoming allow or limit rule may let anyone reach SSH or Webmin, in any form: any protocol, a port list or
     range, an application profile;
