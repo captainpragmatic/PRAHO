@@ -480,11 +480,16 @@ def _build_account_health(request: HttpRequest) -> AccountHealthBanner | None:
         return None
 
     exclude = account_health_exclusion(request)
-    excluded = (
-        _summaries_excluding(int(customer_id), int(user_id), exclude, billing=_billing_visible(request, customer_id))
-        if exclude is not None
-        else None
-    )
+    excluded = None
+    if exclude is not None:
+        try:
+            billing = _billing_visible(request, customer_id)
+        except PlatformAPIError as e:
+            # The role's refresh was throttled or Platform is not answering: show the account-wide banner,
+            # repeating this page's conditions rather than hiding another service's.
+            logger.warning("⚠️ [AccountHealth] Role check failed, banner stays account-wide: %s", e)
+        else:
+            excluded = _summaries_excluding(int(customer_id), int(user_id), exclude, billing=billing)
     cached = cached_account_health(request.session, customer_id) if excluded is None else None
     if excluded is not None:
         invoice_summary, services_summary, tickets_summary = excluded

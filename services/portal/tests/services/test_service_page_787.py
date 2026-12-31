@@ -18,6 +18,7 @@ from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, override_settings
 from django.urls import resolve, reverse
 
+from apps.api_client.services import PlatformAPIError
 from apps.common.account_health import _build_account_health, _Summaries, get_account_health
 from apps.common.localisation import DisplayLocalisation
 from tests.services.test_maintenance_summary import window
@@ -360,6 +361,31 @@ class BannerExclusionTests(SimpleTestCase):
         self.assertIsNotNone(banner)
         assert banner is not None
         self.assertIn("2 suspended services", banner.message)
+
+    @patch("apps.common.account_health._current_maintenance", return_value=None)
+    @patch("apps.common.account_health._read_summaries")
+    def test_a_role_check_platform_cannot_answer_falls_back_to_the_account_wide_banner(
+        self, read: MagicMock, _maintenance: MagicMock
+    ) -> None:
+        # The page decides whether to read invoices from the member's role. When the role's refresh is
+        # throttled or Platform is not answering, the banner beside the page is the account-wide one.
+        read.return_value = _Summaries(
+            {"overdue_invoices": 1}, {"suspended_services": 2}, {"waiting": 0}, True, True, True
+        )
+        for status in (429, 503):
+            with self.subTest(status=status):
+                cache.clear()
+                read.reset_mock()
+                request = self.request(exclude=5)
+                request.session["user_memberships_fetched_at"] = 0  # the cached role has expired
+                failure = PlatformAPIError("not now", status_code=status)
+                with patch("apps.common.decorators.api_client.post", side_effect=failure) as post:
+                    banner = get_account_health(request)
+                post.assert_called()  # the role refresh really was asked for, and failed
+                self.assertIsNotNone(banner)
+                assert banner is not None
+                self.assertIn("2 suspended services", banner.message)
+                read.assert_called_once_with(42, 7)  # the account-wide read, not the excluded one
 
     @patch(
         "apps.common.account_health._read_summaries",
