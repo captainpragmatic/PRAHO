@@ -70,6 +70,35 @@ class EmailErasureCase(TestCase):
         self.assertFalse(stored["envelope"])
 
 
+class FailedErasureTests(EmailErasureCase):
+    def test_an_erasure_that_reports_an_error_leaves_the_messages(self) -> None:
+        # Both steps catch their own exception and return an Err, so nothing raises here (#934).
+        sent = self.send()
+        before = EmailLog.objects.filter(pk=sent.pk).values().get()
+        for deletion_type, step in (("anonymize", "_clear_cnp"), ("delete", "_remove_audit_identity")):
+            with self.subTest(deletion_type=deletion_type):
+                request = GDPRDeletionService.create_deletion_request(
+                    user=self.person, deletion_type=deletion_type
+                ).unwrap()
+                self.assertEqual(request.evidence["deletion_type"], deletion_type)
+                with (
+                    patch.object(GDPRDeletionService, step, side_effect=RuntimeError("step failed")),
+                    self.captureOnCommitCallbacks(execute=True),
+                ):
+                    self.assertTrue(GDPRDeletionService.process_deletion_request(request).is_err())
+                self.assertEqual(EmailLog.objects.filter(pk=sent.pk).values().get(), before)
+                request.refresh_from_db()
+                self.assertEqual(request.status, "failed")
+
+    def test_a_failed_erasure_can_be_asked_for_again(self) -> None:
+        sent = self.send()
+        request = GDPRDeletionService.create_deletion_request(user=self.person, deletion_type="anonymize").unwrap()
+        with patch.object(GDPRDeletionService, "_clear_cnp", side_effect=RuntimeError("step failed")):
+            self.assertTrue(GDPRDeletionService.process_deletion_request(request).is_err())
+        self.erase()
+        self.assert_scrubbed(sent)
+
+
 class ScrubTests(EmailErasureCase):
     def test_every_message_sent_to_the_person_is_scrubbed(self) -> None:
         sent = self.send()

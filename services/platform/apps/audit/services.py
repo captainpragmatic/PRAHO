@@ -1540,18 +1540,22 @@ class GDPRDeletionService:
                         deletion_request.user = None
 
                 if result.is_err():
-                    deletion_request.status = "failed"
-                    deletion_request.evidence["error"] = result.error if hasattr(result, "error") else str(result)
+                    # An Err raises nothing, so leaving the block would commit the tickets and emails erased above.
+                    transaction.set_rollback(True)
+                else:
+                    # Mark as completed
+                    deletion_request.status = "completed"
+                    deletion_request.evidence["completed_at"] = timezone.now().isoformat()
+                    deletion_request.evidence["action_taken"] = action_taken
                     deletion_request.save(update_fields=["status", "evidence"])
-                    return result
+                    # Last, after the save above wrote the request's evidence back, email included.
+                    cls._sweep_erasure(subject, writes, deletion_request, earlier_logs)
 
-                # Mark as completed
-                deletion_request.status = "completed"
-                deletion_request.evidence["completed_at"] = timezone.now().isoformat()
-                deletion_request.evidence["action_taken"] = action_taken
+            if result.is_err():
+                deletion_request.status = "failed"
+                deletion_request.evidence["error"] = result.unwrap_err()
                 deletion_request.save(update_fields=["status", "evidence"])
-                # Last, after the save above wrote the request's evidence back, email included.
-                cls._sweep_erasure(subject, writes, deletion_request, earlier_logs)
+                return result
 
             logger.info(f"✅ [GDPR Deletion] User data {action_taken} for {user_email}")
             return Ok(f"User data successfully {action_taken}")

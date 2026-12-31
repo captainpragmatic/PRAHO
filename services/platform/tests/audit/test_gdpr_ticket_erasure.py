@@ -204,6 +204,30 @@ class TicketErasureTests(TestCase):
         self.assertEqual((ticket.title, ticket.description), ("Mihai's hosting", "Mihai's site is down"))
         self.assertEqual((ticket.contact_person, ticket.contact_email), ("Mihai Dobre", OTHER_EMAIL))
 
+    def test_an_erasure_that_reports_an_error_leaves_the_tickets_and_files(self) -> None:
+        # The anonymisation catches its own exception and returns an Err, so nothing raises here (#934).
+        ticket = self._ticket(self.person, title="Ioana Rowe cannot log in", description="Ioana here")
+        comment = TicketComment.objects.create(
+            ticket=ticket, content="Hi", comment_type="customer", author=self.person, author_email=EMAIL
+        )
+        self._attach(ticket, comment, self.person)
+        request = GDPRDeletionService.create_deletion_request(user=self.person, deletion_type="anonymize").unwrap()
+
+        with (
+            patch.object(GDPRDeletionService, "_clear_cnp", side_effect=RuntimeError("tax profile unavailable")),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertTrue(GDPRDeletionService.process_deletion_request(request).is_err())
+
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.title, "Ioana Rowe cannot log in")
+        self.assertTrue(TicketAttachment.objects.filter(ticket=ticket).exists())
+        self.assertTrue(self._files())
+        request.refresh_from_db()
+        self.assertEqual(request.status, "failed")
+        self.assertIn("tax profile unavailable", request.evidence["error"])
+        self.assertNotIn("completed_at", request.evidence)
+
     def test_a_failed_erasure_leaves_the_tickets_and_files(self) -> None:
         ticket = self._ticket(self.person, title="Ioana Rowe cannot log in", description="Ioana here")
         comment = TicketComment.objects.create(
