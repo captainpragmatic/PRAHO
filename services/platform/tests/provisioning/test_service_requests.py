@@ -9,11 +9,18 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
+from apps.billing.metering_models import BillingCycle
 from apps.billing.models import Currency
+from apps.billing.payment_models import Payment
+from apps.billing.proforma_models import ProformaInvoice
+from apps.billing.recurring_billing import RecurringBillingOrchestrator
+from apps.billing.subscription_models import Subscription
+from apps.billing.subscription_service import SubscriptionLifecycleService
 from apps.customers.models import Customer
+from apps.products.models import Product
 from apps.provisioning.models import Service, ServicePlan
 from apps.provisioning.service_request_models import ServiceRequest
-from apps.provisioning.service_request_service import review_service_request
+from apps.provisioning.service_request_service import ServiceRequestError, review_service_request
 from apps.tickets.models import Ticket
 from apps.tickets.services import TicketStatusService
 from apps.tickets.tasks import auto_close_inactive_tickets
@@ -34,6 +41,9 @@ class ServiceRequestTests(BoundSessionMixin, HMACTestMixin, TestCase):
         self.user = User.objects.create_user(email="requester@example.test", password="Customer-test123!")
         self.staff = User.objects.create_user(
             email="reviewer@example.test", password="Staff-test123!", is_staff=True, staff_role="support"
+        )
+        self.billing_staff = User.objects.create_user(
+            email="billing@example.test", password="Staff-test123!", is_staff=True, staff_role="billing"
         )
         self.membership = CustomerMembership.objects.create(user=self.user, customer=self.customer, role="owner")
         currency, _ = Currency.objects.get_or_create(code="RON", defaults={"symbol": "lei", "decimals": 2})
@@ -292,3 +302,198 @@ class ServiceRequestTests(BoundSessionMixin, HMACTestMixin, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         listing = next(row for row in response.json()["data"]["tickets"] if row["id"] == ticket.pk)
         self.assertEqual(listing["comments_count"], 0)
+
+    def subscribe(self, *, status="active", period_end_days=5, **overrides):
+        product = Product.objects.create(
+            name="Hosting", slug=f"hosting-{uuid4().hex[:8]}", product_type="shared_hosting", is_active=True,
+        )
+        now = timezone.now()
+        end = now + timedelta(days=period_end_days)
+        return Subscription.objects.create(**{
+            "customer": self.customer, "product": product, "service": self.service,
+            "currency": self.service.currency, "status": status, "billing_cycle": "monthly",
+            "unit_price_cents": 2000, "quantity": 1, "current_period_start": end - timedelta(days=30),
+            "current_period_end": end, "next_billing_date": now - timedelta(days=1),
+            "next_proforma_at": now - timedelta(days=1), "next_charge_at": end, **overrides,
+        })
+
+    def approved(self, action="cancel_request"):
+        ticket_id = self.submit(self.payload(action))["ticket_id"]
+        review_service_request(ticket_id=ticket_id, staff=self.staff, decision="approve", expected_status="pending")
+        return ticket_id
+
+    def complete(self, ticket_id, staff=None):
+        return review_service_request(
+            ticket_id=ticket_id, staff=staff or self.billing_staff, decision="complete", expected_status="approved", note="Verified",
+        )
+
+    def test_completed_cancellation_ends_the_subscription_at_the_paid_through_date(self):
+        subscription = self.subscribe()
+        period_end = subscription.current_period_end
+        ticket_id = self.approved()
+        subscription.refresh_from_db()
+        self.assertFalse(subscription.cancel_at_period_end)
+
+        item = self.complete(ticket_id)
+
+        subscription.refresh_from_db()
+        self.service.refresh_from_db()
+        self.assertTrue(subscription.cancel_at_period_end)
+        self.assertEqual(subscription.cancellation_reason, "customer_request")
+        self.assertEqual((subscription.status, self.service.status), ("active", "active"))
+        event = AuditEvent.objects.filter(
+            object_id=str(item.pk), action="support_ticket_updated", new_values__status="completed",
+        ).get()
+        self.assertEqual(event.metadata["subscription_id"], str(subscription.pk))
+        self.assertEqual(event.metadata["cancellation_effective_at"], period_end.isoformat())
+        self.assertIn(subscription.subscription_number, Ticket.objects.get(pk=ticket_id).comments.last().content)
+        self.assertEqual(RecurringBillingOrchestrator.prepare_due_proformas()["subscriptions_checked"], 0)
+        SubscriptionLifecycleService.finalize_period_end_cancellations(as_of=period_end)
+        subscription.refresh_from_db()
+        self.service.refresh_from_db()
+        self.assertEqual((subscription.status, self.service.status), ("cancelled", "expired"))
+
+    def test_only_a_completed_cancellation_stops_renewal(self):
+        subscription = self.subscribe()
+        for action in ("upgrade_request", "downgrade_request", "suspend_request"):
+            self.complete(self.approved(action))
+        rejected = self.approved()
+        review_service_request(
+            ticket_id=rejected, staff=self.staff, decision="reject", expected_status="approved", note="Kept",
+        )
+        subscription.refresh_from_db()
+        self.assertFalse(subscription.cancel_at_period_end)
+        self.assertEqual(RecurringBillingOrchestrator.prepare_due_proformas()["subscriptions_checked"], 1)
+
+    def test_unrecordable_cancellation_keeps_the_request_open(self):
+        other = Customer.objects.create(name="Other SRL", status="active")
+        for overrides in ({"status": "pending"}, {"customer": other}):
+            with self.subTest(overrides=overrides):
+                Subscription.objects.all().delete()
+                subscription = self.subscribe(**overrides)
+                ticket_id = self.approved()
+                comments = Ticket.objects.get(pk=ticket_id).comments.count()
+                with self.assertRaises(ServiceRequestError) as raised:
+                    self.complete(ticket_id)
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assert_still_approved(ticket_id, comments)
+                subscription.refresh_from_db()
+                self.assertFalse(subscription.cancel_at_period_end)
+
+    def test_failed_subscription_cancellation_rolls_back_the_completion(self):
+        self.subscribe()
+        ticket_id = self.approved()
+        comments = Ticket.objects.get(pk=ticket_id).comments.count()
+        with (
+            patch.object(Subscription, "cancel", side_effect=RuntimeError("database detail")),
+            self.assertRaises(ServiceRequestError) as raised,
+        ):
+            self.complete(ticket_id)
+        self.assertNotIn("database detail", str(raised.exception))
+        self.assert_still_approved(ticket_id, comments)
+
+    def assert_still_approved(self, ticket_id, comments):
+        ticket = Ticket.objects.get(pk=ticket_id)
+        self.assertEqual(ServiceRequest.objects.get(ticket=ticket).status, "approved")
+        self.assertEqual(ticket.status, "in_progress")
+        self.assertEqual(ticket.comments.count(), comments)
+
+    def test_only_billing_staff_complete_a_cancellation(self):
+        subscription = self.subscribe()
+        ticket_id = self.approved()
+        comments = Ticket.objects.get(pk=ticket_id).comments.count()
+        with self.assertRaises(ServiceRequestError) as raised:
+            self.complete(ticket_id, staff=self.staff)
+        self.assertEqual(raised.exception.status_code, 403)
+        self.assert_still_approved(ticket_id, comments)
+        subscription.refresh_from_db()
+        self.assertFalse(subscription.cancel_at_period_end)
+        for staff, offered in ((self.staff, False), (self.billing_staff, True)):
+            self.client.force_login(staff)
+            page = self.client.get(f"/tickets/{ticket_id}/")
+            self.assertContains(page, "staff-service-request")
+            self.assertEqual('value="complete"' in page.content.decode(), offered)
+        self.assertEqual(self.complete(self.approved("upgrade_request"), staff=self.staff).status, "completed")
+
+    def test_a_service_moved_to_another_customer_keeps_its_renewal(self):
+        ticket_id = self.approved()
+        comments = Ticket.objects.get(pk=ticket_id).comments.count()
+        other = Customer.objects.create(name="Other SRL", status="active")
+        Service.objects.filter(pk=self.service.pk).update(customer=other)
+        with self.assertRaises(ServiceRequestError) as raised:
+            self.complete(ticket_id)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assert_still_approved(ticket_id, comments)
+        self.service.refresh_from_db()
+        self.assertTrue(self.service.auto_renew)
+
+    def issue_renewal(self, subscription, collection_status="prepared"):
+        end = subscription.current_period_end
+        proforma = ProformaInvoice.objects.create(
+            customer=self.customer, currency=self.service.currency, number=f"PRO-{uuid4().hex[:8]}",
+            subtotal_cents=2000, total_cents=2000, valid_until=end,
+        )
+        BillingCycle.objects.create(
+            subscription=subscription, period_start=end, period_end=end + timedelta(days=30),
+            proforma=proforma, collection_status=collection_status,
+        )
+        return proforma
+
+    def test_a_renewal_payment_in_progress_blocks_completion(self):
+        for collection, payment_status in (("processing", None), ("prepared", "pending"), ("prepared", "succeeded")):
+            with self.subTest(collection=collection, payment=payment_status):
+                Subscription.objects.all().delete()
+                subscription = self.subscribe()
+                proforma = self.issue_renewal(subscription, collection)
+                if payment_status:
+                    Payment.objects.create(
+                        customer=self.customer, proforma=proforma, currency=self.service.currency,
+                        amount_cents=2000, payment_method="stripe", status=payment_status,
+                    )
+                ticket_id = self.approved()
+                comments = Ticket.objects.get(pk=ticket_id).comments.count()
+                with self.assertRaises(ServiceRequestError) as raised:
+                    self.complete(ticket_id)
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assert_still_approved(ticket_id, comments)
+                subscription.refresh_from_db()
+                self.assertFalse(subscription.cancel_at_period_end)
+
+    def test_completion_names_an_unpaid_renewal_proforma(self):
+        subscription = self.subscribe()
+        proforma = self.issue_renewal(subscription)
+        ticket_id = self.approved()
+        self.complete(ticket_id)
+        subscription.refresh_from_db()
+        self.assertTrue(subscription.cancel_at_period_end)
+        self.assertIn(proforma.number, Ticket.objects.get(pk=ticket_id).comments.last().content)
+
+    def test_completion_keeps_a_cancellation_that_is_already_recorded(self):
+        cancelled_at = timezone.now() - timedelta(days=3)
+        for overrides in (
+            {"cancel_at_period_end": True, "cancelled_at": cancelled_at, "cancellation_reason": "other"},
+            {"status": "cancelled", "cancelled_at": cancelled_at, "ended_at": cancelled_at},
+            {"status": "expired", "ended_at": cancelled_at},
+        ):
+            with self.subTest(overrides=overrides):
+                Subscription.objects.all().delete()
+                subscription = self.subscribe(**overrides)
+                before = Subscription.objects.filter(pk=subscription.pk).values().get()
+                self.assertEqual(self.complete(self.approved()).status, "completed")
+                self.assertEqual(Subscription.objects.filter(pk=subscription.pk).values().get(), before)
+
+    def test_completed_cancellation_without_a_subscription_turns_off_renewal(self):
+        self.assertTrue(self.service.auto_renew)
+        self.complete(self.approved())
+        self.service.refresh_from_db()
+        self.assertFalse(self.service.auto_renew)
+        self.assertEqual(self.service.status, "active")
+
+    def test_replayed_completion_does_not_undo_a_later_reactivation(self):
+        subscription = self.subscribe()
+        ticket_id = self.approved()
+        self.complete(ticket_id)
+        Subscription.objects.filter(pk=subscription.pk).update(cancel_at_period_end=False)
+        self.complete(ticket_id)
+        subscription.refresh_from_db()
+        self.assertFalse(subscription.cancel_at_period_end)
