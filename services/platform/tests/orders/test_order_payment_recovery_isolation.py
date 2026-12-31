@@ -72,7 +72,7 @@ def make_timeout_payment_case(customer: Customer, currency: Currency) -> tuple[O
         currency=currency,
         number="PRO-TIMEOUT-RACE",
         total_cents=12100,
-        valid_until=timezone.now() + timedelta(days=1),
+        valid_until=timezone.now() - timedelta(hours=1),  # the sweep's deadline (#916)
     )
     invoice = Invoice.objects.create(customer=customer, currency=currency, number="TIMEOUT-RACE", total_cents=12100)
     force_status(invoice, "issued")
