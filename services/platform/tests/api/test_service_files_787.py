@@ -161,12 +161,23 @@ class PasswordTests(FilesCase):
         self.assertEqual(AuditEvent.objects.filter(action="sftp_password_shown").count(), 1)
         self.assertNotIn(PASSWORD, "\n".join(logs.output))
 
-    def test_an_unbound_account_is_not_ready_and_an_ineligible_one_unavailable(self) -> None:
+    def test_an_unbound_account_with_an_allowed_address_is_not_ready_and_an_ineligible_one_unavailable(self) -> None:
+        sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
         VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
         self.assertEqual(self.portal_post(self.path(), self.confirmed()).json()["error"], "not_ready")
         bind(VirtualminAccount.objects.get(pk=self.account.pk))
         VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
         self.assertEqual(self.portal_post(self.path(), self.confirmed()).json()["error"], "unavailable")
+        self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
+
+    def test_an_unbound_account_with_no_allowed_address_asks_for_one_first(self) -> None:
+        # Setting up starts with the first allowed address, so "try again in a few minutes" would never come true.
+        VirtualminAccount.objects.filter(pk=self.account.pk).update(sftp_native_identity={})
+        response = self.portal_post(self.path(), self.confirmed())
+        self.assertEqual((response.status_code, response.json()["error"]), (409, "allow_address_first"))
+        entry = sftp_allowlist.add_network(self.account.pk, "8.8.8.8").unwrap()
+        SftpAllowedNetwork.objects.filter(pk=entry.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(self.portal_post(self.path(), self.confirmed()).json()["error"], "allow_address_first")
         self.assertFalse(AuditEvent.objects.filter(action="sftp_password_shown").exists())
 
     def test_an_empty_stored_password_is_unavailable_and_not_audited(self) -> None:

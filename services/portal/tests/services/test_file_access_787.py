@@ -330,6 +330,14 @@ class FileAccessFlowTests(_SignedIn):
         self.assertNotContains(refused, 'name="attempt"')
         self.assertNotContains(refused, "attempt")
 
+    def test_show_before_any_allowed_address_says_to_allow_one_not_to_wait(self) -> None:
+        refused, _api = self.reveal(
+            side_effect=PlatformAPIError("no", status_code=409, response_data={"error": "allow_address_first"})
+        )
+        self.assertContains(refused, "Allow an address first.")
+        self.assertNotContains(refused, "Try again")
+        self.assertNotContains(refused, "allow_address_first")  # Platform's code is never shown as the message
+
     def test_the_section_is_closed_and_loads_on_opening_unless_the_page_opens_it(self) -> None:
         eager = 'hx-trigger="load" hx-swap="innerHTML" aria-live="polite"'
         for query in ("", "?section=other", "?section="):

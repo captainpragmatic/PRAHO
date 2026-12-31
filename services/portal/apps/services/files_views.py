@@ -152,6 +152,8 @@ def _platform_message(error: PlatformAPIError) -> str:
     code = (error.response_data or {}).get("error") if isinstance(error.response_data, dict) else None
     by_code = {
         "not_ready": _("File access is still being set up. Try again in a few minutes."),
+        # Setting up starts with the first allowed address: until there is one, waiting never helps.
+        "allow_address_first": _("Allow an address first. File access is set up after you allow one."),
         "unavailable": _("The password isn't available right now. Contact support if this continues."),
     }
     if isinstance(code, str) and code in by_code:

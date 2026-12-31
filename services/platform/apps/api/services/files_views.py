@@ -199,6 +199,11 @@ def service_files_password_api(request: Request, customer: Customer, service_id:
         if not customer_file_access(account).available:
             return _response({"success": False, "error": "unavailable"}, status=409)
         if _identity_for(account, account.server, node_identity(account.server)) is None:
+            # Setting up starts with the first allowed address (sftp_push._needs_identity): with none, waiting never helps.
+            from django.utils import timezone  # noqa: PLC0415
+
+            if not SftpAllowedNetwork.objects.filter(account=account, expires_at__gt=timezone.now()).exists():
+                return _response({"success": False, "error": "allow_address_first"}, status=409)
             return _response({"success": False, "error": "not_ready"}, status=409)
         try:
             password = account.get_password()

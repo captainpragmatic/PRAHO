@@ -8845,6 +8845,10 @@ msgstr "Prea multe solicitări. Încercați din nou peste un minut."
 msgid "File access is still being set up. Try again in a few minutes."
 msgstr "Accesul la fișiere este încă în curs de configurare. Încercați din nou în câteva minute."
 
+#: apps/services/files_views.py:156
+msgid "Allow an address first. File access is set up after you allow one."
+msgstr "Permiteți mai întâi o adresă. Accesul la fișiere se configurează după ce permiteți una."
+
 #: apps/services/files_views.py:155
 msgid "The password isn't available right now. Contact support if this continues."
 msgstr "Parola nu este disponibilă acum. Contactați echipa de suport dacă problema persistă."
