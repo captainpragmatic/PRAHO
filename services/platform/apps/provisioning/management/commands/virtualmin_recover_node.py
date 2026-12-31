@@ -6,8 +6,9 @@ from uuid import UUID
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
-from apps.provisioning.virtualmin_models import VirtualminServer
+from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminServer
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService, select_recovery_backups
+from apps.provisioning.virtualmin_restore_policy import ERASED_BACKUP_REFUSAL
 
 
 class Command(BaseCommand):
@@ -31,17 +32,11 @@ class Command(BaseCommand):
             raise CommandError("The source or target server does not exist") from error
         store = VirtualminBackupService(target)
         recovery = VirtualminRecoveryService()
-        plans = []
-        for account in source.accounts.filter(status__in=("active", "suspended")).order_by("pk"):
-            inventory = store.list_backups(account=account)
-            if inventory.is_err():
-                raise CommandError(f"{account.domain}: {inventory.unwrap_err()}")
-            selected = select_recovery_backups(account, inventory.unwrap())
-            if selected.is_err():
-                raise CommandError(f"{account.domain}: {selected.unwrap_err()}")
-            plans.append((account, selected.unwrap()))
+        plans, erased = self._plan(source, store)
         for account, backup_ids in plans:
             self.stdout.write(f"{account.domain} -> {target.hostname}: {', '.join(backup_ids)} ({account.status})")
+        for account in erased:
+            self.stdout.write(self.style.WARNING(f"Skipped {account.domain}: {ERASED_BACKUP_REFUSAL}"))
         if not options["apply"]:
             self.stdout.write(f"Dry run: {len(plans)} account(s); no node changes or recovery jobs issued.")
             return
@@ -54,3 +49,24 @@ class Command(BaseCommand):
                     f"{account.domain}: {result.unwrap_err()}; earlier listed jobs may already be queued"
                 )
             self.stdout.write(self.style.SUCCESS(f"Queued recovery {result.unwrap().pk} for {account.domain}"))
+
+    @staticmethod
+    def _plan(
+        source: VirtualminServer, store: VirtualminBackupService
+    ) -> tuple[list[tuple[VirtualminAccount, list[str]]], list[VirtualminAccount]]:
+        """Each account's backups, and the accounts left out because their customer was erased."""
+        plans = []
+        erased = []
+        for account in source.accounts.filter(status__in=("active", "suspended")).order_by("pk"):
+            inventory = store.list_backups(account=account)
+            if inventory.is_err():
+                raise CommandError(f"{account.domain}: {inventory.unwrap_err()}")
+            selected = select_recovery_backups(account, inventory.unwrap())
+            if selected.is_ok():
+                plans.append((account, selected.unwrap()))
+            elif selected.unwrap_err() == str(ERASED_BACKUP_REFUSAL):
+                # Never recoverable from these backups, so it must not keep the node's other accounts down.
+                erased.append(account)
+            else:
+                raise CommandError(f"{account.domain}: {selected.unwrap_err()}")
+        return plans, erased

@@ -2931,6 +2931,7 @@ class VirtualminBackupManagementService:
             pair_lineage_refusal,
             pair_restore_task_timeout,
         )
+        from .virtualmin_restore_policy import erased_backup_refusal  # noqa: PLC0415  # Circular
 
         if not self.incremental_backups_enabled():
             # Differential backups are one feature: a pair restore follows the flag, like creation, in
@@ -2950,6 +2951,10 @@ class VirtualminBackupManagementService:
             refusal = pair_lineage_refusal(
                 manifests["base"], manifests["differential"], service_id=account.service_id, domain=account.domain
             )
+            if refusal is None:
+                refusal = erased_backup_refusal(account, manifests["base"]) or erased_backup_refusal(
+                    account, manifests["differential"]
+                )
             if refusal is not None:
                 return Err(refusal)
             sizes = [int(manifests[label].get("file_size_bytes") or 0) for label in ("base", "differential")]
@@ -3021,6 +3026,18 @@ class VirtualminBackupManagementService:
                 "target_server_id": str(target_server.id),
                 "initiated_by": initiated_by,
             }
+            from .virtualmin_restore_policy import (  # noqa: PLC0415  # Circular
+                customer_erased_at,
+                erased_backup_refusal,
+            )
+
+            # Refused here too, before admission ends the account's backup chain.
+            if customer_erased_at(account) is not None:
+                erased_manifest = VirtualminBackupService(target_server).read_manifest(config.backup_id)
+                if erased_manifest.is_err():
+                    return Err("The backup could not be read: " + erased_manifest.unwrap_err())
+                if refusal := erased_backup_refusal(account, erased_manifest.unwrap()):
+                    return Err(refusal)
             task_budget = None
             if VirtualminAccount.objects.filter(pk=account.pk, quota_managed=True).exists():
                 from .spool import estimated_transfer_bytes  # noqa: PLC0415

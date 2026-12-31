@@ -2,16 +2,21 @@
 
 import io
 import tarfile
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
+from django.utils import timezone
 
-from apps.provisioning.virtualmin_backup_service import RestoreConfig, restore_domain_params
+from apps.common.types import Err, Ok
+from apps.customers.models import Customer
+from apps.provisioning.virtualmin_backup_service import RestoreConfig, VirtualminBackupService, restore_domain_params
 from apps.provisioning.virtualmin_models import VirtualminAccount, VirtualminProvisioningJob, VirtualminServer
 from apps.provisioning.virtualmin_restore_policy import (
+    erased_backup_refusal,
     inspect_web_archive,
     is_source_rollback,
     prepare_restore_params,
@@ -206,6 +211,47 @@ class NativeArchiveInspectionTests(TestCase):
                 self.archive(fields={"plan": "99"}, members=[(f"{self.domain}_virtualmin_plan", plan)]),
                 restore_configuration=True,
             )
+
+
+class ErasedCustomerRestoreTests(VirtualminTaskTestBase):
+    """#916: a backup taken before the customer's erasure must not bring their data back."""
+
+    def setUp(self):
+        super().setUp()
+        self.erased_at = timezone.now() - timedelta(days=1)
+        self.before = (self.erased_at - timedelta(seconds=1)).isoformat()
+        self.after = (self.erased_at + timedelta(seconds=1)).isoformat()
+
+    def erase(self):
+        Customer.objects.filter(pk=self.account.service.customer_id).update(anonymized_at=self.erased_at)
+
+    def test_only_a_backup_shown_to_postdate_the_erasure_is_allowed(self):
+        self.assertIsNone(erased_backup_refusal(self.account, {"created_at": self.before}))
+        self.erase()
+        self.assertIsNone(erased_backup_refusal(self.account, {"created_at": self.after}))
+        for created_at in (self.before, self.erased_at.isoformat(), None, "", "yesterday", self.after[:19]):
+            with self.subTest(created_at=created_at):
+                self.assertIsNotNone(erased_backup_refusal(self.account, {"created_at": created_at}))
+        self.assertIsNotNone(erased_backup_refusal(self.account, {}))
+
+    def test_the_gate_before_every_restore_refuses_it(self):
+        self.erase()
+        with self.assertRaisesRegex(ValidationError, "erased"):
+            prepare_restore_params(
+                self.account, self.server, Path("/nonexistent"), {"created_at": self.before}, source="x", force=True
+            )
+
+    def test_admission_refuses_it_without_creating_a_job(self):
+        self.erase()
+        service = VirtualminBackupManagementService(self.server)
+        for manifest in (Ok({"created_at": self.before}), Err("manifest missing")):
+            with (
+                self.subTest(manifest=manifest),
+                patch.object(VirtualminBackupService, "read_manifest", return_value=manifest),
+            ):
+                refused = service.create_restore_job(self.account, RestoreConfig(backup_id="old", force_restore=True))
+                self.assertTrue(refused.is_err())
+        self.assertFalse(VirtualminProvisioningJob.objects.filter(operation="restore_domain").exists())
 
 
 class SourceRollbackAdmissionTests(VirtualminTaskTestBase):

@@ -10,13 +10,16 @@ operator's resolution releasing the node before the account.
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
 from django.conf import settings
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 
 from apps.common.types import Err, Ok, Retriability
+from apps.customers.models import Customer
 from apps.provisioning import virtualmin_pair_restore as pair
 from apps.provisioning import virtualmin_tasks
 from apps.provisioning.virtualmin_backup_service import VirtualminBackupService
@@ -260,6 +263,44 @@ class PairAdmissionTests(PairRestoreCase):
         refused = self.admit()
         self.assertTrue(refused.is_err())
         self.assertIn("visibility", refused.unwrap_err())
+
+
+class ErasedCustomerPairTests(PairRestoreCase):
+    """A pair restores the base's files too, so both archives must postdate the customer's erasure."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.erased_at = timezone.now() - timedelta(days=1)
+        self.base["created_at"] = (self.erased_at - timedelta(hours=1)).isoformat()
+        self.diff["created_at"] = (self.erased_at + timedelta(hours=1)).isoformat()
+
+    def erase(self) -> None:
+        Customer.objects.filter(pk=self.account.service.customer_id).update(anonymized_at=self.erased_at)
+
+    def test_a_base_older_than_the_erasure_is_refused_at_admission(self) -> None:
+        self.live_chain(self.account, epoch=2)
+        self.erase()
+        refused = self.admit()
+        self.assertTrue(refused.is_err())
+        self.assertIn("erased", refused.unwrap_err())
+        self.assertFalse(VirtualminProvisioningJob.objects.filter(operation="restore_domain").exists())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.chain_epoch, 2, "a refused restore leaves the backup chain alone")
+
+    def test_a_pair_taken_after_the_erasure_is_admitted(self) -> None:
+        self.base["created_at"] = self.diff["created_at"]
+        self.erase()
+        self.assertTrue(self.admit().is_ok())
+
+    def test_an_erasure_while_the_archives_are_pushed_stops_before_the_node_step(self) -> None:
+        job = self.admit().unwrap()
+        self.after_push = lambda _count: self.erase()
+        with patch("apps.provisioning.virtualmin_restore_policy.inspect_web_archive", return_value=()):
+            job = self.execute(job)
+        self.assertEqual(job.status, "failed", job.status_message)
+        self.assertIn("erased", job.status_message)
+        self.assertNotEqual(self.pushed, [])
+        self.assertNotIn("node step", self.events)
 
 
 class PairWorkflowTests(PairRestoreCase):

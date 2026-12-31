@@ -1,6 +1,7 @@
 """Recovery selects exact archive lineage and never reaches the unavailable source."""
 
 from copy import deepcopy
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,12 +12,15 @@ from django.core.management.base import CommandError
 from django.utils import timezone
 
 from apps.common.types import Err, Ok
+from apps.customers.models import Customer
 from apps.provisioning.account_hostname_models import AccountHostname
 from apps.provisioning.account_hostname_service import EnsureOutcome
 from apps.provisioning.migration_barrier import BarrierStep
+from apps.provisioning.service_models import Service
 from apps.provisioning.virtualmin_backup_service import MANIFEST_VERSION, VirtualminBackupService
 from apps.provisioning.virtualmin_migration_models import MigrationBridge, VirtualminMigration
 from apps.provisioning.virtualmin_migration_service import MigrationDeferredError, resolve_migration
+from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.provisioning.virtualmin_pair_restore import PairStepResult
 from apps.provisioning.virtualmin_recovery_service import VirtualminRecoveryService, select_recovery_backups
 from tests.provisioning.test_virtualmin_migration_barrier_wiring import BarrierCase
@@ -401,6 +405,49 @@ class RecoverySelectionTests(BarrierCase):
         self.assertFalse(VirtualminMigration.objects.exists())
         self.assertEqual(self.events, [])
 
+    def test_an_erased_customer_does_not_block_the_nodes_other_accounts(self):
+        customer = Customer.objects.create(
+            name="Erased", primary_email="erased@example.com", anonymized_at=timezone.now()
+        )
+        service = Service.objects.create(
+            customer=customer,
+            service_plan=self.service.service_plan,
+            currency=self.service.currency,
+            service_name="Erased hosting",
+            domain="erased.example.com",
+            username="erased",
+            billing_cycle="monthly",
+            price=self.service.price,
+            status="active",
+        )
+        VirtualminAccount.objects.create(
+            domain="erased.example.com",
+            service=service,
+            server=self.server,
+            virtualmin_username="erased",
+            template_name="Default",
+            status="active",
+        )
+        output = StringIO()
+        with (
+            patch(
+                "apps.provisioning.virtualmin_recovery_service.VirtualminBackupService.list_backups",
+                side_effect=lambda account: Ok([manifest(account)]),
+            ),
+            patch.object(VirtualminRecoveryService, "start_recovery", return_value=Err("stop here")) as start,
+            self.assertRaisesRegex(CommandError, "stop here"),
+        ):
+            call_command(
+                "virtualmin_recover_node",
+                source_server=self.server.pk,
+                target_server=self.target.pk,
+                apply=True,
+                source_fenced="powered off",
+                stdout=output,
+            )
+        self.assertEqual([call.args[0].pk for call in start.call_args_list], [self.account.pk])
+        self.assertIn("Skipped erased.example.com", output.getvalue())
+
     def test_latest_differential_pins_its_exact_base(self):
         base = manifest(self.account, role="base")
         differential = {
@@ -414,6 +461,32 @@ class RecoverySelectionTests(BarrierCase):
         for corrupted in ({"fp_before": "another-base"}, {"base_backup_id": "f" * 32}):
             with self.subTest(corrupted=corrupted):
                 self.assertTrue(select_recovery_backups(self.account, [{**differential, **corrupted}, base]).is_err())
+
+    def test_backups_older_than_the_customers_erasure_are_never_recovered(self):
+        base = manifest(self.account, role="base")
+        differential = {
+            **manifest(self.account, backup_id="d" * 32, role="differential"),
+            "created_at": "2026-10-27T02:00:00+00:00",
+            "base_backup_id": base["backup_id"],
+            "fp_before": base["fp_after"],
+        }
+        migration, token = self._held(
+            "restoring", contract="recovery", barrier_state={"recovery_manifests": [base], "recovery_archives": []}
+        )
+        self.assertTrue(select_recovery_backups(self.account, [differential, base]).is_ok())
+        Customer.objects.filter(pk=self.account.service.customer_id).update(
+            anonymized_at=datetime.fromisoformat("2026-10-27T01:00:00+00:00")
+        )
+        for archives in ([base], [differential, base]):
+            with self.subTest(archives=len(archives)):
+                self.assertIn("erased", select_recovery_backups(self.account, archives).unwrap_err())
+        with (
+            patch("apps.provisioning.virtualmin_recovery_service.destination_refusal", return_value=None),
+            patch("apps.provisioning.virtualmin_recovery_service.restore_held_target") as restore,
+            self.assertRaisesRegex(ValueError, "erased"),
+        ):
+            VirtualminRecoveryService()._restore(migration, token)
+        restore.assert_not_called()
 
     def test_incomplete_or_foreign_archives_are_refused(self):
         good = manifest(self.account)
