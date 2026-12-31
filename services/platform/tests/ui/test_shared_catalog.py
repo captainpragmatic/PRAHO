@@ -45,8 +45,9 @@ class SharedCatalogTests(SimpleTestCase):
         messages = _shared_msgids()
         # 34 with the service page's usage_meter, detail_list and attention_list, and clipboard_button (#787).
         self.assertEqual(len(list((ROOT / "shared/ui/templates").rglob("*.html"))), 34)
-        # badge "Close" shares the modal msgid. PRAHO ships no legal prose (ADR-0062).
-        self.assertEqual(len(messages), 52)
+        # badge "Close" shares the modal msgid. PRAHO ships no legal prose (ADR-0062). 53 with the meter's
+        # "Stale reading", in its own context so it never overrides the services' (#787).
+        self.assertEqual(len(messages), 53)
         self.assertTrue(SHARED_PO.is_file(), "Shared Romanian catalog is missing")
         self.assertIn((None, _BLOCK_MESSAGE), messages)
         self.assertIn(("form action", "Save"), messages)

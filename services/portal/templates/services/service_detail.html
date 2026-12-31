@@ -159,11 +159,11 @@
     {% with current=usage.current_usage levels=meter_conditions %}
     <div class="space-y-4" data-testid="service-meters">
       {% trans "Disk" as disk_label %}{% trans "Bandwidth this month" as bandwidth_label %}{% trans "Databases" as databases_label %}{% trans "databases" as databases_unit %}
-      {% usage_meter disk_label current.disk_usage_gb current.disk_limit_gb "GB" resource="disk" condition=levels.disk as_of=current.usage_as_of html_id="meter-disk" %}
+      {% usage_meter disk_label current.disk_usage_gb current.disk_limit_gb "GB" resource="disk" condition=levels.disk as_of=current.usage_as_of state=current.usage_state html_id="meter-disk" %}
       {% if current.bandwidth_state == "partial" %}
         {% usage_meter bandwidth_label current.bandwidth_usage_gb current.bandwidth_limit_gb "GB" resource="bandwidth" condition=levels.bandwidth available=False html_id="meter-bandwidth" %}
       {% else %}
-        {% usage_meter bandwidth_label current.bandwidth_usage_gb current.bandwidth_limit_gb "GB" resource="bandwidth" condition=levels.bandwidth as_of=current.bandwidth_as_of html_id="meter-bandwidth" %}
+        {% usage_meter bandwidth_label current.bandwidth_usage_gb current.bandwidth_limit_gb "GB" resource="bandwidth" condition=levels.bandwidth as_of=current.bandwidth_as_of state=current.bandwidth_state html_id="meter-bandwidth" %}
       {% endif %}
       {% usage_meter databases_label current.databases_used current.databases_limit databases_unit html_id="meter-databases" %}
     </div>

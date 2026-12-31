@@ -29,6 +29,7 @@
   </p>
   {% endif %}
   {% if known and as_of %}
-  <p class="text-xs text-slate-500">{% trans "as of" %} <time datetime="{{ as_of_iso }}">{% localised_date as_of "time" %}</time></p>
+  {# A date and a time, so an old reading never passes for today's; "stale" says so, in its own context (the services own "Stale reading"). #}
+  <p class="text-xs {% if stale %}text-amber-300{% else %}text-slate-500{% endif %}">{% if stale %}{% trans "Stale reading" context "usage meter" %} · {% endif %}{% trans "as of" %} <time datetime="{{ as_of_iso }}">{% localised_date as_of "datetime" %}</time></p>
   {% endif %}
 </div>

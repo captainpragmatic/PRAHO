@@ -114,7 +114,32 @@ class UsageMeterTests(SimpleTestCase):
             '{% usage_meter "Storage" 1 10 "GB" as_of=when %}',
             {"request": request, "when": datetime(2026, 7, 1, 14, 0, tzinfo=UTC)},
         )
-        self.assertIn('<time datetime="2026-07-01T14:00:00+00:00">14:00</time>', page)
+        # The date as well as the time: a reading days old must not pass for today's.
+        self.assertIn('<time datetime="2026-07-01T14:00:00+00:00">01/07/2026 14:00</time>', page)
+
+    def test_a_stale_reading_says_so_beside_its_date(self) -> None:
+        from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+        from django.test import RequestFactory  # noqa: PLC0415
+
+        from apps.common.localisation import DisplayLocalisation  # noqa: PLC0415
+
+        request = RequestFactory().get("/")
+        request.localisation = DisplayLocalisation(  # type: ignore[attr-defined]  # the middleware attaches it
+            language="en", country="GB", timezone="UTC", date_format="%d/%m/%Y"
+        )
+        taken = datetime.now(UTC) - timedelta(days=3)
+        template = '{% usage_meter "Storage" 1 10 "GB" as_of=when state=state %}'
+        stale = _render(template, {"request": request, "when": taken, "state": "stale"})
+        self.assertIn("Stale reading", stale)
+        self.assertIn(f">{taken:%d/%m/%Y %H:%M}</time>", stale)
+        fresh = _render(template, {"request": request, "when": datetime.now(UTC), "state": "fresh"})
+        self.assertNotIn("Stale reading", fresh)
+        from django.utils import translation  # noqa: PLC0415
+
+        with translation.override("ro"):
+            romanian = _render(template, {"request": request, "when": taken, "state": "stale"})
+        self.assertIn("Măsurătoare învechită · la data de", romanian)
 
     def test_readings_are_written_without_trailing_zeros_in_the_locales_form(self) -> None:
         from django.utils import translation  # noqa: PLC0415

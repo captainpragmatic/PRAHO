@@ -85,13 +85,13 @@ class ServicePageTests(SimpleTestCase):
         session.update(SESSION)
         session.save()
 
-    def page(self, service: dict[str, Any], *, role: str = "owner") -> str:
+    def page(self, service: dict[str, Any], *, role: str = "owner", usage: dict[str, Any] | None = None) -> str:
         with (
             patch("apps.services.views.services_api") as api,
             patch("apps.services.views._get_user_role_for_customer", return_value=role),
         ):
             api.get_service_detail.return_value = service
-            api.get_service_usage.return_value = USAGE
+            api.get_service_usage.return_value = usage or USAGE
             api.get_service_maintenance.return_value = {"windows": [], "last_completed": None}
             response = self.client.get(reverse("services:detail", kwargs={"service_id": 5}))
             api.get_service_domains.assert_not_called()  # the domain rows come with the detail
@@ -183,6 +183,37 @@ class ServicePageTests(SimpleTestCase):
         self.assertIn("Last known warning: Disk allowance reached", region[: region.index("</section>")])
         meter = html[html.index('id="meter-disk"') :]
         self.assertNotIn("Disk allowance reached", meter[: meter.index('id="meter-bandwidth"')])
+
+    def test_a_reading_three_days_old_is_labelled_stale_with_its_date(self) -> None:
+        from datetime import timedelta  # noqa: PLC0415
+
+        from django.utils import timezone  # noqa: PLC0415
+
+        from apps.common.localisation import format_localised_date  # noqa: PLC0415
+        from apps.common.localisation_services import get_request_localisation  # noqa: PLC0415
+
+        taken = (timezone.now() - timedelta(days=3)).replace(microsecond=0)
+        current = {
+            **USAGE["current_usage"],
+            "usage_as_of": taken.isoformat(),
+            "usage_age_hours": 72,
+            "usage_state": "stale",
+            "bandwidth_as_of": taken.isoformat(),
+            "bandwidth_age_hours": 72,
+            "bandwidth_state": "stale",
+        }
+        html = self.page(service_payload(), usage={"current_usage": current})
+        shown = format_localised_date(taken, get_request_localisation(None), "datetime")
+        self.assertNotEqual(shown, format_localised_date(taken, get_request_localisation(None), "time"))
+        disk = html[html.index('id="meter-disk"') : html.index('id="meter-bandwidth"')]
+        bandwidth = html[html.index('id="meter-bandwidth"') : html.index('id="meter-databases"')]
+        for name, meter in (("disk", disk), ("bandwidth", bandwidth)):
+            with self.subTest(meter=name):
+                self.assertIn("Stale reading", meter)
+                self.assertIn(f">{shown}</time>", meter)
+        fresh = {**current, "usage_as_of": timezone.now().isoformat(), "usage_age_hours": 0, "usage_state": "fresh"}
+        calm = self.page(service_payload(), usage={"current_usage": fresh})
+        self.assertNotIn("Stale reading", calm[calm.index('id="meter-disk"') : calm.index('id="meter-bandwidth"')])
 
     def test_the_manage_menu_stays_inside_a_phone_screen(self) -> None:
         menu = re.search(r'<div class="([^"]+)" data-testid="service-manage-menu">', self.page(service_payload()))

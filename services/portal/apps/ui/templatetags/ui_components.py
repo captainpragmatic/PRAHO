@@ -1311,6 +1311,7 @@ def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
     condition: int | None = None,
     available: bool = True,
     as_of: object = None,
+    state: str = "",
     html_id: str = "",
 ) -> dict[str, Any]:
     """
@@ -1320,9 +1321,10 @@ def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
     (or no value) is unknown. A missing reading shows "Unavailable", never zero; a measured 0 is shown.
     The state comes from the API's `condition` (#783's level), so colour never stands alone and this
     component keeps no thresholds. The request is passed on so the reading time uses its time zone.
+    The reading time is a date and a time, and `state` is the API's reading state: "stale" says so.
 
     Usage:
-        {% usage_meter _("Storage") 7.1 10 "GB" resource="disk" condition=80 as_of=reading_time %}
+        {% usage_meter _("Storage") 7.1 10 "GB" resource="disk" condition=80 as_of=reading_time state="fresh" %}
     """
     reading = _reading(used)
     allowance = _reading(limit)
@@ -1352,6 +1354,7 @@ def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
         "as_of": as_of,
         # The <time datetime> attribute needs ISO 8601; a datetime would render in the display format.
         "as_of_iso": as_of.isoformat() if isinstance(as_of, datetime) else as_of,
+        "stale": state == "stale",
         "html_id": html_id,
     }
 

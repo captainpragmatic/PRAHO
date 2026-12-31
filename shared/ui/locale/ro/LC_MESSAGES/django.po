@@ -229,9 +229,14 @@ msgstr "Spațiul pe disc inclus este aproape epuizat"
 msgid "Disk usage is high"
 msgstr "Utilizarea spațiului pe disc este ridicată"
 
-#: templates/components/usage_meter.html:32
+#: templates/components/usage_meter.html:33
+msgctxt "usage meter"
+msgid "Stale reading"
+msgstr "Măsurătoare învechită"
+
+#: templates/components/usage_meter.html:33
 msgid "as of"
-msgstr "la ora"
+msgstr "la data de"
 
 #~ msgid "Privacy Policy"
 #~ msgstr "Politică de confidențialitate"
