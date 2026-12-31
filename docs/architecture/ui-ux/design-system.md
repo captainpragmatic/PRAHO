@@ -468,6 +468,17 @@ account_status_banner, cookie_consent_banner, customer_selector, empty_state, fo
 **Platform-only (2)** — in `services/platform/templates/components/`:
 mobile_header, table_enhanced.
 
+**Added for the service page (#787)**, all in `shared/ui/templates/components/`:
+- `usage_meter`: one meter per limit, with its value written out and its state in words, never colour alone;
+- `detail_list`: rows of label and value with an optional copy action;
+- `attention_list`: the "Needs your attention" rows, each with its severity in text and one action;
+- `clipboard_button`: the copy button, moved here from the portal;
+- the collapsed `section_card` (`collapsible`, `open`) and its `section_card_actions` slot.
+
+`collapsibleSection` (`alpine-shared-components.js`) opens a section from the server (`data-open`) or from a link to
+its id, then scrolls to it and focuses its heading. "Upload website files" and the attention rows use it, not script on
+the page.
+
 ### 9.3 Enforcement
 
 - `scripts/check_component_parity.py` — pre-commit hook verifying no accidental shadowing

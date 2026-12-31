@@ -10,7 +10,9 @@ import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any
+from datetime import datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from django import template
@@ -18,6 +20,7 @@ from django.conf import settings
 from django.forms import BoundField, CheckboxInput, PasswordInput, Select, Textarea
 from django.template.base import FilterExpression
 from django.template.base import token_kwargs as django_token_kwargs
+from django.utils.formats import number_format
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe  # For XSS prevention
 from django.utils.translation import gettext_lazy as _
@@ -189,6 +192,8 @@ class InputConfig:
     rows: int | None = None
     multiple: bool = False
     data_attrs: Mapping[str, object] | None = None
+    # Extra inert attributes (aria-*, data-*), as {% button %} takes them (#787).
+    attrs: Mapping[str, object] | str | None = None
     # file inputs need both - neither was read by the plain <input> branch (multiple was only
     # wired for <select>) or had a dataclass field at all (accept, aria_label).
     accept: str | None = None
@@ -239,6 +244,7 @@ class ModalConfig:
     size: str = "md"
     closeable: bool = True
     show_footer: bool = True
+    show_cancel: bool = True
     content: str | None = None
     css_class: str = ""
     html_id: str | None = None
@@ -679,6 +685,42 @@ def tab_panel_attrs(name: str, *, group: str, selected: bool = False) -> str:
     return attributes if selected else format_html("{} x-cloak", attributes)
 
 
+# The attributes input.html writes itself from its own arguments: `attrs` never adds a second copy.
+_INPUT_OWNED_ATTRIBUTES = frozenset(
+    {
+        "id",
+        "name",
+        "value",
+        "type",
+        "placeholder",
+        "required",
+        "disabled",
+        "readonly",
+        "maxlength",
+        "rows",
+        "min",
+        "max",
+        "step",
+        "pattern",
+        "autocomplete",
+        "autofocus",
+        "multiple",
+        "accept",
+        "aria-label",
+        "aria-invalid",
+        "aria-describedby",
+    }
+)
+
+
+def _input_owned_attributes(htmx: HTMXAttributes, data_attrs: Mapping[str, object]) -> frozenset[str]:
+    """What the field writes itself this call: the fixed set, its hx-include, and each data_attrs name."""
+    owned = set(_INPUT_OWNED_ATTRIBUTES) | {f"data-{str(key).lower()}" for key in data_attrs}
+    if htmx.hx_include:
+        owned.add("hx-include")
+    return frozenset(owned)
+
+
 @register.inclusion_tag("components/input.html")
 def input_field(
     name: str, *, config: InputConfig | None = None, htmx: HTMXAttributes | None = None, **kwargs: Any
@@ -702,6 +744,7 @@ def input_field(
     # Auto-generate ID if not provided
     if not config.html_id:
         config.html_id = f"input-{name}"
+    data_attrs = sanitize_data_attrs(config.data_attrs)
 
     return {
         "name": name,
@@ -741,7 +784,8 @@ def input_field(
         "autofocus": config.autofocus,
         "rows": config.rows,
         "multiple": config.multiple,
-        "data_attrs": sanitize_data_attrs(config.data_attrs),
+        "data_attrs": data_attrs,
+        "attrs": serialize_button_attributes(config.attrs, _input_owned_attributes(htmx, data_attrs)),
         "accept": config.accept,
         "aria_label": config.aria_label,
         "container_class": config.container_class,
@@ -1020,6 +1064,9 @@ def modal(modal_id: str, title: str, *, config: ModalConfig | None = None, **kwa
         {% modal "invoice-modal" "Factură Nouă" size="lg" %}
         {% modal "confirm-delete" "Confirmare Ștergere" size="sm" %}
 
+    The dialog element's id is ``modal-<modal_id>`` unless ``html_id`` names one: an opener passes that
+    id (``data-modal-id="modal-confirm-delete"``). The heading is ``<id>-title`` and labels the dialog.
+
     Args:
         modal_id: Unique identifier for the modal
         title: Modal title (Romanian text)
@@ -1043,6 +1090,7 @@ def modal(modal_id: str, title: str, *, config: ModalConfig | None = None, **kwa
         "size": config.size,
         "closeable": config.closeable,
         "show_footer": config.show_footer,
+        "show_cancel": config.show_cancel,
         "content": config.content,
         "css_class": config.css_class,
         "html_id": resolved_html_id,
@@ -1124,19 +1172,22 @@ def do_page_header(parser: template.base.Parser, token: template.base.Token) -> 
 class SectionCardNode(template.Node):
     """Renders a section card with a content slot between opening and closing tags."""
 
-    child_nodelists = ("nodelist_content",)
+    child_nodelists = ("nodelist_content", "nodelist_actions")
 
     def __init__(
         self,
         kwargs: dict[str, FilterExpression],
         nodelist_content: template.NodeList,
+        nodelist_actions: template.NodeList | None = None,
     ) -> None:
         self.kwargs = kwargs
         self.nodelist_content = nodelist_content
+        self.nodelist_actions = nodelist_actions or template.NodeList()
 
     def render(self, context: template.Context) -> str:
         resolved: dict[str, Any] = {k: v.resolve(context) for k, v in self.kwargs.items()}
         content_html = self.nodelist_content.render(context)
+        actions_html = self.nodelist_actions.render(context)
 
         assert context.template is not None, "section_card tag requires a template context"
         t = context.template.engine.get_template("components/section_card.html")
@@ -1145,9 +1196,11 @@ class SectionCardNode(template.Node):
                 "sc_title": resolved.get("title", ""),
                 "sc_icon": resolved.get("icon", ""),
                 "sc_collapsible": resolved.get("collapsible", False),
+                "sc_open": resolved.get("open"),  # True or False sets the first state; unset keeps it open
                 "sc_padding": resolved.get("padding", "p-6"),
                 "sc_css_class": resolved.get("css_class", ""),
                 "sc_html_id": resolved.get("html_id", ""),
+                "sc_actions": actions_html,  # NodeList.render() already returns SafeString
                 "sc_content": mark_safe(content_html),  # noqa: S308
             }
         ):
@@ -1164,6 +1217,12 @@ def do_section_card(parser: template.base.Parser, token: template.base.Token) ->
           <p>Card content here...</p>
         {% end_section_card %}
 
+        {# Header actions beside the title (#787): #}
+        {% section_card title="Plan" %}
+          {% section_card_actions %}<a href="...">Change plan</a>{% end_section_card_actions %}
+          <p>Card content here...</p>
+        {% end_section_card %}
+
         {% section_card title="Line Items" icon="clipboard" collapsible=True padding="p-4 sm:p-6" %}
           <table>...</table>
         {% end_section_card %}
@@ -1175,9 +1234,14 @@ def do_section_card(parser: template.base.Parser, token: template.base.Token) ->
         raise template.TemplateSyntaxError(f"{bits[0]} received an invalid argument: {remaining_bits[0]}")
     _reject_unknown("section_card", kwargs)
 
-    nodelist = parser.parse(("end_section_card",))
-    parser.delete_first_token()
-    return SectionCardNode(kwargs, nodelist)
+    content = parser.parse(("section_card_actions", "end_section_card"))
+    actions = template.NodeList()
+    if parser.next_token().contents == "section_card_actions":
+        actions = parser.parse(("end_section_card_actions",))
+        parser.delete_first_token()
+        content.extend(parser.parse(("end_section_card",)))
+        parser.delete_first_token()
+    return SectionCardNode(kwargs, content, actions)
 
 
 @register.inclusion_tag("components/stat_tile.html")
@@ -1208,6 +1272,134 @@ def stat_tile(  # noqa: PLR0913
         "variant": variant,
         "css_class": css_class,
     }
+
+
+# ===============================================================================
+# SERVICE PAGE COMPONENTS (#787): USAGE METER, LABEL-AND-VALUE LIST, ATTENTION LIST
+# ===============================================================================
+
+# The meter's tone per #783 warning level; the words live in usage_meter.html (the shared catalog).
+_METER_TONES = {80: "warning", 95: "danger", 100: "danger"}
+
+
+def _reading(value: object) -> float | None:
+    """A measured number, or None for a missing one ("" from an absent key, None, text). Zero is a reading."""
+    if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
+        return None
+    return float(value)
+
+
+def _meter_number(value: float | None) -> str:
+    """A reading as people write it: at most two decimals, no trailing zeros ("10", "7.1"), in the locale's form."""
+    if value is None:
+        return ""
+    number = Decimal(str(round(value, 2))).normalize()
+    if number == number.to_integral():
+        number = number.quantize(Decimal(1))
+    return number_format(number, use_l10n=True)
+
+
+@register.inclusion_tag("components/usage_meter.html", takes_context=True)
+def usage_meter(  # noqa: PLR0913 -- one meter, every reading input explicit
+    context: template.Context,
+    label: str,
+    used: object,
+    limit: object,
+    unit: str,
+    *,
+    resource: str = "disk",
+    condition: int | None = None,
+    available: bool = True,
+    as_of: object = None,
+    state: str = "",
+    html_id: str = "",
+) -> dict[str, Any]:
+    """
+    One allowance as a meter: label, "used of limit unit", and #783's state word at 80, 95 and 100%.
+
+    The limit follows the hosting API: a positive number is the allowance, 0 is unlimited, and None
+    (or no value) is unknown. A missing reading shows "Unavailable", never zero; a measured 0 is shown.
+    The state comes from the API's `condition` (#783's level), so colour never stands alone and this
+    component keeps no thresholds. The request is passed on so the reading time uses its time zone.
+    The reading time is a date and a time, and `state` is the API's reading state: "stale" says so.
+
+    Usage:
+        {% usage_meter _("Storage") 7.1 10 "GB" resource="disk" condition=80 as_of=reading_time state="fresh" %}
+    """
+    reading = _reading(used)
+    allowance = _reading(limit)
+    known = bool(available) and reading is not None
+    if allowance is None or allowance < 0:
+        limit_kind = "unknown"
+    elif allowance == 0:
+        limit_kind = "unlimited"
+    else:
+        limit_kind = "finite"
+    percent = None
+    if known and limit_kind == "finite":
+        percent = max(0, min(100, round(cast(float, reading) / cast(float, allowance) * 100)))
+    level = condition if known and limit_kind == "finite" and condition in (80, 95, 100) else None
+    return {
+        "request": context.get("request"),
+        "label": label,
+        "used": _meter_number(reading),
+        "limit": _meter_number(allowance),
+        "unit": unit,
+        "known": known,
+        "limit_kind": limit_kind,
+        "percent": percent,
+        "resource": "bandwidth" if resource == "bandwidth" else "disk",
+        "level": level,
+        "tone": _METER_TONES.get(level or 0, "neutral"),
+        "as_of": as_of,
+        # The <time datetime> attribute needs ISO 8601; a datetime would render in the display format.
+        "as_of_iso": as_of.isoformat() if isinstance(as_of, datetime) else as_of,
+        "stale": state == "stale",
+        "html_id": html_id,
+    }
+
+
+@register.inclusion_tag("components/detail_list.html")
+def detail_list(rows: list[Mapping[str, Any]], *, css_class: str = "") -> dict[str, Any]:
+    """
+    Rows of label and value, with an optional copy action, aligned the same wherever they are used.
+
+    Each row: {"label": ..., "value": ..., "mono": bool, "copyable": bool, "html_id": str}. A row whose
+    value is empty shows a dash. Values are escaped; nothing here renders HTML from data. (Not "copy":
+    a template reads a missing key as the dict's own copy method, which is always true.)
+
+    Usage:
+        {% detail_list rows %}
+    """
+    return {"rows": rows, "css_class": css_class}
+
+
+@register.inclusion_tag("components/attention_list.html")
+def attention_list(conditions: list[Any], *, title: str = "", html_id: str = "attention") -> dict[str, Any]:
+    """
+    The "Needs your attention" region: one row per condition, in the order given; nothing when empty.
+
+    A condition has severity ("critical", "warning", "info"), message, an optional consequence, and one
+    action (cta_text, cta_url): an `AccountCondition` or a mapping with those names. The severity is
+    also written as text for screen readers.
+
+    Usage:
+        {% attention_list conditions %}
+    """
+    rows = []
+    for condition in conditions or []:
+        read = condition.get if isinstance(condition, Mapping) else lambda name, c=condition: getattr(c, name, "")
+        rows.append(
+            {
+                "severity": read("severity") or "info",
+                "message": read("message") or "",
+                "consequence": read("consequence") or "",
+                "cta_text": read("cta_text") or "",
+                "cta_url": read("cta_url") or "",
+            }
+        )
+    # An empty title shows the template's "Needs your attention" (the shared catalog translates it).
+    return {"rows": rows, "title": title, "html_id": html_id}
 
 
 @register.inclusion_tag("components/empty_state.html")
@@ -2137,7 +2329,7 @@ _TAG_ARGUMENTS: dict[str, frozenset[str]] = {
     "badge": _fields(BadgeConfig),
     "data_table": _fields(DataTableConfig) | {"pagination_obj", "show_actions"},
     "page_header": frozenset({"title", "subtitle", "icon", "css_class"}),
-    "section_card": frozenset({"title", "icon", "collapsible", "padding", "css_class", "html_id"}),
+    "section_card": frozenset({"title", "icon", "collapsible", "open", "padding", "css_class", "html_id"}),
     "form_field": frozenset(
         {
             "autocomplete",

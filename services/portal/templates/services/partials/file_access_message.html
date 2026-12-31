@@ -1,0 +1,7 @@
+{% load i18n %}
+{# One line for the File access section when it can't show more (#787): a role, a customer view, or Platform's refusal. #}
+{# A poll selects the networks panel, so a refusal during one keeps that panel's id; Show stays after its own refusal. #}
+{% if poll %}<div id="file-access-networks" class="space-y-3" data-testid="file-access-networks">{% endif %}
+<p class="text-sm text-slate-300" data-testid="file-access-message">{{ text }}</p>
+{% if service_id %}{% include "services/partials/file_access_show_form.html" %}{% endif %}
+{% if poll %}</div>{% endif %}

@@ -22,6 +22,7 @@ from apps.common.decorators import staff_required_strict
 from .sftp_allowlist import remove_network
 from .sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
 from .sftp_push import node_takes_sftp
+from .sftp_transfer import revoke_for_transfer, transfer_marker_current
 from .virtualmin_models import VirtualminAccount
 
 if TYPE_CHECKING:
@@ -50,6 +51,8 @@ def sftp_access(request: HttpRequest, account_id: str) -> HttpResponse:
         "revoke_overdue": revoke_overdue,
         "omitted_reason": (state.applied_omitted or {}).get(account.virtualmin_username, "") if state else "",
         "now": now,
+        # Plan D-6: an ownership transfer needs a current marker on a node with customer SFTP.
+        "revoked_for_transfer": node_takes_sftp(account.server) and transfer_marker_current(account),
     }
     return render(request, "provisioning/sftp_access.html", context)
 
@@ -65,6 +68,20 @@ def sftp_access_remove(request: HttpRequest, account_id: str, entry_id: str) -> 
         else:
             text = _("%(network)s removed. The node is being updated; this page shows when it confirms.")
         messages.success(request, text % {"network": result.unwrap()})
+    else:
+        messages.error(request, result.unwrap_err())
+    return redirect("provisioning:sftp_access", account_id=account_id)
+
+
+@staff_required_strict
+@require_POST
+def sftp_access_revoke_for_transfer(request: HttpRequest, account_id: str) -> HttpResponse:
+    """Confirm on the node that the account is off its SFTP list with its sessions ended, so it may change owner."""
+    result = revoke_for_transfer(account_id, user=cast("User", request.user))  # staff_required_strict: signed in
+    if result.is_ok():
+        messages.success(
+            request, _("File access is revoked for transfer. The service can now move to another customer.")
+        )
     else:
         messages.error(request, result.unwrap_err())
     return redirect("provisioning:sftp_access", account_id=account_id)

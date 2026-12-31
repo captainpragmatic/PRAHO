@@ -786,6 +786,9 @@ DEFAULT_THROTTLE_RATES = {
     "public_lookup_ip": "10/minute",
     # Per person: password and second-factor checks through the Portal (MFACredentialThrottle).
     "mfa_credential": "15/hour",
+    # Per customer and service (#787): showing a hosting secret, and changing who may reach the files.
+    "customer_secret_reveal": "10/hour",
+    "customer_sftp_allowlist_write": "30/hour",
     "sustained": "2000/hour",
     "api_burst": "120/min",
     # No throttle class uses this scope: it is validated at startup (apps.common.apps) so DRF's

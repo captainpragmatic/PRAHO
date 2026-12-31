@@ -127,6 +127,24 @@ class CutoverCommitTests(BarrierCase):
         )
         return migration, token, name
 
+    def test_the_ownership_commit_writes_one_move_notice_with_the_targets_key(self):
+        from tests.provisioning.server_key_notice_helpers import (  # noqa: PLC0415
+            assert_one_move_notice,
+            give_customer_sftp,
+        )
+
+        migration, token, _name = self.restored()
+        give_customer_sftp(self.target)
+        ready = EnsureOutcome(created=True, enabled=False, linked=False, certificate_installed=True, neutral=True)
+        with (
+            patch("apps.provisioning.virtualmin_migration_service.ensure_on_recreated_node", return_value=Ok(ready)),
+            patch("apps.provisioning.migration_bridge_service.prepare_bridge", return_value=self.preparation()),
+        ):
+            VirtualminMigrationService()._verify(migration, token)
+        migration.refresh_from_db()
+        self.assertIsNotNone(migration.cutover_committed_at)
+        assert_one_move_notice(self, self.account, migration)
+
     def test_verified_restore_commits_both_owners_before_enable_and_reserves_the_bridge(self):
         migration, token, name = self.restored()
         ready = EnsureOutcome(created=True, enabled=False, linked=False, certificate_installed=True, neutral=True)

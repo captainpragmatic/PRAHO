@@ -49,6 +49,9 @@ services:
       - PLATFORM_TO_PORTAL_WEBHOOK_SECRET=${PLATFORM_TO_PORTAL_WEBHOOK_SECRET:?PLATFORM_TO_PORTAL_WEBHOOK_SECRET required}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
+      - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
+      - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       # The portal's own key (never the platform's: on the platform it derives the MFA, audit and
       # unsubscribe keys). deploy/scripts/portal-env.sh refuses a file where the two are equal.
       - DJANGO_SECRET_KEY=${PORTAL_DJANGO_SECRET_KEY:?PORTAL_DJANGO_SECRET_KEY required (the portal's own key)}
@@ -98,6 +101,9 @@ services:
       - "443:443"
     environment:
       - PORTAL_DOMAIN=${PORTAL_DOMAIN:-${DOMAIN:-localhost}}
+      # #787: the address-check names (empty: manual entry); the same pair the edge serves.
+      - PRAHO_ADDRESS_IPV4_DOMAIN=${PRAHO_ADDRESS_IPV4_DOMAIN:-}
+      - PRAHO_ADDRESS_IPV6_DOMAIN=${PRAHO_ADDRESS_IPV6_DOMAIN:-}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-platform.localhost}
       # Space-separated CIDRs, never commas. Applies only to the Platform staff site.
       - PLATFORM_ALLOWED_CIDRS=${PLATFORM_ALLOWED_CIDRS:-127.0.0.1/32 ::1/128}

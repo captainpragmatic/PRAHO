@@ -436,6 +436,53 @@ class MFACredentialThrottle(BaseThrottle):  # type: ignore[misc]  # DRF throttle
         return self._wait
 
 
+class _CustomerServiceBudget(BaseThrottle):  # type: ignore[misc]  # DRF throttle base is untyped
+    """A per customer and service budget in the database counter store (#787).
+
+    Keyed on the customer the HMAC middleware verified in the signed body and on the service in the
+    URL, so one customer's use never spends another's. Charged before the view runs; a counter store
+    that cannot be reached raises RateLimitStoreUnavailable, answered 503 by the exception handler.
+    """
+
+    scope = ""
+
+    def __init__(self) -> None:
+        self._wait: float | None = None
+
+    def allow_request(self, request: Request, view: Any) -> bool:
+        if not _is_portal_authenticated(request):
+            return True  # the HMAC middleware refuses unsigned requests first
+        raw = request.data.get("customer_id") if isinstance(request.data, dict) else None
+        service = (getattr(view, "kwargs", None) or {}).get("service_id")
+        try:
+            # The spelling authentication accepts (secure_auth: int(customer_id)), so "007" and 7 share one budget.
+            customer = int(raw)  # type: ignore[arg-type]  # refused below when it is not a number
+        except (TypeError, ValueError, OverflowError):
+            return True  # authentication refuses a request that names no customer
+        if service is None:
+            return True
+        rest_framework = cast(dict[str, Any], settings.REST_FRAMEWORK)
+        rate = str(rest_framework["DEFAULT_THROTTLE_RATES"][self.scope])
+        limited, retry_after = fixed_window_limited(f"{self.scope}:customer:{customer}:service:{service}", rate)
+        self._wait = float(retry_after) if limited else None
+        return not limited
+
+    def wait(self) -> float | None:
+        return self._wait
+
+
+class CustomerSecretRevealThrottle(_CustomerServiceBudget):
+    """Showing a hosting secret (the SFTP password), each audited, within one identity check's window."""
+
+    scope = "customer_secret_reveal"
+
+
+class CustomerSftpAllowlistWriteThrottle(_CustomerServiceBudget):
+    """Adding, extending or removing an address allowed to reach the site's files."""
+
+    scope = "customer_sftp_allowlist_write"
+
+
 class LoginClientIPThrottle(ForwardedClientIPThrottle):
     """Carry auth_login_ip through startup scope validation.
 

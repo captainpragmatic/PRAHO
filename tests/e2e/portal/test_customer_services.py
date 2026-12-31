@@ -19,19 +19,24 @@ def _detail(page: Page, baseline: dict) -> dict:
     own = baseline["customers"][0]
     response = page.goto(f"{BASE_URL}/services/{own['service_id']}/")
     assert response.status == 200
-    expect(page.locator("h1")).to_contain_text("E2E Hosting 1-01")
+    # #787: the site's primary domain is the page title; the service name is only the fallback.
+    expect(page.locator("#main-content h1")).to_contain_text("hosting-1-01.example")
     return own
 
 
 def test_customer_service_detail_view(monitored_customer_page: Page, e2e_baseline) -> None:
+    # #787: one page of sections replaces the tabs, and Manage holds the one request link.
     page = monitored_customer_page
     own = _detail(page, e2e_baseline)
-    expect(page.get_by_role("tab", name="Overview", exact=True)).to_be_visible()
-    expect(page.get_by_role("tab", name="Usage & Performance", exact=True)).to_be_visible()
-    expect(page.get_by_role("tab", name="Billing", exact=True)).to_be_visible()
-    expect(page.locator("#main-content")).to_contain_text("hosting-1-01.example")
-    expect(page.locator(f'a[href="/services/{own["service_id"]}/request-action/"]').first).to_be_visible()
-    page.get_by_role("link", name="Back to Services").click()
+    expect(page.get_by_role("tab")).to_have_count(0)
+    for section in ("#website", "#billing", "#plan"):
+        expect(page.locator(section)).to_be_visible()
+    expect(page.locator("#website")).to_contain_text("hosting-1-01.example")
+    request_link = page.locator(f'a[href="/services/{own["service_id"]}/request-action/"]')
+    expect(request_link).to_have_count(1)
+    page.locator('[data-testid="service-manage"] summary').click()
+    expect(request_link).to_be_visible()
+    page.locator('[data-testid="service-page"] > a').first.click()
     expect(page).to_have_url(f"{BASE_URL}/services/")
 
 
@@ -67,8 +72,11 @@ def test_customer_service_usage_chart(monitored_customer_page: Page, e2e_baselin
     """Current measured usage is visible; history charts are an explicit empty state."""
     page = monitored_customer_page
     _detail(page, e2e_baseline)
-    page.get_by_role("tab", name="Usage & Performance", exact=True).click()
-    usage = page.locator("#service-panel-usage")
+    # #787: the Plan card's meter shows the reading at a glance; the breakdown opens beneath it.
+    expect(page.locator("#meter-disk")).to_contain_text(re.compile(r"of 10 GB"))
+    expect(page.locator("#meter-bandwidth")).to_contain_text(re.compile(r"of 100 GB"))
+    page.locator('[data-testid="usage-details"] summary').click()
+    usage = page.locator("#service-usage-content")
     expect(usage).to_be_visible()
     disk = usage.locator('[data-usage-resource="disk"]')
     bandwidth = usage.locator('[data-usage-resource="bandwidth"]')
@@ -79,9 +87,9 @@ def test_customer_service_usage_chart(monitored_customer_page: Page, e2e_baselin
     expect(bandwidth).to_contain_text("of 100 GB used")
     expect(usage).to_contain_text("No disk usage history is available yet.")
     expect(usage.locator("polyline")).to_have_count(0)
-    page.get_by_role("tab", name="Overview", exact=True).click()
+    page.locator('[data-testid="usage-details"] summary').click()
     expect(usage).to_be_hidden()
-    expect(page.get_by_role("heading", name="Service Health")).to_be_visible()
+    expect(page.get_by_role("heading", name="Service Health")).to_have_count(0)
 
 
 def test_customer_services_dashboard_widget(monitored_customer_page: Page) -> None:
@@ -100,7 +108,7 @@ def test_customer_services_mobile_responsiveness(monitored_customer_page: Page, 
     page.goto(f"{BASE_URL}/services/?q=hosting-1-01.example")
     expect(page.locator("table")).to_be_hidden()
     page.locator("div[data-href]:visible").click()
-    expect(page.locator("h1")).to_contain_text("E2E Hosting 1-01")
+    expect(page.locator("#main-content h1")).to_contain_text("hosting-1-01.example")
     expect(page).to_have_url(f"{BASE_URL}/services/{e2e_baseline['customers'][0]['service_id']}/")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
@@ -162,15 +170,17 @@ def test_service_detail_shows_actual_dates_not_calculating(monitored_customer_pa
     page = monitored_customer_page
     own = _detail(page, e2e_baseline)
     day, month, year = map(int, own["service_renewal_date"].split("."))
-    expected_date = date(year, month, day).strftime("%b %d, %Y")
-    expect(page.locator("#main-content")).to_contain_text(expected_date)
+    renewal = date(year, month, day)
+    # #787: "Renews" is the paid period's end, which the fixture's subscription sets to the same day.
+    spellings = {renewal.strftime(form) for form in ("%d.%m.%Y", "%b %d, %Y", "%Y-%m-%d", "%d/%m/%Y")}
+    expect(page.locator('[data-testid="service-renews-on"]')).to_contain_text(
+        re.compile("|".join(re.escape(text) for text in sorted(spellings)))
+    )
     expect(page.locator("#main-content")).not_to_contain_text("Calculating")
-    page.get_by_role("tab", name="Billing", exact=True).click()
-    expect(page.locator("#service-panel-billing")).to_contain_text(expected_date)
 
 
 def test_service_detail_domain_section_no_server_error(monitored_customer_page: Page, e2e_baseline) -> None:
     page = monitored_customer_page
     _detail(page, e2e_baseline)
-    expect(page.locator("#main-content")).to_contain_text("hosting-1-01.example")
+    expect(page.locator('[data-testid="service-domains"]')).to_contain_text("hosting-1-01.example")
     expect(page.locator("#main-content")).not_to_contain_text("Server Error")

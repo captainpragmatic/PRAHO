@@ -90,6 +90,15 @@ virtualmin_tasks.py       # Async operations
   only a clean Platform push starts it again.
 - Final hardening verification judges the node's SFTP evidence exactly (`sftp_policy.py`); no allowlist entry leaves
   the node.
+- **Customer operations** (`apps/api/services/files_views.py`): the portal's File access section reads where to connect
+  and the applied state (`sftp_customer.file_access_details`), shows the password and changes the allowlist. Owners
+  and technical members only, after a confirmed identity check, re-checked under the account lock and audited.
+  `sftp_customer.file_access_details` and `customer_file_access` apply `_listable`'s rule to one account.
+- **Writer fences:** `sftp_identity_generation`, `sftp_grant_version` and `sftp_transfer_fence` are written only by
+  their own locked writers (`VirtualminAccount.LOCKED_WRITER_FIELDS`); a full `save()` leaves them alone. Ownership
+  transfer is refused while entries exist or until staff revoke file access for transfer (`sftp_transfer.py`).
+- **Server-key notices** (`server_key_notice.py`): every committed move records one notice per account; the 5-minute
+  SFTP reconcile settles and sends them through the email pipeline's final dispatch policy.
 
 ## 📊 Models
 

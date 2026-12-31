@@ -126,6 +126,14 @@ class ConfirmIdentityTests(TestCase):
         self.assertEqual(self.client.session["step_up_at"], "2026-10-29T18:00:00.123456+00:00")
         self.assertFalse(SessionStore().exists(old_key))
 
+    def test_a_password_manager_is_told_which_account_without_a_second_credential_field(self) -> None:
+        page = self.get(two_factor=False).content.decode()
+        hint = re.search(r'<input[^>]*data-testid="confirm-username"[^>]*>', page).group(0)
+        for attribute in ('autocomplete="username"', 'value="user@example.com"', "readonly", "hidden"):
+            self.assertIn(attribute, hint)
+        self.post({"password": "secret-1", "username": "someone-else@example.com"})
+        self.assertEqual(self.calls[0].args, (42, "secret-1", ""))  # the hint is never sent as a credential
+
     def test_the_confirm_button_submits_once(self) -> None:
         page = self.get(two_factor=False).content.decode()
         self.assertIn("data-submit-once", page)

@@ -17,6 +17,7 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.vary import vary_on_cookie
 
+from apps.api_client.services import StepUpRequiredError
 from apps.common.decorators import _get_user_role_for_customer, _render_role_check_degraded
 from apps.common.localisation_services import get_request_localisation
 from apps.common.pagination import PaginatorData, pagination_query
@@ -30,6 +31,7 @@ from apps.common.rate_limit_feedback import (
     render_platform_unavailable,
 )
 
+from . import service_page, step_up_intents
 from .maintenance import maintenance_presentation, maintenance_receipt
 from .services import PlatformAPIError, services_api
 
@@ -130,6 +132,18 @@ def _report_platform_failure(request: HttpRequest, error: PlatformAPIError, *, s
     else:
         logger.error(f"🔥 [Services View] {subject} failed: {error}")
         messages.error(request, fallback)
+
+
+def file_access_mode(request: HttpRequest, role: str | None) -> str:
+    from .files_views import page_mode  # noqa: PLC0415  # files_views imports this module
+
+    return page_mode(request, role)
+
+
+def file_access_url(service_id: int, *, attempt: str) -> str:
+    from .files_views import section_url  # noqa: PLC0415  # files_views imports this module
+
+    return section_url(service_id, attempt=attempt)
 
 
 def _get_session_identity(request: HttpRequest) -> tuple[int | None, int | None]:
@@ -306,9 +320,10 @@ def service_search_api(request: HttpRequest) -> HttpResponse:
         return render(request, "services/partials/services_table.html", context)
 
 
+@never_cache  # Back reloads it, never restoring a password shown on it (#787)
 def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
     """
-    Customer service detail view - shows service info, usage, and management options.
+    The customer's service page (#787): one short scroll, every fact in one place, no tabs.
     Only accessible by service owner (customer).
     """
     # Check authentication via Django session
@@ -317,27 +332,44 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
         return redirect("/login/")
 
     try:
-        # Get service details
         service = services_api.get_service_detail(customer_id, user_id, service_id)
-
-        # Get service usage statistics
         usage = services_api.get_service_usage(customer_id, user_id, service_id, period="30d")
-
-        # Get associated domains
-        domains = services_api.get_service_domains(customer_id, user_id, service_id)
         role = _get_user_role_for_customer(request, str(customer_id))
-
+        display = get_request_localisation(request)
+        # The service's domain rows come with the detail (Platform's `domains`): no separate call.
+        domains = service_page.domain_rows(service.get("domains"), display)
+        can_change_plan = (
+            role in {"owner", "billing"}
+            and service.get("status") == "active"
+            and service.get("plan_changes_enabled") is True
+        )
         context = {
             "service": service,
             "service_id": service_id,  # Add service_id explicitly for URL reversing
             "usage": usage,
             "domains": domains,
+            "page_title": service_page.page_title(service, domains, service_id),
+            "plan_title": service_page.plan_title(service),
+            "meter_conditions": service_page.current_conditions(service),
+            "primary_domain": service_page.primary_domain(domains),
+            "site_reachable": service_page.site_reachable(domains),
+            "site_link": service_page.site_link_offered(domains, service.get("status")),
+            "setting_up": service.get("status") in service_page.SETTING_UP,
+            "attention": service_page.attention_rows(
+                service, domains, service_id=service_id, can_pay=role in {"owner", "billing"}, display=display
+            ),
             "can_manage": service.get("status") in {"active", "suspended"} and role in {"owner", "billing", "tech"},
             "can_manage_dns": role in {"owner", "tech"},
-            "can_change_plan": role in {"owner", "billing"}
-            and service.get("status") == "active"
-            and service.get("plan_changes_enabled") is True,
+            "can_view_billing": role in {"owner", "billing"},
+            "can_change_plan": can_change_plan,
             "can_review_plan_change": role in {"owner", "billing"} and bool(service.get("plan_change")),
+            # A cancellation scheduled for the period end can be undone by owners and billing members (#787).
+            "can_undo_cancellation": role in {"owner", "billing"} and bool(service.get("ends_on")),
+            # File access (#787): loaded as its own partial for owners and technical members, never in a customer
+            # view; ?section=file-access opens it (the identity check returns there).
+            "file_access_mode": file_access_mode(request, role),
+            "file_access_open": request.GET.get("section") == step_up_intents.SECTION,
+            "file_access_url": file_access_url(service_id, attempt=request.GET.get("attempt", "")),
             "usage_period": "30d",
             "usage_history_period_options": [
                 {"value": "7d", "label": _("Last 7 days")},
@@ -346,6 +378,9 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
             ],
             **_service_maintenance_context(request, customer_id, user_id, service_id),
         }
+        # The account banner leaves out what this page's attention region shows (#787); Platform has just
+        # confirmed the service is this customer's.
+        request.account_health_exclude_service = service_id  # read by account health
 
         logger.info(f"✅ [Services View] Loaded service {service_id} details for customer {customer_id}")
 
@@ -618,6 +653,71 @@ def service_request_action(request: HttpRequest, service_id: int) -> HttpRespons
         return render(request, "services/service_request_action.html", context, status=context.get("form_status", 200))
     except PlatformAPIError as exc:
         return _service_request_load_error(request, exc, context)
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def service_cancellation_undo(request: HttpRequest, service_id: int) -> HttpResponse:  # noqa: PLR0911  # one per outcome
+    """Keep a service whose cancellation is scheduled for the end of its paid period (#787).
+
+    GET asks for confirmation (and is where an identity check returns to); POST undoes it on Platform.
+    Owners and billing members only, as on Platform.
+    """
+    customer_id, user_id = _get_session_identity(request)
+    if not customer_id or not user_id:
+        return redirect("/login/")
+    try:
+        role = _get_user_role_for_customer(request, str(customer_id))
+    except PlatformAPIError as exc:  # the membership refresh is throttled or Platform is down
+        return _render_role_check_degraded(request, exc)
+    if role not in {"owner", "billing"}:
+        messages.error(request, _("Only owners and billing members can change a cancellation."))
+        return redirect("services:detail", service_id=service_id)
+    try:
+        service = services_api.get_service_detail(customer_id, user_id, service_id)
+    except PlatformAPIError as exc:
+        if is_rate_limited_error(exc):
+            return _render_role_check_degraded(request, exc)
+        if is_unavailable_error(exc):
+            return render_platform_unavailable(request, exc)
+        _report_platform_failure(
+            request, exc, subject=f"Service {service_id}", fallback=_("Service not found or access denied.")
+        )
+        return redirect("services:list")
+    if not service.get("ends_on"):
+        messages.info(request, _("No cancellation is scheduled for this service."))
+        return redirect("services:detail", service_id=service_id)
+    if request.method == "GET":
+        return render(request, "services/cancellation_undo.html", {"service": service, "service_id": service_id})
+    return _undo_cancellation(request, customer_id, user_id, service_id)
+
+
+def _undo_cancellation(request: HttpRequest, customer_id: int, user_id: int, service_id: int) -> HttpResponse:
+    """Ask Platform to undo the scheduled cancellation, and say what happened on the service page."""
+    try:
+        services_api.undo_scheduled_cancellation(customer_id, user_id, service_id)
+    except StepUpRequiredError:
+        # The middleware sends the browser to confirm its identity, then back to this page.
+        return redirect("services:cancellation_undo", service_id=service_id)
+    except PlatformAPIError as exc:
+        if is_rate_limited_error(exc):
+            return _render_role_check_degraded(request, exc)  # keeps Retry-After; nothing was changed
+        if is_unavailable_error(exc):
+            return render_platform_unavailable(request, exc)
+        logger.warning("⚠️ [Services View] Undo of a scheduled cancellation for %s refused: %s", service_id, exc)
+        messages.error(request, _("The cancellation could not be undone. The service may have already ended."))
+        return redirect("services:detail", service_id=service_id)
+    logger.info("✅ [Services View] Scheduled cancellation undone for service %s", service_id)
+    # No date is promised: an automatic payment can be taken before the period ends, a manual one may be due. The
+    # cancellation ended any unused renewal discount, and undoing it does not restore one (promotions.end_benefits).
+    messages.success(
+        request,
+        _(
+            "The cancellation is undone, and the service renews. "
+            "A renewal discount that the cancellation ended does not come back."
+        ),
+    )
+    return redirect("services:detail", service_id=service_id)
 
 
 def services_dashboard_widget(request: HttpRequest) -> HttpResponse:

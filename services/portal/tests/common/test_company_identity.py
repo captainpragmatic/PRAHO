@@ -36,11 +36,12 @@ CONTACT_TEMPLATES = {
     "500.html": ("email_support",),
     "billing/proforma_detail.html": ("email_support",),
     "orders/order_confirmation.html": ("email_support",),
-    "services/service_detail.html": ("email_support", "email_finance"),
     "services/service_request_action.html": ("email_support",),
     "users/mfa_management.html": ("email_support",),
     "users/privacy_dashboard.html": ("email_privacy",),
 }
+# The service page offers a ticket about the service instead of mailto links (#787); its help link is
+# pinned in tests/services/test_service_page_787.py.
 RAW_CONTROL = re.compile(
     r"<(?:button|select|textarea)\b|<input\b(?![^>]*type=(?:['\"]hidden['\"]|hidden\b))",
     re.IGNORECASE,
@@ -146,7 +147,7 @@ class PortalCompanyIdentityTests(SimpleTestCase):
                         self.assert_identity(CONFIGURED_COMPANY)
 
     def test_each_contact_template_renders_configured_identity_in_en_and_ro(self) -> None:
-        self.assertEqual(len(CONTACT_TEMPLATES), 9)
+        self.assertEqual(len(CONTACT_TEMPLATES), 8)
         self.assertIn("users/privacy_dashboard.html", CONTACT_TEMPLATES)
         context: dict[str, object] = {
             "service_id": 42,

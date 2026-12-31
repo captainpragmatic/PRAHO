@@ -3594,13 +3594,11 @@ msgstr "Plătiți"
 msgid "You do not have permission to perform this action."
 msgstr "Nu aveți permisiunea de a efectua această acțiune."
 
-#: templates/components/service_detail_tabs.html:7
-msgid "Overview"
-msgstr "Prezentare generală"
+#~ msgid "Overview"
+#~ msgstr "Prezentare generală"
 
-#: templates/components/service_detail_tabs.html:14
-msgid "Usage & Performance"
-msgstr "Utilizare și performanță"
+#~ msgid "Usage & Performance"
+#~ msgstr "Utilizare și performanță"
 
 #: templates/customers/address_form.html:11
 msgid "Add a new billing or shipping address"
@@ -5230,13 +5228,11 @@ msgstr "utilizat"
 msgid "Bandwidth"
 msgstr "Lățime de bandă"
 
-#: templates/services/partials/usage_chart.html:79 templates/services/service_detail.html:361 templates/services/service_detail.html:486
-msgid "Email Accounts"
-msgstr "Conturi de e-mail"
+#~ msgid "Email Accounts"
+#~ msgstr "Conturi de e-mail"
 
-#: templates/services/partials/usage_chart.html:80 templates/services/partials/usage_chart.html:106 templates/services/service_detail.html:671
-msgid "Current"
-msgstr "Curent"
+#~ msgid "Current"
+#~ msgstr "Curent"
 
 #~ msgid "active accounts"
 #~ msgstr "conturi active"
@@ -5349,45 +5345,36 @@ msgstr "Detalii serviciu"
 msgid "Service"
 msgstr "Serviciu"
 
-#: templates/services/service_detail.html:91
-msgid "Actions"
-msgstr "Acțiuni"
+#~ msgid "Actions"
+#~ msgstr "Acțiuni"
 
-#: templates/services/service_detail.html:99
-msgid "Support"
-msgstr "Suport"
+#~ msgid "Support"
+#~ msgstr "Suport"
 
-#: templates/services/service_detail.html:112 templates/services/service_detail.html:144 templates/services/service_detail.html:554 templates/services/service_detail.html:564 templates/services/service_detail.html:574 templates/services/service_detail.html:603 templates/services/service_detail.html:617 templates/services/service_detail.html:646 templates/services/service_detail.html:658
-msgid "N/A"
-msgstr "N/A"
+#~ msgid "N/A"
+#~ msgstr "N/A"
 
-#: templates/services/service_detail.html:117
-msgid "Next Bill"
-msgstr "Următoarea facturare"
+#~ msgid "Next Bill"
+#~ msgstr "Următoarea facturare"
 
 #: templates/services/service_detail.html:123
 msgid "Not scheduled"
 msgstr "Neprogramat"
 
-#: templates/services/service_detail.html:127
-msgid "Age"
-msgstr "Vârstă"
+#~ msgid "Age"
+#~ msgstr "Vârstă"
 
-#: templates/services/service_detail.html:130 templates/services/service_detail.html:192 templates/services/service_detail.html:655
-#, python-format
-msgid "%(days)s day"
-msgid_plural "%(days)s days"
-msgstr[0] "%(days)s zi"
-msgstr[1] "%(days)s zile"
-msgstr[2] "%(days)s de zile"
+#~ msgid "%(days)s day"
+#~ msgid_plural "%(days)s days"
+#~ msgstr[0] "%(days)s zi"
+#~ msgstr[1] "%(days)s zile"
+#~ msgstr[2] "%(days)s de zile"
 
-#: templates/services/service_detail.html:134
-msgid "New"
-msgstr "Nou"
+#~ msgid "New"
+#~ msgstr "Nou"
 
-#: templates/services/service_detail.html:138 templates/services/service_detail.html:608
-msgid "Auto Renew"
-msgstr "Reînnoire automată"
+#~ msgid "Auto Renew"
+#~ msgstr "Reînnoire automată"
 
 #: templates/services/service_detail.html:140 templates/services/service_detail.html:611 templates/users/mfa_management.html:22 templates/users/profile.html:114
 msgid "Enabled"
@@ -5397,120 +5384,97 @@ msgstr "Activat"
 msgid "Disabled"
 msgstr "Dezactivat"
 
-#: templates/services/service_detail.html:178
-msgid "Service Health"
-msgstr "Starea serviciului"
+#~ msgid "Service Health"
+#~ msgstr "Starea serviciului"
 
-#: templates/services/service_detail.html:179
-msgid "Current status overview"
-msgstr "Prezentare generală a stării curente"
+#~ msgid "Current status overview"
+#~ msgstr "Prezentare generală a stării curente"
 
 #~ msgid "Uptime"
 #~ msgstr "Disponibilitate"
 
-#: templates/services/service_detail.html:209
-msgid "Access Details"
-msgstr "Detalii de acces"
+#~ msgid "Access Details"
+#~ msgstr "Detalii de acces"
 
-#: templates/services/service_detail.html:210
-msgid "Login information"
-msgstr "Informații de autentificare"
+#~ msgid "Login information"
+#~ msgstr "Informații de autentificare"
 
 #: templates/services/service_detail.html:215
 msgid "Username"
 msgstr "Nume de utilizator"
 
-#: templates/services/service_detail.html:220
-msgid "Being set up..."
-msgstr "Se configurează..."
+#~ msgid "Being set up..."
+#~ msgstr "Se configurează..."
 
-#: templates/services/service_detail.html:225 templates/services/service_detail.html:387
-msgid "Primary Domain"
-msgstr "Domeniu principal"
+#~ msgid "Primary Domain"
+#~ msgstr "Domeniu principal"
 
-#: templates/services/service_detail.html:230 templates/services/service_detail.html:392
-msgid "Not configured"
-msgstr "Nu este configurat"
+#~ msgid "Not configured"
+#~ msgstr "Nu este configurat"
 
 #: templates/services/service_detail.html:241
 msgid "Loading DNS checks…"
 msgstr "Se încarcă verificările DNS…"
 
-#: templates/services/service_detail.html:252
-msgid "Support Contact"
-msgstr "Contact suport"
+#~ msgid "Support Contact"
+#~ msgstr "Contact suport"
 
-#: templates/services/service_detail.html:253
-msgid "Get help when needed"
-msgstr "Obțineți ajutor când aveți nevoie"
+#~ msgid "Get help when needed"
+#~ msgstr "Obțineți ajutor când aveți nevoie"
 
 #: templates/services/service_detail.html:258 templates/services/service_request_action.html:306
 msgid "Email Support"
 msgstr "Suport prin email"
 
-#: templates/services/service_detail.html:263
-msgid "Service Request"
-msgstr "Solicitare de serviciu"
+#~ msgid "Service Request"
+#~ msgstr "Solicitare de serviciu"
 
-#: templates/services/service_detail.html:268
-msgid "Service ID"
-msgstr "ID-ul serviciului"
+#~ msgid "Service ID"
+#~ msgstr "ID-ul serviciului"
 
-#: templates/services/service_detail.html:278
-msgid "Resource Usage Summary"
-msgstr "Rezumat utilizare resurse"
+#~ msgid "Resource Usage Summary"
+#~ msgstr "Rezumat utilizare resurse"
 
 #: templates/services/service_detail.html:283 templates/services/service_detail.html:293 templates/services/service_detail.html:303 templates/services/service_detail.html:313
 msgid "of"
 msgstr "din"
 
-#: templates/services/service_detail.html:303
-msgid "emails"
-msgstr "email-uri"
+#~ msgid "emails"
+#~ msgstr "email-uri"
 
-#: templates/services/service_detail.html:329
-msgid "Service Plan"
-msgstr "Plan de servicii"
+#~ msgid "Service Plan"
+#~ msgstr "Plan de servicii"
 
-#: templates/services/service_detail.html:330
-msgid "Web Hosting"
-msgstr "Găzduire web"
+#~ msgid "Web Hosting"
+#~ msgstr "Găzduire web"
 
 #: templates/services/service_detail.html:347 templates/services/service_request_action.html:144
 msgid "Storage"
 msgstr "Spațiu de stocare"
 
-#: templates/services/service_detail.html:379
-msgid "Configuration"
-msgstr "Configurare"
+#~ msgid "Configuration"
+#~ msgstr "Configurare"
 
-#: templates/services/service_detail.html:385
-msgid "Domain"
-msgstr "Domeniu"
+#~ msgid "Domain"
+#~ msgstr "Domeniu"
 
-#: templates/services/service_detail.html:405
-msgid "Service Timeline"
-msgstr "Cronologia serviciului"
+#~ msgid "Service Timeline"
+#~ msgstr "Cronologia serviciului"
 
-#: templates/services/service_detail.html:412
-msgid "Current Status"
-msgstr "Stare curentă"
+#~ msgid "Current Status"
+#~ msgstr "Stare curentă"
 
-#: templates/services/service_detail.html:416
-msgid "Last updated"
-msgstr "Ultima actualizare"
+#~ msgid "Last updated"
+#~ msgstr "Ultima actualizare"
 
-#: templates/services/service_detail.html:426
-msgid "Service Activated"
-msgstr "Serviciu activat"
+#~ msgid "Service Activated"
+#~ msgstr "Serviciu activat"
 
-#: templates/services/service_detail.html:435
-msgid "Service Created"
-msgstr "Serviciu creat"
+#~ msgid "Service Created"
+#~ msgstr "Serviciu creat"
 
-#: templates/services/service_detail.html:449
-msgid "Current Usage"
-msgstr "Utilizarea curentă"
+#~ msgid "Current Usage"
+#~ msgstr "Utilizarea curentă"
 
 #~ msgid "Disk Space"
 #~ msgstr "Spațiu pe disc"
@@ -5522,101 +5486,77 @@ msgstr "Perioada istoricului de utilizare"
 #~ msgid "Usage charts will be available soon"
 #~ msgstr "Graficele de utilizare vor fi disponibile în curând"
 
-#: templates/services/service_detail.html:543
-msgid "Current Bill"
-msgstr "Factura curentă"
+#~ msgid "Current Bill"
+#~ msgstr "Factura curentă"
 
-#: templates/services/service_detail.html:544
-msgid "Monthly charges"
-msgstr "Taxe lunare"
+#~ msgid "Monthly charges"
+#~ msgstr "Taxe lunare"
 
-#: templates/services/service_detail.html:549
-msgid "Base Price"
-msgstr "Preț de bază"
+#~ msgid "Base Price"
+#~ msgstr "Preț de bază"
 
-#: templates/services/service_detail.html:588
-msgid "Billing Schedule"
-msgstr "Calendar de facturare"
+#~ msgid "Billing Schedule"
+#~ msgstr "Calendar de facturare"
 
-#: templates/services/service_detail.html:589
-msgid "Payment timing"
-msgstr "Data plății"
+#~ msgid "Payment timing"
+#~ msgstr "Data plății"
 
-#: templates/services/service_detail.html:594
-msgid "Billing Cycle"
-msgstr "Ciclu de facturare"
+#~ msgid "Billing Cycle"
+#~ msgstr "Ciclu de facturare"
 
-#: templates/services/service_detail.html:598
-msgid "Next Bill Date"
-msgstr "Următoarea facturare"
+#~ msgid "Next Bill Date"
+#~ msgstr "Următoarea facturare"
 
-#: templates/services/service_detail.html:632
-msgid "Payment history"
-msgstr "Istoric plăți"
+#~ msgid "Payment history"
+#~ msgstr "Istoric plăți"
 
-#: templates/services/service_detail.html:637
-msgid "Setup Fee"
-msgstr "Taxa de configurare"
+#~ msgid "Setup Fee"
+#~ msgstr "Taxa de configurare"
 
-#: templates/services/service_detail.html:651
-msgid "Service Age"
-msgstr "Vechimea serviciului"
+#~ msgid "Service Age"
+#~ msgstr "Vechimea serviciului"
 
-#: templates/services/service_detail.html:681
-msgid "Billing Management"
-msgstr "Gestionare facturare"
+#~ msgid "Billing Management"
+#~ msgstr "Gestionare facturare"
 
-#: templates/services/service_detail.html:694
-msgid "Payment Methods and Auto-Renewal"
-msgstr "Metode de plată și reînnoire automată"
+#~ msgid "Payment Methods and Auto-Renewal"
+#~ msgstr "Metode de plată și reînnoire automată"
 
-#: templates/services/service_detail.html:703
-msgid "Change Plan"
-msgstr "Schimbați planul"
+#~ msgid "Change Plan"
+#~ msgstr "Schimbați planul"
 
-#: templates/services/service_detail.html:713
-msgid "Billing Support"
-msgstr "Suport facturare"
+#~ msgid "Billing Support"
+#~ msgstr "Suport facturare"
 
-#: templates/services/service_detail.html:723
-msgid "VAT Information"
-msgstr "Informații TVA"
+#~ msgid "VAT Information"
+#~ msgstr "Informații TVA"
 
-#: templates/services/service_detail.html:726
-msgid "VAT Details"
-msgstr "Detalii TVA"
+#~ msgid "VAT Details"
+#~ msgstr "Detalii TVA"
 
-#: templates/services/service_detail.html:729
-msgid "VAT Rate"
-msgstr "Rata TVA"
+#~ msgid "VAT Rate"
+#~ msgstr "Rata TVA"
 
-#: templates/services/service_detail.html:730
-msgid "Shown on each invoice"
-msgstr "Afișat pe fiecare factură"
+#~ msgid "Shown on each invoice"
+#~ msgstr "Afișat pe fiecare factură"
 
-#: templates/services/service_detail.html:733
-msgid "Invoice Currency"
-msgstr "Moneda facturii"
+#~ msgid "Invoice Currency"
+#~ msgstr "Moneda facturii"
 
-#: templates/services/service_detail.html:739
-msgid "Next Invoice Details"
-msgstr "Detalii următoarea factură"
+#~ msgid "Next Invoice Details"
+#~ msgstr "Detalii următoarea factură"
 
-#: templates/services/service_detail.html:743
-msgid "Base Amount"
-msgstr "Valoare de bază"
+#~ msgid "Base Amount"
+#~ msgstr "Valoare de bază"
 
-#: templates/services/service_detail.html:747
-msgid "VAT Amount"
-msgstr "Valoare TVA"
+#~ msgid "VAT Amount"
+#~ msgstr "Valoare TVA"
 
-#: templates/services/service_detail.html:755
-msgid "No billing information available"
-msgstr "Nu există informații de facturare disponibile"
+#~ msgid "No billing information available"
+#~ msgstr "Nu există informații de facturare disponibile"
 
-#: templates/services/service_detail.html:768
-msgid "Associated Domains"
-msgstr "Domenii asociate"
+#~ msgid "Associated Domains"
+#~ msgstr "Domenii asociate"
 
 #: templates/services/service_request_action.html:4
 msgid "Service Action Request"
@@ -7110,9 +7050,6 @@ msgstr "Înapoi la consola personalului"
 
 #~ msgid "Romanian VAT compliance"
 #~ msgstr "Conformitate cu legislația TVA din România"
-
-#~ msgid "Server"
-#~ msgstr "Server"
 
 #~ msgid "Checking..."
 #~ msgstr "Se verifică..."
@@ -8879,3 +8816,480 @@ msgstr "Control pentru elementul style fără nonce"
 #: templates/e2e/csp_violation_positive_control.html:23
 msgid "Nonced style element control"
 msgstr "Control pentru elementul style cu nonce"
+
+#: apps/services/files_views.py:131
+msgid "Sign in again to see file access."
+msgstr "Autentificați-vă din nou pentru a vedea accesul la fișiere."
+
+#: apps/services/files_views.py:133 templates/services/service_detail.html:201
+msgid "File access isn't available in a customer view."
+msgstr "Accesul la fișiere nu este disponibil în vizualizarea ca client."
+
+#: apps/services/files_views.py:137 apps/services/files_views.py:161
+msgid "File access can't be loaded right now. Try again in a moment."
+msgstr "Accesul la fișiere nu poate fi încărcat acum. Încercați din nou în câteva momente."
+
+#: apps/services/files_views.py:139 apps/services/files_views.py:145 templates/services/service_detail.html:203
+msgid "Ask an account owner for access."
+msgstr "Cereți acces unui proprietar al contului."
+
+#: apps/services/files_views.py:146
+msgid "This service has no file access."
+msgstr "Acest serviciu nu are acces la fișiere."
+
+#: apps/services/files_views.py:151
+msgid "Too many requests. Try again in a minute."
+msgstr "Prea multe solicitări. Încercați din nou peste un minut."
+
+#: apps/services/files_views.py:154
+msgid "File access is still being set up. Try again in a few minutes."
+msgstr "Accesul la fișiere este încă în curs de configurare. Încercați din nou în câteva minute."
+
+#: apps/services/files_views.py:156
+msgid "Allow an address first. File access is set up after you allow one."
+msgstr "Permiteți mai întâi o adresă. Accesul la fișiere se configurează după ce permiteți una."
+
+#: apps/services/files_views.py:155
+msgid "The password isn't available right now. Contact support if this continues."
+msgstr "Parola nu este disponibilă acum. Contactați echipa de suport dacă problema persistă."
+
+#: apps/services/files_views.py:166
+msgid "File access isn't available on this server."
+msgstr "Accesul la fișiere nu este disponibil pe acest server."
+
+#: apps/services/files_views.py:167
+msgid "File access is off while the service is suspended."
+msgstr "Accesul la fișiere este oprit cât timp serviciul este suspendat."
+
+#: apps/services/files_views.py:168
+msgid "File access is paused while we check this site. Try again later."
+msgstr "Accesul la fișiere este întrerupt cât timp verificăm acest site. Încercați din nou mai târziu."
+
+#: apps/services/files_views.py:169
+msgid "File access can't be changed right now. Try again when the move finishes."
+msgstr "Accesul la fișiere nu poate fi modificat acum. Încercați din nou după ce se încheie mutarea."
+
+#: apps/services/files_views.py:170
+msgid "File access is off while hosting is turned off for this site."
+msgstr "Accesul la fișiere este oprit cât timp găzduirea este dezactivată pentru acest site."
+
+#: apps/services/files_views.py:176
+msgid "Your addresses can connect now."
+msgstr "Adresele dvs. se pot conecta acum."
+
+#: apps/services/files_views.py:177 apps/services/files_views.py:178
+msgid "Applying your change. This usually takes under a minute."
+msgstr "Se aplică modificarea. De obicei durează sub un minut."
+
+#: apps/services/files_views.py:179
+msgid "The server didn't confirm the change yet. We retry every few minutes."
+msgstr "Serverul nu a confirmat încă modificarea. Reîncercăm la câteva minute."
+
+#: apps/services/files_views.py:180
+msgid "Setting up file access for this site. This can take a few minutes."
+msgstr "Se configurează accesul la fișiere pentru acest site. Poate dura câteva minute."
+
+#: apps/services/files_views.py:181
+msgid "Removing access. This usually takes under a minute."
+msgstr "Se elimină accesul. De obicei durează sub un minut."
+
+#: apps/services/files_views.py:182
+msgid "The file server isn't answering. We're on it."
+msgstr "Serverul de fișiere nu răspunde. Ne ocupăm de problemă."
+
+#: apps/services/files_views.py:183
+msgid "The server didn't accept this site's file access. Contact support."
+msgstr "Serverul nu a acceptat accesul la fișiere pentru acest site. Contactați echipa de suport."
+
+#: apps/services/files_views.py:190
+msgid "Server"
+msgstr "Server"
+
+#: apps/services/files_views.py:191
+msgid "Port"
+msgstr "Port"
+
+#: apps/services/files_views.py:194
+msgid "Server key fingerprint"
+msgstr "Amprenta cheii serverului"
+
+#: apps/services/files_views.py:195
+msgid "Not known yet"
+msgstr "Încă necunoscută"
+
+#: apps/services/files_views.py:300
+msgid "Click Show password to see it."
+msgstr "Apăsați „Afișați parola” pentru a o vedea."
+
+#: apps/services/files_views.py:359
+msgid "Pick an address first."
+msgstr "Alegeți mai întâi o adresă."
+
+#: apps/services/files_views.py:377
+msgid "Allowed. The server applies it in a minute."
+msgstr "Permisă. Serverul o aplică într-un minut."
+
+#: apps/services/files_views.py:378
+msgid "Kept for 90 days from today."
+msgstr "Păstrată 90 de zile, începând de astăzi."
+
+#: apps/services/files_views.py:379
+msgid "Removed. The server confirms it shortly; until then this address may still connect."
+msgstr "Eliminată. Serverul confirmă în scurt timp; până atunci, această adresă se mai poate conecta."
+
+#: apps/services/service_page.py:23
+msgid "Your hosting is suspended because an invoice is unpaid."
+msgstr "Găzduirea dvs. este suspendată pentru că o factură nu este plătită."
+
+#: apps/services/service_page.py:24
+msgid "Your hosting is suspended together with your account."
+msgstr "Găzduirea dvs. este suspendată împreună cu contul dvs."
+
+#: apps/services/service_page.py:25
+msgid "Your hosting is suspended by our team."
+msgstr "Găzduirea dvs. a fost suspendată de echipa noastră."
+
+#: apps/services/service_page.py:56 templates/services/service_detail.html:209
+#, python-format
+msgid "Service #%(id)s"
+msgstr "Serviciul #%(id)s"
+
+#: apps/services/service_page.py:67
+#, python-format
+msgid "Plan: %(plan)s"
+msgstr "Plan: %(plan)s"
+
+#: apps/services/service_page.py:85
+#, python-format
+msgid "Registration expired on %(day)s"
+msgstr "Înregistrarea a expirat pe %(day)s"
+
+#: apps/services/service_page.py:87
+#, python-format
+msgid "Registration expires on %(day)s"
+msgstr "Înregistrarea expiră pe %(day)s"
+
+#: apps/services/service_page.py:157
+msgid "Your hosting is suspended."
+msgstr "Găzduirea dvs. este suspendată."
+
+#: apps/services/service_page.py:158
+msgid "Your sites are offline."
+msgstr "Site-urile dvs. sunt offline."
+
+#: apps/services/service_page.py:159 apps/services/service_page.py:173
+msgid "Pay now"
+msgstr "Plătiți acum"
+
+#: apps/services/service_page.py:168
+#, python-format
+msgid "%(amount)s is overdue for this service."
+msgstr "Suma de %(amount)s este restantă pentru acest serviciu."
+
+#: apps/services/service_page.py:169
+#, python-format
+msgid "Your hosting will be paused on %(date)s."
+msgstr "Găzduirea dvs. va fi întreruptă pe %(date)s."
+
+#: apps/services/service_page.py:190
+#, python-format
+msgid "Last known warning: %(warning)s"
+msgstr "Ultimul avertisment cunoscut: %(warning)s"
+
+#: apps/services/service_page.py:200
+msgid "Your hosting is still being set up."
+msgstr "Găzduirea dvs. este încă în curs de configurare."
+
+#: apps/services/service_page.py:201
+msgid "This page fills in once it is ready."
+msgstr "Această pagină se completează când găzduirea este gata."
+
+#: apps/services/service_page.py:209
+#, python-format
+msgid "%(domain)s isn't connected yet."
+msgstr "%(domain)s nu este conectat încă."
+
+#: apps/services/service_page.py:211
+msgid "How to connect"
+msgstr "Cum îl conectați"
+
+#: apps/services/views.py:672
+msgid "Only owners and billing members can change a cancellation."
+msgstr "Doar proprietarii și membrii de facturare pot modifica o anulare."
+
+#: apps/services/views.py:686
+msgid "No cancellation is scheduled for this service."
+msgstr "Nu este programată nicio anulare pentru acest serviciu."
+
+#: apps/services/views.py:706
+msgid "The cancellation could not be undone. The service may have already ended."
+msgstr "Anularea nu a putut fi revocată. Este posibil ca serviciul să se fi încheiat deja."
+
+#: apps/services/views.py:710
+msgid "The cancellation is undone, and the service renews. A renewal discount that the cancellation ended does not come back."
+msgstr "Anularea a fost revocată, iar serviciul se reînnoiește. O reducere la reînnoire pe care anularea a încheiat-o nu revine."
+
+#: templates/services/cancellation_undo.html:4 templates/services/cancellation_undo.html:12
+msgid "Keep your service"
+msgstr "Păstrați serviciul"
+
+#: templates/services/cancellation_undo.html:10
+msgid "Back to the service"
+msgstr "Înapoi la serviciu"
+
+#: templates/services/cancellation_undo.html:16
+#, python-format
+msgid "This service is set to end on %(day)s. Keep it, and it renews. A renewal discount that the cancellation ended does not come back. If the renewal is already due, its invoice may already exist, or it comes soon after you confirm. If automatic payments are on, it can be paid soon after."
+msgstr "Acest serviciu se va încheia pe %(day)s. Dacă îl păstrați, se reînnoiește. O reducere la reînnoire pe care anularea a încheiat-o nu revine. Dacă reînnoirea este deja scadentă, factura poate exista deja sau se emite la scurt timp după ce confirmați. Dacă plățile automate sunt activate, aceasta se poate plăti la scurt timp după."
+
+#: templates/services/cancellation_undo.html:20
+msgid "Keep my service"
+msgstr "Păstrez serviciul"
+
+#: templates/services/cancellation_undo.html:21
+msgid "Not now"
+msgstr "Nu acum"
+
+#: templates/services/partials/file_access.html:9
+msgid "Once your domain points here, it works as the server too, with the same server key."
+msgstr "După ce domeniul dvs. indică aici, îl puteți folosi și ca server, cu aceeași cheie a serverului."
+
+#: templates/services/partials/file_access.html:11
+msgid "What is the server key?"
+msgstr "Ce este cheia serverului?"
+
+#: templates/services/partials/file_access.html:12
+msgid "Your SFTP app may ask you to trust this key the first time, and again after we move your site to another server. Accept it only if it matches."
+msgstr "Aplicația dvs. SFTP vă poate cere să aveți încredere în această cheie prima dată și din nou după ce mutăm site-ul pe alt server. Acceptați-o doar dacă se potrivește."
+
+#: templates/services/partials/file_access.html:27
+msgid "Showing the password asks for yours first."
+msgstr "Pentru a afișa parola, vi se cere mai întâi parola dvs."
+
+#: templates/services/partials/file_access.html:31
+msgid "Open in your SFTP app"
+msgstr "Deschideți în aplicația SFTP"
+
+#: templates/services/partials/file_access.html:33
+msgid "How to connect with FileZilla"
+msgstr "Cum vă conectați cu FileZilla"
+
+#: templates/services/partials/file_access.html:34
+#, python-format
+msgid "In FileZilla's Quickconnect bar, enter sftp://%(host)s as the host, %(user)s as the username, the password shown above, and %(port)s as the port. If it says \"connection refused\", the address you connect from has changed: allow the current one below."
+msgstr "În bara Quickconnect din FileZilla, introduceți sftp://%(host)s ca gazdă, %(user)s ca nume de utilizator, parola afișată mai sus și %(port)s ca port. Dacă apare „connection refused”, adresa de la care vă conectați s-a schimbat: permiteți-o pe cea actuală mai jos."
+
+#: templates/services/partials/file_access.html:37
+msgid "Your website's files go in public_html/."
+msgstr "Fișierele site-ului dvs. se pun în public_html/."
+
+#: templates/services/partials/file_access.html:42
+msgid "Allowed addresses"
+msgstr "Adrese permise"
+
+#: templates/services/partials/file_access.html:51
+#, python-format
+msgid "You're on %(network)s, which isn't allowed."
+msgstr "Vă conectați de la %(network)s, care nu este permisă."
+
+#: templates/services/partials/file_access.html:52
+msgid "Allow it"
+msgstr "Permiteți-o"
+
+#: templates/services/partials/file_access.html:63
+msgid "expired"
+msgstr "expirată"
+
+#: templates/services/partials/file_access.html:63
+msgid "until"
+msgstr "până la"
+
+#: templates/services/partials/file_access.html:70
+msgid "Keep for 90 days from today"
+msgstr "Păstrați 90 de zile, începând de astăzi"
+
+#: templates/services/partials/file_access.html:73
+msgid "Remove this address? The server then ends open connections from it."
+msgstr "Eliminați această adresă? Serverul încheie apoi conexiunile deschise de la ea."
+
+#: templates/services/partials/file_access.html:84
+msgid "No address is allowed. The server hasn't confirmed the removal yet, so a removed address may still connect."
+msgstr "Nicio adresă nu este permisă. Serverul nu a confirmat încă eliminarea, deci o adresă eliminată se mai poate conecta."
+
+#: templates/services/partials/file_access.html:86
+msgid "No address can connect yet. Allow the one you connect from."
+msgstr "Încă nicio adresă nu se poate conecta. Permiteți adresa de la care vă conectați."
+
+#: templates/services/partials/file_access.html:92
+msgid "Still applying. Check again in a few minutes."
+msgstr "Încă se aplică. Verificați din nou în câteva minute."
+
+#: templates/services/partials/file_access.html:98
+msgid "Allow an address"
+msgstr "Permiteți o adresă"
+
+#: templates/services/partials/file_access.html:104
+msgid "already allowed"
+msgstr "deja permisă"
+
+#: templates/services/partials/file_access.html:111
+msgid "This browser connects from these addresses."
+msgstr "Acest browser se conectează de la aceste adrese."
+
+#: templates/services/partials/file_access.html:51
+#: templates/services/partials/file_access.html:112
+msgid "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one."
+msgstr "O adresă IPv6 se permite ca întreaga sa rețea /64, așa că se pot conecta toate dispozitivele din acea rețea, nu doar acesta."
+
+#: templates/services/partials/file_access.html:112
+msgid "On mobile data your address is shared with other people on the same network and changes often, so an office or home connection is better."
+msgstr "Pe datele mobile, adresa dvs. este folosită și de alte persoane din aceeași rețea și se schimbă des, așa că o conexiune de la birou sau de acasă este mai bună."
+
+#: templates/services/partials/file_access.html:113
+msgid "Or type an address or range"
+msgstr "Sau introduceți o adresă sau un interval"
+
+#: templates/services/partials/file_access.html:117
+msgid "Allow for 90 days"
+msgstr "Permiteți pentru 90 de zile"
+
+#: templates/services/partials/file_access_password.html:3
+msgid "Copy password"
+msgstr "Copiați parola"
+
+#: templates/services/partials/file_access_password.html:10
+msgid "Shown because you confirmed it's you. It disappears when you leave or reload this page."
+msgstr "Afișată pentru că ați confirmat că sunteți dvs. Dispare când părăsiți sau reîncărcați această pagină."
+
+#: templates/services/partials/file_access_show_form.html:5
+msgid "Show password"
+msgstr "Afișați parola"
+
+#: templates/services/service_detail.html:22
+msgid "Ends on"
+msgstr "Se încheie pe"
+
+#: templates/services/service_detail.html:27 templates/services/service_detail.html:31
+msgid "Visit site"
+msgstr "Vizitați site-ul"
+
+#: templates/services/service_detail.html:31
+msgid "(the domain isn't connected yet)"
+msgstr "(domeniul nu este conectat încă)"
+
+#: templates/services/service_detail.html:31
+msgid "(no domain yet)"
+msgstr "(încă niciun domeniu)"
+
+#: templates/services/service_detail.html:46
+msgid "Keep this service (undo the cancellation)"
+msgstr "Păstrați acest serviciu (revocați anularea)"
+
+#: templates/services/service_detail.html:49
+msgid "Cancel or request a change"
+msgstr "Anulați sau solicitați o modificare"
+
+#: templates/services/service_detail.html:72
+msgid "Upload website files"
+msgstr "Încărcați fișierele site-ului"
+
+#: templates/services/service_detail.html:82
+msgid "Connected"
+msgstr "Conectat"
+
+#: templates/services/service_detail.html:83
+msgid "Not connected yet"
+msgstr "Neconectat încă"
+
+#: templates/services/service_detail.html:84
+msgid "Not checked recently"
+msgstr "Neverificat recent"
+
+#: templates/services/service_detail.html:85
+msgid "Not checked"
+msgstr "Neverificat"
+
+#: templates/services/service_detail.html:97
+msgid "Your domain appears here once the hosting is set up."
+msgstr "Domeniul dvs. apare aici după ce găzduirea este configurată."
+
+#: templates/services/service_detail.html:97
+msgid "No domain yet."
+msgstr "Încă niciun domeniu."
+
+#: templates/services/service_detail.html:115
+msgid "Renews"
+msgstr "Se reînnoiește"
+
+#: templates/services/service_detail.html:117
+msgid "No: a cancellation is scheduled"
+msgstr "Nu: este programată o anulare"
+
+#: templates/services/service_detail.html:129
+msgid "/ month incl. VAT"
+msgstr "/ lună cu TVA inclus"
+
+#: templates/services/service_detail.html:129
+msgid "/ quarter incl. VAT"
+msgstr "/ trimestru cu TVA inclus"
+
+#: templates/services/service_detail.html:129
+msgid "/ 6 months incl. VAT"
+msgstr "/ 6 luni cu TVA inclus"
+
+#: templates/services/service_detail.html:129
+msgid "/ year incl. VAT"
+msgstr "/ an cu TVA inclus"
+
+#: templates/services/service_detail.html:129
+msgid "incl. VAT"
+msgstr "cu TVA inclus"
+
+#: templates/services/service_detail.html:131
+#, python-format
+msgid "%(net)s + %(vat)s VAT"
+msgstr "%(net)s + %(vat)s TVA"
+
+#: templates/services/service_detail.html:137
+msgid "Auto-renew"
+msgstr "Reînnoire automată"
+
+#: templates/services/service_detail.html:138
+msgid "On"
+msgstr "Activată"
+
+#: templates/services/service_detail.html:138
+msgid "Off"
+msgstr "Dezactivată"
+
+#: templates/services/service_detail.html:161
+msgid "Disk"
+msgstr "Disc"
+
+#: templates/services/service_detail.html:161
+msgid "Bandwidth this month"
+msgstr "Trafic luna aceasta"
+
+#: templates/services/service_detail.html:179
+msgid "Usage details and history"
+msgstr "Detalii și istoric de utilizare"
+
+#: templates/services/service_detail.html:193
+msgid "File access (SFTP)"
+msgstr "Acces la fișiere (SFTP)"
+
+#: templates/services/service_detail.html:198
+msgid "Loading file access…"
+msgstr "Se încarcă accesul la fișiere…"
+
+#: templates/services/service_detail.html:210
+msgid "since"
+msgstr "din"
+
+#: templates/services/service_detail.html:212
+msgid "Need help? Open a ticket about this service"
+msgstr "Aveți nevoie de ajutor? Deschideți un tichet despre acest serviciu"
+
+#: templates/users/confirm_identity.html:17
+msgid "Email address"
+msgstr "Adresă de e-mail"

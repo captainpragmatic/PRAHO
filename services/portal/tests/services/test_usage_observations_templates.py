@@ -102,11 +102,16 @@ class UsageObservationTemplateTests(SimpleTestCase):
                 html = self.page(current)
                 self.assertNotRegex(html, r"0[.,]0\s*GB")
                 self.assertNotIn('style="width: 0%', html)
-                self.assertEqual(html.count("Not available"), 8)
+                # #787: the page shows the usage details once (no tabs repeating them, no email row), and
+                # its meters read "Unavailable" rather than zero.
+                self.assertEqual(html.count("Not available"), 3)
+                meters = html[html.index('data-testid="service-meters"') : html.index('data-testid="usage-details"')]
+                self.assertEqual(meters.count("Unavailable"), 3)
 
     def test_missing_fragment_readings_remain_visible_as_unknown(self) -> None:
         html = self.fragment(observation())
-        self.assertEqual(html.count("Not available"), 4)
+        self.assertEqual(html.count("Not available"), 3)  # disk, bandwidth, databases: no email row (#787)
+        self.assertNotIn('data-usage-resource="email"', html)
         self.assertNotIn('style="width: 0%', html)
         self.assertNotIn("Last Updated:", html)
 
@@ -125,11 +130,13 @@ class UsageObservationTemplateTests(SimpleTestCase):
             usage_age_hours=0,
             bandwidth_age_hours=0,
         )
-        for html, expected_values in ((self.page(current), 4), (self.fragment(current), 2)):
+        # #787: the page shows the details once, as the fragment does; its meters show the measured zero.
+        for html, expected_values in ((self.page(current), 2), (self.fragment(current), 2)):
             with self.subTest(expected_values=expected_values):
                 self.assertEqual(html.count("0.0 GB"), expected_values)
                 self.assertNotIn("Not available", html)
                 self.assertIn("Less than 1 hour ago", html)
+        self.assertIn("0 of 10 GB", self.page(current))
 
     def test_stale_disk_and_incomplete_bandwidth_have_independent_source_times(self) -> None:
         current = observation(
@@ -223,9 +230,11 @@ class UsageObservationTemplateTests(SimpleTestCase):
                     self.assertIn(f"of {bandwidth_text} GB used", text)
 
     def test_service_age_is_not_labelled_as_measured_uptime(self) -> None:
-        html = self.page(observation(service_age_days=5))
-        self.assertIn("5 days", html)
-        self.assertNotIn(">Uptime<", html)
+        # #787: the footer says when the service started ("since"); nothing calls its age uptime.
+        html = self.page(observation(service_age_days=5, created_at="2026-03-03T10:00:00Z"))
+        footer = html[html.index('data-testid="service-footer"') :]
+        self.assertRegex(footer, r"since\s+\S*2026")
+        self.assertNotIn("Uptime", html)
 
     def test_small_database_measurement_does_not_round_to_zero_in_breakdown(self) -> None:
         current = observation(disk_usage_gb=0.31, disk_files_gb=0.29, disk_db_gb=0.02)

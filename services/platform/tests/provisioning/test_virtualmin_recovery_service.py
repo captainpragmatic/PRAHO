@@ -480,6 +480,29 @@ class RecoverySelectionTests(BarrierCase):
         self.assertIsNone(migration.lease_token)
         self.assertNotIn("delete-domain", self._programs("target"))
 
+    def test_a_verified_recovery_writes_one_move_notice_with_the_targets_key(self):
+        from tests.provisioning.server_key_notice_helpers import (  # noqa: PLC0415
+            assert_one_move_notice,
+            give_customer_sftp,
+        )
+
+        migration, token = self._held("verifying", contract="recovery", restore_issued=True)
+        snapshot = deepcopy(migration.pre_migration_snapshot)
+        snapshot["remote"]["attributes"] = {}
+        VirtualminMigration.objects.filter(pk=migration.pk).update(pre_migration_snapshot=snapshot)
+        migration.refresh_from_db()
+        AccountHostname.objects.create(
+            account=self.account, target_server=self.server, label="a1b2c3d4", zone="accounts.example.net"
+        )
+        seed_restored(self.target_gateway, self.account, enabled=False)
+        give_customer_sftp(self.target)
+        ready = EnsureOutcome(created=True, enabled=False, linked=False, certificate_installed=True, neutral=True)
+        with patch("apps.provisioning.virtualmin_recovery_service.ensure_on_recreated_node", return_value=Ok(ready)):
+            VirtualminRecoveryService()._verify(migration, token)
+        migration.refresh_from_db()
+        self.assertIsNotNone(migration.cutover_committed_at)
+        assert_one_move_notice(self, self.account, migration)
+
     def test_verified_recovery_commits_without_a_source_call_or_bridge(self):
         migration, token = self._held("verifying", contract="recovery", restore_issued=True)
         snapshot = deepcopy(migration.pre_migration_snapshot)

@@ -1516,9 +1516,15 @@ class GDPRDeletionService:
             deletion_request.status = "processing"
             deletion_request.save(update_fields=["status"])
 
+            # The person's row, then their customers in pk order (the User -> Customer order), before anything about
+            # them is read or scrubbed. A writer that locks a customer to change it or to store something naming the
+            # person (a contact edit, a queued email) either commits first, and is read and scrubbed below, or waits
+            # and then sees the erasure. The anonymisation's own customer lock is then already held.
+            locked_user = User.objects.select_for_update().get(pk=user.pk)
+            cls._lock_erasure_customers(user)
             # Who the person is and which compliance records are theirs, before the erasure
-            # overwrites or deletes them. The lock keeps them still until the transaction ends.
-            subject = capture_subject(User.objects.select_for_update().get(pk=user.pk))
+            # overwrites or deletes them. The locks keep them still until the transaction ends.
+            subject = capture_subject(locked_user)
             earlier_logs = list(compliance_logs_concerning(subject).values_list("pk", flat=True))
 
             # One savepoint: a sweep that fails rolls the erasure back with it, instead of the
@@ -1842,6 +1848,10 @@ class GDPRDeletionService:
         records nothing. The provider id stays as a tombstone: a late callback finds the erased row and
         writes nothing, instead of being buffered with the address. Buffered callbacks for the person's
         addresses are deleted. Only counts are logged.
+
+        A message sent for an individual customer the person owns alone is theirs too, whatever address it
+        went to: the customer's contact may have changed since, and the addresses are read as they are now.
+        One addressed to another member of that customer is that member's, and is left alone.
         """
         from apps.notifications.models import (  # noqa: PLC0415  # Deferred: import cycle
             EmailAttachment,
@@ -1850,14 +1860,37 @@ class GDPRDeletionService:
             recipient_digest,
             recipient_digest_term,
         )
+        from apps.users.models import CustomerMembership  # noqa: PLC0415  # Deferred: import cycle
 
         emails, _left_for_staff = cls._persons_addresses(subject)
-        if not emails:
+        person = User.objects.filter(pk=subject.user_pk).first()
+        # Ownership established now, under the erasure's locks: the customers it anonymises.
+        own_customers = set(cls._solely_owned_individuals(person)) if person is not None else set()
+        if not emails and not own_customers:
             return
-        names = Q()
-        for email in emails:
-            names |= Q(recipient_hashes__contains=recipient_digest_term(email)) | Q(to_addr__iexact=email)
-        ids = list(EmailLog.objects.filter(names).values_list("pk", flat=True))
+        found: set[Any] = set()
+        if emails:
+            names = Q()
+            for email in emails:
+                names |= Q(recipient_hashes__contains=recipient_digest_term(email)) | Q(to_addr__iexact=email)
+            found.update(EmailLog.objects.filter(names).values_list("pk", flat=True))
+        if own_customers:
+            # A message for one of these customers is the person's unless its recipient is another member of
+            # that same customer, compared as the recipient digests normalise addresses (a display name, case).
+            members: dict[int, set[str]] = {}
+            for customer_id, member_email in (
+                CustomerMembership.objects.filter(customer_id__in=own_customers)
+                .exclude(user_id=subject.user_pk)
+                .values_list("customer_id", "user__email")
+            ):
+                if member_email:
+                    members.setdefault(customer_id, set()).add(recipient_digest(member_email))
+            for pk, customer_id, to_addr in EmailLog.objects.filter(customer_id__in=own_customers).values_list(
+                "pk", "customer_id", "to_addr"
+            ):
+                if recipient_digest(to_addr or "") not in members.get(customer_id, set()):
+                    found.add(pk)
+        ids = sorted(found)
         # Locked in pk order, as a worker locks one row at a time: its claim and record writes then wait.
         locked = list(
             EmailLog.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", "status")
@@ -2007,8 +2040,19 @@ class GDPRDeletionService:
 
     @staticmethod
     def _clear_cnp(rows: models.QuerySet[Any], field: str, *, id_key: str, where: str) -> None:
-        """Clear the CNP `field` on `rows`, and audit each cleared row without the value."""
-        selected = list(rows.filter(**{f"{field}__isnull": False}).values_list("pk", "customer_id"))
+        """Clear the CNP `field` on `rows`, and audit each cleared row without the value.
+
+        The rows are locked by the caller's filter, never by the CNP, and only then is it read which
+        have one. A locking read filtered on the CNP would skip, without waiting, a row a writer is
+        giving a CNP right now, and that CNP would survive. The value itself is never read, so an
+        unreadable CNP cannot block the erasure.
+        """
+        locked = list(rows.select_for_update(of=("self",)).order_by("pk").values_list("pk", flat=True))
+        selected = list(
+            rows.model._base_manager.filter(pk__in=locked, **{f"{field}__isnull": False}).values_list(
+                "pk", "customer_id"
+            )
+        )
         selected_pks = [pk for pk, _customer_id in selected]
         rows.filter(pk__in=selected_pks).update(**{field: None})
         # Audit only what the update cleared. A row that left `rows` in between (an invoice issued

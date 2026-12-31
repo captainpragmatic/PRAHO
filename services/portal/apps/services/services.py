@@ -233,6 +233,21 @@ def _parse_service_dates(service: dict[str, Any]) -> None:
             service[field] = parsed
 
 
+def _files_payload(response: object, key: str) -> Any:
+    """One field of a File access answer; a malformed answer is a Platform error, never partial data."""
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict) or key not in data:
+        raise PlatformAPIError("Invalid file access response")
+    return data[key]
+
+
+def _network_payload(response: object) -> dict[str, Any]:
+    network = _files_payload(response, "network")
+    if not isinstance(network, dict):
+        raise PlatformAPIError("Invalid file access response")
+    return network
+
+
 class ServicesAPIClient(PlatformAPIClient):
     """
     Customer hosting services API client for portal service.
@@ -351,6 +366,72 @@ class ServicesAPIClient(PlatformAPIClient):
         )
         return _dns_status_receipt(response)
 
+    def get_service_files(
+        self, customer_id: int, user_id: int, service_id: int, client_addresses: list[str] | None = None
+    ) -> dict[str, Any]:
+        """File access (#787): where to connect, the key fingerprint, the networks and whether they applied.
+
+        A read with no secret and no identity check. Owners and technical members only.
+        """
+        data: dict[str, Any] = {"customer_id": customer_id, "user_id": user_id}
+        if client_addresses:
+            data["client_addresses"] = list(client_addresses)
+        response = self._make_request(
+            "POST", f"/services/{service_id}/files/", user_id=user_id, data=data, idempotent=True
+        )
+        files = _files_payload(response, "files")
+        if not isinstance(files, dict):
+            raise PlatformAPIError("Invalid file access response")
+        return files
+
+    def reveal_sftp_password(self, customer_id: int, user_id: int, service_id: int) -> str:
+        """The SFTP password, after an identity check made on the confirm page (Platform audits each one).
+
+        Raises StepUpRequiredError when Platform wants that check; never retried, never logged.
+        """
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/password/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        password = _files_payload(response, "password")
+        if not isinstance(password, str) or not password:
+            raise PlatformAPIError("Invalid password response")
+        return password
+
+    def add_sftp_network(
+        self, customer_id: int, user_id: int, service_id: int, network: str, label: str = ""
+    ) -> dict[str, Any]:
+        """Allow one address or network to reach the site's files (90 days); Platform tells the owners."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/add/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id, "network": network, "label": label},
+        )
+        return _network_payload(response)
+
+    def extend_sftp_network(self, customer_id: int, user_id: int, service_id: int, entry_id: str) -> dict[str, Any]:
+        """Keep an allowed address for another 90 days."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/{entry_id}/extend/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        return _network_payload(response)
+
+    def remove_sftp_network(self, customer_id: int, user_id: int, service_id: int, entry_id: str) -> str:
+        """Stop an address from reaching the site's files."""
+        response = self._make_request(
+            "POST",
+            f"/services/{service_id}/files/networks/{entry_id}/remove/",
+            user_id=user_id,
+            data={"customer_id": customer_id, "user_id": user_id},
+        )
+        return str(_files_payload(response, "removed"))
+
     def get_service_detail(self, customer_id: int, user_id: int, service_id: int) -> dict[str, Any]:
         """
         Get detailed service information for customer view.
@@ -419,19 +500,25 @@ class ServicesAPIClient(PlatformAPIClient):
             # Not raising keeps the page up; the marker is what stops it lying about the numbers.
             return _unavailable_usage(period)
 
-    def get_services_summary(self, customer_id: int, user_id: int) -> dict[str, Any]:
+    def get_services_summary(
+        self, customer_id: int, user_id: int, *, exclude_service_id: int | None = None
+    ) -> dict[str, Any]:
         """
         Get services summary statistics for customer dashboard.
 
         Args:
             customer_id: Customer ID for statistics
             user_id: User ID for HMAC authentication
+            exclude_service_id: leave this service's suspension and warnings out of the banner counts: the
+                service page shows them itself (#787). Platform refuses a service that isn't the customer's.
 
         Returns:
             Dict containing service counts by status and type
         """
         try:
-            data = {"customer_id": customer_id, "user_id": user_id}
+            data: dict[str, Any] = {"customer_id": customer_id, "user_id": user_id}
+            if exclude_service_id is not None:
+                data["exclude_service_id"] = exclude_service_id
             response = self._make_request("POST", "/services/summary/", user_id=user_id, data=data, idempotent=True)
 
             # Extract summary data from nested response structure
@@ -530,6 +617,20 @@ class ServicesAPIClient(PlatformAPIClient):
                 f"🔥 [Services API] Error requesting action '{action}' for service {service_id} by customer {customer_id}: {e}"
             )
             raise
+
+    def undo_scheduled_cancellation(self, customer_id: int, user_id: int, service_id: int) -> dict[str, Any]:
+        """Undo a cancellation scheduled for the end of the paid period (#787).
+
+        Platform answers only owners and billing members after a recent identity check, and refuses
+        (409) anything but a scheduled cancellation within a paid period. Returns {"renews_on": ...}.
+        """
+        data = {"customer_id": customer_id, "user_id": user_id}
+        # A write: never retried automatically.
+        response = self._make_request("POST", f"/services/{service_id}/cancellation/undo/", user_id=user_id, data=data)
+        payload = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(payload, dict):
+            raise PlatformAPIError("Invalid cancellation undo response")
+        return payload
 
     def get_available_plans(self, customer_id: int, service_type: str = "") -> list[dict[str, Any]]:
         """

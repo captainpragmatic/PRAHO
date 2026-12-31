@@ -120,7 +120,7 @@
 
         <!-- Account Status Banner -->
         {% if account_status_authenticated %}
-          <div id="account-status-region" hx-get="{% url 'dashboard:account_status_partial' %}" hx-trigger="every 30s" hx-swap="innerHTML" hx-sync="this:replace" aria-live="polite">
+          <div id="account-status-region" hx-get="{% url 'dashboard:account_status_partial' %}{% if account_health_exclude_service %}?exclude_service={{ account_health_exclude_service }}{% endif %}" hx-trigger="every 30s" hx-swap="innerHTML" hx-sync="this:replace" aria-live="polite">
             {% include "components/account_status_content.html" %}
           </div>
         {% endif %}

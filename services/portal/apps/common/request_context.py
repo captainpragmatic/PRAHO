@@ -24,6 +24,9 @@ _rejected: ContextVar[bool] = ContextVar("portal_session_rejected", default=Fals
 _step_up: ContextVar[str] = ContextVar("portal_session_step_up", default="")
 # Inside a request scope opened by bound(); bind() outside one would outlive the request.
 _scoped: ContextVar[bool] = ContextVar("portal_session_scoped", default=False)
+# Where the confirm page sends the browser back to, when the view names it (#787): otherwise the page the action
+# was made from. Always a path on this site; the middleware checks it again.
+_step_up_return: ContextVar[str] = ContextVar("portal_step_up_return", default="")
 
 
 @contextmanager
@@ -38,10 +41,12 @@ def bound(session_id: object, user_id: object = None, step_up_at: object = None)
         _scoped.set(True),
         _step_up.set(""),
         _step_up_at.set(step_up_at if live_id is not None and isinstance(step_up_at, str) and step_up_at else None),
+        _step_up_return.set(""),
     )
     try:
         yield
     finally:
+        _step_up_return.reset(tokens[7])
         _step_up_at.reset(tokens[6])
         _step_up.reset(tokens[5])
         _scoped.reset(tokens[4])
@@ -104,6 +109,16 @@ def step_up_required() -> bool:
 
 def step_up_from_download() -> bool:
     return _step_up.get() == "download"
+
+
+def set_step_up_return(path: str) -> None:
+    """The page to come back to after the identity check, chosen by the view (a path on this site)."""
+    if _scoped.get():
+        _step_up_return.set(path)
+
+
+def step_up_return() -> str:
+    return _step_up_return.get()
 
 
 def forget_rejection() -> None:

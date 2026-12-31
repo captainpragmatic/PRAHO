@@ -43,6 +43,7 @@ from apps.api.orders.views import (
     preflight_order,
     product_list,
 )
+from apps.api.services.files_views import service_files_network_api, service_files_password_api
 from apps.api.users import views as users_views
 from apps.api.users.views import SessionValidationThrottle, validate_session_secure
 from apps.common.apps import _validate_throttle_rates_at_startup
@@ -80,6 +81,8 @@ class ThrottleArchitectureGuardrailTests(SimpleTestCase):
             rate_limiting.RegistrationClientIPThrottle,
             rate_limiting.RegistrationConfirmClientIPThrottle,
             rate_limiting.MFACredentialThrottle,
+            rate_limiting.CustomerSecretRevealThrottle,
+            rate_limiting.CustomerSftpAllowlistWriteThrottle,
         ]
 
         for throttle_cls in classes:
@@ -106,6 +109,8 @@ class ThrottleArchitectureGuardrailTests(SimpleTestCase):
             "auth_register_confirm_ip",
             "public_lookup_ip",
             "mfa_credential",
+            "customer_secret_reveal",
+            "customer_sftp_allowlist_write",
             "sustained",
             "api_burst",
             "anon",
@@ -140,6 +145,8 @@ class ThrottleArchitectureGuardrailTests(SimpleTestCase):
             (order_detail, OrderListThrottle),
             (confirm_order, OrderListThrottle),
             (validate_session_secure, SessionValidationThrottle),
+            (service_files_password_api, rate_limiting.CustomerSecretRevealThrottle),
+            (service_files_network_api, rate_limiting.CustomerSftpAllowlistWriteThrottle),
         )
         for view, endpoint_throttle in protected_views:
             configured = view.cls.throttle_classes
@@ -613,7 +620,7 @@ REMOVED_THROTTLE_NAMES = (
     "ServiceRateThrottle",
     "EndpointThrottle",
 )
-EXPECTED_SCOPED_THROTTLE_COUNT = 20
+EXPECTED_SCOPED_THROTTLE_COUNT = 22
 
 
 def _scoped_throttle_classes() -> dict[str, type[BaseThrottle]]:

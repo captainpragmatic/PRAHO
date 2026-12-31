@@ -210,6 +210,13 @@ Caddy does not replace these application authentication rules.
   allowlist. If distinct clients appear as the same bridge/proxy address, allowing
   that address admits all of them. Fix ingress source preservation or enforce the
   staff boundary at the preceding ingress; do not allow a shared gateway blindly.
+- The File access address check (ADR-0073 section 9) relies on the same source
+  preservation: each address-check name answers with the peer Caddy saw. Leave
+  `PRAHO_ADDRESS_IPV4_DOMAIN` and `PRAHO_ADDRESS_IPV6_DOMAIN` unset wherever
+  distinct clients appear as one address, or a customer would allow everyone
+  behind it. The portal also offers detection only with a non-empty
+  `PORTAL_TRUSTED_PROXY_CIDRS`. Detection only fills in a suggestion: the
+  customer still confirms their identity, and Platform checks every network.
 - Prevent direct access to Django from bypassing Caddy. Platform-only Compose
   still publishes port 8700; restrict it with the deployment firewall/private
   network. Portal-only also publishes 8701.
@@ -436,6 +443,13 @@ TIMESTAMP
   `fixed_window_limited`. Authentication accepts a user id only in the spelling the HMAC
   middleware counts and only for the person it counted, so a body naming two users, or an id
   spelled `"+7"`, is refused rather than going uncounted.
+- `CustomerSecretRevealThrottle` (`customer_secret_reveal`, `10/hour`) and
+  `CustomerSftpAllowlistWriteThrottle` (`customer_sftp_allowlist_write`, `30/hour`) charge the
+  customer the HMAC middleware verified in the signed body, per service in the URL, through
+  `fixed_window_limited` before the view runs (#787). Showing the SFTP password and changing who
+  may reach a site's files each need an identity check made on the confirm page, and a window
+  stays open for 300 seconds, so each reveal and each write is budgeted and audited. A counter
+  store that cannot be reached answers 503.
 - Forwarded-IP limits accept only a valid IP string in an HMAC-authenticated body.
   Missing or malformed IPs skip that limit without falling back to the transport IP.
 
@@ -472,6 +486,8 @@ defaults below are `DEFAULT_THROTTLE_RATES`; three can be overridden from the en
 | `RegistrationConfirmClientIPThrottle` | `auth_register_confirm_ip` | `5/minute` | End-user IP in the Portal's signed body | `/api/users/register/pending/`, `/api/users/register/confirm/` |
 | `PublicLookupClientIPThrottle` | `public_lookup_ip` | `10/minute` | End-user IP in the Portal's signed body | `/api/customers/company-lookup/` (ANAF register; also a global `20/m` cap on calls to ANAF), `/api/users/register/prefill/` |
 | `MFACredentialThrottle` | `mfa_credential` | `15/hour` | The person the HMAC middleware read from the signed body, in the database counter store; not applied to other traffic | 2FA enrolment verify, disable and backup-code regeneration, and password change |
+| `CustomerSecretRevealThrottle` | `customer_secret_reveal` | `10/hour` | The customer in the signed body and the service in the URL, in the database counter store; not applied to other traffic | `/api/services/<id>/files/password/` |
+| `CustomerSftpAllowlistWriteThrottle` | `customer_sftp_allowlist_write` | `30/hour` | The customer in the signed body and the service in the URL, in the database counter store; not applied to other traffic | `/api/services/<id>/files/networks/` add, extend and remove |
 | `OrderCreateThrottle` | `order_create` | `20/min` | Portal for HMAC traffic, else user, else client IP | Order creation |
 | `OrderCalculateThrottle` | `order_calculate` | `60/min` | Portal for HMAC traffic, else user, else client IP | Cart totals and preflight |
 | `OrderListThrottle` | `order_list` | `200/min` | Portal for HMAC traffic, else user, else client IP | Order list, detail and confirmation |

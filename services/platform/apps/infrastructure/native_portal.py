@@ -40,7 +40,18 @@ FIELDS = {
 }
 HOST_ENVIRONMENT = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"})
 PLATFORM_ENVIRONMENT = frozenset(
-    {"DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "PRAHO_NATIVE_SMTP_MANIFEST"}
+    {
+        "DB_HOST",
+        "DB_PORT",
+        "DB_NAME",
+        "DB_USER",
+        "DB_PASSWORD",
+        "PRAHO_NATIVE_SMTP_MANIFEST",
+        # The SFTP helper's public key only: a v4 node's connection identity includes it, so without it the staff UI
+        # computes another identity and leaves a verified v4 peer out of Migrate (#787). The private key stays with
+        # the worker.
+        "PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH",
+    }
 )
 
 

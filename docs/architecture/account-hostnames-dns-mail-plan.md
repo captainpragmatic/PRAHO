@@ -359,6 +359,7 @@ These are live defects today. Each ships with a test that fails without it.
 9. **Remove the retained source content, with the bridge vhost still in place.**
 10. **Tear down the bridge** and restore the TTL.
 
+- **Customer SFTP (ADR-0073).** Before the write barrier, the source is pushed without the account and its SFTP sessions end; the barrier refuses to hold while the owner is still allowed. At step 4 the account's server changes in the same transaction, so the next push serves its networks from the target, and one server-key notice per account records the move. Customers then get the new host and the target's 2222 key fingerprint by email, and the File access section shows the same. Recovery (`virtualmin_recovery_service`) and component moves record the same notice.
 - **Before step 4, "keep source"** restores the barrier state (step 2) and removes the target's copy of the customer domain (which removes its account-name sub-server), keeping the label.
 - **After step 4, `needs_review`** offers only "keep target" actions: retry convergence, extend the bridge.
 - **Tests:**

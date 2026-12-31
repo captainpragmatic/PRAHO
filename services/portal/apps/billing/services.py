@@ -219,14 +219,19 @@ class InvoiceViewService:
         logger.info(f"✅ [Invoice API] Retrieved invoice {invoice_number} for customer {customer_id}")
         return invoice
 
-    def get_invoice_summary(self, customer_id: int, user_id: int) -> dict[str, Any]:
-        """Get invoice summary statistics directly from Platform API"""
+    def get_invoice_summary(
+        self, customer_id: int, user_id: int, *, exclude_service_id: int | None = None
+    ) -> dict[str, Any]:
+        """Get invoice summary statistics directly from Platform API.
+
+        `exclude_service_id` asks Platform to leave that service's own overdue invoices out of the count:
+        the service page shows them itself (#787). Platform refuses a service that isn't the customer's.
+        """
         try:
-            # Debug logging reduced after stabilization
-            # Call Platform API directly
-            response = self.api_client.post(
-                "/billing/summary/", data={"customer_id": customer_id, "user_id": user_id, "action": "get_summary"}
-            )
+            data: dict[str, Any] = {"customer_id": customer_id, "user_id": user_id, "action": "get_summary"}
+            if exclude_service_id is not None:
+                data["exclude_service_id"] = exclude_service_id
+            response = self.api_client.post("/billing/summary/", data=data)
 
             if not response.get("success"):
                 logger.error(f"🔥 [Invoice API] Failed to fetch summary: {response}")

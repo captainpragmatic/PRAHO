@@ -113,6 +113,9 @@ class SftpNodeState(models.Model):
     failed_digest = models.CharField(max_length=64, blank=True, default="")
     # The accounts the node left out of the applied list, by username, with the helper's reason code.
     applied_omitted = models.JSONField(default=dict, blank=True)
+    # What the node acknowledged, per account (#787): {"node_identity", "generation", "entries": {account id: digest
+    # of the complete wire entry as sent}}. "Applied" for the customer page is read from this, never from revisions.
+    applied_accounts = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

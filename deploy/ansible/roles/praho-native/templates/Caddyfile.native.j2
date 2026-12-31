@@ -331,6 +331,11 @@ http://{{ ansible_default_ipv4.address | default('0.0.0.0') }} {
     {% endif %}
     import native_security
     route {
+        {% if (praho_env | default('prod')) == 'staging' %}
+        # Staging stays operator-only here too, the same matcher and answer as its Portal site (#787).
+        @staging_denied not remote_ip {{ platform_allowed_ips | default(['127.0.0.1/32', '::1/128'], true) | join(' ') }} 127.0.0.1/32 ::1/128
+        respond @staging_denied "Access denied" 403
+        {% endif %}
         header {
             Content-Type "text/plain; charset=utf-8"
             Cache-Control "no-store"

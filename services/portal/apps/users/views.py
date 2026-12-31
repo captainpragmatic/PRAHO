@@ -1566,6 +1566,9 @@ def confirm_identity_view(request: HttpRequest) -> HttpResponse:
                 request.session["step_up_at"] = step_up_at
             else:
                 request.session.pop("step_up_at", None)
+            from apps.services import step_up_intents  # noqa: PLC0415  # a feature's one-shot intent (#787)
+
+            step_up_intents.arm_from_next(request, next_url)
             return redirect(next_url)
     remaining = int(status.get("backup_codes_remaining") or 0)
     low = two_factor is True and remaining <= LOW_BACKUP_CODES
@@ -1575,6 +1578,8 @@ def confirm_identity_view(request: HttpRequest) -> HttpResponse:
         {
             "form": form,
             "next": next_url,
+            # A password manager fills the password for this account, not another one it holds (#787).
+            "account_email": request.session.get("email") or "",
             "backup_codes_warning": (
                 ngettext("You have %(count)s backup code left.", "You have %(count)s backup codes left.", remaining)
                 % {"count": remaining}
@@ -1968,6 +1973,9 @@ def switch_customer_view(request: HttpRequest) -> HttpResponse:
             logger.warning("🚨 [Security] Cached memberships out of sync with Platform API")
 
     # Update session with verified customer information
+    from apps.services import step_up_intents  # noqa: PLC0415  # no intent survives a change of company (#787)
+
+    step_up_intents.forget(request)
     request.session["selected_customer_id"] = customer_id
     request.session["selected_customer_name"] = selected_customer_name
     request.session["selected_customer_role"] = selected_role
@@ -2081,6 +2089,9 @@ def create_company_view(request: HttpRequest) -> HttpResponse:
 
                     # Set the new company as the selected customer
                     if new_customer_id:
+                        from apps.services import step_up_intents  # noqa: PLC0415  # none survives a switch (#787)
+
+                        step_up_intents.forget(request)
                         request.session["selected_customer_id"] = str(new_customer_id)
                         request.session["selected_customer_name"] = company_name
                         request.session["selected_customer_role"] = "owner"

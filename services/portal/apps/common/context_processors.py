@@ -7,7 +7,7 @@ import logging
 from django.http import HttpRequest
 from django.utils.translation import gettext as _
 
-from apps.common.account_health import get_account_health
+from apps.common.account_health import account_health_exclusion, get_account_health
 from apps.common.decorators import BILLING_ROLES, _get_selected_customer_id
 from apps.common.localisation_services import get_company_identity
 
@@ -53,6 +53,8 @@ def portal_context(request: HttpRequest) -> dict[str, object]:
     # Account health banner — only for authenticated users with a session
     if request.session.get("customer_id") and request.session.get("user_id"):
         context["account_status_authenticated"] = bool(getattr(request, "customer_id", None))
+        # The service page's banner poll carries its service, so the exclusion survives each refresh (#787).
+        context["account_health_exclude_service"] = account_health_exclusion(request)
         try:
             context["account_banner"] = get_account_health(request)
             context["maintenance_unavailable"] = getattr(request, "maintenance_unavailable", False)

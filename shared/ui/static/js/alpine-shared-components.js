@@ -45,10 +45,42 @@ document.addEventListener('alpine:init', function () {
     };
   });
 
+  // A collapsible section_card (#787). data-open="true" opens it on render (the server's choice, e.g. the
+  // section a step-up returned to); a URL fragment naming its id opens it on load and whenever a link
+  // targets it, then scrolls it into view and moves focus to its heading. Without data-open it starts open.
   Alpine.data('collapsibleSection', function () {
     return {
       open: true,
-      toggle: function () { this.open = !this.open; },
+      // The card element. $el is the element whose directive called the method: the card for init() and
+      // @hashchange.window, but the toggle button for its @click, so methods read the card through $root.
+      card: function () { return this.$root || this.$el; },
+      init: function () {
+        var card = this.card();
+        var initial = card && card.dataset ? card.dataset.open : undefined;
+        if (initial === 'false') { this.open = false; }
+        this.openFromHash();
+      },
+      openFromHash: function () {
+        var card = this.card();
+        var id = card ? card.id : '';
+        if (!id || window.location.hash !== '#' + id) { return; }
+        this.open = true;
+        var heading = document.getElementById(id + '-heading');
+        if (card.scrollIntoView) { card.scrollIntoView({block: 'start'}); }
+        if (heading && heading.focus) { heading.focus(); }
+      },
+      toggle: function () {
+        this.open = !this.open;
+        // Closing a card the URL names drops the fragment, so the same link opens it again (no hashchange otherwise).
+        var card = this.card();
+        var id = card ? card.id : '';
+        if (!this.open && id && window.location.hash === '#' + id && window.history && window.history.replaceState) {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
+      },
+      // A closed card shows only its header row: the divider and the gap below it belong to the open state.
+      get headerClass() { return this.open ? 'border-b border-slate-600 pb-3 mb-4' : ''; },
+      get expanded() { return this.open ? 'true' : 'false'; },
     };
   });
 

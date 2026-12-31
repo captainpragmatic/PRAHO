@@ -1376,6 +1376,138 @@ class Command(BaseCommand):
                 },
             },
             {
+                "key": "sftp_address_allowed",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "O adresă nouă poate accesa fișierele site-ului - {{brand_name}}",
+                "body_html": """
+                <h2>O adresă nouă poate accesa fișierele site-ului</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>{{actor}} a permis adresa <code>{{network}}</code> să se conecteze prin SFTP la fișierele
+                <strong>{{domain}}</strong>, până la {{expires_on}}.</p>
+                <p>Dacă nu recunoașteți această schimbare, eliminați adresa din zona client, la Acces la fișiere,
+                și schimbați parola găzduirii.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare către proprietari: o adresă nouă poate accesa fișierele site-ului prin SFTP",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                    "network": "Adresa sau rețeaua permisă",
+                    "actor": "Cine a permis adresa",
+                    "expires_on": "Data până la care adresa este permisă",
+                },
+            },
+            {
+                "key": "sftp_address_allowed",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "A new address can reach your website files - {{brand_name}}",
+                "body_html": """
+                <h2>A new address can reach your website files</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>{{actor}} allowed <code>{{network}}</code> to connect over SFTP to the files of
+                <strong>{{domain}}</strong>, until {{expires_on}}.</p>
+                <p>If you don't recognise this change, remove the address in the client area, under File access,
+                and change your hosting password.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Owner notification: a new address can reach the site's files over SFTP",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                    "network": "The allowed address or network",
+                    "actor": "Who allowed it",
+                    "expires_on": "The date the address is allowed until",
+                },
+            },
+            {
+                "key": "site_moved_server_key",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "Site-ul dumneavoastră a fost mutat pe un server nou - {{brand_name}}",
+                "body_html": """
+                <h2>Site-ul a fost mutat pe un server nou</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>Am mutat <strong>{{domain}}</strong> pe un server nou.</p>
+                <p>Dacă vă conectați prin SFTP, la prima conectare programul vă va avertiza că cheia serverului
+                s-a schimbat. Este de așteptat, o singură dată. Conectați-vă la <code>{{host}}</code>, portul
+                <code>{{port}}</code>, și verificați că amprenta cheii este:</p>
+                <p><code>{{fingerprint}}</code></p>
+                <p>Dacă amprenta nu se potrivește, nu vă conectați și scrieți-ne.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare: site-ul a fost mutat, cu amprenta noii chei SFTP",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                    "host": "Serverul la care vă conectați prin SFTP",
+                    "port": "Portul SFTP",
+                    "fingerprint": "Amprenta cheii serverului",
+                },
+            },
+            {
+                "key": "site_moved_server_key",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "Your site moved to a new server - {{brand_name}}",
+                "body_html": """
+                <h2>Your site moved to a new server</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>We moved <strong>{{domain}}</strong> to a new server.</p>
+                <p>If you connect over SFTP, your program will warn you once that the server's key changed. This is
+                expected. Connect to <code>{{host}}</code>, port <code>{{port}}</code>, and check that the key
+                fingerprint is:</p>
+                <p><code>{{fingerprint}}</code></p>
+                <p>If the fingerprint doesn't match, don't connect, and write to us.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Notification: the site moved, with the new SFTP key fingerprint",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                    "host": "The server to connect to over SFTP",
+                    "port": "The SFTP port",
+                    "fingerprint": "The server key fingerprint",
+                },
+            },
+            {
+                "key": "site_moved_no_file_access",
+                "locale": "ro",
+                "category": "provisioning",
+                "subject": "Site-ul dumneavoastră a fost mutat pe un server nou - {{brand_name}}",
+                "body_html": """
+                <h2>Site-ul a fost mutat pe un server nou</h2>
+                <p>Bună ziua {{customer_name}},</p>
+                <p>Am mutat <strong>{{domain}}</strong> pe un server nou.</p>
+                <p>Accesul la fișiere prin SFTP nu este disponibil pe acest server.</p>
+                <p>Echipa {{brand_name}}</p>
+                """,
+                "description": "Notificare: site-ul a fost mutat pe un server fără acces la fișiere",
+                "variables": {
+                    "customer_name": "Numele clientului",
+                    "domain": "Domeniul găzduirii",
+                },
+            },
+            {
+                "key": "site_moved_no_file_access",
+                "locale": "en",
+                "category": "provisioning",
+                "subject": "Your site moved to a new server - {{brand_name}}",
+                "body_html": """
+                <h2>Your site moved to a new server</h2>
+                <p>Hello {{customer_name}},</p>
+                <p>We moved <strong>{{domain}}</strong> to a new server.</p>
+                <p>File access over SFTP isn't available on this server.</p>
+                <p>The {{brand_name}} Team</p>
+                """,
+                "description": "Notification: the site moved to a server without file access",
+                "variables": {
+                    "customer_name": "Customer name",
+                    "domain": "Hosting domain",
+                },
+            },
+            {
                 "key": "provisioning_failed",
                 "locale": "ro",
                 "category": "provisioning",

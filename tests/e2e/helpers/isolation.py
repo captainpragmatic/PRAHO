@@ -33,11 +33,12 @@ def verify_isolation(page: Page, baseline: dict, resource: str) -> None:
             else:
                 prefix = "/services/" if resource == "service" else "/tickets/"
                 key = resource + "_id"
+                # A service page is titled by its primary domain (#787); a ticket by its subject.
                 own_text = (
-                    f"E2E Hosting {index + 1}-01" if resource == "service" else f"E2E hosting help {index + 1}-01"
+                    f"hosting-{index + 1}-01.example" if resource == "service" else f"E2E hosting help {index + 1}-01"
                 )
                 other_text = (
-                    f"E2E Hosting {2 - index}-01" if resource == "service" else f"E2E hosting help {2 - index}-01"
+                    f"hosting-{2 - index}-01.example" if resource == "service" else f"E2E hosting help {2 - index}-01"
                 )
             own_url = f"{BASE_URL}{prefix}{owner[key]}/"
             monitor.expect_http({403, 404}, f"{prefix}{other[key]}/")

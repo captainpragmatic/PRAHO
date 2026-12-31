@@ -24,6 +24,8 @@ from apps.common.types import Err, Ok, Result
 from apps.common.utils import operator_today
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from apps.customers.models import Customer
     from apps.products.models import Product
     from apps.users.models import User
@@ -514,6 +516,69 @@ class SubscriptionService:
         except Exception as e:
             logger.exception(f"Failed to reactivate subscription: {e}")
             return Err(f"Failed to reactivate subscription: {e}")
+
+    @staticmethod
+    def _undo_refusal(subscription: Subscription | None, service: Any) -> str | None:
+        """Why the locked subscription and service may not have their scheduled cancellation undone, if they may not."""
+        if service is None or subscription is None or not subscription.will_cancel_at_period_end:
+            return "No cancellation is scheduled for this service"
+        if not subscription.is_active:
+            return "The subscription is not active"
+        if subscription.current_period_end <= timezone.now():
+            return "The paid period has ended"
+        if service.status not in {"active", "suspended"}:
+            return "The service is not active"
+        return None
+
+    @staticmethod
+    def undo_scheduled_cancellation(
+        *, customer_id: int, service_id: int, user: User, still_confirmed: Callable[[], bool] | None = None
+    ) -> Result[Subscription, str]:
+        """Undo a cancellation scheduled for the end of the paid period, and only that (#787).
+
+        Under the customer's recurring lock and the subscription and service locks, it requires: the service
+        and its subscription are still this customer's; the subscription will cancel at the period end and
+        is not already cancelled; its status is active; the paid period has not ended; and the service is
+        active or suspended. Anything else is refused before `reactivate_subscription`, so a fully cancelled
+        subscription or an expired service never takes its wider reactivation path. The requester's billing
+        authority is checked again under the locks, so a member demoted while the undo waited cannot act.
+        `still_confirmed` runs once every lock is held and before anything is written: the caller's identity
+        check was made before the wait, and a session ended or re-credentialed meanwhile must not act.
+        """
+        from apps.provisioning.models import Service  # noqa: PLC0415  # Cross-app (ADR-0007)
+        from apps.users.models import CustomerMembership  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+        with transaction.atomic():
+            locked_customer = lock_recurring_collection_customer(customer_id)
+            # A role change locks the membership row; reading it locked here orders the two.
+            authority = (
+                CustomerMembership.objects.select_for_update(of=("self",))
+                .filter(user_id=user.pk, customer_id=locked_customer.id, is_active=True, role__in=["owner", "billing"])
+                .first()
+            )
+            if authority is None or not user.is_active:
+                return Err("The requester no longer has billing authority for this customer")
+            # The order reactivate_subscription locks in: the subscription, then its service.
+            subscription = (
+                Subscription.objects.select_for_update(of=("self",))
+                .filter(service_id=service_id, customer_id=locked_customer.id)
+                .first()
+            )
+            service = (
+                Service.objects.select_for_update(of=("self",))
+                .filter(pk=service_id, customer_id=locked_customer.id)
+                .first()
+            )
+            refusal = SubscriptionService._undo_refusal(subscription, service)
+            if refusal is not None:
+                return Err(refusal)
+            if still_confirmed is not None and not still_confirmed():
+                return Err("The identity check no longer holds")
+            assert subscription is not None  # the refusal covers a missing row
+            result = SubscriptionService.reactivate_subscription(subscription, user=user)
+            if result.is_err():
+                transaction.set_rollback(True)  # an Err inside atomic() would otherwise commit
+            return result
 
 
 # ===============================================================================

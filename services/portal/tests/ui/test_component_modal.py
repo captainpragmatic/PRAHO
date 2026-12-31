@@ -38,8 +38,9 @@ class ModalAriaTests(SimpleTestCase):
 
     def test_title_has_aria_labelledby(self) -> None:
         result = _render('{% modal "confirm" title="Confirm?" %}')
-        self.assertIn("aria-labelledby", result)
-        self.assertIn("modal-title", result)
+        # Labelled by its own heading (#787): one shared "modal-title" id would collide on a page with two modals.
+        self.assertIn('aria-labelledby="modal-confirm-title"', result)
+        self.assertIn('id="modal-confirm-title"', result)
 
     def test_close_button_has_aria_label(self) -> None:
         result = _render('{% modal "confirm" title="Confirm?" %}')

@@ -48,6 +48,19 @@ class LegacyAccountNameTests(BarrierCase):
         self.neutral.assert_not_called()
         self.assertEqual(FakeDnsGateway.calls, [])
 
+    def test_a_legacy_repoint_with_no_grants_writes_one_move_notice(self):
+        from tests.provisioning.server_key_notice_helpers import (  # noqa: PLC0415
+            assert_one_move_notice,
+            give_customer_sftp,
+        )
+
+        migration, token = self._held("repointing")
+        give_customer_sftp(self.target)
+        self.source_gateway._domains[self.account.domain].enabled = False
+        VirtualminMigrationService()._repoint(migration, token)
+        self.assertFalse(self.account.sftp_networks.exists())  # never had file access: still told
+        assert_one_move_notice(self, self.account, migration)
+
     def test_legacy_completion_moves_the_unpublished_name_atomically_with_the_account(self):
         migration, token = self._held("repointing")
         self.source_gateway._domains[self.account.domain].enabled = False

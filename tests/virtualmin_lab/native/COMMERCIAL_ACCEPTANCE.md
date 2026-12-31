@@ -313,6 +313,19 @@ After UP's verified paid change and R removal, use its actual account page:
    active account. Do not bypass mail-enabled-account, bridge, owner or DNS holds.
    These generated web-only accounts use the supported unpublished/legacy move;
    do not claim a published customer-DNS cutover from that result.
+   **When the destination is a v4 node** (customer SFTP, ADR-0073), check the server key the customer is told about.
+   The peer is verified on v4 only with `infrastructure.platform_egress_cidrs` set and both
+   `PRAHO_SFTP_ALLOW_SSH_{PUBLIC,PRIVATE}_KEY_PATH` exported for the worker; the staff UI receives only the public key
+   path, which its node identity needs to offer the peer in Migrate.
+   1. run the worker until the move's server-key notice is sent; `make native-smtp-verify` with the reported `email`
+      id ties the check to the delivered message;
+   2. as the customer, in the account's File access section, allow this controller's public IPv4 address (type it;
+      detection is off here) and wait for "Your addresses can connect now". The 2222 listener answers only allowed
+      sources;
+   3. `make native-server-key-check NATIVE_SERVER_KEY_DOMAIN=<the account's domain>` must pass. The File access
+      fingerprint, the notice and its decrypted email, and the key the section's host presents on 2222 must be one
+      key. It refuses a destination without customer SFTP, or an account whose File access is unavailable;
+   4. remove the controller's address again and wait until the section no longer says the removal is unconfirmed.
 3. Re-run the real public safety refresh on the canonical target. Old source-node,
    old boot/credential or expired-overlay receipts must not certify current state.
    Reconcile any held attempt through its original public recovery/fence lane;

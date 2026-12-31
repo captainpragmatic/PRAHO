@@ -8,9 +8,15 @@
   {% if backup_codes_warning %}
     {% alert backup_codes_warning variant="warning" css_class="mb-4" %}
   {% endif %}
+  {# nosemgrep: django-no-csrf-token — csrf_token present on adjacent line #}
   <form method="post" action="?next={{ next|urlencode }}" class="space-y-4" data-submit-once>
     {% csrf_token %}
     {% form_error_summary form %}
+    {% if account_email %}
+      {# Not submitted as a credential: it tells a password manager which saved account this password is for. #}
+      {# tmpl-allow TMPL001: a hidden read-only hint; input_field renders a visible labelled control #}
+      <input type="text" name="username" value="{{ account_email }}" autocomplete="username" aria-label="{% trans 'Email address' %}" readonly hidden data-testid="confirm-username">
+    {% endif %}
     {% form_field form.password icon_left="lock" autocomplete="current-password" %}
     {% if form.token %}
       {% form_field form.token icon_left="lock" autocomplete="one-time-code" %}

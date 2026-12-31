@@ -75,12 +75,9 @@ ESCAPED_SITES = {
         '{% alert alert_msg|force_escape variant="danger" title=alert_title|force_escape',
         '{% alert alert_msg|force_escape variant="success" title=alert_title|force_escape',
     ],
-    "services/portal/templates/services/service_detail.html": [
-        "{% stat_tile st3_label|force_escape st3_age_val|force_escape",
-        "{% stat_tile st3_label|force_escape st3_val|force_escape",
-        "{{ uptime_text|force_escape }}",
-    ],
 }
+# The service page's age tiles are gone (#787); its translated titles and dates are built in Python
+# (apps/services/service_page.py), so they reach its components as text and are escaped there.
 
 
 @pytest.mark.parametrize("template", sorted(ESCAPED_SITES))
@@ -88,5 +85,3 @@ def test_translated_values_stay_escaped_where_they_reach_markup(template: str) -
     text = (ROOT / template).read_text(encoding="utf-8")
     for site in ESCAPED_SITES[template]:
         assert site in text, f"{template} no longer escapes: {site}"
-    if template.endswith("service_detail.html"):
-        assert text.count("{{ uptime_text|force_escape }}") == 2  # both uptime tiles

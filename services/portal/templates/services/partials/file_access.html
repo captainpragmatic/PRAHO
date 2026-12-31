@@ -1,0 +1,127 @@
+{% load i18n ui_components localisation_tags %}
+{# The File access section's body (#787): connection details, the password on request, and the allowed addresses. #}
+<div class="space-y-5" data-testid="file-access">
+  {% if notice %}<p class="text-sm text-slate-200" role="status" data-testid="file-access-notice">{{ notice }}</p>{% endif %}
+  {% if not available %}
+    <p class="text-sm text-slate-300" data-testid="file-access-reason">{{ access_reason }}</p>
+  {% else %}
+    {% detail_list connection_rows %}
+    <p class="text-xs text-slate-400">{% trans "Once your domain points here, it works as the server too, with the same server key." %}</p>
+    <details class="text-sm" data-testid="fingerprint-help">
+      <summary class="inline-flex min-h-11 cursor-pointer items-center text-slate-200 underline underline-offset-2">{% trans "What is the server key?" %}</summary>
+      <p class="mt-1 text-slate-300">{% trans "Your SFTP app may ask you to trust this key the first time, and again after we move your site to another server. Accept it only if it matches." %}</p>
+    </details>
+    <div class="space-y-2">
+      <div id="sftp-password">
+        {% if reveal_attempt %}
+          {# Back from the identity check for this very request: one reveal; the view takes the marker first. A form, so #}
+          {# the CSRF token travels in the body whatever the deployment's CSRF cookie is called. #}
+          <form hx-post="{% url 'services:files_password' service_id %}" hx-trigger="load" hx-target="#sftp-password" hx-swap="innerHTML" data-testid="sftp-password-reveal">
+            {% csrf_token %}
+            <input type="hidden" name="attempt" value="{{ reveal_attempt }}">
+          </form>
+        {% else %}
+          {% include "services/partials/file_access_show_form.html" %}
+        {% endif %}
+      </div>
+      <p class="text-xs text-slate-400">{% trans "Showing the password asks for yours first." %}</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+      {# The username and host only: never a password in a link. #}
+      <a href="sftp://{{ files.username|urlencode }}@{{ files.host }}:{{ files.port }}" class="inline-flex min-h-11 items-center text-slate-200 underline underline-offset-2 hover:text-white" data-testid="sftp-link">{% trans "Open in your SFTP app" %}</a>
+      <details data-testid="filezilla-help">
+        <summary class="inline-flex min-h-11 cursor-pointer items-center text-slate-200 underline underline-offset-2">{% trans "How to connect with FileZilla" %}</summary>
+        <p class="mt-1 text-slate-300">{% blocktrans with host=files.host port=files.port user=files.username %}In FileZilla's Quickconnect bar, enter sftp://{{ host }} as the host, {{ user }} as the username, the password shown above, and {{ port }} as the port. If it says "connection refused", the address you connect from has changed: allow the current one below.{% endblocktrans %}</p>
+      </details>
+    </div>
+    <p class="text-xs text-slate-400">{% trans "Your website's files go in public_html/." %}</p>
+  {% endif %}
+
+  {# Allowed addresses and whether the server applied them; the poll refreshes only this part. #}
+  <div id="file-access-networks" class="space-y-3" data-testid="file-access-networks">
+    <h3 class="text-sm font-semibold text-slate-200">{% trans "Allowed addresses" %}</h3>
+    {% if available %}
+      {% for row in detected %}
+        {% if not row.covered %}
+          {# The address this browser connects from is not allowed: say so, with one way to allow it. #}
+          <form class="flex flex-wrap items-center gap-3 rounded-lg border border-amber-700/60 px-4 py-2" hx-post="{% url 'services:files_network_add' service_id %}" hx-target="#file-access-body" hx-swap="innerHTML" data-testid="file-access-uncovered">
+            {% csrf_token %}
+            {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
+            <input type="hidden" name="address" value="{{ row.network }}">
+            <p class="text-sm text-amber-200">{% blocktrans with network=row.network %}You're on {{ network }}, which isn't allowed.{% endblocktrans %}{% if row.ipv6 %} {% trans "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one." %}{% endif %}</p>
+            {% trans "Allow it" as allow_it_label %}{% button allow_it_label type="submit" variant="secondary" size="sm" css_class="min-h-11" %}
+          </form>
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+    {% if files.networks %}
+      <ul class="divide-y divide-slate-700 rounded-lg border border-slate-700">
+        {% for row in files.networks %}
+          <li class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div class="min-w-0">
+              <p class="font-mono text-sm text-slate-100">{{ row.network }}</p>
+              <p class="text-xs text-slate-400">{% if row.label %}{{ row.label }} · {% endif %}{% if row.expired %}{% trans "expired" %}{% else %}{% trans "until" %} {% localised_date row.expires_at "date" %}{% endif %}</p>
+            </div>
+            <div class="flex items-center gap-2">
+              {% if available %}
+                <form hx-post="{% url 'services:files_network_extend' service_id row.id %}" hx-target="#file-access-body" hx-swap="innerHTML">
+                  {% csrf_token %}
+                  {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
+                  {% trans "Keep for 90 days from today" as extend_label %}{% button extend_label type="submit" variant="ghost" size="sm" css_class="min-h-11" %}
+                </form>
+              {% endif %}
+              <form hx-post="{% url 'services:files_network_remove' service_id row.id %}" hx-target="#file-access-body" hx-swap="innerHTML" hx-confirm="{% trans "Remove this address? The server then ends open connections from it." %}">
+                {% csrf_token %}
+                {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
+                {% trans "Remove" as remove_label %}{% button remove_label type="submit" variant="ghost" size="sm" css_class="min-h-11" %}
+              </form>
+            </div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% elif revoking %}
+      {# The list is empty, but the server has not confirmed the removal yet: no promise that access has ended. #}
+      <p class="text-sm text-slate-300" data-testid="file-access-revoking">{% trans "No address is allowed. The server hasn't confirmed the removal yet, so a removed address may still connect." %}</p>
+    {% else %}
+      <p class="text-sm text-slate-400">{% trans "No address can connect yet. Allow the one you connect from." %}</p>
+    {% endif %}
+    {% if apply_message %}<p class="text-sm text-slate-300" data-testid="file-access-apply">{{ apply_message }}</p>{% endif %}
+    {% if polling %}
+      <div hx-get="{{ poll_url }}" hx-trigger="load delay:5s" hx-target="#file-access-networks" hx-select="#file-access-networks" hx-swap="outerHTML" data-testid="file-access-poll"></div>
+    {% elif polling_stopped %}
+      <p class="text-sm text-slate-400" data-testid="file-access-still-applying">{% trans "Still applying. Check again in a few minutes." %}</p>
+    {% endif %}
+  </div>
+
+  {% if available %}
+    <details class="rounded-lg border border-slate-700"{% if allow_open %} open{% endif %} data-testid="file-access-allow">
+      <summary class="flex min-h-11 cursor-pointer items-center px-4 text-sm font-medium text-slate-200">{% trans "Allow an address" %}</summary>
+      <form class="space-y-3 p-4" hx-post="{% url 'services:files_network_add' service_id %}" hx-target="#file-access-body" hx-swap="innerHTML">
+        {% csrf_token %}
+        {% for address in addresses %}<input type="hidden" name="client_address" value="{{ address }}">{% endfor %}
+        {% for row in detected %}
+          {% if row.covered %}
+            <p class="text-sm text-slate-300">{{ row.network }} · {% trans "already allowed" %}</p>
+          {% elif row.network in allow_ticked %}
+            {% checkbox_field "address" label=row.network value=row.network checked=True html_id=row.html_id %}
+          {% else %}
+            {% checkbox_field "address" label=row.network value=row.network html_id=row.html_id %}
+          {% endif %}
+        {% endfor %}
+        {% if detected %}<p class="text-xs text-slate-400">{% trans "This browser connects from these addresses." %}</p>{% endif %}
+        {% if ipv6_offered %}<p class="text-xs text-slate-400">{% trans "An IPv6 address is allowed as its whole /64 network, so every device on that network can connect, not only this one." %}</p>{% endif %}
+        <p class="text-xs text-slate-400">{% trans "On mobile data your address is shared with other people on the same network and changes often, so an office or home connection is better." %}</p>
+        {% trans "Or type an address or range" as typed_field_label %}
+        {% input_field "network" label=typed_field_label placeholder="203.0.113.7" value=typed_network html_id="file-access-network" %}
+        {% trans "Label (optional)" as label_field_label %}
+        {% input_field "label" label=label_field_label value=typed_label html_id="file-access-label" %}
+        {% trans "Allow for 90 days" as allow_label %}{% button allow_label type="submit" variant="primary" size="sm" css_class="min-h-11" %}
+      </form>
+    </details>
+  {% endif %}
+
+  {% if detect %}
+    {# Ask the two address names who this browser is (they answer from Caddy's remote_host); then reload with them. #}
+    <form x-data="addressDetection" data-v4-url="{{ detect_v4_url }}" data-v6-url="{{ detect_v6_url }}" data-detected-url="{{ detected_url }}" data-testid="address-detection"></form>
+  {% endif %}
+</div>

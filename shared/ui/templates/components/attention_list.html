@@ -1,0 +1,20 @@
+{% load i18n %}
+{# "Needs your attention" (#787): every current issue, one row each, nothing when all is well. #}
+{% if rows %}
+<section id="{{ html_id }}" aria-labelledby="{{ html_id }}-title" class="rounded-lg border border-slate-700 bg-slate-800 p-4">
+  <h2 id="{{ html_id }}-title" class="text-base font-semibold text-white">{% if title %}{{ title }}{% else %}{% trans "Needs your attention" %}{% endif %}</h2>
+  <ul class="mt-3 space-y-3">
+    {% for row in rows %}
+    <li class="flex flex-col gap-2 rounded-md border p-3 sm:flex-row sm:items-center sm:justify-between {% if row.severity == 'critical' %}border-red-700 bg-red-950/30{% elif row.severity == 'warning' %}border-amber-700 bg-amber-950/30{% else %}border-slate-600 bg-slate-900/40{% endif %}">
+      <p class="text-sm text-slate-100">
+        <span class="sr-only">{% if row.severity == 'critical' %}{% trans "Critical:" %}{% elif row.severity == 'warning' %}{% trans "Warning:" %}{% else %}{% trans "Note:" %}{% endif %}</span>
+        {{ row.message }}{% if row.consequence %} <span class="text-slate-300">{{ row.consequence }}</span>{% endif %}
+      </p>
+      {% if row.cta_url and row.cta_text %}
+      <a href="{{ row.cta_url }}" class="shrink-0 text-sm font-medium text-white underline underline-offset-2 hover:text-slate-200">{{ row.cta_text }}</a>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

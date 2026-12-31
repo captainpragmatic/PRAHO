@@ -29,6 +29,7 @@ from .hosting_warning_models import (
     HostingWarningState,
 )
 from .relationship_models import ServiceDomain, ServiceGroup, ServiceGroupMember, ServiceRelationship
+from .server_key_notice_models import ServerKeyNotice
 from .service_models import ProvisioningTask, Server, Service, ServicePlan, ServicePlanPrice
 from .service_request_models import ServiceRequest
 from .sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
@@ -71,6 +72,7 @@ __all__ = [
     "NodeUsageSyncState",
     "ProvisioningTask",
     "Server",
+    "ServerKeyNotice",
     "Service",
     "ServiceDomain",
     "ServiceGroup",

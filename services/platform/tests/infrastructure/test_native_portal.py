@@ -250,3 +250,24 @@ class NativePortalAuthenticationTests(TestCase):
                         ).status_code,
                         401,
                     )
+
+
+class NativeUIEnvironmentTests(SimpleTestCase):
+    def test_the_staff_ui_gets_the_sftp_helper_public_key_path_and_nothing_else_of_it(self):
+        root = Path(__file__).resolve().parents[4]
+        given = {
+            **dict(os.environ),
+            "DB_HOST": "127.0.0.1",
+            "DB_NAME": "praho_native_ui_test",
+            "PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH": "/private/helper.pub",
+            "PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH": "/private/helper",
+        }
+        with TemporaryDirectory() as directory:
+            authority = make_authority(Path(directory))
+            with NativeUIPair(authority, Path(directory) / "ui.json") as pair:
+                platform = child_environment(pair, "platform", root, given)
+                portal = child_environment(pair, "portal", root, given)
+        # Without it the UI's v4 node identity differs from the verified one, and Migrate leaves the peer out.
+        self.assertEqual(platform["PRAHO_SFTP_ALLOW_SSH_PUBLIC_KEY_PATH"], "/private/helper.pub")
+        self.assertNotIn("PRAHO_SFTP_ALLOW_SSH_PRIVATE_KEY_PATH", platform)
+        self.assertFalse({key for key in portal if key.startswith("PRAHO_SFTP_")})

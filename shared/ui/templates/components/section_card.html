@@ -1,17 +1,28 @@
 {% load i18n %}
 {% load ui_components %}
 
-{# Standardized section card with optional titled header, icon, and content slot. #}
-<div {% if sc_html_id %}id="{{ sc_html_id }}"{% endif %} class="bg-slate-800 rounded-lg border border-slate-700 {{ sc_padding }} {{ sc_css_class }}"{% if sc_collapsible %} x-data="collapsibleSection"{% endif %}>
-  {% if sc_title %}
-  <div class="flex items-center justify-between border-b border-slate-600 pb-3 mb-4">
-    <h3 class="text-lg font-semibold text-white">
+{# Standardized section card with optional titled header, icon, header actions, and content slot. #}
+{# A collapsible card shows only its header row while closed: the divider and gap belong to the open state. #}
+<div {% if sc_html_id %}id="{{ sc_html_id }}"{% endif %} class="bg-slate-800 rounded-lg border border-slate-700 {{ sc_padding }} {{ sc_css_class }}"{% if sc_collapsible %} x-data="collapsibleSection"{% if sc_open is True %} data-open="true"{% elif sc_open is False %} data-open="false"{% endif %} @hashchange.window="openFromHash()"{% endif %}>
+  {% if sc_title or sc_actions or sc_collapsible %}
+  <div class="flex items-center justify-between gap-3{% if not sc_collapsible %} border-b border-slate-600 pb-3 mb-4{% endif %}"{% if sc_collapsible %} x-bind:class="headerClass"{% endif %}>
+    {% if sc_title %}
+    <h3 {% if sc_html_id %}id="{{ sc_html_id }}-heading" tabindex="-1" {% endif %}class="text-lg font-semibold text-white focus:outline-none">
       {% if sc_icon %}{% icon sc_icon size="md" css_class="text-white" %} {% endif %}{{ sc_title }}
     </h3>
-    {% if sc_collapsible %}
-    <button type="button" @click="toggle()" class="text-slate-400 hover:text-white transition-colors" aria-label="{% trans 'Toggle section' %}">
-      {% icon "chevron-down" size="sm" css_class="transition-transform duration-200" %}
-    </button>
+    {% else %}
+    <span></span>
+    {% endif %}
+    {% if sc_actions or sc_collapsible %}
+    <div class="flex items-center gap-3">
+      {% if sc_actions %}{{ sc_actions }}{% endif %}
+      {% if sc_collapsible %}
+      {# A 44px touch target round the 16px icon (WCAG 2.5.5). #}
+      <button type="button" @click="toggle()" x-bind:aria-expanded="expanded" class="inline-flex min-h-11 w-11 items-center justify-center text-slate-400 hover:text-white transition-colors" aria-label="{% trans 'Toggle section' %}">
+        {% icon "chevron-down" size="sm" css_class="transition-transform duration-200" %}
+      </button>
+      {% endif %}
+    </div>
     {% endif %}
   </div>
   {% endif %}

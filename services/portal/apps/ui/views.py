@@ -23,7 +23,7 @@ from apps.ui.templatetags.ui_components import _ICON_PATHS
 # ===============================================================================
 
 
-BUTTON_VARIANTS = ["primary", "secondary", "success", "warning", "danger", "info"]
+BUTTON_VARIANTS = ["primary", "secondary", "success", "warning", "danger", "info", "ghost"]
 
 BADGE_VARIANTS = [
     ("Active", "success"),
@@ -32,6 +32,46 @@ BADGE_VARIANTS = [
     ("Draft", "secondary"),
     ("Info", "info"),
     ("Default", "default"),
+]
+
+# The dark-theme badges (tinted background, light text) the service page uses for statuses (#787).
+SOFT_BADGE_VARIANTS = [
+    ("Active", "soft-success"),
+    ("Pending", "soft-warning"),
+    ("Suspended", "soft-danger"),
+    ("Draft", "soft-secondary"),
+    ("Info", "soft-info"),
+    ("Primary", "soft-primary"),
+]
+
+# The service page's components (#787): meters at each warning level and with no data, a label-and-value
+# list, and the attention list.
+USAGE_METER_SAMPLES = [
+    {"label": "Storage", "used": 3.2, "limit": 10, "unit": "GB", "resource": "disk", "condition": None},
+    {"label": "Storage", "used": 8.4, "limit": 10, "unit": "GB", "resource": "disk", "condition": 80},
+    {"label": "Bandwidth", "used": 96, "limit": 100, "unit": "GB", "resource": "bandwidth", "condition": 95},
+    {"label": "Storage", "used": 10, "limit": 10, "unit": "GB", "resource": "disk", "condition": 100},
+    {"label": "Storage", "used": None, "limit": 10, "unit": "GB", "resource": "disk", "condition": None},
+    {"label": "Bandwidth", "used": 42, "limit": 0, "unit": "GB", "resource": "bandwidth", "condition": None},
+    {"label": "Storage", "used": 4, "limit": None, "unit": "GB", "resource": "disk", "condition": None},
+]
+
+DETAIL_LIST_SAMPLE = [
+    {"label": "Host", "value": "acme.example", "mono": True, "copyable": True},
+    {"label": "Port", "value": "2222", "mono": True},
+    {"label": "Username", "value": "acme", "mono": True, "copyable": True},
+    {"label": "Server key", "value": ""},
+]
+
+ATTENTION_SAMPLE = [
+    {
+        "severity": "critical",
+        "message": "Your hosting is suspended because an invoice is unpaid.",
+        "consequence": "Your sites are offline.",
+        "cta_text": "Pay now",
+        "cta_url": "#attention",
+    },
+    {"severity": "warning", "message": "Storage is almost full.", "cta_text": "Review usage", "cta_url": "#cards"},
 ]
 
 ALERT_SAMPLES = [
@@ -109,6 +149,11 @@ def _build_context() -> dict[str, object]:
     return {
         "button_variants": BUTTON_VARIANTS,
         "badge_variants": BADGE_VARIANTS,
+        "soft_badge_variants": SOFT_BADGE_VARIANTS,
+        "usage_meter_samples": USAGE_METER_SAMPLES,
+        "detail_list_sample": DETAIL_LIST_SAMPLE,
+        "attention_sample": ATTENTION_SAMPLE,
+        "input_attrs_sample": {"aria-details": "styleguide-attrs-help", "data-confirm-name": "shop_db"},
         "alert_samples": ALERT_SAMPLES,
         "status_samples": STATUS_SAMPLES,
         "icon_names": ICON_NAMES,

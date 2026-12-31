@@ -718,6 +718,12 @@ class EmailService:
 
             if not plan_change_dispatch_allowed(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Plan-change delivery is no longer permitted")
+            from apps.provisioning.server_key_notice import (  # noqa: PLC0415  # Source-specific final policy.
+                server_key_dispatch_allowed,
+            )
+
+            if not server_key_dispatch_allowed(str(email_log.id), email_log.claim_token):
+                raise RuntimeError("Move notice delivery is no longer permitted")
             msg.send(fail_silently=False)
             reserved = False
 

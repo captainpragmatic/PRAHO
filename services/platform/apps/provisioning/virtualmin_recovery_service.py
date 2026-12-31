@@ -343,7 +343,12 @@ class VirtualminRecoveryService(VirtualminMigrationService):
             account.save(update_fields=["server", "updated_at"])
             from .sftp_push import sftp_account_changed  # noqa: PLC0415 -- app cycle (#787)
 
-            sftp_account_changed(account, previous_server_id=migration.source_server_id, identity_changed=True)
+            sftp_account_changed(
+                account,
+                previous_server_id=migration.source_server_id,
+                identity_changed=True,
+                cause=(migration.contract or "recovery", migration.pk),
+            )
             name.target_server = migration.target_server
             name.save(update_fields=["target_server", "updated_at"])
             from .managed_dns_service import advance_target_locked  # noqa: PLC0415  # Customer-zone ownership commit

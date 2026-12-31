@@ -73,7 +73,9 @@ def _same_site_path(request: HttpRequest, url: str) -> str:
 
 
 def _step_up_return_path(request: HttpRequest) -> str:
-    """Where the browser goes back to after confirming: the page the action was made from."""
+    """Where the browser goes back to after confirming: the page the view named, else the one the action was made from."""
+    if chosen := _same_site_path(request, request_context.step_up_return()):
+        return chosen
     if request.headers.get("HX-Request"):
         source = request.headers.get("HX-Current-URL", "")
     elif request.method == "GET" and not request_context.step_up_from_download():

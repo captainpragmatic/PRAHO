@@ -77,6 +77,18 @@ class ListingAllowlistTests(SimpleTestCase):
         self.assertEqual(rows[0]["username"], "owner")
         self.assertIs(rows[0]["enabled"], True)
 
+    def test_a_skipped_malformed_row_is_logged_without_its_values(self) -> None:
+        canary = "canary-mysql-7f3a9c"
+        nameless = {"values": {"password_for_mysql": [canary], "hashed_password": [canary]}}
+        flat = {"name": "b.example", "values": [canary]}
+        gateway: Any = FakeGateway([nameless, flat, "stray " + canary, listing_row("a.example", "owner")])
+        with self.assertLogs("apps.provisioning.virtualmin_migration_service", level="WARNING") as logs:
+            rows = list_migration_domains(gateway, strict=False).unwrap()
+        self.assertEqual([row["domain"] for row in rows], ["a.example"])
+        self.assertEqual(len(logs.output), 3)
+        self.assertNotIn(canary, "\n".join(logs.output))
+        self.assertIn("b.example", "\n".join(logs.output))
+
     def test_job_results_drop_secret_keys_at_any_depth(self) -> None:
         cleaned = without_secrets(
             {

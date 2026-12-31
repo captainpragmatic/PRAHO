@@ -255,12 +255,17 @@ def record_step_up(row: PortalSession, *, confirmed: bool) -> None:
 
 
 def mark_reauth(row: PortalSession) -> datetime | None:
-    """Record a passed identity check on a live session, and return its new window; an ended one is never marked."""
+    """Record a passed identity check on a live session, and return its new window; an ended one is never marked.
+
+    Only the confirm page calls this, so the window it opens is also a confirmed one (`confirmed_at`): login
+    opens a window with `reauth_at` alone.
+    """
     now = timezone.now()
-    marked = PortalSession.objects.filter(_live(now), pk=row.pk).update(reauth_at=now)
+    marked = PortalSession.objects.filter(_live(now), pk=row.pk).update(reauth_at=now, confirmed_at=now)
     if not marked:
         return None
     row.reauth_at = now
+    row.confirmed_at = now
     return now
 
 
@@ -269,15 +274,21 @@ def step_up_stamp(row: PortalSession) -> str:
     return row.reauth_at.isoformat() if row.reauth_at is not None else ""
 
 
-def window_open(row: PortalSession, echoed: object, now: datetime) -> bool:
+def window_open(row: PortalSession, echoed: object, now: datetime, *, confirmed: bool = False) -> bool:
     """Whether a request may act in the session's 300 s window (ADR-0017 section 7).
 
     Read from the row as it is now, not as the request bound it: a check made meanwhile replaces the
     window. The request must echo exactly that window, which only the browser that opened it holds,
     so a request that loaded the session before the person confirmed cannot act in what they opened.
+
+    `confirmed`: the window must have been opened on the confirm page, not by login (#787). A secret
+    asks for the password even right after login, as the issue says.
     """
-    current = PortalSession.objects.filter(_live(now), pk=row.pk).values_list("reauth_at", flat=True).first()
+    found = PortalSession.objects.filter(_live(now), pk=row.pk).values_list("reauth_at", "confirmed_at").first()
+    current, confirmed_at = found if found is not None else (None, None)
     if current is None or not isinstance(echoed, str):
+        return False
+    if confirmed and confirmed_at != current:
         return False
     try:
         echoed_at = datetime.fromisoformat(echoed)

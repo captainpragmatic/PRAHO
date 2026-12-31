@@ -192,7 +192,8 @@ class PlatformUnreachableViewTests(SimpleTestCase):
         self.assertContains(response, 'value="someone@example.com"')
 
     def test_later_service_fetches_cannot_render_missing_usage_or_domains(self) -> None:
-        for suffix in ("/usage/", "/domains/"):
+        # The domain rows now arrive with the detail itself (#787), so usage is the only later fetch.
+        for suffix in ("/usage/",):
             for failure_type in (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 for htmx in (False, True):
                     with self.subTest(suffix=suffix, failure=failure_type.__name__, htmx=htmx):

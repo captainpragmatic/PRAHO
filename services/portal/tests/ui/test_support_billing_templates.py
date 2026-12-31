@@ -306,7 +306,8 @@ class Wp16SupportBillingTests(SimpleTestCase):
         self.assertIn("portal_session", source)
         self.assertIn("ui-btn", Elements(source).find("button", **{"data-action": "cookie-prefs"})["class"])
 
-    def test_service_detail_keeps_tabs_usage_and_component_actions(self) -> None:
+    def test_service_detail_keeps_its_sections_usage_and_component_actions(self) -> None:
+        # #787: one page of sections replaces the tabs; the usage meter reads the usage reading.
         source = self.render(
             "services/service_detail.html",
             {
@@ -315,17 +316,18 @@ class Wp16SupportBillingTests(SimpleTestCase):
                     "service_name": "Hosting",
                     "status": "active",
                     "currency_code": "RON",
-                    "disk_usage_percentage": 25,
-                    "disk_usage_gb": 2.5,
                     "service_plan": {"name": "Basic", "disk_space_gb": 10},
                 },
+                "usage": {"current_usage": {"disk_usage_gb": 2.5, "disk_limit_gb": 10}},
             },
         )
         elements = Elements(source)
         # #689: the "Control Panel" button linked to "#"; there is no control panel page to open.
         dead = [attrs for tag, attrs in elements.elements if tag == "a" and attrs.get("href") == "#"]
         self.assertEqual(dead, [])
-        elements.find("div", **{"x-data": "tabs"})
+        self.assertEqual([attrs for tag, attrs in elements.elements if attrs.get("x-data") == "tabs"], [])
+        for section in ("website", "billing", "plan"):
+            elements.find("div", id=section)
         self.assertIn('data-width-pct="25"', source)
         self.assertIn("Basic", source)
 
