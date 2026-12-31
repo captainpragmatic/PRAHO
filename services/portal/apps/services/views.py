@@ -353,6 +353,7 @@ def service_detail(request: HttpRequest, service_id: int) -> HttpResponse:
             "meter_conditions": service_page.current_conditions(service),
             "primary_domain": service_page.primary_domain(domains),
             "site_reachable": service_page.site_reachable(domains),
+            "site_link": service_page.site_link_offered(domains),
             "setting_up": service.get("status") in service_page.SETTING_UP,
             "attention": service_page.attention_rows(
                 service, domains, service_id=service_id, can_pay=role in {"owner", "billing"}, display=display

@@ -23,7 +23,7 @@
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        {% if site_reachable %}
+        {% if site_link %}
           {% trans "Visit site" as visit_label %}
           {% with site_url="https://"|add:primary_domain.name %}{% button visit_label href=site_url variant="secondary" icon="external-link" new_tab=True css_class="min-h-11" %}{% endwith %}
         {% else %}

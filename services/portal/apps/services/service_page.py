@@ -95,6 +95,16 @@ def site_reachable(domains: list[dict[str, Any]]) -> bool:
     return primary is not None and primary.get("dns") in _REACHABLE
 
 
+def site_link_offered(domains: list[dict[str, Any]]) -> bool:
+    """Whether the header offers Visit site: only a check that found a problem withholds it.
+
+    Not checked, not checked recently or not monitored says nothing about the site, so the link stays, without
+    claiming the domain is connected. The DNS steps still follow site_reachable (a confirmed connection).
+    """
+    primary = primary_domain(domains)
+    return primary is not None and primary.get("dns") != "problem"
+
+
 def _pay_url(documents: list[Mapping[str, Any]]) -> str:
     """Where to pay: the one document itself, or the list of every document (invoices and proformas)."""
     if len(documents) == 1 and documents[0].get("number"):

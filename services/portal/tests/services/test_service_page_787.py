@@ -113,7 +113,7 @@ class ServicePageTests(SimpleTestCase):
         self.assertNotIn('x-data="tabs"', main)
         self.assertNotIn('role="tab"', main)
 
-    def test_the_header_offers_the_site_only_once_its_domain_is_connected(self) -> None:
+    def test_the_header_withholds_the_site_only_when_its_domain_is_known_not_to_connect(self) -> None:
         connected = self.page(service_payload())
         self.assertIn('href="https://example.com"', connected)
         self.assertNotIn('data-testid="visit-site-disabled"', connected)
@@ -121,6 +121,18 @@ class ServicePageTests(SimpleTestCase):
         waiting = self.page(service_payload(domains=domains))
         self.assertNotIn('href="https://example.com"', waiting)
         self.assertIn('data-testid="visit-site-disabled"', waiting)
+        self.assertIn("connected yet)", waiting)
+        # Not checked, not checked recently, or not monitored says nothing about the site: the link stays.
+        for dns in ("not_applicable", "stale", "unknown"):
+            with self.subTest(dns=dns):
+                domains = [{"name": "example.com", "domain_type": "primary", "is_primary": True, "dns": dns}]
+                html = self.page(service_payload(domains=domains))
+                self.assertIn('href="https://example.com"', html)
+                self.assertNotIn('data-testid="visit-site-disabled"', html)
+                self.assertNotIn("connected yet)", html)
+        nothing = self.page(service_payload(domains=[], domain=""))
+        self.assertIn('data-testid="visit-site-disabled"', nothing)
+        self.assertIn("(no domain yet)", nothing)
 
     def test_the_attention_rows_follow_the_banner_order(self) -> None:
         service = service_payload(
@@ -170,7 +182,7 @@ class ServicePageTests(SimpleTestCase):
         html = self.page(service_payload(domains=domains, hosting={"account_name": "acme.hosting", "records": []}))
         self.assertIn("Not checked recently", html)
         self.assertNotIn("Connected", html[html.index('data-testid="service-domains"') :][:400])
-        self.assertIn('data-testid="visit-site-disabled"', html)
+        self.assertNotIn('data-testid="visit-site-disabled"', html)  # an old reading is no proof of a problem
         self.assertIn('data-testid="hosting-dns-instructions"', html)
 
     def test_a_last_known_warning_says_so_and_stays_off_the_meter(self) -> None:
