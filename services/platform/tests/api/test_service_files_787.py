@@ -319,6 +319,53 @@ class NetworkWriteTests(FilesCase):
         self.assertEqual(response.status_code, 403, response.content)
         self.assertFalse(SftpAllowedNetwork.objects.filter(network="9.9.9.9/32").exists())
 
+    def test_a_write_lands_on_the_account_the_lock_holds_not_the_one_read_before(self) -> None:
+        from django.db.models import QuerySet  # noqa: PLC0415
+
+        from apps.api.services import files_views  # noqa: PLC0415
+        from apps.provisioning.service_models import Service  # noqa: PLC0415
+
+        # The customer's other site: the account read before the lock moves there while the write waits.
+        second_site = Service.objects.create(
+            customer=self.customer,
+            service_plan=self.service.service_plan,
+            currency=self.service.currency,
+            service_name="Second hosting",
+            username="files787-second",
+            price=self.service.price,
+            status="active",
+        )
+        real = files_views._lock_account
+        taken: list[VirtualminAccount] = []
+
+        def moved_meanwhile(service_id: int) -> Any:
+            # A plain queryset stands in for a move that passed its own fence and committed meanwhile.
+            QuerySet(model=VirtualminAccount).filter(pk=self.account.pk).update(service=second_site)
+            taken.append(
+                bind(
+                    VirtualminAccount.objects.create(
+                        domain="taken787.example.test",
+                        server=self.server,
+                        virtualmin_username="taken787",
+                        service=self.service,
+                        status="active",
+                    )
+                )
+            )
+            return real(service_id)
+
+        with (
+            patch.object(files_views, "_lock_account", side_effect=moved_meanwhile),
+            patch("apps.notifications.services.EmailService.send_template_email") as sent,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            sent.return_value.success = True
+            response = self.portal_post(self.base + "networks/add/", {**self.confirmed(), "network": "9.9.9.9"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(SftpAllowedNetwork.objects.filter(account_id=self.account.pk).exists())  # not the other site
+        self.assertTrue(SftpAllowedNetwork.objects.filter(account=taken[0], network="9.9.9.9/32").exists())
+        self.assertEqual({call.kwargs["context"]["domain"] for call in sent.call_args_list}, {"taken787.example.test"})
+
     def test_a_refused_add_tells_nobody(self) -> None:
         VirtualminAccount.objects.filter(pk=self.account.pk).update(status="suspended")
         with patch("apps.notifications.services.EmailService.send_template_email") as sent:

@@ -254,31 +254,33 @@ def service_files_network_api(  # noqa: PLR0911 -- one per refusal
     actor = _actor(request)
     if actor is None:
         return _response({"success": False, "error": "Access denied"}, status=403)
-    if operation != "remove" and not node_takes_sftp(account.server):
-        return _response({"success": False, "error": "File access isn't available on this server"}, status=409)
     with transaction.atomic():
-        if _lock_account(service_id) is None:
+        # The writes and the notice use the account the lock holds: the one read above may have left the service.
+        locked = _lock_account(service_id)
+        if locked is None:
             return _not_found()
         if refusal := _authority_refusal(request, customer, service_id, actor):
             return refusal
+        if operation != "remove" and not node_takes_sftp(locked.server):
+            return _response({"success": False, "error": "File access isn't available on this server"}, status=409)
         if operation == "add":
             label = request.data.get("label", "")
             result = sftp_allowlist.add_network(
-                account.pk,
+                locked.pk,
                 request.data.get("network"),
                 label=label if isinstance(label, str) else "",
                 user=actor,
                 customer_id=customer.pk,
             )
         elif operation == "extend":
-            result = sftp_allowlist.extend_network(account.pk, str(entry_id), user=actor, customer_id=customer.pk)
+            result = sftp_allowlist.extend_network(locked.pk, str(entry_id), user=actor, customer_id=customer.pk)
         else:
-            removed = sftp_allowlist.remove_network(account.pk, str(entry_id), user=actor, customer_id=customer.pk)
+            removed = sftp_allowlist.remove_network(locked.pk, str(entry_id), user=actor, customer_id=customer.pk)
             if removed.is_err():
                 return _response({"success": False, "error": removed.unwrap_err()}, status=409)
             return _response({"success": True, "data": {"removed": removed.unwrap()}})
         if result.is_err():
             return _response({"success": False, "error": result.unwrap_err()}, status=409)
         entry = result.unwrap()
-        _allowed(str(account.pk), entry, actor)
+        _allowed(str(locked.pk), entry, actor)
     return _response({"success": True, "data": {"network": _entry(entry)}})
