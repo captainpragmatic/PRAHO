@@ -134,6 +134,21 @@ class ServicePageTests(SimpleTestCase):
         self.assertIn('data-testid="visit-site-disabled"', nothing)
         self.assertIn("(no domain yet)", nothing)
 
+    def test_a_site_this_host_does_not_serve_yet_or_any_more_is_not_offered(self) -> None:
+        # Platform reads "not_applicable" when the service has no hosting account, and still sends the domain row.
+        domains = [{"name": "example.com", "domain_type": "primary", "is_primary": True, "dns": "not_applicable"}]
+        for status in ("pending", "provisioning", "failed", "terminated", "expired"):
+            with self.subTest(status=status):
+                html = self.page(service_payload(status=status, domains=domains, hosting=None))
+                self.assertNotIn('href="https://example.com"', html)
+                self.assertNotIn("connected yet)", html)
+        # A live account the DNS checks don't cover (an older one, with no hosting name yet) keeps the link.
+        live = {"active": None, "suspended": {"since": None, "reason": "other"}}
+        for status, suspension in live.items():
+            with self.subTest(status=status):
+                html = self.page(service_payload(status=status, domains=domains, hosting=None, suspension=suspension))
+                self.assertIn('href="https://example.com"', html)
+
     def test_the_attention_rows_follow_the_banner_order(self) -> None:
         service = service_payload(
             status="suspended",

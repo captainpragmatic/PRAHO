@@ -39,6 +39,8 @@ SETTING_UP = frozenset({"pending", "provisioning"})
 # A domain whose DNS was seen pointing here. "stale" proves nothing: Platform says so for a domain never
 # checked, for an expired result and after a routing change, without keeping the earlier result.
 _REACHABLE = frozenset({"connected"})
+# The statuses in which a hosting account serves the site.
+_SERVING = frozenset({"active", "suspended"})
 # Readings Platform has confirmed now; "stale" is the last known condition during an observation gap.
 _CURRENT = frozenset({"fresh", "partial"})
 
@@ -95,14 +97,16 @@ def site_reachable(domains: list[dict[str, Any]]) -> bool:
     return primary is not None and primary.get("dns") in _REACHABLE
 
 
-def site_link_offered(domains: list[dict[str, Any]]) -> bool:
-    """Whether the header offers Visit site: only a check that found a problem withholds it.
+def site_link_offered(domains: list[dict[str, Any]], status: object) -> bool:
+    """Whether the header offers Visit site: a hosting account serves the site, and no check found a problem.
 
     Not checked, not checked recently or not monitored says nothing about the site, so the link stays, without
-    claiming the domain is connected. The DNS steps still follow site_reachable (a confirmed connection).
+    claiming the domain is connected. Before setup, after a failed one and after the end there is no account to
+    visit: Platform reads "not_applicable" then and still sends the domain row, so the status decides. The DNS
+    steps still follow site_reachable (a confirmed connection).
     """
     primary = primary_domain(domains)
-    return primary is not None and primary.get("dns") != "problem"
+    return primary is not None and status in _SERVING and primary.get("dns") != "problem"
 
 
 def _pay_url(documents: list[Mapping[str, Any]]) -> str:
