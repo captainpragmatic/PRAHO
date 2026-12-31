@@ -31752,6 +31752,10 @@ msgstr "Domeniul original al sursei nu poate fi verificat înainte de revenire."
 msgid "Source rollback requires the existing domain and its original owner."
 msgstr "Revenirea sursei necesită domeniul existent și proprietarul său original."
 
+#: apps/provisioning/virtualmin_restore_policy.py:107
+msgid "The customer was erased after this backup was taken; restoring it would bring their data back."
+msgstr "Datele clientului au fost șterse după realizarea acestei copii de rezervă; restaurarea ei le-ar readuce."
+
 #: apps/provisioning/virtualmin_restore_policy.py:153
 msgid "Source rollback must match the original node, account and existing native domain ID."
 msgstr "Revenirea sursei trebuie să corespundă nodului original, contului original și ID-ului domeniului nativ existent."

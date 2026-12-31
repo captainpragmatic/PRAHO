@@ -28,6 +28,7 @@ from .virtualmin_migration_service import MigrationDeferredError, VirtualminMigr
 from .virtualmin_models import VirtualminAccount, VirtualminServer
 from .virtualmin_node_capability import destination_refusal
 from .virtualmin_pair_restore import pair_lineage_refusal, run_pair_step
+from .virtualmin_restore_policy import erased_backup_refusal
 from .virtualmin_units import modify_quota_parameters
 
 if TYPE_CHECKING:
@@ -48,6 +49,7 @@ def _require_recovery_nodes(source: VirtualminServer, target: VirtualminServer) 
 _MANIFEST_KEYS = frozenset(
     {
         "backup_id",
+        "created_at",
         "archive_name",
         "checksum_sha256",
         "praho_service_id",
@@ -82,7 +84,7 @@ def _complete_archive(account: VirtualminAccount, archive: dict[str, Any]) -> st
     features = archive.get("domain_features")
     if isinstance(features, list) and "mail" in features:
         return MAIL_RECOVERY_REFUSAL
-    return None
+    return erased_backup_refusal(account, archive)
 
 
 def select_recovery_backups(account: VirtualminAccount, archives: list[dict[str, Any]]) -> Result[list[str], str]:
@@ -102,6 +104,7 @@ def select_recovery_backups(account: VirtualminAccount, archives: list[dict[str,
         if base is None:
             return Err("The latest differential has no retained base")
         refusal = pair_lineage_refusal(base, latest, service_id=account.service_id, domain=account.domain)
+        refusal = refusal or erased_backup_refusal(account, base)
         return Err(refusal) if refusal else Ok([str(base["backup_id"]), str(latest["backup_id"])])
     refusal = manifest_restore_refusal(latest)
     return Err(refusal) if refusal else Ok([str(latest["backup_id"])])
@@ -281,6 +284,9 @@ class VirtualminRecoveryService(VirtualminMigrationService):
     def _restore(self, migration: VirtualminMigration, token: UUID) -> None:
         if refusal := destination_refusal(migration.target_server):
             raise ValueError(refusal)
+        for manifest in migration.barrier_state.get("recovery_manifests", []):
+            if refusal := erased_backup_refusal(migration.account, manifest):
+                raise ValueError(refusal)
         restore_held_target(self, migration, token, migration.barrier_state["recovery_archives"])
 
     @staticmethod

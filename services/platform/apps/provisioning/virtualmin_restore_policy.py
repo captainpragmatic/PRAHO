@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 import tarfile
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from django.core.exceptions import ValidationError
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from .virtualmin_models import VirtualminAccount, VirtualminServer
@@ -81,6 +83,36 @@ def _live_source_domain_id(server: VirtualminServer, account: VirtualminAccount)
     return str(listing_attribute(rows[0]["attributes"], "ID"))
 
 
+ERASED_BACKUP_REFUSAL = _(
+    "The customer was erased after this backup was taken; restoring it would bring their data back."
+)
+
+
+def customer_erased_at(account: VirtualminAccount) -> datetime | None:
+    """When the account's customer was erased (GDPR art. 17), read fresh: an erasure can land mid-restore."""
+    from .service_models import Service  # noqa: PLC0415 -- app cycle
+
+    return Service.objects.filter(pk=account.service_id).values_list("customer__anonymized_at", flat=True).first()
+
+
+def erased_backup_refusal(account: VirtualminAccount, metadata: Mapping[str, object]) -> str | None:
+    """Why a backup would bring back an erased customer's data, or None.
+
+    A backup counts from its start. One whose time cannot be read is refused, because it cannot be
+    shown to come after the erasure. For a pair, call this for both: the base's files are restored too.
+    """
+    erased_at = customer_erased_at(account)
+    if erased_at is None:
+        return None
+    try:
+        created_at = datetime.fromisoformat(str(metadata.get("created_at")))
+    except ValueError:
+        created_at = None
+    if created_at is None or timezone.is_naive(created_at) or created_at <= erased_at:
+        return str(ERASED_BACKUP_REFUSAL)
+    return None
+
+
 def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identity and overwrite consent are separate inputs.
     account: VirtualminAccount,
     server: VirtualminServer,
@@ -97,6 +129,9 @@ def prepare_restore_params(  # noqa: PLR0913 -- archive identity, target identit
     admitted_migration: the restore belongs to a migration admitted as new work already, so its target keeps the
     committed-work authority (destination_refusal) even if it is on a base profile (ADR-0078 section 6).
     """
+    # A migration copies the live site; recovery, which does restore backups, checks its own manifests.
+    if not admitted_migration and (erased := erased_backup_refusal(account, metadata)):
+        raise ValidationError(erased)
     current = VirtualminServer.objects.get(pk=server.pk)
     if admitted_migration:
         refusal = destination_refusal(current)
