@@ -7,7 +7,7 @@ and the proforma payment convergence point (Phase B).
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -151,14 +151,25 @@ class ProformaService:
             return Err(f"Failed to update proforma: {e}")
 
     @staticmethod
+    def payment_deadline(order: Order, requested_at: datetime | None = None) -> datetime:
+        """The deadline a proforma for this order states; the order is cancelled when it passes."""
+        from apps.orders.tasks import proforma_validity_cap  # noqa: PLC0415  # ADR-0007
+
+        valid_until = timezone.now() + timedelta(days=_get_proforma_validity_days())
+        validity_cap = proforma_validity_cap(order, requested_at)
+        return valid_until if validity_cap is None else min(valid_until, validity_cap)
+
+    @staticmethod
     @transaction.atomic
-    def create_from_order(order: Order) -> Result[Any, str]:  # noqa: PLR0915  # #103 admission guard pushed >50
+    def create_from_order(order: Order, *, requested_at: datetime | None = None) -> Result[Any, str]:  # noqa: PLR0915  # #103 admission guard pushed >50
         """Create a proforma invoice from an order, synchronously (DB only, ~20ms).
 
         Why synchronous: proforma creation is a DB-only operation (no PDF, no email).
         PDF generation and email sending happen asynchronously after commit.
         This ensures the proforma exists in the same transaction that sets order to awaiting_payment.
         Per F3: must be inside the same transaction, NOT in on_commit callback.
+
+        requested_at is when the order became payable, for a caller that is submitting it now.
         """
         from apps.billing.currency_service import (  # noqa: PLC0415  # ADR-0007: deferred billing dependency
             CurrencyNotIssuableError,
@@ -226,12 +237,7 @@ class ProformaService:
                 ),
             )
 
-            valid_until = timezone.now() + timedelta(days=_get_proforma_validity_days())
-            if order.payment_method == "bank_transfer":
-                from apps.settings.services import SettingsService  # noqa: PLC0415
-
-                bank_timeout_hours = SettingsService.get_integer_setting("orders.bank_transfer_timeout_hours", 72)
-                valid_until = min(valid_until, order.created_at + timedelta(hours=bank_timeout_hours))
+            valid_until = ProformaService.payment_deadline(order, requested_at)
 
             # Create proforma — status stays "draft" (email sending is separate)
             proforma = ProformaModel.objects.create(
@@ -386,8 +392,14 @@ class ProformaPaymentService:
     """
 
     @staticmethod
-    def payment_block_reason(proforma: ProformaInvoice, *, manual: bool = False) -> str | None:
-        """Explain document eligibility; callers must recheck under the payment lock."""
+    def payment_block_reason(
+        proforma: ProformaInvoice, *, manual: bool = False, card_payment: Any | None = None
+    ) -> str | None:
+        """Explain document eligibility; callers must recheck under the payment lock.
+
+        A card payment starts only on a valid proforma, but it can settle after expiry (3-D Secure,
+        a late webhook). The customer has been charged by then, so this proforma's own payment counts.
+        """
         from apps.billing.payment_models import Payment  # noqa: PLC0415
 
         if proforma.status not in ("draft", "sent", "accepted"):
@@ -395,7 +407,8 @@ class ProformaPaymentService:
                 "number": proforma.number,
                 "status": proforma.status,
             }
-        if proforma.is_expired:
+        settling = card_payment is not None and card_payment.proforma_id == proforma.pk
+        if proforma.is_expired and not settling:
             return gettext("Proforma %(number)s has expired") % {"number": proforma.number}
         if manual and Payment.objects.filter(proforma=proforma, payment_method="stripe", status="pending").exists():
             return gettext("Proforma has an unresolved automatic card payment")
@@ -463,7 +476,11 @@ class ProformaPaymentService:
                     return Ok(None)
             return Err(f"Proforma {proforma.number} already converted but no invoice_id in meta")
 
-        blocked = ProformaPaymentService.payment_block_reason(proforma, manual=existing_payment is None)
+        blocked = ProformaPaymentService.payment_block_reason(
+            proforma,
+            manual=existing_payment is None,
+            card_payment=existing_payment if payment_method == "stripe" else None,
+        )
         if blocked:
             return Err(blocked)
 

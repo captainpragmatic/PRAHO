@@ -85,7 +85,7 @@
       <div class="ml-3">
         <h3 class="text-sm font-medium text-red-200">{% trans 'Proforma Expired' %}</h3>
         <div class="mt-1 text-sm text-red-300">
-          <p>{% trans 'This proforma expired on' %} {{ proforma.valid_until|date:"d.m.Y" }}. {% trans 'It can no longer be converted to an invoice.' %}</p>
+          <p>{% trans 'This proforma expired on' %} {{ proforma.valid_until|date:"d.m.Y H:i" }}. {% trans 'It can no longer be converted to an invoice.' %}</p>
         </div>
       </div>
     </div>
@@ -99,7 +99,7 @@
       <div class="ml-3">
         <h3 class="text-sm font-medium text-green-200">{% trans 'Proforma Valid' %}</h3>
         <div class="mt-1 text-sm text-green-300">
-          <p>{% trans 'Valid until' %} {{ proforma.valid_until|date:"d.m.Y" }}. {% trans 'Ready for conversion to invoice.' %}</p>
+          <p>{% trans 'Valid until' %} {{ proforma.valid_until|date:"d.m.Y H:i" }}. {% trans 'Ready for conversion to invoice.' %}</p>
         </div>
       </div>
     </div>
@@ -324,7 +324,7 @@
             <div class="flex justify-between">
               <span>{% trans 'Valid until:' %}</span>
               <span class="{% if proforma.is_expired %}text-red-400{% else %}text-white{% endif %}">
-                {{ proforma.valid_until|date:"d.m.Y" }}
+                {{ proforma.valid_until|date:"d.m.Y H:i" }}
               </span>
             </div>
           </div>

@@ -655,6 +655,42 @@ class TestRecordPaymentAndConvert(ProformaLifecycleTestBase):
         )
         self.assertTrue(result.is_err())
 
+    def test_card_payment_that_settles_after_expiry_is_applied(self):
+        """The customer was charged for this proforma, so it converts; another document's payment does not."""
+        from apps.billing.payment_models import Payment  # noqa: PLC0415
+        from apps.billing.proforma_service import ProformaPaymentService  # noqa: PLC0415
+
+        for linked, status, converts in (
+            (True, "succeeded", True),
+            (True, "pending", False),
+            (False, "succeeded", False),
+        ):
+            with self.subTest(linked=linked, status=status):
+                proforma = self._create_sent_proforma()
+                ProformaSequence.objects.get(scope="default").get_next_number("PRO")
+                payment = Payment.objects.create(
+                    customer=self.customer,
+                    proforma=proforma if linked else None,
+                    currency=self.currency,
+                    amount_cents=12100,
+                    payment_method="stripe",
+                    status=status,
+                    gateway_txn_id=f"pi_late_{proforma.pk}",
+                    meta={"stripe_amount_received": 12100, "stripe_currency": self.currency.code.lower()},
+                )
+                ProformaInvoice.objects.filter(pk=proforma.pk).update(valid_until=timezone.now() - timedelta(minutes=3))
+
+                result = ProformaPaymentService.record_payment_and_convert(
+                    proforma_id=str(proforma.id),
+                    amount_cents=12100,
+                    payment_method="stripe",
+                    existing_payment=payment,
+                )
+
+                self.assertEqual(result.is_ok(), converts, str(result))
+                proforma.refresh_from_db()
+                self.assertEqual(proforma.status, "converted" if converts else "sent")
+
     def test_idempotent_already_converted(self):
         """Already-converted proforma returns Ok with existing invoice (M9)."""
         from apps.billing.proforma_service import ProformaPaymentService  # noqa: PLC0415

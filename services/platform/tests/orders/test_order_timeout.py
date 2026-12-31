@@ -10,15 +10,20 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase
 from django.utils import timezone
 
 from apps.billing.models import Currency
 from apps.billing.proforma_models import ProformaInvoice
+from apps.billing.proforma_service import ProformaService
 from apps.customers.models import Customer
-from apps.orders.models import Order
+from apps.orders.models import Order, OrderItem
+from apps.orders.services import OrderService, StatusChangeData
 from apps.orders.tasks import process_pending_orders
+from apps.products.models import Product
 from tests.helpers.fsm_helpers import force_status
 
 
@@ -98,6 +103,126 @@ class OrderTimeoutTestCase(TestCase):
                 self._run()
 
                 self.assertEqual(self._status(order), "cancelled")
+
+    # --- the proforma the customer holds is the deadline, whatever the method (#916) ---
+
+    def test_card_order_is_not_cancelled_while_its_proforma_is_valid(self) -> None:
+        """#916: a proforma that says 30 days must not be withdrawn after 24 hours."""
+        order = self._order(payment_method="card", hours_old=25, with_proforma_valid_days=29)
+
+        self._run()
+
+        self.assertEqual(self._status(order), "awaiting_payment")
+
+    def test_card_order_is_cancelled_once_its_proforma_expires(self) -> None:
+        order = self._order(payment_method="card", hours_old=1, with_proforma_valid_days=-1)
+
+        self._run()
+
+        self.assertEqual(self._status(order), "cancelled")
+
+    def test_blank_method_promoted_to_card_keeps_the_deadline_it_was_issued(self) -> None:
+        """Confirming a PaymentIntent turns a blank method into "card" after the proforma was issued."""
+        order = self._order(payment_method="", hours_old=25)
+        self._run()
+        order.refresh_from_db()
+        assert order.proforma is not None
+        promised = order.proforma.valid_until
+        Order.objects.filter(pk=order.pk).update(payment_method="card")
+
+        self._run()
+
+        self.assertEqual(self._status(order), "awaiting_payment")
+        self.assertGreater(promised, timezone.now() + timedelta(days=29))
+
+    # --- the window opens when payment is requested, not when the order is drafted (#916) ---
+
+    def _submit(self, order: Order) -> None:
+        product = Product.objects.create(slug=f"timeout-{uuid.uuid4().hex[:8]}", name="Hosting", product_type="other")
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            product_type=product.product_type,
+            quantity=1,
+            unit_price_cents=10000,
+            tax_rate=Decimal("0.2100"),
+        )
+        with (
+            patch("apps.orders.preflight.OrderPreflightValidationService.assert_valid"),
+            self.captureOnCommitCallbacks(execute=False),
+        ):
+            result = OrderService.update_order_status(order, StatusChangeData(new_status="awaiting_payment"))
+        self.assertTrue(result.is_ok(), str(result))
+        order.refresh_from_db()
+
+    def test_late_submission_and_retry_get_the_whole_window(self) -> None:
+        for method, hours in (("card", 24), ("bank_transfer", 72)):
+            for status in ("draft", "failed"):
+                with self.subTest(method=method, status=status):
+                    order = self._order(payment_method=method, hours_old=240)
+                    force_status(order, status)
+                    before = timezone.now()
+
+                    self._submit(order)
+
+                    assert order.proforma is not None
+                    self.assertGreaterEqual(order.proforma.valid_until, before + timedelta(hours=hours))
+                    self.assertLessEqual(order.proforma.valid_until, timezone.now() + timedelta(hours=hours))
+                    self._run()
+                    self.assertEqual(self._status(order), "awaiting_payment")
+
+    def test_a_reused_proforma_gets_the_whole_window(self) -> None:
+        """A retry extends the proforma it reuses; a draft's proforma takes its deadline on submission."""
+        for status, left in (("failed", timedelta(minutes=30)), ("draft", timedelta(days=20))):
+            with self.subTest(status=status):
+                order = self._order(payment_method="card", hours_old=23, with_proforma_valid_days=1)
+                ProformaInvoice.objects.filter(pk=order.proforma_id).update(valid_until=timezone.now() + left)
+                force_status(order, status)
+                order.refresh_from_db()
+                reused, before = order.proforma_id, timezone.now()
+
+                self._submit(order)
+
+                self.assertEqual(order.proforma_id, reused)
+                assert order.proforma is not None
+                self.assertGreaterEqual(order.proforma.valid_until, before + timedelta(hours=24))
+                self.assertLessEqual(order.proforma.valid_until, timezone.now() + timedelta(hours=24))
+
+    def test_a_retry_never_shortens_the_date_the_customer_was_given(self) -> None:
+        order = self._order(payment_method="card", hours_old=23, with_proforma_valid_days=20)
+        assert order.proforma is not None
+        promised = order.proforma.valid_until
+        force_status(order, "failed")
+
+        self._submit(order)
+
+        self.assertEqual(order.proforma.valid_until, promised)
+
+    def test_a_draft_proforma_is_not_capped_before_submission(self) -> None:
+        """Checkout with a gift card issues the proforma, and holds the gift value, on the draft."""
+        order = self._order(payment_method="card", hours_old=23)
+        force_status(order, "draft")
+
+        proforma = ProformaService.create_from_order(order).unwrap()
+
+        self.assertGreater(proforma.valid_until, timezone.now() + timedelta(days=29))
+
+    def test_a_repaired_proforma_counts_from_the_submission(self) -> None:
+        """A lost proforma is rebuilt with the original window: neither shortened nor restarted."""
+        order = self._order(payment_method="card", hours_old=240)
+        force_status(order, "draft")
+        self._submit(order)
+        submitted = timezone.now() - timedelta(hours=10)
+        order.status_history.filter(new_status="awaiting_payment").update(created_at=submitted)
+        Order.objects.filter(pk=order.pk).update(proforma=None)
+
+        self._run()
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "awaiting_payment")
+        assert order.proforma is not None
+        self.assertEqual(order.proforma.valid_until, submitted + timedelta(hours=24))
 
     # --- bank_transfer / manual: the #222 fix ---
 

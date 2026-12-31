@@ -66,8 +66,9 @@ TASK_RETRY_DELAY = 300  # 5 minutes
 TASK_MAX_RETRIES = 2
 _DEFAULT_TASK_TIME_LIMIT = 900  # 15 minutes (catalog default)
 
-# Order auto-cancellation timeouts (#222). Card/immediate methods fail fast, so a tight window is
-# fine. Offline methods settle over 1-3 business days, so they must not be swept at 24h.
+# Order payment windows (#222). Card/immediate methods fail fast, so a tight window is fine.
+# Offline methods settle over 1-3 business days, so they must not be swept at 24h. The window
+# is written into the proforma when it is issued, and the proforma is the deadline (#916).
 _DEFAULT_CARD_ORDER_TIMEOUT_HOURS = 24
 _DEFAULT_BANK_TRANSFER_ORDER_TIMEOUT_HOURS = 72
 
@@ -98,19 +99,48 @@ def get_bank_transfer_order_timeout_hours() -> int:
     )
 
 
+def _payment_window_start(order: Order) -> datetime:
+    """When payment was last requested; an order may be drafted, or fail, days before that."""
+    requested_at = (
+        order.status_history.filter(new_status="awaiting_payment")
+        .order_by("-created_at")
+        .values_list("created_at", flat=True)
+        .first()
+    )
+    return requested_at or order.created_at
+
+
+def proforma_validity_cap(order: Order, requested_at: datetime | None = None) -> datetime | None:
+    """Latest moment a proforma for this order may promise, or None when its method sets no limit.
+
+    Pass requested_at while submitting the order, before its status history row exists. A draft's
+    window has not opened: submitting it sets the deadline.
+    """
+    if requested_at is None and order.status == "draft":
+        return None
+    if order.payment_method in _IMMEDIATE_PAYMENT_METHODS:
+        hours = get_card_order_timeout_hours()
+    elif order.payment_method == "bank_transfer":
+        hours = get_bank_transfer_order_timeout_hours()
+    else:
+        return None
+    return (requested_at or _payment_window_start(order)) + timedelta(hours=hours)
+
+
 def _order_timeout_deadline(order: Order) -> tuple[Any, str]:
     """Return (deadline, basis) for auto-cancelling an awaiting-payment order.
 
-    Offline methods (bank transfer / manual / unknown) are given the window of the proforma the
-    customer was actually emailed; if there is no proforma to anchor on, a longer fallback window.
-    Card-like methods keep the tight window they always had.
+    The proforma the customer holds is the deadline, whatever the payment method: it is never
+    withdrawn before the date it states (#916). The windows below apply only without one.
     """
+    proforma = order.proforma  # already select_related-loaded in process_pending_orders
+    if proforma and proforma.valid_until:
+        return proforma.valid_until, "proforma_valid_until"
     if (order.payment_method or "") not in _IMMEDIATE_PAYMENT_METHODS:
-        proforma = order.proforma  # already select_related-loaded in process_pending_orders
-        if proforma and proforma.valid_until:
-            return proforma.valid_until, "proforma_valid_until"
-        return order.created_at + timedelta(hours=get_bank_transfer_order_timeout_hours()), "bank_transfer_fallback"
-    return order.created_at + timedelta(hours=get_card_order_timeout_hours()), "card_timeout"
+        hours, basis = get_bank_transfer_order_timeout_hours(), "bank_transfer_fallback"
+    else:
+        hours, basis = get_card_order_timeout_hours(), "card_timeout"
+    return _payment_window_start(order) + timedelta(hours=hours), basis
 
 
 def get_max_payment_failures_before_order_fail() -> int:
@@ -250,9 +280,9 @@ def process_pending_orders() -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 
                                 # in-memory order does not, and everything below reads it.
                                 #
                                 # The concrete damage is the timeout deadline.
-                                # _order_timeout_deadline reads order.proforma and, for
-                                # offline payment methods, anchors the deadline to that
-                                # proforma's valid_until — roughly a month out for a
+                                # _order_timeout_deadline reads order.proforma and
+                                # anchors the deadline to that proforma's valid_until,
+                                # up to a month out for a
                                 # proforma created seconds ago. So an order that HAS timed
                                 # out is judged not to have, is never cancelled, and is
                                 # re-examined on every run for as long as the fallback
