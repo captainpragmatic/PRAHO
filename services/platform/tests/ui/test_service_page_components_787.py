@@ -236,6 +236,21 @@ class SectionOpenTests(SimpleTestCase):
         self.assertIn('data-open="false"', page)
         self.assertIn('@click="toggle()"', page)
 
+    def test_the_section_toggle_is_a_44px_touch_target_with_a_name(self) -> None:
+        import re  # noqa: PLC0415
+
+        page = _render('{% section_card title="Files" collapsible=True %}x{% end_section_card %}')
+        toggle = re.search(r'<button type="button" @click="toggle\(\)"[^>]*>', page)
+        self.assertIsNotNone(toggle)
+        assert toggle is not None
+        classes = re.search(r'class="([^"]+)"', toggle.group(0))
+        assert classes is not None
+        # 44px both ways (WCAG 2.5.5): the icon alone is 16px.
+        self.assertTrue(
+            {"inline-flex", "min-h-11", "w-11", "items-center", "justify-center"} <= set(classes.group(1).split())
+        )
+        self.assertIn('aria-label="Toggle section"', toggle.group(0))
+
 
 ROOT = Path(__file__).resolve().parents[4]
 HARNESS = r"""

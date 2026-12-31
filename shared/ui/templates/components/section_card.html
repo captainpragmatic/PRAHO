@@ -17,7 +17,8 @@
     <div class="flex items-center gap-3">
       {% if sc_actions %}{{ sc_actions }}{% endif %}
       {% if sc_collapsible %}
-      <button type="button" @click="toggle()" x-bind:aria-expanded="expanded" class="text-slate-400 hover:text-white transition-colors" aria-label="{% trans 'Toggle section' %}">
+      {# A 44px touch target round the 16px icon (WCAG 2.5.5). #}
+      <button type="button" @click="toggle()" x-bind:aria-expanded="expanded" class="inline-flex min-h-11 w-11 items-center justify-center text-slate-400 hover:text-white transition-colors" aria-label="{% trans 'Toggle section' %}">
         {% icon "chevron-down" size="sm" css_class="transition-transform duration-200" %}
       </button>
       {% endif %}
