@@ -24,6 +24,8 @@ from apps.common.types import Err, Ok, Result
 from apps.common.utils import operator_today
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from apps.customers.models import Customer
     from apps.products.models import Product
     from apps.users.models import User
@@ -529,7 +531,9 @@ class SubscriptionService:
         return None
 
     @staticmethod
-    def undo_scheduled_cancellation(*, customer_id: int, service_id: int, user: User) -> Result[Subscription, str]:
+    def undo_scheduled_cancellation(
+        *, customer_id: int, service_id: int, user: User, still_confirmed: Callable[[], bool] | None = None
+    ) -> Result[Subscription, str]:
         """Undo a cancellation scheduled for the end of the paid period, and only that (#787).
 
         Under the customer's recurring lock and the subscription and service locks, it requires: the service
@@ -538,6 +542,8 @@ class SubscriptionService:
         active or suspended. Anything else is refused before `reactivate_subscription`, so a fully cancelled
         subscription or an expired service never takes its wider reactivation path. The requester's billing
         authority is checked again under the locks, so a member demoted while the undo waited cannot act.
+        `still_confirmed` runs once every lock is held and before anything is written: the caller's identity
+        check was made before the wait, and a session ended or re-credentialed meanwhile must not act.
         """
         from apps.provisioning.models import Service  # noqa: PLC0415  # Cross-app (ADR-0007)
         from apps.users.models import CustomerMembership  # noqa: PLC0415  # Cross-app (ADR-0007)
@@ -566,6 +572,8 @@ class SubscriptionService:
             refusal = SubscriptionService._undo_refusal(subscription, service)
             if refusal is not None:
                 return Err(refusal)
+            if still_confirmed is not None and not still_confirmed():
+                return Err("The identity check no longer holds")
             assert subscription is not None  # the refusal covers a missing row
             result = SubscriptionService.reactivate_subscription(subscription, user=user)
             if result.is_err():

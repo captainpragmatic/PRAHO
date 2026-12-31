@@ -27,7 +27,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 from apps.api.secure_auth import TECH_ROLES, require_customer_role_in
-from apps.api.step_up import step_up_refusal
+from apps.api.step_up import session_ended_while_waiting, step_up_refusal
 from apps.common.performance.rate_limiting import (
     BurstRateThrottle,
     CustomerRateThrottle,
@@ -43,7 +43,7 @@ from apps.provisioning.sftp_allowlist_models import SftpAllowedNetwork
 from apps.provisioning.sftp_push import customer_file_access, node_takes_sftp
 from apps.provisioning.virtualmin_models import VirtualminAccount
 from apps.users import portal_sessions
-from apps.users.models import PortalSession, User
+from apps.users.models import User
 
 logger = logging.getLogger(__name__)
 
@@ -105,17 +105,9 @@ def _authority_refusal(
 def _session_ended(request: Request, actor: User) -> bool:
     """Whether the request's session ended, or no longer matches the person's credentials, while it waited.
 
-    The window check re-reads the session's liveness but not its credentials. The row is locked after the account
-    (the confirm page takes it the same way) and joined to nothing, since a waited lock re-reads only the locked
-    row. The person is read fresh, not locked: `actor` holds the password and credential version read before the
-    wait. A change that commits after this read orders after the action.
+    Taken after the account lock: the session row is locked after it.
     """
-    row = getattr(request, "portal_session", None)
-    if row is None:
-        return False  # the window check refuses a request with no session
-    session = PortalSession.objects.select_for_update().filter(pk=row.pk).first()
-    person = User.objects.filter(pk=actor.pk).first()
-    return session is None or person is None or not portal_sessions.still_live(session, person)
+    return session_ended_while_waiting(request, actor)
 
 
 def _lock_account(service_id: int) -> VirtualminAccount | None:

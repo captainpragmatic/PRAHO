@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 from django.utils import timezone
 
@@ -138,6 +139,62 @@ class UndoScheduledCancellationTests(BoundSessionMixin, ServiceDomainsFixture):
         self.assertTrue(result.is_err())
         subscription.refresh_from_db()
         self.assertTrue(subscription.cancel_at_period_end)
+
+    def test_a_session_ended_or_re_credentialed_while_the_undo_waited_undoes_nothing(self) -> None:
+        # The window is checked before the undo waits on its locks (a recurring run holds the customer's): the
+        # session and the person's credentials are read again once they are held (ADR-0017 section 7).
+        from django.db.models import F  # noqa: PLC0415
+
+        from apps.billing import subscription_service  # noqa: PLC0415
+        from apps.users import portal_sessions  # noqa: PLC0415
+        from apps.users.models import UserCredentialVersion  # noqa: PLC0415
+
+        subscription = self._subscription()
+        real = subscription_service.lock_recurring_collection_customer
+
+        def ended(session_id: object) -> None:
+            PortalSession.objects.filter(pk=session_id).update(
+                revoked_at=timezone.now(), revoke_reason=portal_sessions.REASON_LOGOUT
+            )
+
+        def password_changed(session_id: object) -> None:
+            user = User.objects.get(pk=self.user.pk)
+            user.set_password("Changed-elsewhere-787!")  # a test fixture
+            user.save(update_fields=["password"])
+
+        def second_factor_changed(session_id: object) -> None:
+            version, _ = UserCredentialVersion.objects.get_or_create(user_id=self.user.pk)
+            UserCredentialVersion.objects.filter(pk=version.pk).update(version=F("version") + 1)
+
+        for name, change in (
+            ("ended", ended),
+            ("password", password_changed),
+            ("second factor", second_factor_changed),
+        ):
+            with self.subTest(change=name):
+                # Each case starts scheduled to cancel, whatever the one before did.
+                Subscription.objects.filter(pk=subscription.pk).update(
+                    cancel_at_period_end=True, cancelled_at=timezone.now()
+                )
+                Service.objects.filter(pk=self.service.pk).update(auto_renew=False)
+                self.user = User.objects.get(pk=self.user.pk)
+                session = fresh_session(self.user)
+                self.assertTrue(portal_sessions.still_live(session, self.user))
+
+                def changed_during_the_wait(
+                    customer_id: int, change: Any = change, session_id: object = session.pk
+                ) -> Any:
+                    change(session_id)
+                    return real(customer_id)
+
+                with patch.object(
+                    subscription_service, "lock_recurring_collection_customer", side_effect=changed_during_the_wait
+                ):
+                    response = self.portal_post(self.path, {**self._body(), **bound_fields(session)})
+                self.assertEqual(response.status_code, 401, response.content)
+                self.assertEqual(response.json(), {"active": False, "error": "Session validation failed"})
+                subscription.refresh_from_db()
+                self.assertTrue(subscription.cancel_at_period_end)
 
     def test_the_undo_needs_a_recent_identity_check(self) -> None:
         subscription = self._subscription()
