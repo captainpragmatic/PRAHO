@@ -12,6 +12,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from django.db import transaction
 from django.utils import timezone
 
 from .sftp_allowlist_models import SftpAllowedNetwork, SftpNodeState
@@ -159,38 +160,60 @@ def notify_address_allowed(account_id: str, network: str, actor_email: str, expi
     """Tell every active owner that an address can now reach the site's files; a failed send is logged, never raised.
 
     Called once the add or extension committed, so no message speaks of an address that was not allowed.
+
+    The customer row is locked before the owners are read, and held while their emails are stored, as a GDPR erasure
+    locks it (right after the person's User row) before it scrubs stored emails. An erasure in progress is waited for,
+    and the owners are then read as it left them; one that starts later waits for these emails and scrubs them. The
+    emails' foreign key is no help: Django defers its check to COMMIT. No User row is locked here, so the erasure's
+    User-then-customer order gains no cycle.
     """
+    from apps.customers.models import Customer  # noqa: PLC0415  # Cross-app (ADR-0007)
     from apps.customers.services import get_customer_locale  # noqa: PLC0415  # Cross-app (ADR-0007)
     from apps.notifications.services import EmailService  # noqa: PLC0415  # Cross-app (ADR-0007)
     from apps.users.models import CustomerMembership  # noqa: PLC0415  # Cross-app (ADR-0007)
 
     from .virtualmin_models import VirtualminAccount  # noqa: PLC0415 -- app cycle
 
-    account = VirtualminAccount.objects.select_related("service__customer").filter(pk=account_id).first()
-    if account is None:
+    customer_id = VirtualminAccount.objects.filter(pk=account_id).values_list("service__customer_id", flat=True).first()
+    if customer_id is None:
         return
-    customer = account.service.customer
-    owners = CustomerMembership.objects.filter(
-        customer=customer, role="owner", is_active=True, user__is_active=True
-    ).values_list("user__email", flat=True)
-    for email in sorted(set(owners)):
-        try:
-            result = EmailService.send_template_email(
-                template_key=ADDRESS_ALLOWED_TEMPLATE,
-                recipient=email,
-                context={
-                    "customer_name": customer.get_display_name(),
-                    "domain": account.domain,
-                    "network": network,
-                    "actor": actor_email,
-                    "expires_on": expires_on,
-                },
-                locale=get_customer_locale(customer),
-                customer=customer,
-                essential=True,  # account protection: a marketing opt-out never silences it
-            )
-        except Exception:  # the address stays allowed; the audit records it
-            logger.exception("🔥 [SFTP] Could not tell an owner of %s about %s", account.domain, network)
-            continue
-        if not result.success:
-            logger.warning("⚠️ [SFTP] Owner message about %s on %s not sent: %s", network, account.domain, result.error)
+    with transaction.atomic():
+        # By pk alone: a locking read that also filtered on anonymized_at would skip, without waiting, the row an
+        # uncommitted erasure is changing. After a wait it returns the row as the erasure left it.
+        customer = Customer.all_objects.select_for_update(of=("self",)).filter(pk=customer_id).first()
+        # Read again after the wait: the account may have changed hands, or the customer been erased, meanwhile.
+        account = VirtualminAccount.objects.select_related("service").filter(pk=account_id).first()
+        if (
+            customer is None
+            or customer.anonymized_at is not None
+            or account is None
+            or account.service.customer_id != customer.pk
+        ):
+            return
+        owners = CustomerMembership.objects.filter(
+            customer=customer, role="owner", is_active=True, user__is_active=True
+        ).values_list("user__email", flat=True)
+        for email in sorted(set(owners)):
+            try:
+                with transaction.atomic():  # a failed store must not end the others' transaction
+                    result = EmailService.send_template_email(
+                        template_key=ADDRESS_ALLOWED_TEMPLATE,
+                        recipient=email,
+                        context={
+                            "customer_name": customer.get_display_name(),
+                            "domain": account.domain,
+                            "network": network,
+                            "actor": actor_email,
+                            "expires_on": expires_on,
+                        },
+                        locale=get_customer_locale(customer),
+                        customer=customer,
+                        essential=True,  # account protection: a marketing opt-out never silences it
+                    )
+            except Exception:  # the address stays allowed; the audit records it
+                logger.exception("🔥 [SFTP] Could not tell an owner of %s about %s", account.domain, network)
+                continue
+            if not result.success:
+                logger.warning(
+                    "⚠️ [SFTP] Owner message about %s on %s not sent: %s", network, account.domain, result.error
+                )
