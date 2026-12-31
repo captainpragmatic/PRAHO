@@ -19,6 +19,7 @@
   {% endif %}
   <a href="{% url 'provisioning:service_detail' pk=review.service_id %}" class="mt-4 inline-block rounded bg-slate-700 px-4 py-2 text-white hover:bg-slate-600">{% trans "Open service" %}</a>
   {% if review.status == 'pending' or review.status == 'approved' %}
+  {# nosemgrep: django-no-csrf-token -- csrf_token is the first form child; nested template branches confuse the generic matcher. #}
   <form method="post" action="{% url 'tickets:service_request_decision' pk=ticket.pk %}" class="mt-4">
     {% csrf_token %}
     <input type="hidden" name="expected_status" value="{{ review.status }}">
