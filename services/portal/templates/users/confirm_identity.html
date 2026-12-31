@@ -8,6 +8,7 @@
   {% if backup_codes_warning %}
     {% alert backup_codes_warning variant="warning" css_class="mb-4" %}
   {% endif %}
+  {# nosemgrep: django-no-csrf-token — csrf_token present on adjacent line #}
   <form method="post" action="?next={{ next|urlencode }}" class="space-y-4" data-submit-once>
     {% csrf_token %}
     {% form_error_summary form %}

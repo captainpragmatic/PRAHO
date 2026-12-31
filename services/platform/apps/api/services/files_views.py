@@ -208,7 +208,9 @@ def service_files_password_api(request: Request, customer: Customer, service_id:
         try:
             password = account.get_password()
         except (DecryptionError, ValueError):
-            logger.warning("⚠️ [SFTP] The stored password of %s cannot be read", account.domain)
+            logger.warning(  # nosemgrep: python-logger-credential-disclosure — logs the domain, never the password
+                "⚠️ [SFTP] The stored password of %s cannot be read", account.domain
+            )
             password = ""
         if not password:
             return _response({"success": False, "error": "unavailable"}, status=409)

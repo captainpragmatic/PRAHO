@@ -118,7 +118,7 @@ def _message(request: HttpRequest, text: str, *, show: int | None = None) -> Htt
     """
     context = {
         "text": text,
-        "poll": request.method == "GET" and bool(request.GET.get("poll")),
+        "poll": request.method == "GET" and request.GET.get("poll", "") != "",
         "service_id": show,
     }
     return _no_store(render(request, "services/partials/file_access_message.html", context))
@@ -310,7 +310,9 @@ def files_password(request: HttpRequest, service_id: int) -> HttpResponse:
         return _no_store(HttpResponse(status=HTTPStatus.NO_CONTENT))  # the middleware sends the browser to confirm
     except PlatformAPIError as error:
         return _message(request, _platform_message(error), show=service_id)
-    logger.info("✅ [Files] SFTP password shown for service %s", service_id)
+    logger.info(  # nosemgrep: python-logger-credential-disclosure — logs the service id, never the password
+        "✅ [Files] SFTP password shown for service %s", service_id
+    )
     return _no_store(render(request, "services/partials/file_access_password.html", {"password": password}))
 
 

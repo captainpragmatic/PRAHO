@@ -119,7 +119,7 @@ def customer_is_erased(customer_id: int, *, wait: bool = True) -> bool:
         )
         with connection.cursor() as cursor:
             sql = f"SELECT anonymized_at FROM {table} WHERE {key} = %s FOR KEY SHARE"  # noqa: S608 -- quoted names
-            cursor.execute(sql, [customer_id])
+            cursor.execute(sql, [customer_id])  # nosemgrep: sqlalchemy-execute-raw-query — Django cursor, value bound
             row = cursor.fetchone()
         return row is not None and row[0] is not None
     return Customer.all_objects.filter(pk=customer_id).values_list("anonymized_at", flat=True).first() is not None
