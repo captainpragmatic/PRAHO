@@ -46,6 +46,9 @@ SUSPENSION_REASONS = {
 }
 # The primary domain's observed DNS state, in the page's words; "unknown", "stale" and "not applicable" stay apart.
 DNS_STATES = {"healthy": "connected", "broken": "problem", "unknown": "unknown", "not_applicable": "not_applicable"}
+# What the recurring billing renews (apps/billing/recurring_billing.py, its renewal query).
+_RENEWING_SUBSCRIPTIONS = frozenset({"active", "trialing"})
+_RENEWING_SERVICES = frozenset({"active", "suspended"})
 # A PRAHO-registered domain's expiry is shown this close to it (#787).
 REGISTRATION_EXPIRY_WINDOW = timedelta(days=60)
 
@@ -634,9 +637,22 @@ class ServiceDetailSerializer(UsageRepresentationMixin):
         }
 
     def get_renews_on(self, obj: Service) -> str | None:
-        """The end of the period paid for (the subscription's current period end), not the next invoice date."""
+        """The end of the period paid for (the subscription's current period end), not the next invoice date.
+
+        Only for a subscription that will renew then, by the recurring billing's own rule (recurring_billing's
+        renewal query): active or trialing, no cancellation scheduled, auto-renew on, the service active or
+        suspended. A cancelled, expired, paused, past due or not yet active one has no renewal date.
+        """
         subscription = _subscription_of(obj)
-        return _local_day(subscription.current_period_end) if subscription else None
+        if (
+            subscription is None
+            or subscription.status not in _RENEWING_SUBSCRIPTIONS
+            or subscription.cancel_at_period_end
+            or not obj.auto_renew
+            or obj.status not in _RENEWING_SERVICES
+        ):
+            return None
+        return _local_day(subscription.current_period_end)
 
     def get_ends_on(self, obj: Service) -> str | None:
         """The day a scheduled cancellation takes effect, or None when none is scheduled."""

@@ -120,6 +120,42 @@ class ServicePageFactsTests(ServiceDomainsFixture):
     def test_a_service_without_a_subscription_has_no_renewal_date(self) -> None:
         self.assertIsNone(self._service()["renews_on"])
 
+    def test_only_a_subscription_that_will_renew_has_a_renewal_date(self) -> None:
+        # The recurring billing's own rule: only these renew, so only these get "Renews <date>" on the page.
+        subscription = self._subscription()
+        ended = timezone.now()
+        stops = {
+            "cancelled now": ({"status": "cancelled", "ended_at": ended}, {}),
+            "a scheduled cancellation that took effect": (
+                {"status": "cancelled", "cancel_at_period_end": True, "ended_at": ended},
+                {},
+            ),
+            "a scheduled cancellation": ({"cancel_at_period_end": True}, {}),
+            "expired": ({"status": "expired", "ended_at": ended}, {}),
+            "paused": ({"status": "paused"}, {}),
+            "past due": ({"status": "past_due"}, {}),
+            "not activated yet": ({"status": "pending"}, {}),
+            "auto-renew off": ({}, {"auto_renew": False}),
+            "a terminated service": ({}, {"status": "terminated"}),
+        }
+        renewing = {"status": "active", "cancel_at_period_end": False, "ended_at": None}
+        for case, (values, service_values) in stops.items():
+            with self.subTest(case=case):
+                Subscription.objects.filter(pk=subscription.pk).update(**{**renewing, **values})
+                Service.objects.filter(pk=self.service.pk).update(
+                    **{"auto_renew": True, "status": "active", **service_values}
+                )
+                self.assertIsNone(self._service()["renews_on"])
+        Service.objects.filter(pk=self.service.pk).update(auto_renew=True, status="active")
+        for status in ("active", "trialing"):
+            with self.subTest(status=status):
+                Subscription.objects.filter(pk=subscription.pk).update(**{**renewing, "status": status})
+                self.assertEqual(
+                    self._service()["renews_on"], operator_local_date(subscription.current_period_end).isoformat()
+                )
+        Service.objects.filter(pk=self.service.pk).update(status="suspended")
+        self.assertIsNotNone(self._service()["renews_on"])  # a suspended service still renews
+
     def test_the_price_is_for_the_actual_billing_cycle_with_its_vat_and_total(self) -> None:
         Service.objects.filter(pk=self.service.pk).update(billing_cycle="quarterly", price=Decimal("30.00"))
         with patch("apps.api.services.serializers.preview_customer_vat_rate", return_value=Decimal("0.21")):
