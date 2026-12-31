@@ -1,4 +1,4 @@
-"""Persist submissions and staff decisions without applying hosting or billing changes."""
+"""Persist submissions and staff decisions. Only a completed cancellation changes billing: it stops renewal."""
 
 from __future__ import annotations
 
@@ -6,14 +6,18 @@ from typing import TYPE_CHECKING, TypedDict
 from uuid import UUID
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 from django_fsm import TransitionNotAllowed
+
+from apps.common.utils import operator_local_date
 
 from .service_models import Service
 from .service_request_models import SERVICE_REQUEST_NOTE_LIMIT, ServiceRequest
 
 if TYPE_CHECKING:
+    from apps.billing.subscription_models import Subscription
     from apps.customers.models import Customer
     from apps.tickets.models import Ticket
     from apps.users.models import User
@@ -143,6 +147,8 @@ def review_service_request(
         or (decision in ["reject", "complete"] and not note)
     ):
         raise ServiceRequestError(_("Provide a valid decision and a note for rejection or completion."))
+    if decision == "complete":
+        _lock_customer_for_cancellation(ticket_id)
     # Keep this ordering consistent with ticket replies and inactivity closure.
     ticket = Ticket.objects.select_for_update(of=("self",)).get(pk=ticket_id)
     try:
@@ -163,6 +169,14 @@ def review_service_request(
         raise ServiceRequestError(
             _("This request has already changed. Reload the ticket before reviewing it."), 409
         ) from exc
+    outcome = ""
+    cancellation: dict[str, str] = {}
+    if decision == "complete" and item.action == ServiceRequest.Action.CANCEL:
+        if not staff.can_manage_financial_data:
+            raise ServiceRequestError(
+                _("Only billing staff can complete a cancellation, because it stops billing."), 403
+            )
+        outcome, cancellation = _stop_renewal(item, staff)
     if decision == "complete":
         item.completed_by = staff
         item.completed_at = timezone.now()
@@ -175,7 +189,7 @@ def review_service_request(
     TicketComment.objects.create(
         ticket=ticket,
         author=staff,
-        content=f"{item.get_status_display()}\n{note}".strip(),
+        content="\n".join(filter(None, [str(item.get_status_display()), note, outcome])),
         comment_type="internal",
         is_public=False,
         reply_action="internal_note",
@@ -188,9 +202,104 @@ def review_service_request(
         description="Staff reviewed a service request",
         old_values={"status": previous},
         new_values={"status": item.status},
-        metadata={"ticket_id": ticket.pk, "service_id": item.service_id},
+        metadata={"ticket_id": ticket.pk, "service_id": item.service_id, **cancellation},
     )
     return item
+
+
+def _lock_customer_for_cancellation(ticket_id: int) -> None:
+    """Take billing's customer lock before the ticket: billing locks the customer before anything it owns."""
+    from apps.billing.recurring_locking import lock_recurring_collection_customer  # noqa: PLC0415 -- cross-app lock
+    from apps.customers.models import Customer  # noqa: PLC0415 -- cross-app model
+
+    # A request's customer and action never change, so they can be read before any lock.
+    cancelling = ServiceRequest.objects.filter(ticket_id=ticket_id, action=ServiceRequest.Action.CANCEL)
+    customer_id = cancelling.values_list("customer_id", flat=True).first()
+    if customer_id is None:
+        return
+    try:
+        lock_recurring_collection_customer(customer_id)
+    except Customer.DoesNotExist as exc:
+        raise ServiceRequestError(_("The customer no longer exists."), 409) from exc
+
+
+def _stop_renewal(item: ServiceRequest, staff: User) -> tuple[str, dict[str, str]]:
+    """Record that the cancelled service will not renew; return the staff note and the audit facts.
+
+    The caller holds the customer lock and rolls everything back when this refuses.
+    """
+    from apps.billing.subscription_models import Subscription  # noqa: PLC0415 -- cross-app model
+    from apps.billing.subscription_service import SubscriptionService  # noqa: PLC0415 -- cross-app service
+
+    subscription = Subscription.objects.filter(service_id=item.service_id).first()
+    if subscription is None:
+        service = Service.objects.select_for_update(of=("self",)).get(pk=item.service_id)
+        if service.customer_id != item.customer_id:
+            raise ServiceRequestError(_("The service belongs to another customer."), 409)
+        service.auto_renew = False
+        service.save(update_fields=["auto_renew", "updated_at"])
+        return _("No subscription is linked; automatic renewal is now off."), {"auto_renew": "disabled"}
+
+    if subscription.customer_id != item.customer_id:
+        raise ServiceRequestError(_("The service's subscription belongs to another customer."), 409)
+    number = subscription.subscription_number
+    if subscription.status in {"cancelled", "expired"}:
+        ended_at = subscription.ended_at or subscription.cancelled_at
+        facts = {"cancellation_effective_at": ended_at.isoformat()} if ended_at else {}
+        outcome = _("Subscription %(number)s had already ended.") % {"number": number}
+        return outcome, {"subscription_id": str(subscription.pk), **facts}
+    if subscription.status == "pending":
+        # Period-end finalisation skips pending subscriptions, so the flag alone would never take effect.
+        raise ServiceRequestError(
+            _("Subscription %(number)s is still pending activation. Resolve it before completing the cancellation.")
+            % {"number": number},
+            409,
+        )
+    open_proformas: list[str] = []
+    if not subscription.cancel_at_period_end:
+        open_proformas = _open_renewal_proformas(subscription)
+        result = SubscriptionService.cancel_subscription(subscription, at_period_end=True, user=staff)
+        if result.is_err():
+            raise ServiceRequestError(
+                _("The subscription cancellation could not be recorded, so the request stays approved."), 409
+            )
+        subscription = result.unwrap()
+    ends_at = subscription.current_period_end
+    outcome = _("Subscription %(number)s ends on %(date)s and will not renew.") % {
+        "number": number,
+        "date": operator_local_date(ends_at).isoformat(),
+    }
+    if open_proformas:
+        outcome += "\n" + _(
+            "Unpaid renewal proforma %(numbers)s was already issued. Tell the customer not to pay it."
+        ) % {
+            "numbers": ", ".join(open_proformas),
+        }
+    return outcome, {"subscription_id": str(subscription.pk), "cancellation_effective_at": ends_at.isoformat()}
+
+
+def _open_renewal_proformas(subscription: Subscription) -> list[str]:
+    """Numbers of the renewal proformas still unpaid; refuse while a renewal payment is unresolved.
+
+    Billing gives a cancelled subscription no further period, so a charge that settles after the
+    cancellation could not be applied.
+    """
+    from apps.billing.metering_models import BillingCycle  # noqa: PLC0415 -- cross-app model
+    from apps.billing.payment_models import Payment  # noqa: PLC0415 -- cross-app model
+    from apps.billing.proforma_models import ProformaInvoice  # noqa: PLC0415 -- cross-app model
+
+    cycles = BillingCycle.objects.filter(subscription=subscription)
+    unpaid = ProformaInvoice.objects.filter(
+        pk__in=cycles.values("proforma_id"), status__in=["draft", "sent", "accepted"]
+    )
+    unresolved = Q(status__in=["pending", "succeeded"], proforma__in=unpaid) | Q(
+        status="pending", invoice_id__in=cycles.values("invoice_id")
+    )
+    if cycles.filter(collection_status="processing").exists() or Payment.objects.filter(unresolved).exists():
+        raise ServiceRequestError(
+            _("A renewal payment is still in progress. Resolve it before completing the cancellation."), 409
+        )
+    return list(unpaid.order_by("pk").values_list("number", flat=True))
 
 
 def _update_ticket_after_review(ticket: Ticket, staff: User, decision: str) -> None:

@@ -11873,6 +11873,58 @@ msgstr "A fost deja înregistrată o altă decizie a personalului. Reîncărcaț
 msgid "This request has already changed. Reload the ticket before reviewing it."
 msgstr "Această cerere s-a schimbat deja. Reîncărcați biletul înainte de a o revizui."
 
+#: apps/provisioning/service_request_service.py
+msgid "Only billing staff can complete a cancellation, because it stops billing."
+msgstr "Doar personalul de facturare poate finaliza o anulare, deoarece aceasta oprește facturarea."
+
+#: apps/provisioning/service_request_service.py
+msgid "The service belongs to another customer."
+msgstr "Serviciul aparține altui client."
+
+#: apps/provisioning/service_request_service.py
+#, python-format
+msgid "Unpaid renewal proforma %(numbers)s was already issued. Tell the customer not to pay it."
+msgstr "Proforma de reînnoire neplătită %(numbers)s a fost deja emisă. Anunțați clientul să nu o plătească."
+
+#: apps/provisioning/service_request_service.py
+msgid "A renewal payment is still in progress. Resolve it before completing the cancellation."
+msgstr "O plată de reînnoire este încă în curs. Rezolvați-o înainte de a finaliza anularea."
+
+#: templates/tickets/partials/service_request_review.html
+msgid "Only billing staff can complete it."
+msgstr "Doar personalul de facturare o poate finaliza."
+
+#: apps/provisioning/service_request_service.py
+msgid "The customer no longer exists."
+msgstr "Clientul nu mai există."
+
+#: apps/provisioning/service_request_service.py
+msgid "No subscription is linked; automatic renewal is now off."
+msgstr "Nu există un abonament asociat; reînnoirea automată este acum dezactivată."
+
+#: apps/provisioning/service_request_service.py
+msgid "The service's subscription belongs to another customer."
+msgstr "Abonamentul serviciului aparține altui client."
+
+#: apps/provisioning/service_request_service.py
+#, python-format
+msgid "Subscription %(number)s had already ended."
+msgstr "Abonamentul %(number)s se încheiase deja."
+
+#: apps/provisioning/service_request_service.py
+#, python-format
+msgid "Subscription %(number)s is still pending activation. Resolve it before completing the cancellation."
+msgstr "Abonamentul %(number)s așteaptă încă activarea. Rezolvați această situație înainte de a finaliza anularea."
+
+#: apps/provisioning/service_request_service.py
+msgid "The subscription cancellation could not be recorded, so the request stays approved."
+msgstr "Anularea abonamentului nu a putut fi înregistrată, așa că cererea rămâne aprobată."
+
+#: apps/provisioning/service_request_service.py
+#, python-format
+msgid "Subscription %(number)s ends on %(date)s and will not renew."
+msgstr "Abonamentul %(number)s se încheie la %(date)s și nu se va reînnoi."
+
 #: apps/provisioning/service_views.py:128
 msgid "❌ You do not have permission to access this service."
 msgstr "❌ Nu aveți permisiunea de a accesa acest serviciu."
@@ -25878,6 +25930,10 @@ msgstr "Cerere de serviciu — doar pentru personal"
 #: templates/tickets/partials/service_request_review.html:10
 msgid "Approval records an internal decision. Apply and verify hosting and billing changes separately before marking completed."
 msgstr "Aprobarea înregistrează o decizie internă. Aplicați și verificați separat schimbările de găzduire și facturare înainte de a marca ca finalizată."
+
+#: templates/tickets/partials/service_request_review.html:12
+msgid "Marking this cancellation completed also stops renewal: the subscription ends when its paid period does."
+msgstr "Marcarea acestei anulări ca finalizată oprește și reînnoirea: abonamentul se încheie odată cu perioada plătită."
 
 #: templates/tickets/partials/service_request_review.html:12
 msgid "Reviewed by"

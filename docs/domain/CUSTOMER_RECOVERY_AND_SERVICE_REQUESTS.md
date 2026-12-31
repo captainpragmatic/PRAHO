@@ -77,7 +77,8 @@ The Platform ticket includes a staff-only panel:
 - **Approve** records approval and keeps the ticket in progress.
 - **Reject** requires an internal explanation and closes the ticket.
 - **Open service** opens the original service's Platform page.
-- **Mark completed** records manual completion and closes an approved request.
+- **Mark completed** records manual completion and closes an approved request. For a
+  cancellation it also stops renewal, as described below.
 
 Approval itself does not modify service status, provider resources, subscriptions,
 prices, or invoices. For a supported paid change, billing staff opens the service's
@@ -85,6 +86,21 @@ commercial proposal page and shares its customer Portal login/checkout link. The
 customer signs in and accepts/pays; the link grants no staff consent or payment
 authority. A different authorized billing viewer may inspect status and cancel
 where permitted, but acceptance/payment stay with the original requester.
+
+Completing a cancellation schedules the service's subscription to end when its paid
+period does, in the same transaction. The service keeps running until then, and no
+further renewal is prepared or collected. The internal note and the audit event record
+the subscription and its end date. A subscription already cancelled or scheduled to end
+is left as it is. A service without a subscription has automatic renewal turned off.
+If the cancellation cannot be recorded (the subscription is still pending activation, a
+renewal payment is in progress, or the subscription or service belongs to another
+customer), completion is refused and the request stays approved. A renewal proforma that
+was issued but not paid stays open: the internal note names it, and the customer should
+not pay it, because a cancelled subscription gets no further period. Completion does not
+refund, end the service early or delete hosting data.
+
+Only staff who may manage financial data (ADR-0024) can complete a cancellation. Support
+can still approve or reject it, and can complete every other request.
 
 Resource-only staff exceptions remain a separate named workflow with the proper
 authority, same-customer ticket, reason, current revision/idempotent submission and
