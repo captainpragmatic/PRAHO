@@ -445,6 +445,30 @@ class BannerExclusionTests(SimpleTestCase):
                 self.assertIn("2 suspended services", banner.message)
                 read.assert_called_once_with(42, 7)  # the account-wide read, not the excluded one
 
+    @patch("apps.common.account_health._current_maintenance", return_value=None)
+    @patch("apps.common.account_health._read_summaries")
+    def test_a_role_check_that_fails_outright_keeps_an_owners_overdue_invoice(
+        self, read: MagicMock, _maintenance: MagicMock
+    ) -> None:
+        # Any other failure of the role's refresh reads as no memberships. On the service page the viewer is a
+        # member, so no role is a failed read, never "no billing access": the banner stays account-wide.
+        read.side_effect = lambda customer, user, *, exclude_service_id=None, billing=True: _Summaries(
+            {"overdue_invoices": 1} if billing else {}, {"suspended_services": 0}, {"waiting": 0}, True, True, True
+        )
+        for failure in (PlatformAPIError("broken", status_code=500), RuntimeError("unexpected")):
+            with self.subTest(failure=type(failure).__name__):
+                cache.clear()
+                read.reset_mock()
+                request = self.request(exclude=5)
+                request.session["user_memberships_fetched_at"] = 0  # the cached role has expired
+                with patch("apps.common.decorators.api_client.post", side_effect=failure) as post:
+                    banner = get_account_health(request)
+                post.assert_called()
+                self.assertIsNotNone(banner)
+                assert banner is not None
+                self.assertIn("1 overdue invoice", banner.message)
+                read.assert_called_once_with(42, 7)  # no excluded read, so no invoice-less result is cached
+
     @patch(
         "apps.common.account_health._read_summaries",
         return_value=_Summaries({"overdue_invoices": 0}, {"suspended_services": 0}, {}, True, True, True),

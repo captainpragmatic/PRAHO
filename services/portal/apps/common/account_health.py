@@ -443,11 +443,16 @@ def _summaries_excluding(
     return read.invoice, read.services, read.tickets
 
 
-def _billing_visible(request: HttpRequest, customer_id: object) -> bool:
-    """Whether the member may see billing: Platform's invoice summary answers only BILLING_ROLES."""
+def _billing_visible(request: HttpRequest, customer_id: object) -> bool | None:
+    """Whether the member may see billing (Platform's invoice summary answers only BILLING_ROLES), or None.
+
+    None when no role could be read. The service page's viewer is a member, so that is a failed read: a degraded
+    answer raises, and any other failure reads as no memberships. It is never "no billing access".
+    """
     from apps.common.decorators import BILLING_ROLES, _get_user_role_for_customer  # noqa: PLC0415  # import cycle
 
-    return _get_user_role_for_customer(request, str(customer_id)) in BILLING_ROLES
+    role = _get_user_role_for_customer(request, str(customer_id))
+    return None if role is None else role in BILLING_ROLES
 
 
 def _without_service_maintenance(summary: MaintenanceSummary | None, service_id: int) -> MaintenanceSummary | None:
@@ -485,10 +490,11 @@ def _build_account_health(request: HttpRequest) -> AccountHealthBanner | None:
         try:
             billing = _billing_visible(request, customer_id)
         except PlatformAPIError as e:
-            # The role's refresh was throttled or Platform is not answering: show the account-wide banner,
-            # repeating this page's conditions rather than hiding another service's.
             logger.warning("⚠️ [AccountHealth] Role check failed, banner stays account-wide: %s", e)
-        else:
+            billing = None
+        # No role read (throttled, Platform not answering, or any other failure): show the account-wide banner,
+        # repeating this page's conditions rather than hiding another service's, and cache no trimmed result.
+        if billing is not None:
             excluded = _summaries_excluding(int(customer_id), int(user_id), exclude, billing=billing)
     cached = cached_account_health(request.session, customer_id) if excluded is None else None
     if excluded is not None:
