@@ -262,10 +262,15 @@ def virtualmin_server_detail(request: HttpRequest, server_id: str) -> HttpRespon
             gateway = service._get_gateway(server)
 
             # SAFE READ-ONLY operation - no deletion risk. Customer domains only: an account
-            # name is shown on its account, not as a domain of its own.
+            # name is shown on its account, not as a domain of its own, and Virtualmin's own
+            # host-default domain is the node's, not a customer's.
             domains_result = gateway.list_domains_with_owners()
             if domains_result.is_ok():
-                raw_domains = [row for row in domains_result.unwrap() if is_customer_domain_row(row)]
+                raw_domains = [
+                    row
+                    for row in domains_result.unwrap()
+                    if is_customer_domain_row(row, server_hostname=server.hostname)
+                ]
 
                 # Get existing PRAHO accounts for comparison
                 recent_accounts_domains = {acc.domain for acc in recent_accounts}
@@ -2210,8 +2215,11 @@ def virtualmin_accounts_sync(  # noqa: C901, PLR0912, PLR0915  # Complexity: mul
                 logger.warning(f"⚠️ [AccountSync] {error_msg}")
                 continue
 
-            # Customer domains only: an account name is its customer's sub-server, never an account.
-            domains = [row for row in domains_result.unwrap() if is_customer_domain_row(row)]
+            # Customer domains only: an account name is its customer's sub-server, never an account, and
+            # Virtualmin's own host-default domain is never imported, linked or reported as unassigned.
+            domains = [
+                row for row in domains_result.unwrap() if is_customer_domain_row(row, server_hostname=server.hostname)
+            ]
             sync_results["accounts_found"] += len(domains)
 
             # Group domains by username (actual Virtualmin accounts)
