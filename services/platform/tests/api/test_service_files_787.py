@@ -127,6 +127,33 @@ class FilesReadTests(FilesCase):
             response = self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": self.user.pk})
         self.assertEqual(response.status_code, 404, response.content)
 
+    def test_an_account_reassigned_during_the_read_hands_over_nothing(self) -> None:
+        from django.db.models import QuerySet  # noqa: PLC0415
+
+        from apps.api.services import files_views  # noqa: PLC0415
+        from apps.provisioning import sftp_customer  # noqa: PLC0415
+
+        real = sftp_customer.file_access_details
+
+        def reassigned_meanwhile(account: VirtualminAccount, **kwargs: Any) -> dict[str, Any]:
+            details = real(account, **kwargs)
+            # The account this read started from leaves the service and another account takes it. The plain queryset
+            # stands in for a move that passed its own fence (no networks, access revoked) and committed meanwhile.
+            QuerySet(model=VirtualminAccount).filter(pk=self.account.pk).update(service=self.other_service)
+            VirtualminAccount.objects.create(
+                domain="taken787.example.test",
+                server=self.server,
+                virtualmin_username="taken787",
+                service=self.service,
+                status="active",
+            )
+            return details
+
+        with patch.object(files_views.sftp_customer, "file_access_details", side_effect=reassigned_meanwhile):
+            response = self.portal_post(self.base, {"customer_id": self.customer.pk, "user_id": self.user.pk})
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertNotIn("files787", response.content.decode())  # nothing of the account the read started from
+
     def test_billing_and_viewer_members_and_other_customers_are_refused(self) -> None:
         for role in ("billing", "viewer"):
             with self.subTest(role=role):

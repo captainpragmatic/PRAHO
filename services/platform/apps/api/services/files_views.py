@@ -152,8 +152,10 @@ def service_files_api(request: Request, customer: Customer, service_id: int) -> 
     if covered is None:
         return _response({"success": False, "error": "Invalid client addresses"}, status=400)
     details = sftp_customer.file_access_details(account)
-    # Read again after the details: a transfer committed meanwhile must not hand the new owner's networks to this one.
-    if account.service_id != service_id or _account(customer, service_id) is None:
+    # Read again after the details: a transfer committed meanwhile must not hand the new owner's networks to this one,
+    # and an account that left the service meanwhile must not stand in for the one that took it.
+    current = _account(customer, service_id)
+    if current is None or current.pk != account.pk:
         return _not_found()
     if details["access"] != "available":
         # Not eligible now (a move, a hold, no customer SFTP): the reason and the networks, so a removal stays
