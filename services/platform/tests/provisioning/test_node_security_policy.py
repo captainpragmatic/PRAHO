@@ -178,7 +178,7 @@ def node_policy_evidence(*, tenant: bool = True):
     return {
         "schema": 1,
         "identity": "a" * 64,
-        "versions": {"webmin": "2.690", "virtualmin": "8.3.0"},
+        "versions": {"webmin": "2.691", "virtualmin": "8.3.0"},
         "principals": [
             {"name": "root", "access": "allow=127.0.0.1/32;deny=;modules=acl"},
             {"name": "praho-api", "access": "allow=192.0.2.1/32 2001:db8::1/128;deny=;modules=virtual-server"},
@@ -403,8 +403,8 @@ class NodePolicyProofTests(TestCase):
                 )
 
     def test_a_node_on_an_earlier_qualified_webmin_still_verifies(self):
-        # Existing nodes keep the previous Webmin until an operator upgrades it; 2.670 left node policy at 2.680 (#902).
-        for webmin in ("2.690", "2.680"):
+        # Existing nodes keep an earlier Webmin until an operator upgrades it; 2.670 left node policy at 2.680 (#902).
+        for webmin in ("2.691", "2.690", "2.680"):
             with self.subTest(webmin=webmin):
                 evidence = node_policy_evidence()
                 evidence["versions"] = {"webmin": webmin, "virtualmin": "8.3.0"}

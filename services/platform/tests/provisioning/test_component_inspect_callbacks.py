@@ -32,16 +32,17 @@ class NativeCallbackQualificationTests(SimpleTestCase):
             return self.module._callbacks()[1]
 
     def test_current_and_previously_reviewed_webmin_run_the_hashed_callbacks(self):
-        for webmin in ("2.690", "2.680", "2.670"):
+        for webmin in ("2.691", "2.690", "2.680", "2.670"):
             with self.subTest(webmin=webmin):
                 self.assertEqual(self.preparation(webmin), [])
 
     def test_unreviewed_versions_or_changed_callbacks_need_qualification(self):
         for webmin, virtualmin, callback in (
             ("2.700", "8.3.0", "reviewed callback"),
+            ("2.692", "8.3.0", "reviewed callback"),
             ("2.660", "8.3.0", "reviewed callback"),
-            ("2.690", "8.4.0", "reviewed callback"),
-            ("2.690", "8.3.0", "changed callback"),
+            ("2.691", "8.4.0", "reviewed callback"),
+            ("2.691", "8.3.0", "changed callback"),
         ):
             with self.subTest(webmin=webmin, virtualmin=virtualmin, callback=callback):
                 self.assertNotEqual(self.preparation(webmin, virtualmin, callback), [])

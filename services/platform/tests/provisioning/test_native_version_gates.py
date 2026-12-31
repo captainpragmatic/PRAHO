@@ -21,9 +21,9 @@ from apps.provisioning import component_migration_manifest, native_versions
 PLATFORM = Path(settings.BASE_DIR)
 PLAYBOOKS = PLATFORM / "infrastructure/ansible/playbooks"
 REPOSITORY = PLATFORM.parents[1]
-CURRENT = ("2.690", "8.3.0")
-# Node policy accepts the current pair and the one before it; component contracts approved under 2.670 may still finish.
-NODE_POLICY = frozenset({("2.690", "8.3.0"), ("2.680", "8.3.0")})
+CURRENT = ("2.691", "8.3.0")
+# Node policy accepts the current pair and the two before it; component contracts approved under 2.670 may still finish.
+NODE_POLICY = frozenset({("2.691", "8.3.0"), ("2.690", "8.3.0"), ("2.680", "8.3.0")})
 REVIEWED = NODE_POLICY | {("2.670", "8.3.0")}
 
 
@@ -82,12 +82,13 @@ class NativeVersionGateTests(SimpleTestCase):
                 self.assertTrue(_harden_gate_passes(webmin, virtualmin))
         for webmin, virtualmin in (
             ("2.700", "8.3.0"),
+            ("2.692", "8.3.0"),
             ("2.670", "8.3.0"),
             ("2.660", "8.3.0"),
-            ("2.690", "8.4.0"),
-            ("2.6900", "8.3.0"),
-            ("2.690", "8x3x0"),
-            ("2.690", "8.3.01"),
+            ("2.691", "8.4.0"),
+            ("2.6910", "8.3.0"),
+            ("2.691", "8x3x0"),
+            ("2.691", "8.3.01"),
         ):
             with self.subTest(webmin=webmin, virtualmin=virtualmin):
                 self.assertFalse(_harden_gate_passes(webmin, virtualmin))

@@ -18,7 +18,7 @@ def component_manifest():
             "domain": "example.test",
             "owner": "customer",
             "home": "/home/customer",
-            "webmin": "2.690",
+            "webmin": "2.691",
             "virtualmin": "8.3.0",
         },
         "paths": [
@@ -165,7 +165,7 @@ class ComponentManifestTests(SimpleTestCase):
 
     def test_earlier_qualified_webmin_only_finishes_an_approved_contract(self):
         facts = component_manifest()
-        for earlier in ("2.680", "2.670"):
+        for earlier in ("2.690", "2.680", "2.670"):
             facts["source"]["webmin"] = earlier
             with self.subTest(earlier=earlier):
                 with self.assertRaises(ValidationError):

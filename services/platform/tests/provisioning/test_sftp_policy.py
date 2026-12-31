@@ -263,7 +263,7 @@ class FirewallGateTests(SimpleTestCase):
             patch.object(policy, "verify_sftp_node") as node,
         ):
             policy.verify_evidence(
-                {**evidence, "versions": {"webmin": "2.690", "virtualmin": "8.3.0"}, "principals": [], "listeners": []},
+                {**evidence, "versions": {"webmin": "2.691", "virtualmin": "8.3.0"}, "principals": [], "listeners": []},
                 "praho-api",
                 ["192.0.2.1/32"],
                 policy_version=V4,
