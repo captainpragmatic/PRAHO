@@ -7,7 +7,8 @@ GIT_OPTIONAL_LOCKS=0 and print one JSON object. Only commit subjects, file names
 login names with their allowed networks, and firewall networks leave the node, never a diff or a file's contents:
 /etc holds secrets (ADR-0077).
 
-  precheck           whether the node keeps PRAHO history, was hardened, and has every /etc change committed; and
+  precheck           whether the node keeps PRAHO history, was hardened, and has every /etc change committed (but
+                     Virtualmin's own periodic config write, see VIRTUALMIN_PERIODIC); and
                      the access policy its last hardening applied (each Webmin login's allowed networks, and the
                      networks the firewall lets reach Webmin)
   edit <run>         appends one comment line to the web root link guard, a tracked file that hardening owns
@@ -104,6 +105,14 @@ UFW_TUPLE = re.compile(
     re.MULTILINE,
 )
 MAX_WEBMIN_USERS = 64
+# The one uncommitted /etc path the check accepts. Virtualmin 8.3.0 rewrites it every 5 minutes, whatever else runs:
+# collectinfo.pl (webmincron) calls apply_letsencrypt_cert_renewals(), which ends with an unconditional save of
+# last_letsencrypt_mass_renewal (feature-ssl.pl:3540). The dry run and the apt wait take longer than that, so a real
+# node never stays fully committed across them. The file joins the before-commit beside the hand edit, and the verdict
+# judges the guard alone. Every other uncommitted path still stops the check.
+VIRTUALMIN_PERIODIC = frozenset({"webmin/virtual-server/config"})
+# The firewall read after the real run, as the verdict's evidence keeps it: networks and port expressions, no rule text.
+FIREWALL_EVIDENCE = ("firewall_state", "firewall_networks", "public_tcp_ports", "sftp_families")
 
 
 # --- node side ------------------------------------------------------------------------------------------------------
@@ -192,7 +201,9 @@ def blob(revision: str) -> str | None:
 
 def precheck() -> dict[str, Any]:
     lines = journal()
-    status = git("status", "--porcelain", "-z").split(b"\0")
+    # Every untracked file whatever the repository's own status settings, and a rename as its two paths: a rename
+    # record's second path has no status prefix, and could otherwise read as the exempt path.
+    status = git("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames").split(b"\0")
     pending = [printable(entry[3:], MAX_PATH) or "(unlistable)" for entry in status if entry]
     runs = STATE / "runs"
     rules = ufw_tuples()
@@ -547,8 +558,9 @@ def precheck_refusal(answer: dict[str, Any]) -> str | None:  # noqa: PLR0911 -- 
         return "Harden the node first: the check needs a completed virtualmin_harden.yml run"
     if not answer.get("guard_tracked"):
         return f"{GUARD} is not tracked in /etc history"
-    if answer.get("uncommitted"):
-        return "Uncommitted /etc changes would join the hand edit: " + ", ".join(answer["uncommitted"])
+    uncommitted = answer.get("uncommitted", [])
+    if any(name not in VIRTUALMIN_PERIODIC for name in uncommitted):
+        return "Uncommitted /etc changes would join the hand edit: " + ", ".join(uncommitted)
     if answer.get("open_runs"):
         return "A PRAHO run is open on the node: " + ", ".join(answer["open_runs"])
     if not SHA.fullmatch(str(answer.get("head", ""))):
@@ -624,6 +636,21 @@ def verdict(  # noqa: PLR0911 -- one verdict per link of the chain
     if subjects != [before_subject]:
         return result("fail", f"the explainer named {subjects} for the edited file, not the before-step's commit")
     return result("pass", "the before-step recorded the hand edit and the hardening commit reverted it")
+
+
+def with_firewall_after(result: dict[str, Any], values: dict[str, Any], after: dict[str, Any], ssh_port: int) -> dict[str, Any]:
+    """The verdict, with the firewall the real run left beside it: a pass only while that firewall still holds the
+    node's own policy. --check skips the firewall activation, and the activation keeps customer SFTP closed and still
+    succeeds when its helper cannot confirm the SFTP table, so a successful run can leave a v4 node without it. A
+    verdict that is not a pass keeps its own reason."""
+    judged = {**result, "firewall_after": {key: after.get(key) for key in FIREWALL_EVIDENCE}}
+    if result["verdict"] != "pass":
+        return judged
+    state = after.get("firewall_state")
+    refusal = f"the firewall is {state}" if state != "active" else firewall_refusal(values, after, ssh_port)
+    if refusal is None:
+        return judged
+    return {**judged, "verdict": "fail", "reason": "after the hardening run, the firewall no longer holds the node's policy: " + refusal}
 
 
 if __name__ == "__main__":
