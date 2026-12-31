@@ -22,7 +22,8 @@
           {% if service.ends_on %}<span aria-hidden="true">·</span><span data-testid="service-ends-on">{% trans "Ends on" %} {% localised_date service.ends_on "date" %}</span>{% endif %}
         </p>
       </div>
-      <div class="flex flex-wrap gap-2">
+      {# The menu is placed against this row, not its button: on a phone the row spans the card, so the menu opens inside the screen whichever place its button wraps to. From sm the buttons sit at the row's right, so a wrapped Manage keeps its menu under it. #}
+      <div class="relative flex flex-wrap gap-2 sm:justify-end">
         {% if site_link %}
           {% trans "Visit site" as visit_label %}
           {% with site_url="https://"|add:primary_domain.name %}{% button visit_label href=site_url variant="secondary" icon="external-link" new_tab=True css_class="min-h-11" %}{% endwith %}
@@ -32,7 +33,7 @@
           </span>
         {% endif %}
         {% if can_review_plan_change or can_change_plan or can_manage or can_undo_cancellation %}
-        <details class="relative" data-testid="service-manage">
+        <details data-testid="service-manage">
           <summary class="inline-flex min-h-11 cursor-pointer list-none items-center rounded-lg bg-slate-700 px-4 text-sm font-medium text-slate-100 hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-500">
             {% trans "Manage" %} {% icon "chevron-down" size="sm" css_class="ml-2" %}
           </summary>
