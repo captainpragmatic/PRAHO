@@ -228,13 +228,17 @@ class ServicePageTests(SimpleTestCase):
             "bandwidth_as_of": taken.isoformat(),
             "bandwidth_age_hours": 72,
             "bandwidth_state": "stale",
+            "databases_used": 2,  # counted in the same reading as the disk
+            "databases_limit": 5,
         }
         html = self.page(service_payload(), usage={"current_usage": current})
         shown = format_localised_date(taken, get_request_localisation(None), "datetime")
         self.assertNotEqual(shown, format_localised_date(taken, get_request_localisation(None), "time"))
         disk = html[html.index('id="meter-disk"') : html.index('id="meter-bandwidth"')]
         bandwidth = html[html.index('id="meter-bandwidth"') : html.index('id="meter-databases"')]
-        for name, meter in (("disk", disk), ("bandwidth", bandwidth)):
+        databases = html[html.index('id="meter-databases"') :][:1200]
+        self.assertIn("2 of 5 databases", databases)
+        for name, meter in (("disk", disk), ("bandwidth", bandwidth), ("databases", databases)):
             with self.subTest(meter=name):
                 self.assertIn("Stale reading", meter)
                 self.assertIn(f">{shown}</time>", meter)
