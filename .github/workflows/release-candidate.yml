@@ -103,7 +103,8 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.postgres == 'run'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Setup plus the suite's own cap below, so setup never eats into the suite's time.
+    timeout-minutes: 120
     env:
       DB_NAME: postgres
       DB_USER: test
@@ -133,7 +134,9 @@ jobs:
           # The whole Platform suite includes the isolated real Portal response consumer.
           uv sync --group platform --group portal --group dev
 
+      # The nightly's PostgreSQL step runs the same suite with the same cap (nightly.yml).
       - name: Whole platform suite on PostgreSQL
+        timeout-minutes: 90
         run: make test-platform-postgres-full
 
       - name: Stop CI PostgreSQL

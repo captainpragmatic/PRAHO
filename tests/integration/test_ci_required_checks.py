@@ -384,6 +384,17 @@ class TestReleaseCandidate:
             for step in checkouts:
                 assert step["with"]["ref"] == "${{ needs.resolve.outputs.sha }}", job_id
 
+    def test_the_postgres_suite_gets_the_nightlys_time_and_setup_gets_its_own(self) -> None:
+        # The release candidate runs the same whole PostgreSQL suite as the nightly. Its step has the nightly
+        # step's cap, and the job's limit sits above it, so setup never eats into the suite's time: a suite the
+        # nightly passes is never cancelled here.
+        name = "Whole platform suite on PostgreSQL"
+        nightly = next(step for step in load_workflow(WORKFLOWS / "nightly.yml")["jobs"]["nightly"]["steps"] if step.get("name") == name)
+        job = self.jobs["rc-platform-postgres"]
+        suite = next(step for step in job["steps"] if step.get("name") == name)
+        assert suite.get("timeout-minutes") == nightly["timeout-minutes"]
+        assert int(job["timeout-minutes"]) > int(suite["timeout-minutes"])
+
     SCOPE_JOBS: ClassVar[dict[str, str]] = {
         "postgres": "rc-platform-postgres",
         "crowdsec": "rc-crowdsec",
