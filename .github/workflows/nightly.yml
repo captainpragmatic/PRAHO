@@ -233,8 +233,11 @@ jobs:
 
     # The merge queue runs the whole suite on SQLite only; this is where a PostgreSQL-only difference
     # anywhere in the suite shows up before a release candidate does.
+    # 90 minutes: the step took 54 minutes on 2026-12-31 and reached the old 60-minute cap on 2027-01-01 with
+    # tests still progressing. Its longest stretch prints nothing (12 minutes, then 18), at the same point
+    # both nights, and the run carries on after it.
     - name: Whole platform suite on PostgreSQL
-      timeout-minutes: 60
+      timeout-minutes: 90
       env:
         DB_NAME: postgres
         DB_USER: test
