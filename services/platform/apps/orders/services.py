@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, NotSupportedError, models, transaction
+from django.utils import timezone
 from django.utils.translation import gettext as _
 from django_fsm import ConcurrentTransition, TransitionNotAllowed
 
@@ -930,6 +931,9 @@ class OrderService:
             # Per F3: MUST be inside the same transaction, NOT in on_commit callback.
             # Proforma creation is sync DB-only (~20ms). PDF/email is async (on_commit).
             if status_data.new_status == "awaiting_payment" and order.total_cents > 0:
+                from apps.billing.proforma_service import ProformaService  # noqa: PLC0415
+
+                requested_at = timezone.now()
                 # H4 fix: Check for existing valid proforma before creating a new one.
                 # Prevents orphan proformas when retrying failed → awaiting_payment.
                 if (
@@ -946,10 +950,13 @@ class OrderService:
                         order.proforma.number,
                         order.order_number,
                     )
+                    deadline = ProformaService.payment_deadline(order, requested_at)
+                    # A draft's proforma has promised the customer nothing yet. After that, only extend.
+                    if old_status == "draft" or deadline > order.proforma.valid_until:
+                        order.proforma.valid_until = deadline
+                        order.proforma.save(update_fields=["valid_until"])
                 else:
-                    from apps.billing.proforma_service import ProformaService  # noqa: PLC0415
-
-                    proforma_result = ProformaService.create_from_order(order)
+                    proforma_result = ProformaService.create_from_order(order, requested_at=requested_at)
                     if proforma_result.is_err():
                         # H3 fix: Proforma creation failure aborts the transition.
                         # An order awaiting_payment without a proforma has no payment document,

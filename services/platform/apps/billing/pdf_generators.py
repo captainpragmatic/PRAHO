@@ -28,7 +28,7 @@ from apps.billing.tax_evidence import REVERSE_CHARGE_LEGAL_BASIS, recorded_tax_c
 from apps.common.http import mark_download
 from apps.common.localisation import normalize_country_code
 from apps.common.operator import operator_country, operator_is_romanian
-from apps.common.utils import format_document_date
+from apps.common.utils import format_document_date, format_document_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -771,7 +771,7 @@ class RomanianProformaPDFGenerator(RomanianDocumentPDFGenerator):
         self.canvas.drawString(
             2 * cm,
             self.height - 6 * cm,
-            str(gettext("Valid until: {date}")).format(date=format_document_date(self.proforma.valid_until)),
+            str(gettext("Valid until: {date}")).format(date=format_document_datetime(self.proforma.valid_until)),
         )
 
 

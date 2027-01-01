@@ -117,6 +117,13 @@ flowchart LR
 
 Both payment methods converge at `ProformaPaymentService.record_payment_and_convert()` — a single idempotent method that validates payment, creates the invoice, and emits `proforma_payment_received` via `on_commit`.
 
+**Payment deadline:** an unpaid order is cancelled when its proforma expires, and never before. When the proforma is issued, its validity is the shorter of `billing.proforma_validity_days` and the payment method's window. The window opens when the order last became `awaiting_payment`, so a late submission or a retry gets all of it:
+- card, PayPal, crypto and wallet: `orders.card_timeout_hours` (24 hours by default);
+- bank transfer: `orders.bank_transfer_timeout_hours` (72 hours by default);
+- any other method, or none: no shorter window.
+
+A retry that reuses a proforma extends it if needed, and never shortens it. A card payment must start before the deadline, but is applied even if it settles later. A later change of payment method doesn't move the deadline. The windows apply directly only to an order that has no proforma.
+
 **Stripe (card):**
 1. Checkout → `create_payment_intent_direct()` creates a Stripe PaymentIntent and a `Payment` record linked to the proforma
 2. Stripe processes the card

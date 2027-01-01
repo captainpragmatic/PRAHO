@@ -57,11 +57,11 @@
   </div>
   {% elif proforma.is_expired %}
     {% trans "Proforma Expired" as alert_title %}
-    {% blocktrans with date=proforma.valid_until|romanian_date asvar alert_msg %}This proforma expired on {{ date }}. It can no longer be processed.{% endblocktrans %}
+    {% blocktrans with date=proforma.valid_until|romanian_date:"datetime" asvar alert_msg %}This proforma expired on {{ date }}. It can no longer be processed.{% endblocktrans %}
     {% alert alert_msg|force_escape variant="danger" title=alert_title|force_escape css_class="mb-6" %}
   {% else %}
     {% trans "Proforma Valid" as alert_title %}
-    {% blocktrans with date=proforma.valid_until|romanian_date asvar alert_msg %}Valid until {{ date }}. Please contact us to proceed with this quote.{% endblocktrans %}
+    {% blocktrans with date=proforma.valid_until|romanian_date:"datetime" asvar alert_msg %}Valid until {{ date }}. Please contact us to proceed with this quote.{% endblocktrans %}
     {% alert alert_msg|force_escape variant="success" title=alert_title|force_escape css_class="mb-6" %}
   {% endif %}
 
@@ -273,9 +273,9 @@
             <div class="flex justify-between">
               <span>{% trans 'Valid until:' %}</span>
               {% if proforma.is_expired %}
-                {% badge proforma.valid_until|romanian_date variant="danger" %}
+                {% badge proforma.valid_until|romanian_date:"datetime" variant="danger" %}
               {% else %}
-                <span class="text-white">{{ proforma.valid_until|romanian_date }}</span>
+                <span class="text-white">{{ proforma.valid_until|romanian_date:"datetime" }}</span>
               {% endif %}
             </div>
           </div>

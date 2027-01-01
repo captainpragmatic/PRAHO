@@ -26,7 +26,7 @@ from apps.billing.proforma_models import ProformaInvoice
 from apps.billing.proforma_service import ProformaService, send_proforma_email
 from apps.billing.services import ProformaConversionService
 from apps.common.types import Err, Result
-from apps.common.utils import format_document_date
+from apps.common.utils import format_document_datetime
 from apps.customers.models import Customer
 from apps.notifications.attachments import resolve_attachments
 from apps.notifications.services import EmailResult
@@ -72,7 +72,7 @@ def make_timeout_payment_case(customer: Customer, currency: Currency) -> tuple[O
         currency=currency,
         number="PRO-TIMEOUT-RACE",
         total_cents=12100,
-        valid_until=timezone.now() + timedelta(days=1),
+        valid_until=timezone.now() - timedelta(hours=1),  # the sweep's deadline (#916)
     )
     invoice = Invoice.objects.create(customer=customer, currency=currency, number="TIMEOUT-RACE", total_cents=12100)
     force_status(invoice, "issued")
@@ -506,7 +506,7 @@ class OrderGatewayCommitBoundaryTests(TransactionTestCase):
         self.assertEqual(recovered["results"]["confirmed_orders"], 1)
 
 
-class BankTransferDeadlineTests(TestCase):
+class OrderPaymentDeadlineTests(TestCase):
     def setUp(self) -> None:
         self.customer, self.currency = prepare_case(self)
 
@@ -523,13 +523,18 @@ class BankTransferDeadlineTests(TestCase):
         self.assertTrue(result.is_ok(), str(result))
         return order, cast(ProformaInvoice, result.unwrap())
 
-    def test_bank_transfer_uses_earlier_limit_without_capping_other_methods(self) -> None:
+    def test_known_methods_use_their_earlier_limit_without_capping_other_methods(self) -> None:
         now = timezone.now()
         self.set_value("orders.bank_transfer_timeout_hours", 72)
+        self.set_value("orders.card_timeout_hours", 36)
         for days, method, hours in (
             (30, "bank_transfer", 71),
             (1, "bank_transfer", 24),
-            (30, "card", 720),
+            (30, "card", 35),
+            (1, "card", 24),
+            (30, "paypal", 35),
+            (30, "crypto", 35),
+            (30, "wallet", 35),
             (30, "manual", 720),
             (30, "sepa_debit", 720),
             (30, "", 720),
@@ -538,20 +543,21 @@ class BankTransferDeadlineTests(TestCase):
                 self.set_value("billing.proforma_validity_days", days)
                 order, proforma = self.create_proforma(method, now)
                 self.assertEqual(proforma.valid_until, now + timedelta(hours=hours))
-                if method == "bank_transfer":
-                    self.assertEqual(_order_timeout_deadline(order), (proforma.valid_until, "proforma_valid_until"))
-                elif method == "card":
-                    self.assertEqual(
-                        _order_timeout_deadline(order), (order.created_at + timedelta(hours=24), "card_timeout")
-                    )
+                self.assertEqual(_order_timeout_deadline(order), (proforma.valid_until, "proforma_valid_until"))
 
-    def test_displayed_and_emailed_validity_equals_effective_bank_deadline(self) -> None:
-        now = timezone.now()
+    def test_displayed_and_emailed_validity_equals_effective_deadline(self) -> None:
         self.set_value("orders.bank_transfer_timeout_hours", 72)
+        self.set_value("orders.card_timeout_hours", 24)
         self.set_value("billing.proforma_validity_days", 30)
-        order, proforma = self.create_proforma("bank_transfer", now)
-        deadline = order.created_at + timedelta(hours=72)
-        expected_date = format_document_date(deadline)
+        for method, hours in (("bank_transfer", 72), ("card", 24)):
+            with self.subTest(method=method):
+                self.assert_customer_sees_the_deadline(method, hours)
+
+    def assert_customer_sees_the_deadline(self, method: str, hours: int) -> None:
+        order, proforma = self.create_proforma(method, timezone.now())
+        deadline = order.created_at + timedelta(hours=hours)
+        # A window counted in hours ends mid-day, so the document names the time too.
+        expected_date = format_document_datetime(deadline)
         request = RequestFactory().get("/billing/proformas/")
         request.user = AnonymousUser()
         with override("en"):
