@@ -99,10 +99,9 @@ def note_erasure_write(instance: Model) -> None:
 
 def is_anonymized_placeholder(address: str) -> bool:
     """Whether one recipient entry is the address erasure writes, in any of the shapes an address is written in."""
-    from email.utils import parseaddr  # noqa: PLC0415 -- only this check parses addresses
+    from apps.notifications.models import normalize_recipient  # noqa: PLC0415  # Cross-app (ADR-0007)
 
-    _name, bare = parseaddr(address or "")
-    return bool(_ANONYMIZED_EMAIL.match((bare or address or "").strip().lower()))
+    return bool(_ANONYMIZED_EMAIL.match(normalize_recipient(address or "") or (address or "").strip().lower()))
 
 
 def _keep(value: Any) -> str | None:

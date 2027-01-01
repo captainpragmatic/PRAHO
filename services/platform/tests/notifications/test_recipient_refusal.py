@@ -23,6 +23,7 @@ from apps.notifications.services import EmailService
 ERASED = "erased.person@example.ro"
 LIVE = "live.person@example.ro"
 PLACEHOLDER = "anonymized_0a1b2c3d@example.com"
+QUOTED_PLACEHOLDER = '"anonymized_0a1b2c3d"@example.com'
 
 
 class RecipientRefusalTests(TestCase):
@@ -88,6 +89,22 @@ class RecipientRefusalTests(TestCase):
                 self.assertFalse(EmailLog.objects.exists())
         self.assertTrue(self.send(cc=["", PLACEHOLDER, f"{LIVE}, other@example.ro"]).success)
         self.assertEqual(self.stored_envelope()["cc"], [])
+
+    def test_a_quoted_form_of_an_erased_address_or_the_placeholder_is_refused(self) -> None:
+        self.assertTrue(is_anonymized_placeholder(QUOTED_PLACEHOLDER))
+        for to in (['"erased.person"@example.ro'], [QUOTED_PLACEHOLDER]):
+            with self.subTest(to=to):
+                self.assertFalse(self.send(to=to).success)
+                self.assertFalse(EmailLog.objects.exists())
+        self.assertTrue(self.send(bcc=['"erased.person"@example.ro']).success)
+        self.assertEqual(self.stored_envelope()["bcc"], [])
+
+    def test_a_copy_the_worker_could_not_send_is_dropped_and_the_message_can_be_rebuilt(self) -> None:
+        for bad in ("invalid@-", "a@b", "copy@example.ro, <>"):
+            with self.subTest(bad=bad):
+                EmailLog.objects.all().delete()
+                self.assertTrue(self.send(cc=[bad, "copy@example.ro"]).success)
+                self.assertEqual(self.stored_envelope()["cc"], ["copy@example.ro"])  # the envelope reads back
 
     def test_the_placeholder_erasure_writes_is_the_one_refused(self) -> None:
         written = GDPRDeletionService.ANONYMIZATION_MAP["email"]()

@@ -126,6 +126,15 @@ class AddressShapeTests(TestCase):
                 self.assertEqual(normalize_recipient(shape), ADDRESS)
                 self.assertEqual(suppression_hash(shape), suppression_hash(ADDRESS))
 
+    def test_a_quoted_local_part_is_the_address_the_backend_sends_to(self) -> None:
+        # The SMTP backend sends `"erased.person"@example.ro` as erased.person@example.ro: one address, one key.
+        for shape in ('"erased.person"@example.ro', 'Person <"Erased.Person"@Example.ro>'):
+            with self.subTest(shape=shape):
+                self.assertEqual(normalize_recipient(shape), ADDRESS)
+        self.assertEqual(normalize_recipient('"a\\"b"@example.ro'), '"a\\"b"@example.ro')  # still needs its quotes
+        EmailSuppression.suppress('"erased.person"@example.ro', EmailSuppression.ERASED)
+        self.assertTrue(EmailSuppression.erased_among([ADDRESS]))
+
     def test_a_non_ascii_domain_and_its_idna_form_are_one_address(self) -> None:
         self.assertEqual(normalize_recipient("Ana@Ţară.ro"), "ana@xn--ar-kla59a.ro")
         self.assertEqual(normalize_recipient("ana@xn--ar-kla59a.ro"), "ana@xn--ar-kla59a.ro")
@@ -151,6 +160,7 @@ class AddressShapeTests(TestCase):
             "Name erased.person@example.ro",
             f"{ADDRESS}, other@example.ro",
             "@x.ro",
+            f"{ADDRESS}, <>",
         ):
             with self.subTest(entry=entry):
                 self.assertEqual(normalize_recipient(entry), "")

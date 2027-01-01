@@ -24,12 +24,14 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from email.utils import parseaddr
 from typing import TYPE_CHECKING, Any, cast
 
 from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import EmailMessage, EmailMultiAlternatives
+from django.core.validators import validate_email
 from django.db import Error, transaction
 from django.template import Context, Template
 from django.utils import timezone
@@ -187,6 +189,15 @@ def render_template_safely(template_content: str, context: dict[str, Any], *, au
 # ===============================================================================
 
 
+def _sendable(entry: str) -> bool:
+    """Whether the worker's envelope check accepts this entry: a stored message it refuses is never sent."""
+    try:
+        validate_email(parseaddr(entry)[1])
+    except DjangoValidationError:
+        return False
+    return True
+
+
 class EmailSuppressionService:
     """
     Manage email suppression list for bounced/complained addresses.
@@ -264,7 +275,7 @@ class EmailSuppressionService:
 
         kept = []
         for entry in addresses:
-            if not normalize_recipient(entry) or is_anonymized_placeholder(entry):
+            if not normalize_recipient(entry) or is_anonymized_placeholder(entry) or not _sendable(entry):
                 logger.info("⚠️ [Email] Skipping a recipient that is not one real mailbox")
             elif cls.is_suppressed(entry, essential=essential):
                 logger.info(f"Skipping suppressed email: {entry[:3]}***")

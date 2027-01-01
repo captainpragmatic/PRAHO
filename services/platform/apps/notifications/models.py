@@ -161,6 +161,11 @@ def validate_email_subject(subject: str) -> None:
         raise ValidationError(_("Subject contains dangerous content"))
 
 
+# RFC 5322 dot-atom local part, and a quoted pair inside a quoted string.
+_DOT_ATOM = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$")
+_QUOTED_PAIR = re.compile(r"\\(.)")
+
+
 def normalize_recipient(address: str) -> str:
     """The comparable form of one recipient entry, or "" when it is not exactly one mailbox.
 
@@ -170,11 +175,19 @@ def normalize_recipient(address: str) -> str:
     """
     if not isinstance(address, str):
         return ""
-    mailboxes = [bare.strip() for _name, bare in getaddresses([address]) if bare.strip()]
-    if len(mailboxes) != 1 or any(space.isspace() for space in mailboxes[0]):
+    parsed = getaddresses([address])
+    mailbox = parsed[0][1].strip() if len(parsed) == 1 else ""
+    if not mailbox or any(space.isspace() for space in mailbox):
         return ""
-    local, at, domain = mailboxes[0].rpartition("@")
-    if not at or not local or not domain or "@" in local:
+    local, at, domain = mailbox.rpartition("@")
+    if not at or not local or not domain:
+        return ""
+    if len(local) > 1 and local.startswith('"') and local.endswith('"'):
+        # A quoted local part that needs no quotes is sent without them: "a.b"@x is a.b@x.
+        unquoted = _QUOTED_PAIR.sub(r"\1", local[1:-1])
+        if _DOT_ATOM.match(unquoted):
+            local = unquoted
+    elif "@" in local:
         return ""
     try:
         domain = punycode(domain)
