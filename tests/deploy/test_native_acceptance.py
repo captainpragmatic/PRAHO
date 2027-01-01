@@ -507,7 +507,13 @@ def test_address_check_origins_return_only_the_peer_and_reject_forwarding(lab: N
     for family in (4, 6):
         host = f"v{family}.native.test"
         if lab.environment == "staging":
-            assert lab.http(lab.outsider, host, "/", family=family) == (403, "Access denied")
+            # An outsider stays refused whatever address it claims, and on any path or method.
+            claimed = lab.addresses[lab.controller][family == 6]
+            for headers in ((), ("X-Forwarded-For: " + claimed,), ("X-Real-IP: " + claimed,), ("X-Real-IP: ::1",)):
+                assert lab.http(lab.outsider, host, "/", family=family, headers=headers) == (403, "Access denied")
+            assert lab.http(lab.outsider, host, "/elsewhere", family=family) == (403, "Access denied")
+            assert lab.execute(lab.outsider, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
+                               "-X", "POST", "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{host}/").stdout == "403"
         assert lab.http(actor, host, "/", family=family) == (200, lab.addresses[actor][family == 6])
         assert lab.http(actor, host, "/elsewhere", family=family)[0] == 404
         for header in ("X-Forwarded-For: 127.0.0.1", "Forwarded: for=127.0.0.1", "X-Real-IP: ::1", "X-Forwarded-Proto: https"):
