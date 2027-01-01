@@ -29,7 +29,7 @@ class NodeSecurityReviewTests(TestCase):
         self.evidence = {
             "schema": 1,
             "identity": connection_identity(self.server),
-            "versions": {"webmin": "2.690", "virtualmin": "8.3.0"},
+            "versions": {"webmin": "2.691", "virtualmin": "8.3.0"},
             "listeners": ["tcp 0.0.0.0:25", "udp 0.0.0.0:53"],
             "principals": [{"name": "root", "access": "unrestricted"}],
             "services": ["postfix", "bind9"],
