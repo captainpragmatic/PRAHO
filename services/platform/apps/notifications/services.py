@@ -719,6 +719,16 @@ class EmailService:
         email_log = cls._create_email_log(message, provider=provider, status="sending")
         reserved = False
         try:
+            from apps.notifications.delivery import (  # noqa: PLC0415  # Circular
+                ERASED_REFUSAL,
+                record_success,
+                refuse_erased_dispatch,
+                renew_claim,
+            )
+
+            # First, as the worker does: a block that landed after the entry check (#934).
+            if refuse_erased_dispatch(str(email_log.id), email_log.claim_token):
+                raise RuntimeError(ERASED_REFUSAL)
             msg = compose_message(message, [part.as_tuple() for part in message.attachments])
             # Reserve before delivery so a failed store or exhausted budget
             # cannot send an uncounted email.
@@ -727,8 +737,6 @@ class EmailService:
             maximum = getattr(settings, "EMAIL_RATE_LIMIT", {}).get("MAX_PER_MINUTE", 50)
             if count > maximum:
                 raise DjangoValidationError(_("Rate limit exceeded"))
-            from apps.notifications.delivery import record_success, renew_claim  # noqa: PLC0415  # Circular
-
             if not renew_claim(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Claim lost before sending")
             from apps.infrastructure.node_maintenance_delivery import (  # noqa: PLC0415  # Deferred feature policy.
@@ -755,6 +763,9 @@ class EmailService:
 
             if not server_key_dispatch_allowed(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Move notice delivery is no longer permitted")
+            # Once more at the provider boundary; the reservation is given back below.
+            if refuse_erased_dispatch(str(email_log.id), email_log.claim_token):
+                raise RuntimeError(ERASED_REFUSAL)
             msg.send(fail_silently=False)
             reserved = False
 

@@ -31,6 +31,7 @@ from apps.common.cui_validator import is_romanian_cui
 from apps.common.localisation import normalize_country_code
 from apps.common.request_ip import get_safe_client_ip
 from apps.common.types import EmailAddress, Err, Ok, Result
+from apps.notifications import delivery as email_delivery
 from apps.settings.services import SettingsService
 from apps.tickets.models import Ticket  # Import for GDPR data export
 
@@ -1839,9 +1840,10 @@ class GDPRDeletionService:
             emails.add(user.email.lower())
         return emails, left_for_staff
 
-    ERASED_EMAIL_ADDRESS = "erased@erased.invalid"
-    ERASED_EMAIL_SUBJECT = "[erased]"
-    ERASED_ATTACHMENT_NAME = "erased"
+    # What a scrubbed stored message keeps (the scrub itself lives with the delivery code).
+    ERASED_EMAIL_ADDRESS = email_delivery.ERASED_EMAIL_ADDRESS
+    ERASED_EMAIL_SUBJECT = email_delivery.ERASED_EMAIL_SUBJECT
+    ERASED_ATTACHMENT_NAME = email_delivery.ERASED_ATTACHMENT_NAME
 
     @classmethod
     def _erase_emails(cls, subject: ErasureSubject) -> None:
@@ -1859,12 +1861,14 @@ class GDPRDeletionService:
         went to: the customer's contact may have changed since, and the addresses are read as they are now.
         One addressed to another member of that customer is that member's, and is left alone.
         """
+        from apps.notifications.delivery import (  # noqa: PLC0415  # Deferred: import cycle
+            emails_naming,
+            scrub_erased_emails,
+        )
         from apps.notifications.models import (  # noqa: PLC0415  # Deferred: import cycle
-            EmailAttachment,
             EmailLog,
             PendingDeliveryEvent,
             recipient_digest,
-            recipient_digest_term,
         )
         from apps.users.models import CustomerMembership  # noqa: PLC0415  # Deferred: import cycle
 
@@ -1874,12 +1878,7 @@ class GDPRDeletionService:
         own_customers = set(cls._solely_owned_individuals(person)) if person is not None else set()
         if not emails and not own_customers:
             return
-        found: set[Any] = set()
-        if emails:
-            names = Q()
-            for email in emails:
-                names |= Q(recipient_hashes__contains=recipient_digest_term(email)) | Q(to_addr__iexact=email)
-            found.update(EmailLog.objects.filter(names).values_list("pk", flat=True))
+        found: set[Any] = set(emails_naming(emails))
         if own_customers:
             # A message for one of these customers is the person's unless its recipient is another member of
             # that same customer, compared as the recipient digests normalise addresses (a display name, case).
@@ -1896,36 +1895,12 @@ class GDPRDeletionService:
             ):
                 if recipient_digest(to_addr or "") not in members.get(customer_id, set()):
                     found.add(pk)
-        ids = sorted(found)
-        # Locked in pk order, as a worker locks one row at a time: its claim and record writes then wait.
-        locked = list(
-            EmailLog.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", "status")
-        )
-        undelivered = [pk for pk, status in locked if status in ("queued", "sending", "failed")]
-        EmailLog.objects.filter(pk__in=undelivered).update(
-            status="failed",
-            claim_token=None,
-            lease_until=None,
-            next_attempt_at=None,
-            provider_response={"erased": True, "permanent_failure": True, "error": "Recipient erased (GDPR)"},
-        )
-        EmailLog.objects.filter(pk__in=ids).exclude(pk__in=undelivered).update(provider_response={"erased": True})
-        EmailLog.objects.filter(pk__in=ids).update(
-            to_addr=cls.ERASED_EMAIL_ADDRESS,
-            reply_to="",
-            subject=cls.ERASED_EMAIL_SUBJECT,
-            body_text="",
-            body_html="",
-            envelope=None,
-            recipient_hashes=None,
-            meta={"erased": True},
-        )
-        EmailAttachment.objects.filter(email_log_id__in=ids).update(filename=cls.ERASED_ATTACHMENT_NAME)
+        scrubbed, cancelled = scrub_erased_emails(found)
         buffered, _ = PendingDeliveryEvent.objects.filter(
             recipient_hash__in=[recipient_digest(email) for email in emails]
         ).delete()
         logger.info(
-            f"🔒 [GDPR Deletion] Scrubbed {len(ids)} stored emails ({len(undelivered)} cancelled), "
+            f"🔒 [GDPR Deletion] Scrubbed {scrubbed} stored emails ({cancelled} cancelled), "
             f"{buffered} buffered callbacks deleted"
         )
 

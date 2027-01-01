@@ -22,6 +22,7 @@ from django.utils import timezone
 from apps.common.encryption import DecryptionError, KeyringDecryptionError
 from apps.notifications.delivery import (
     CLAIM_LEASE,
+    ERASED_REFUSAL,
     UNLEASED_SENDING_GRACE,
     InvalidRetryMetadataError,
     block_for_operator,
@@ -31,6 +32,7 @@ from apps.notifications.delivery import (
     mark_permanent,
     record_failure,
     record_success,
+    refuse_erased_dispatch,
     renew_claim,
     retry_delay,
     retry_index,
@@ -106,6 +108,11 @@ def send_email_task(email_log_id: str, *legacy_args: object, **legacy_kwargs: ob
         }
 
 
+def _erased_refusal() -> dict[str, Any]:
+    """A message naming an erased person is never sent, and never retried (#934)."""
+    return {"success": False, "error": ERASED_REFUSAL, "retry_scheduled": False}
+
+
 def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] | None:  # noqa: PLR0911 -- one per final policy
     """Keep token renewal and maintenance policy immediately before the provider boundary."""
     if not renew_claim(email_log_id, token):
@@ -140,6 +147,9 @@ def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] |
 
     if not server_key_dispatch_allowed(email_log_id, token):
         return {"success": False, "error": "Move notice delivery is no longer permitted", "retry_scheduled": False}
+    # Last, at the provider boundary: a block that landed while the message was made again (#934).
+    if refuse_erased_dispatch(email_log_id, token):
+        return _erased_refusal()
     return None
 
 
@@ -150,8 +160,9 @@ def _rebuild(
 ) -> tuple[Any, dict[str, Any] | None]:
     """The stored message and its provider message, or the refusal to return when it can never be sent.
 
-    Attachments are made again from their sources and checked against the first send. A source that fails
-    for now raises (retried); a changed document, or a body or envelope no key can decrypt, is permanent.
+    A message naming an erased person is refused first, before anything else can fail it for another reason
+    (#934). Attachments are made again from their sources and checked against the first send. A source that
+    fails for now raises (retried); a changed document, or a body or envelope no key can decrypt, is permanent.
     """
     from apps.notifications.attachments import (  # noqa: PLC0415  # Deferred: attachment sources import billing
         AttachmentRefusedError,
@@ -160,6 +171,8 @@ def _rebuild(
     from apps.notifications.services import compose_message, stored_message  # noqa: PLC0415  # Circular
 
     email_log_id = str(email_log.pk)
+    if refuse_erased_dispatch(email_log_id, token):
+        return None, _erased_refusal()
     try:
         attachments = regenerate_attachments(email_log) if legacy_attachments is None else legacy_attachments
     except AttachmentRefusedError as refused:
