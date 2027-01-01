@@ -501,19 +501,30 @@ def test_public_provider_callbacks_and_unsubscribe_reach_application_verificatio
 
 
 def test_address_check_origins_return_only_the_peer_and_reject_forwarding(lab: NativeLab) -> None:
+    # On staging these origins are operator-only, like its Portal (#787): an outsider is refused there, and the
+    # allowlisted controller is the peer whose address comes back.
+    actor = lab.outsider if lab.environment == "prod" else lab.controller
     for family in (4, 6):
         host = f"v{family}.native.test"
-        assert lab.http(lab.outsider, host, "/", family=family) == (200, lab.addresses[lab.outsider][family == 6])
-        assert lab.http(lab.outsider, host, "/elsewhere", family=family)[0] == 404
+        if lab.environment == "staging":
+            # An outsider stays refused whatever address it claims, and on any path or method.
+            claimed = lab.addresses[lab.controller][family == 6]
+            for headers in ((), ("X-Forwarded-For: " + claimed,), ("X-Real-IP: " + claimed,), ("X-Real-IP: ::1",)):
+                assert lab.http(lab.outsider, host, "/", family=family, headers=headers) == (403, "Access denied")
+            assert lab.http(lab.outsider, host, "/elsewhere", family=family) == (403, "Access denied")
+            assert lab.execute(lab.outsider, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
+                               "-X", "POST", "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{host}/").stdout == "403"
+        assert lab.http(actor, host, "/", family=family) == (200, lab.addresses[actor][family == 6])
+        assert lab.http(actor, host, "/elsewhere", family=family)[0] == 404
         for header in ("X-Forwarded-For: 127.0.0.1", "Forwarded: for=127.0.0.1", "X-Real-IP: ::1", "X-Forwarded-Proto: https"):
-            assert lab.http(lab.outsider, host, "/", family=family, headers=(header,))[0] == 400
-        headers = lab.execute(lab.outsider, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
+            assert lab.http(actor, host, "/", family=family, headers=(header,))[0] == 400
+        headers = lab.execute(actor, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
                               "--dump-header", "-", "--output", "/dev/null", "-H", "Origin: https://untrusted.example.test",
                               f"https://{host}/").stdout.lower()
         assert "content-type: text/plain; charset=utf-8" in headers and "cache-control: no-store" in headers
         assert "access-control-allow-origin: https://portal.native.test" in headers
         assert "set-cookie:" not in headers
-        assert lab.execute(lab.outsider, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
+        assert lab.execute(actor, "curl", f"-{family}", "--silent", "--show-error", "--noproxy", "*",
                            "-X", "POST", "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{host}/").stdout == "404"
 
 
