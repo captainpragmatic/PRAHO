@@ -41,7 +41,10 @@ REMOVED = "[removed]"
 _NETWORK_KEYS = frozenset({"ip_address", "user_agent", "user_agent_info", "client_ip"})
 # Values erasure itself writes, and empty ones: matching them would touch other people's rows.
 _PLACEHOLDERS = frozenset({"anonymized", "user", "anonymized user", "+40700000000", "0.0.0.0"})  # nosec B104 - the placeholder erasure writes into ip columns, not a bind address
-_ANONYMIZED_EMAIL = re.compile(r"^anonymized_[0-9a-f]+@example\.com$")
+# The address erasure writes in place of a person's email: never a real mailbox, so never a recipient.
+ANONYMIZED_EMAIL_PREFIX = "anonymized_"
+ANONYMIZED_EMAIL_DOMAIN = "example.com"
+_ANONYMIZED_EMAIL = re.compile(rf"^{ANONYMIZED_EMAIL_PREFIX}[0-9a-f]+@{re.escape(ANONYMIZED_EMAIL_DOMAIN)}$")
 # Shorter values (initials, empty names) would match unrelated text.
 _MIN_IDENTIFIER_LENGTH = 3
 # Where an audit row can name the person.
@@ -92,6 +95,14 @@ def note_erasure_write(instance: Model) -> None:
         writes.audit_event_ids.append(instance.pk)
     else:
         writes.compliance_log_ids.append(instance.pk)
+
+
+def is_anonymized_placeholder(address: str) -> bool:
+    """Whether one recipient entry is the address erasure writes, in any of the shapes an address is written in."""
+    from email.utils import parseaddr  # noqa: PLC0415 -- only this check parses addresses
+
+    _name, bare = parseaddr(address or "")
+    return bool(_ANONYMIZED_EMAIL.match((bare or address or "").strip().lower()))
 
 
 def _keep(value: Any) -> str | None:

@@ -17,7 +17,6 @@ Features:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import html
 import json
 import logging
@@ -49,6 +48,8 @@ from apps.notifications.models import (
     EmailSuppression,
     EmailTemplate,
     PendingDeliveryEvent,
+    normalize_recipient,
+    suppression_hash,
     validate_email_subject,
     validate_template_content,
 )
@@ -207,7 +208,7 @@ class EmailSuppressionService:
         """
         if essential:
             return EmailSuppression.is_suppressed(email, essential=True)
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
         cache_key = f"{SUPPRESSION_CACHE_PREFIX}{email_hash}"
 
         # Check cache first
@@ -240,7 +241,7 @@ class EmailSuppressionService:
         )
 
         # Update cache
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
         cache_key = f"{SUPPRESSION_CACHE_PREFIX}{email_hash}"
         cache.set(cache_key, True, timeout=cls.CACHE_TIMEOUT)
 
@@ -253,9 +254,31 @@ class EmailSuppressionService:
         )
 
     @classmethod
+    def deliverable(cls, addresses: list[str] | tuple[str, ...], *, essential: bool = False) -> list[str]:
+        """The entries of one recipient list (To, CC or BCC) that may receive a message, in order (#934).
+
+        An entry is dropped when it is empty, the address erasure writes, not exactly one mailbox, or suppressed.
+        An erased person's address is a live block, so essential mail drops it too.
+        """
+        from apps.audit.person_events import is_anonymized_placeholder  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+        kept = []
+        for entry in addresses:
+            if not normalize_recipient(entry) or is_anonymized_placeholder(entry):
+                logger.info("⚠️ [Email] Skipping a recipient that is not one real mailbox")
+            elif cls.is_suppressed(entry, essential=essential):
+                logger.info(f"Skipping suppressed email: {entry[:3]}***")
+            else:
+                kept.append(entry)
+        return kept
+
+    @classmethod
     def unsuppress_email(cls, email: str) -> bool:
-        """Lift an address's delivery block; a marketing opt-out stays, as only the person can withdraw it."""
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        """Lift an address's delivery block; a marketing opt-out stays, as only the person can withdraw it.
+
+        An erased person's block is not lifted here (EmailSuppression.lift_block).
+        """
+        email_hash = suppression_hash(email)
 
         lifted, _row = EmailSuppression.lift_block(email_hash)
 
@@ -613,13 +636,10 @@ class EmailService:
         # Normalize recipients
         recipients = [to] if isinstance(to, str) else to
 
-        # Check for suppressed addresses
-        active_recipients = []
-        for recipient in recipients:
-            if EmailSuppressionService.is_suppressed(recipient, essential=essential):
-                logger.info(f"Skipping suppressed email: {recipient[:3]}***")
-            else:
-                active_recipients.append(recipient)
+        # Every list is checked before anything is stored: CC and BCC obey the same blocks as To (#934).
+        active_recipients = EmailSuppressionService.deliverable(recipients, essential=essential)
+        cc = EmailSuppressionService.deliverable(cc or [], essential=essential)
+        bcc = EmailSuppressionService.deliverable(bcc or [], essential=essential)
 
         if not active_recipients:
             return EmailResult(
@@ -945,6 +965,10 @@ class EmailService:
                 success=False,
                 error=f"Template is inactive: {template_key}",
             )
+
+        # Before the unsubscribe token: a refused recipient leaves nothing behind that names the address (#934).
+        if not EmailSuppressionService.deliverable([recipient], essential=essential):
+            return EmailResult(success=False, error="All recipients are suppressed")
 
         try:
             # Sanitize and validate context

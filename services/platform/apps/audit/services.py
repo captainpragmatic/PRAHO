@@ -49,6 +49,8 @@ from .models import (
     audit_mutation_allowed,
 )
 from .person_events import (
+    ANONYMIZED_EMAIL_DOMAIN,
+    ANONYMIZED_EMAIL_PREFIX,
     ErasureSubject,
     ErasureWrites,
     capture_subject,
@@ -1434,7 +1436,7 @@ class GDPRDeletionService:
     """
 
     ANONYMIZATION_MAP: ClassVar[dict[str, Any]] = {
-        "email": lambda: f"anonymized_{uuid.uuid4().hex[:8]}@example.com",
+        "email": lambda: f"{ANONYMIZED_EMAIL_PREFIX}{uuid.uuid4().hex[:8]}@{ANONYMIZED_EMAIL_DOMAIN}",
         "first_name": lambda: "Anonymized",
         "last_name": lambda: "User",
         "phone": lambda: "+40700000000",

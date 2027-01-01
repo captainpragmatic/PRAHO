@@ -13,6 +13,7 @@ from django.core.management import call_command
 from django.db import close_old_connections, connection, connections
 from django.test import TransactionTestCase, override_settings
 
+from apps.audit.person_events import is_anonymized_placeholder
 from apps.audit.services import GDPRDeletionService
 from apps.billing.models import Currency, Invoice, InvoiceSequence, ProformaInvoice, ProformaLine
 from apps.billing.services import ProformaConversionService
@@ -73,12 +74,10 @@ class InvoiceEmailErasureTests(TransactionTestCase):
         self.assertNotEqual(self.proforma.bill_to_name, self.name)
         invoice = Invoice.objects.get(converted_from_proforma=self.proforma)
         self.assertEqual(invoice.bill_to_name, self.proforma.bill_to_name)
-        message = EmailLog.objects.get(template_key="invoice_created", to_addr=invoice.bill_to_email)
-        outgoing = stored_message(message)
-        self.assertEqual(outgoing.to, [self.proforma.bill_to_email])
-        self.assertIsNone(message.customer_id, "Do not change the existing logging association")
-        self.assertNotIn(self.name, outgoing.body_html or "")
-        self.assertIn(invoice.bill_to_name, outgoing.body_html or "")
+        # The surviving snapshot's address is the placeholder erasure writes: no message is stored for it (#934).
+        self.assertTrue(is_anonymized_placeholder(invoice.bill_to_email), invoice.bill_to_email)
+        self.assertFalse(EmailLog.objects.filter(template_key="invoice_created").exists())
+        self.assertFalse(EmailLog.objects.filter(to_addr__iexact=self.user.email).exists())
 
     def test_erasure_before_conversion_uses_the_anonymized_snapshot(self) -> None:
         self._erase()
