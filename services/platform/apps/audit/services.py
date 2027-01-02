@@ -59,6 +59,7 @@ from .person_events import (
     erasure_in_progress,
     events_about,
     events_concerning,
+    is_anonymized_placeholder,
     proofs_concerning,
     remove_compliance_identity,
     remove_identity,
@@ -1424,6 +1425,23 @@ class GDPRExportService:
         return count
 
 
+def _contact_candidates(address: str) -> Q:
+    """Customers whose contact email may be `address`: a superset, compared again, normalised, by the caller.
+
+    The local part and the domain are matched separately, case ignored, so a display name, padding, quotes
+    or a non-ASCII domain written in its Unicode form do not hide a contact; `+tag` and longer addresses
+    are among the candidates and are told apart by the normalised comparison.
+    """
+    local, _at, domain = address.rpartition("@")
+    domains = {domain}
+    with contextlib.suppress(UnicodeError):
+        domains.add(domain.encode("ascii").decode("idna"))
+    in_domain = Q()
+    for name in domains:
+        in_domain |= Q(primary_email__icontains=f"@{name}")
+    return Q(primary_email__icontains=local.strip('"')) & in_domain
+
+
 class GDPRDeletionService:
     """
     🔒 GDPR data deletion and anonymization service (Article 17 - Right to erasure)
@@ -1522,9 +1540,13 @@ class GDPRDeletionService:
             # The person's row, then their customers in pk order (the User -> Customer order), before anything about
             # them is read or scrubbed. A writer that locks a customer to change it or to store something naming the
             # person (a contact edit, a queued email) either commits first, and is read and scrubbed below, or waits
-            # and then sees the erasure. The anonymisation's own customer lock is then already held.
+            # and then sees the erasure. The anonymisation's own customer lock is then already held. The customers
+            # include every one whose contact email is the person's address (#934), members or not.
             locked_user = User.objects.select_for_update().get(pk=user.pk)
-            cls._lock_erasure_customers(user)
+            address, locked_customers, contacts = cls._lock_erasure_subject(user, locked_user)
+            # Under the locks: a membership added since the request was made refuses deletion before any write.
+            if (refusal := cls._deletion_refusal(locked_user, deletion_type)) is not None:
+                return cls._fail_deletion_request(deletion_request, Err(refusal))
             # Who the person is and which compliance records are theirs, before the erasure
             # overwrites or deletes them. The locks keep them still until the transaction ends.
             subject = capture_subject(locked_user)
@@ -1533,12 +1555,15 @@ class GDPRDeletionService:
             # One savepoint: a sweep that fails rolls the erasure back with it, instead of the
             # handler below committing an erasure that left the person in the audit log.
             with transaction.atomic(), erasure_in_progress() as writes:
+                # The block first, before the sweep (the delivery callback's order: suppression row, then
+                # message): nothing stored or sent for the address from here on (#934).
+                cls._block_erased_address(address)
                 # Tickets first, while every reply still names its author: deletion sets authors to NULL.
                 cls._erase_tickets(subject)
                 # Emails while the account still carries its address.
                 cls._erase_emails(subject)
                 if deletion_type == "anonymize":
-                    result = cls._anonymize_user_data(user)
+                    result = cls._anonymize_user_data(user, locked_customers=locked_customers)
                     action_taken = "anonymized"
                 else:
                     result = cls._delete_user_data(user)
@@ -1552,6 +1577,9 @@ class GDPRDeletionService:
                     # An Err raises nothing, so leaving the block would commit the tickets and emails erased above.
                     transaction.set_rollback(True)
                 else:
+                    # After the anonymisation, which replaced the contact of the customers the person is: what is
+                    # left naming the address is another record's contact, cleared here (#934).
+                    cls._clear_erased_contacts(contacts, address)
                     # Mark as completed
                     deletion_request.status = "completed"
                     deletion_request.evidence["completed_at"] = timezone.now().isoformat()
@@ -1561,10 +1589,7 @@ class GDPRDeletionService:
                     cls._sweep_erasure(subject, writes, deletion_request, earlier_logs)
 
             if result.is_err():
-                deletion_request.status = "failed"
-                deletion_request.evidence["error"] = result.unwrap_err()
-                deletion_request.save(update_fields=["status", "evidence"])
-                return result
+                return cls._fail_deletion_request(deletion_request, result)
 
             logger.info(f"✅ [GDPR Deletion] User data {action_taken} for {user_email}")
             return Ok(f"User data successfully {action_taken}")
@@ -1597,15 +1622,18 @@ class GDPRDeletionService:
         return True, None
 
     @classmethod
-    def _anonymize_user_data(cls, user: User) -> Result[str, str]:
-        """Anonymize user data while preserving business relationships"""
+    def _anonymize_user_data(cls, user: User, *, locked_customers: set[int] | None = None) -> Result[str, str]:
+        """Anonymize user data while preserving business relationships.
+
+        `locked_customers`: the caller already locked the customers, so they are not locked again.
+        """
 
         original_email = user.email
         try:
             # One savepoint for the whole erasure: an exception rolls every step back before it
             # becomes an Err, so the caller cannot commit a half-anonymised user.
             with transaction.atomic():
-                cls._anonymize_user_records(user)
+                cls._anonymize_user_records(user, locked_customers=locked_customers)
                 cls._revoke_user_exports(user)
             logger.info(f"✅ [GDPR Anonymization] User {original_email} anonymized successfully")
             return Ok("User data anonymized successfully")
@@ -1633,7 +1661,7 @@ class GDPRDeletionService:
     ]
 
     @classmethod
-    def _anonymize_user_records(cls, user: User) -> None:
+    def _anonymize_user_records(cls, user: User, *, locked_customers: set[int] | None = None) -> None:
         """The anonymisation writes; `_anonymize_user_data` runs them in one savepoint."""
         from apps.billing.invoice_models import Invoice  # noqa: PLC0415  # Deferred: import cycle
         from apps.billing.proforma_models import ProformaInvoice  # noqa: PLC0415  # Deferred: import cycle
@@ -1644,8 +1672,10 @@ class GDPRDeletionService:
         # instance would write back anything changed meanwhile, such as a role or a 2FA reset (#689).
         User.objects.select_for_update().filter(pk=user.pk).first()
         # Consent suppression and individual erasure touch overlapping customer subsets.
-        # Lock their union before either write, in the recorder's User -> Customer pk order.
-        cls._lock_erasure_customers(user)
+        # Lock their union before either write, in the recorder's User -> Customer pk order; a caller
+        # that locked them already is not followed by a second lock statement out of that order.
+        if locked_customers is None:
+            cls._lock_erasure_customers(user)
         # Who the person is, captured before their email and name are overwritten below.
         subject = capture_subject(user)
 
@@ -1710,13 +1740,80 @@ class GDPRDeletionService:
         cls._erase_audit_identity(subject)
 
     @staticmethod
-    def _lock_erasure_customers(user: User) -> None:
-        """Lock every active member customer before consent or individual-customer writes."""
+    def _fail_deletion_request(deletion_request: ComplianceLog, result: Result[str, str]) -> Result[str, str]:
+        """Record a refused or failed erasure on its request, and hand the Err back."""
+        deletion_request.status = "failed"
+        deletion_request.evidence["error"] = result.unwrap_err()
+        deletion_request.save(update_fields=["status", "evidence"])
+        return result
+
+    @classmethod
+    def _deletion_refusal(cls, locked_user: User, deletion_type: str) -> str | None:
+        """Why deletion (not anonymisation) is refused now, read under the erasure's locks; None when it may go on."""
+        if deletion_type == "anonymize":
+            return None
+        can_delete, restriction = cls._can_user_be_deleted(locked_user)
+        return None if can_delete else f"Cannot delete user data: {restriction}"
+
+    @staticmethod
+    def _block_erased_address(address: str) -> None:
+        """The erased person's address is blocked for good (#934); the model method logs no part of it."""
+        from apps.notifications.models import EmailSuppression  # noqa: PLC0415  # Deferred: import cycle
+
+        if address:
+            EmailSuppression.suppress(address, EmailSuppression.ERASED)
+
+    @staticmethod
+    def _clear_erased_contacts(customer_ids: set[int], address: str) -> None:
+        """Clear the erased address from each customer contact that still is it, in pk order (#934)."""
+        from apps.customers.recipients import clear_erased_contact  # noqa: PLC0415  # Deferred: import cycle
+
+        for customer_id in sorted(customer_ids):
+            clear_erased_contact(customer_id, address)
+
+    @classmethod
+    def _lock_erasure_subject(cls, user: User, locked_user: User) -> tuple[str, set[int], set[int]]:
+        """The person's address, then the customers locked for it: (address, member customers, contacts)."""
+        address = cls._erasure_address(locked_user)
+        locked_customers, contacts = cls._lock_erasure_customers(user, address)
+        return address, locked_customers, contacts
+
+    @staticmethod
+    def _erasure_address(user: User) -> str:
+        """The person's address as the block and the contact checks compare it; "" when it is no mailbox."""
+        from apps.notifications.models import normalize_recipient  # noqa: PLC0415  # Deferred: import cycle
+
+        address = normalize_recipient(user.email or "")
+        return "" if is_anonymized_placeholder(address) else address
+
+    @staticmethod
+    def _lock_erasure_customers(user: User, address: str = "") -> tuple[set[int], set[int]]:
+        """Lock every customer the erasure may write, in one statement in pk order, before any of its writes.
+
+        That is every active member customer, and every customer whose contact email may be `address`: a
+        superset (the local part and the domain, case ignored, so a display name, padding or quotes do not
+        hide one), compared again, normalised, on the rows as locked. Returns (the member customers locked,
+        the customers whose contact is `address`).
+        """
         from apps.customers.customer_models import Customer  # noqa: PLC0415  # Deferred: import cycle
+        from apps.notifications.models import normalize_recipient  # noqa: PLC0415  # Deferred: import cycle
         from apps.users.models import CustomerMembership  # noqa: PLC0415  # Deferred: import cycle
 
         members = CustomerMembership.objects.filter(user=user, is_active=True).values("customer_id")
-        list(Customer.all_objects.select_for_update(of=("self",)).filter(pk__in=members).order_by("pk").values("pk"))
+        wanted = Q(pk__in=members)
+        if address:
+            wanted |= _contact_candidates(address)
+        locked = list(
+            Customer.all_objects.select_for_update(of=("self",))
+            .filter(wanted)
+            .order_by("pk")
+            .values_list("pk", "primary_email")
+        )
+        member_ids = set(
+            CustomerMembership.objects.filter(user=user, is_active=True).values_list("customer_id", flat=True)
+        )
+        contacts = {pk for pk, email in locked if address and normalize_recipient(email or "") == address}
+        return {pk for pk, _email in locked if pk in member_ids}, contacts
 
     @staticmethod
     def _solely_owned_individuals(user: User) -> list[int]:

@@ -370,6 +370,7 @@ class AuditEvent(models.Model):
         ("data_deletion_requested", "Data Deletion Requested"),
         ("data_deletion_completed", "Data Deletion Completed"),
         ("data_anonymization_completed", "Data Anonymization Completed"),
+        ("customer_contact_cleared", "Customer Contact Email Cleared (Erased Address)"),
         ("data_breach_detected", "Data Breach Detected"),
         ("data_breach_contained", "Data Breach Contained"),
         ("data_breach_reported", "Data Breach Reported"),

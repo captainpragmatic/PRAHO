@@ -21,6 +21,7 @@ from freezegun import freeze_time
 
 from apps.audit.services import GDPRDeletionService
 from apps.notifications import attachments as sources
+from apps.notifications import delivery
 from apps.notifications.attachments import AttachmentRef
 from apps.notifications.delivery import emails_naming, refuse_erased_dispatch, scrub_erased_emails
 from apps.notifications.models import EmailAttachment, EmailLog, EmailSuppression
@@ -138,6 +139,24 @@ class WorkerRefusalTests(ErasedDispatchCase):
 
         with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=erased_meanwhile):
             result = send_email_task(email_log_id)
+        self.assertEqual(result["error"], "Recipient erased")
+        self.assertEqual(mail.outbox, [])
+
+    def test_an_erasure_between_reading_the_row_and_the_block_lookup_stops_the_send(self) -> None:
+        email_log_id = self.store(to=[LIVE])
+        read = delivery._stored_recipients
+        erased: list[bool] = []
+
+        def recipients_then_erasure(row: EmailLog) -> list[str]:
+            found = read(row)  # read from the row while it was still this worker's
+            if not erased:
+                _erase(LIVE)  # the erasure commits its block and its sweep before the lookup
+                erased.append(True)
+            return found
+
+        with patch.object(delivery, "_stored_recipients", side_effect=recipients_then_erasure):
+            result = send_email_task(email_log_id)
+        self.assertEqual(erased, [True])
         self.assertEqual(result["error"], "Recipient erased")
         self.assertEqual(mail.outbox, [])
 

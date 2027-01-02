@@ -49,8 +49,8 @@ _ANONYMIZED_EMAIL = re.compile(rf"^{ANONYMIZED_EMAIL_PREFIX}[0-9a-f]+@{re.escape
 _MIN_IDENTIFIER_LENGTH = 3
 # Where an audit row can name the person.
 _TEXT_FIELDS = ("description", "metadata", "old_values", "new_values")
-# The proof that a CNP was cleared must stay; it carries no identifier.
-ERASURE_PROOF_ACTIONS = frozenset({"data_anonymization_completed"})
+# The proof that a CNP or an erased address was cleared must stay; it carries no identifier.
+ERASURE_PROOF_ACTIONS = frozenset({"data_anonymization_completed", "customer_contact_cleared"})
 
 
 @dataclass(frozen=True)

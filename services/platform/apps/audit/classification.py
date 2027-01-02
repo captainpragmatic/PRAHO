@@ -64,6 +64,7 @@ ACTION_OVERRIDES: dict[str, dict[str, Any]] = {
     "efactura_submission_failed": {"severity": "high"},
     "security_bnr_outbound_blocked": {"severity": "high"},
     "data_anonymization_completed": {"category": "privacy"},
+    "customer_contact_cleared": {"category": "privacy"},
     # Customer view (ADR-0065): staff access, not the customer's own authorization changes.
     "customer_view_issued": {"category": "system_admin", "severity": "high"},
     "customer_view_issue_denied": {"category": "system_admin"},
