@@ -96,19 +96,25 @@ def queue_proforma_message(
         )
 
 
-def send_proforma_email(
-    proforma: Any, recipient_email: str | None = None
-) -> bool:  # ProformaInvoice type would create circular import
-    """Send proforma invoice via email with PDF attachment."""
-    email = recipient_email or proforma.customer.primary_email
-    logger.info(f"📧 [Email] Sending proforma {proforma.number} to {email}")
+def send_proforma_email(proforma: Any) -> bool:  # ProformaInvoice type would create circular import
+    """Send proforma invoice via email with PDF attachment, to the customer's live contact (#934).
+
+    With no contact the notice is held and False is returned, so the proforma stays a draft.
+    """
+    logger.info(f"📧 [Email] Sending proforma {proforma.number}")
     try:
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+
         from .plan_change_notices import plan_change_for_document, publish_plan_change_notice  # noqa: PLC0415
 
         change = plan_change_for_document(proforma_id=proforma.pk)
         if change is not None:
             publish_plan_change_notice(change, "proforma")
             return True
+        email = notice_recipient(proforma.customer_id, template_key="proforma", document=proforma)
+        if email is None:
+            logger.warning(f"⚠️ [Email] Proforma {proforma.number} held: the customer has no contact email")
+            return False
         email_result = queue_proforma_message(proforma, email)
         if not email_result.success:
             logger.error(f"🔥 [Email] Proforma {proforma.number} send failed: {email_result.error}")

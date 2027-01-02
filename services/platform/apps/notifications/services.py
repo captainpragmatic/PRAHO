@@ -1132,9 +1132,14 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+
+        recipient = notice_recipient(customer.pk, template_key="invoice_issued", document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error="Notice held: the customer has no contact email")
         return cls.send_template_email(
             template_key="invoice_issued",
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,
@@ -1159,9 +1164,14 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+
+        recipient = notice_recipient(customer.pk, template_key="payment_received", document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error="Notice held: the customer has no contact email")
         return cls.send_template_email(
             template_key="payment_received",
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,
@@ -1193,9 +1203,14 @@ class EmailService:
 
         template_key = "payment_reminder" if days_until_due >= 0 else "payment_overdue"
 
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+
+        recipient = notice_recipient(customer.pk, template_key=template_key, document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error="Notice held: the customer has no contact email")
         return cls.send_template_email(
             template_key=template_key,
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,

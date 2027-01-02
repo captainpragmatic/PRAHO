@@ -1,0 +1,56 @@
+"""The staff invoice sender writes to the customer's live contact, and never to an erased person's address (#934)."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+from django.core import mail
+from django.test import TestCase, override_settings
+
+from apps.audit.models import AuditEvent
+from apps.audit.services import GDPRDeletionService
+from apps.billing.invoice_models import Invoice
+from apps.billing.invoice_service import send_invoice_email
+from apps.customers.customer_models import Customer
+from apps.users.models import User
+from tests.factories.billing_factories import create_invoice
+
+LIVE = "live.contact@example.test"
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class InvoiceSenderRecipientTests(TestCase):
+    def setUp(self) -> None:
+        self.customer = Customer.objects.create(
+            name="Sender SRL", customer_type="company", company_name="Sender SRL", status="active", primary_email=LIVE
+        )
+        self.invoice = create_invoice(self.customer, number="INV-SENDER-1")
+        Invoice.objects.filter(pk=self.invoice.pk).update(bill_to_email="frozen@example.test")
+        self.invoice.refresh_from_db()
+        pdf = patch("apps.billing.invoice_service.generate_invoice_pdf", return_value=b"%PDF-1.4")
+        pdf.start()
+        self.addCleanup(pdf.stop)
+        mail.outbox.clear()
+
+    def test_the_default_recipient_is_the_live_contact(self) -> None:
+        self.assertTrue(send_invoice_email(self.invoice))
+        self.assertEqual([message.to for message in mail.outbox], [[LIVE]])
+
+    def test_with_no_contact_nothing_is_sent_and_the_notice_is_held(self) -> None:
+        Customer.objects.filter(pk=self.customer.pk).update(primary_email="")
+        self.assertFalse(send_invoice_email(self.invoice))
+        self.assertEqual(mail.outbox, [])
+        held = AuditEvent.objects.filter(
+            action="notice_held", object_id=str(self.invoice.pk), metadata__template_key="invoice_issued"
+        )
+        self.assertEqual(held.count(), 1)
+
+    def test_an_erased_persons_address_given_explicitly_is_refused(self) -> None:
+        person = User.objects.create_user(email="erased.payer@example.test", password="x-pass-123")
+        request = GDPRDeletionService.create_deletion_request(user=person, deletion_type="anonymize").unwrap()
+        self.assertTrue(GDPRDeletionService.process_deletion_request(request).is_ok())
+
+        self.assertFalse(send_invoice_email(self.invoice, recipient_email="Payer <ERASED.PAYER@example.test>"))
+        self.assertEqual(mail.outbox, [])
+        self.assertTrue(send_invoice_email(self.invoice, recipient_email="accounts@example.test"))
+        self.assertEqual([message.to for message in mail.outbox], [["accounts@example.test"]])

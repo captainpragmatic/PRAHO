@@ -1590,7 +1590,18 @@ def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
             UnsupportedDocumentAdjustmentError,
         )
         from apps.billing.invoice_service import send_invoice_email  # noqa: PLC0415  # Deferred: avoids circular import
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # Deferred: avoids circular import
         from apps.notifications.services import EmailService  # noqa: PLC0415  # Deferred: avoids circular import
+
+        # The customer's live contact first: with none, nothing is sent and nothing is stamped (#934).
+        if notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) is None:
+            messages.warning(
+                request,
+                _("⚠️ Invoice #{invoice_number} was not sent: the customer has no contact email.").format(
+                    invoice_number=invoice.number
+                ),
+            )
+            return JsonResponse({"error": "Held: the customer has no contact email"}, status=409)
 
         # Send via both the direct email and template-based notification
         try:

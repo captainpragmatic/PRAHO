@@ -94,7 +94,7 @@ class InvoiceSignalEmailContentTests(TransactionTestCase):
         self.assertIn(invoice.currency_id, outgoing.body_html)
 
     def _assert_identity(self, key: str, invoice: Invoice) -> EmailLog:
-        message = EmailLog.objects.get(template_key=key, to_addr=invoice.bill_to_email)
+        message = EmailLog.objects.get(template_key=key, to_addr=self.customer.primary_email)
         self._assert_queued(message)
         outgoing = stored_message(message)
         self.assertIn(invoice.display_number, outgoing.subject)
@@ -110,7 +110,7 @@ class InvoiceSignalEmailContentTests(TransactionTestCase):
 
     def test_public_creation_renders_the_seeded_created_email(self) -> None:
         invoice = self._create_invoice()
-        message = EmailLog.objects.get(template_key="invoice_created", to_addr=invoice.bill_to_email)
+        message = EmailLog.objects.get(template_key="invoice_created", to_addr=self.customer.primary_email)
         self._assert_queued(message)
         self._assert_content(message, invoice)
         self.assertIn("N/A", stored_message(message).body_html or "")
@@ -199,7 +199,7 @@ class InvoiceSignalEmailContentTests(TransactionTestCase):
         template.save()
         cache.clear()
         invoice = self._create_invoice()
-        message = EmailLog.objects.get(template_key="invoice_created", to_addr=invoice.bill_to_email)
+        message = EmailLog.objects.get(template_key="invoice_created", to_addr=self.customer.primary_email)
         self._assert_queued(message)
         self.assertEqual(
             stored_message(message).body_html,

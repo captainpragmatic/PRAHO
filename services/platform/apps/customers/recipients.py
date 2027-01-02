@@ -8,13 +8,72 @@ customer set a new one.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from django.db import transaction
 from django.utils import timezone
 
 from apps.customers.customer_models import Customer
 
+if TYPE_CHECKING:
+    from django.db.models import Model
+
 logger = logging.getLogger(__name__)
+
+
+def notice_recipient(customer_id: int, *, template_key: str, document: Model) -> str | None:
+    """The address a notice about `document` goes to: the customer's live contact, read now, or None.
+
+    The address frozen on a document (an invoice's buyer email, an order's customer email) is never a delivery
+    address. An anonymised or soft-deleted customer has no recipient and nothing is recorded. A contact that is
+    one real mailbox and not an erased person's address is the recipient. Otherwise the notice is held: a contact
+    that is an erased person's address is cleared first (never waiting on the row), then `hold_notice`.
+    """
+    from apps.audit.person_events import is_anonymized_placeholder  # noqa: PLC0415  # Cross-app (ADR-0007)
+    from apps.notifications.models import EmailSuppression, normalize_recipient  # noqa: PLC0415  # Cross-app
+
+    customer = Customer.all_objects.filter(pk=customer_id).only("pk", "primary_email", "deleted_at", "anonymized_at")
+    found = customer.first()
+    if found is None or found.deleted_at is not None or found.anonymized_at is not None:
+        return None
+    contact = (found.primary_email or "").strip()
+    address = normalize_recipient(contact)
+    erased = bool(address) and EmailSuppression.erased_among([address])
+    if address and not erased and not is_anonymized_placeholder(address):
+        return contact
+    if erased:
+        clear_erased_contact(customer_id, address)
+    hold_notice(customer_id, template_key=template_key, document=document)
+    return None
+
+
+def hold_notice(customer_id: int, *, template_key: str, document: Model) -> None:
+    """Record that a notice about `document` was not sent: the customer has no contact email to send it to.
+
+    One `notice_held` event per document and template: the document as its object, the customer and template in
+    its metadata, a system actor, and no address. Staff find the customer under "no contact email".
+    """
+    from django.contrib.contenttypes.models import ContentType  # noqa: PLC0415
+
+    from apps.audit.models import AuditEvent  # noqa: PLC0415  # Cross-app (ADR-0007)
+    from apps.audit.services import AuditService  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+    content_type = ContentType.objects.get_for_model(document)
+    if AuditEvent.objects.filter(
+        action="notice_held",
+        content_type=content_type,
+        object_id=str(document.pk),
+        metadata__template_key=template_key,
+    ).exists():
+        return
+    AuditService.log_simple_event(
+        "notice_held",
+        content_object=document,
+        description="Notice held: the customer has no contact email to send it to",
+        metadata={"customer_id": str(customer_id), "template_key": template_key},
+        actor_type="system",
+    )
+    logger.warning(f"⚠️ [Customers] {template_key} notice held for customer {customer_id}: no contact email")
 
 
 def clear_erased_contact(customer_id: int, address: str) -> bool:

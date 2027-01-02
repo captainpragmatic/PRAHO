@@ -8,6 +8,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.messages.middleware import MessageMiddleware
 from django.contrib.sessions.middleware import SessionMiddleware
+from django.core import mail
 from django.http import Http404, HttpResponse
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
@@ -434,6 +435,48 @@ class InvoiceSendViewsTestCase(TestCase):
         # Draft invoices should not be sendable
         self.assertEqual(draft_invoice.status, 'draft')
         # Add actual validation tests when implementing the send functionality
+
+
+class InvoiceSendHeldTestCase(TestCase):
+    """With no customer contact, staff "send invoice" sends nothing, stamps nothing and says it was held (#934)."""
+
+    def setUp(self):
+        self.currency, _ = Currency.objects.get_or_create(code='RON', defaults={'symbol': 'lei', 'decimals': 2})
+        self.customer = Customer.objects.create(
+            customer_type='company', company_name='Send Held SRL', status='active', primary_email=''
+        )
+        self.user = User.objects.create_user(email='send_held@test.ro', password='testpass')
+        self.user.staff_role = 'billing'
+        self.user.save()
+        CustomerMembership.objects.create(user=self.user, customer=self.customer, role='admin')
+        self.invoice = Invoice.objects.create(
+            customer=self.customer,
+            currency=self.currency,
+            number='INV-SEND-HELD-001',
+            subtotal_cents=10000,
+            total_cents=10000,
+            status='issued',
+            bill_to_email='frozen@test.ro',
+        )
+        self.client.force_login(self.user)
+
+    def test_no_contact_is_held_and_nothing_is_stamped(self):
+        from apps.audit.models import AuditEvent  # noqa: PLC0415
+        from apps.notifications.models import EmailLog  # noqa: PLC0415
+
+        response = self.client.post(reverse('billing:invoice_send', kwargs={'pk': self.invoice.pk}))
+
+        self.assertEqual(response.status_code, 409)
+        self.invoice.refresh_from_db()
+        self.assertIsNone(self.invoice.sent_at)
+        self.assertFalse(EmailLog.objects.exists())
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                action='notice_held', object_id=str(self.invoice.pk), metadata__template_key='invoice_issued'
+            ).count(),
+            1,
+        )
 
 
 class InvoiceSendGuardTestCase(TestCase):
