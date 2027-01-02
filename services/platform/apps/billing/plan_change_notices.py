@@ -210,6 +210,11 @@ def notice_refusal(change: PlanChange, phase: str, customer: Customer) -> str | 
     return None
 
 
+def notice_template_key(phase: str) -> str:
+    """The template a phase's notice is written with."""
+    return f"plan_change_{phase}" if phase in OPERATIONAL_PHASES else phase
+
+
 def process_plan_change_notice(notice_id: UUID | str) -> bool:
     from apps.customers.models import Customer  # noqa: PLC0415  # ADR-0007: runtime model.
 
@@ -224,6 +229,11 @@ def process_plan_change_notice(notice_id: UUID | str) -> bool:
         if reason := notice_refusal(change, notice.phase, customer):
             notice.state, notice.refusal_reason = "suppressed", reason
             notice.save(update_fields=["state", "refusal_reason", "updated_at"])
+            if reason == "plan_change_recipient_missing":
+                from apps.customers.recipients import hold_notice  # noqa: PLC0415  # ADR-0007: cross-app
+
+                # Staff find the customer under "no contact email" (#934); the phase itself ends as before.
+                hold_notice(change.customer_id, template_key=notice_template_key(notice.phase), document=change)
             return False
         result = _queue_notice(change, notice.phase, customer)
         if result.email_log_id:
@@ -250,7 +260,7 @@ def _queue_notice(change: PlanChange, phase: str, customer: Customer) -> EmailRe
             raise ValueError("The fiscal notification has no bound invoice")
         context = {**_invoice_email_context(invoice), **context}
     return EmailService.send_template_email(
-        template_key=f"plan_change_{phase}" if phase in OPERATIONAL_PHASES else phase,
+        template_key=notice_template_key(phase),
         recipient=customer.primary_email,
         context=context,
         locale=get_customer_locale(customer),

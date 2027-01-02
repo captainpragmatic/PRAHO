@@ -61,6 +61,8 @@
             <div class="space-y-1 text-sm">
               {% if customer.primary_email %}
               <div class="text-slate-300">{% icon "mail" size="sm" %} {{ customer.primary_email }}</div>
+              {% elif not customer.anonymized_at %}
+              <div>{% trans "No contact email" as no_contact_label %}{% badge no_contact_label variant="warning" size="sm" %}</div>
               {% endif %}
               {% if customer.primary_phone %}
               <div class="text-slate-400">{% icon "phone" size="sm" %} {{ customer.primary_phone }}</div>
@@ -181,6 +183,8 @@
       <div class="space-y-1">
         {% if customer.primary_email %}
         <div class="text-slate-400">{% icon "mail" size="sm" %} {{ customer.primary_email|truncatechars:30 }}</div>
+        {% elif not customer.anonymized_at %}
+        <div>{% trans "No contact email" as no_contact_label_mobile %}{% badge no_contact_label_mobile variant="warning" size="sm" %}</div>
         {% endif %}
         {% if customer.primary_phone %}
         <div class="text-slate-400">{% icon "phone" size="sm" %} {{ customer.primary_phone }}</div>
@@ -234,7 +238,7 @@
     <div class="mx-auto h-16 w-16 bg-slate-700 rounded-full flex items-center justify-center mb-4">
       {% icon "users" size="xl" css_class="text-slate-400" %}
     </div>
-    {% if search_query or status_filter or type_filter %}
+    {% if search_query or status_filter or type_filter or contact_filter %}
       <h3 class="text-lg font-medium text-white mb-2">{% trans 'No Customers Found' %}</h3>
       <p class="text-slate-400 mb-6 max-w-sm mx-auto">
         {% trans 'No customers match your current filters. Try adjusting your search criteria.' %}

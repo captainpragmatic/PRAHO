@@ -272,9 +272,7 @@ def _handle_order_cancellation(order: Order, old_status: str) -> None:  # noqa: 
             # — fail/suspend them instead of deleting to avoid data loss.
             service_details = []
             suspended_service_details = []
-            for item in (
-                order.items.select_for_update(of=("self",)).filter(service__isnull=False)
-            ):
+            for item in order.items.select_for_update(of=("self",)).filter(service__isnull=False):
                 if item.service_id is None:
                     continue  # Narrowing: filter guarantees non-null but type annotation is Service | None
                 service = Service.objects.select_for_update(of=("self",)).get(pk=item.service_id)
@@ -653,7 +651,7 @@ def _send_proforma_email_for_order(order: Order) -> None:
             return
         from apps.billing.proforma_service import send_proforma_email  # noqa: PLC0415
 
-        sent = send_proforma_email(order.proforma, recipient_email=order.customer_email)
+        sent = send_proforma_email(order.proforma)  # The customer's live contact, or held (#934)
         if sent:
             # Transition proforma draft → sent (FSM) only on successful email delivery.
             proforma = order.proforma
@@ -702,9 +700,14 @@ def _send_order_confirmation_email(order: Order) -> None:
 
     with best_effort_atomic(logger=logger, scope="Order", message="Failed to send confirmation email"):
         order.refresh_from_db()  # Totals are recalculated as the items are added after the order row
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007
+
+        recipient = notice_recipient(order.customer_id, template_key="order_placed", document=order)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="order_placed",
-            recipient=order.customer_email,
+            recipient=recipient,
             context=_order_email_context(order),
             locale=get_customer_locale(order.customer),
             priority="high",
@@ -722,9 +725,14 @@ def _send_order_completed_email(order: Order) -> None:
     )
 
     with best_effort_atomic(logger=logger, scope="Order", message="Failed to send completion email"):
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007
+
+        recipient = notice_recipient(order.customer_id, template_key="order_completed", document=order)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="order_completed",
-            recipient=order.customer_email,
+            recipient=recipient,
             context=_order_email_context(order),
             locale=get_customer_locale(order.customer),
             priority="normal",
@@ -734,13 +742,17 @@ def _send_order_completed_email(order: Order) -> None:
 def _send_order_cancelled_email(order: Order) -> None:
     """Send order cancellation email"""
     try:
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007
         from apps.notifications.services import (  # noqa: PLC0415  # Deferred: avoids circular import
             EmailService,  # Circular: cross-app signal  # Deferred: avoids circular import
         )
 
+        recipient = notice_recipient(order.customer_id, template_key="order_cancelled", document=order)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="order_cancelled",
-            recipient=order.customer_email,
+            recipient=recipient,
             context={"order": order, "customer": order.customer},
         )
     except Exception as e:
@@ -750,13 +762,17 @@ def _send_order_cancelled_email(order: Order) -> None:
 def _send_service_ready_email(item: OrderItem) -> None:
     """Send service ready notification"""
     try:
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007
         from apps.notifications.services import (  # noqa: PLC0415  # Deferred: avoids circular import
             EmailService,  # Circular: cross-app signal  # Deferred: avoids circular import
         )
 
+        recipient = notice_recipient(item.order.customer_id, template_key="service_ready", document=item.order)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="service_ready",
-            recipient=item.order.customer_email,
+            recipient=recipient,
             context={"order_item": item, "service": item.service, "order": item.order, "customer": item.order.customer},
         )
     except Exception as e:
@@ -766,13 +782,17 @@ def _send_service_ready_email(item: OrderItem) -> None:
 def _send_provisioning_failed_email(item: OrderItem) -> None:
     """Send provisioning failure notification"""
     try:
+        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007
         from apps.notifications.services import (  # noqa: PLC0415  # Deferred: avoids circular import
             EmailService,  # Circular: cross-app signal  # Deferred: avoids circular import
         )
 
+        recipient = notice_recipient(item.order.customer_id, template_key="provisioning_failed", document=item.order)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="provisioning_failed",
-            recipient=item.order.customer_email,
+            recipient=recipient,
             context={
                 "order_item": item,
                 "order": item.order,
@@ -955,9 +975,7 @@ def _handle_invoice_refunded(sender: Any, invoice: Any, refund_type: str, **kwar
 
                 lock_recurring_collection_customer(order.customer_id)
 
-                items_with_services = (
-                    order.items.select_for_update(of=("self",)).filter(service__isnull=False)
-                )
+                items_with_services = order.items.select_for_update(of=("self",)).filter(service__isnull=False)
 
                 for item in items_with_services:
                     if item.service_id is None:

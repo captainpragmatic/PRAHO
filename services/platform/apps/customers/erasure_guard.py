@@ -49,6 +49,32 @@ class CustomerErasedError(PermissionDenied):
         self.customer_id = customer_id
 
 
+ERASED_ADDRESS_MESSAGE = _(
+    "This email address belongs to a person whose data was erased, so it cannot be a contact. "
+    "An administrator can lift its block, or its owner can confirm it by registering or setting a password."
+)
+
+
+class ErasedAddressError(PermissionDenied):
+    """The contact email is an erased person's address (#934): it is blocked until proven or lifted by staff."""
+
+    def __init__(self, customer_id: int | None) -> None:
+        super().__init__(ERASED_ADDRESS_MESSAGE)
+        self.customer_id = customer_id
+
+
+def _refuse_erased_contact(instance: models.Model, update_fields: Any) -> None:
+    """A Customer save that writes a contact email that is an erased person's address is refused (#934)."""
+    from apps.notifications.models import EmailSuppression  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+    if update_fields is not None and "primary_email" not in update_fields:
+        return
+    contact = (getattr(instance, "primary_email", "") or "").strip()
+    if contact and EmailSuppression.erased_among([contact]):
+        logger.warning("⚠️ [GDPR] Refused an erased person's address as the contact of customer %s", instance.pk)
+        raise ErasedAddressError(cast("int | None", instance.pk))
+
+
 # Model label -> identity fields. A new row of a model listed with None is refused outright.
 _IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "customers.Customer": ("name", "company_name", "primary_email", "primary_phone", "website", "anonymized_at"),
@@ -167,17 +193,24 @@ def refuse_identity_for_erased_customer(
         return
     label = sender._meta.label
     adding = instance._state.adding
+    contact = label == "customers.Customer"
     if adding and label not in _REFUSE_NEW:
+        if contact:
+            _refuse_erased_contact(instance, update_fields)
         return
     if adding:
         lands, customer_id = True, _customer_id(instance)
     else:
         changes, lands, customer_id = _identity_change(instance, _IDENTITY_FIELDS[label], update_fields)
         if not changes and not lands:
+            if contact:  # a contact held from before is not written back either (L4)
+                _refuse_erased_contact(instance, update_fields)
             return
     if customer_id is not None and customer_is_erased(customer_id, wait=lands):
         logger.warning("⚠️ [GDPR] Refused a %s write that would restore erased customer %s", label, customer_id)
         raise CustomerErasedError(customer_id)
+    if contact:
+        _refuse_erased_contact(instance, update_fields)
 
 
 def connect() -> None:

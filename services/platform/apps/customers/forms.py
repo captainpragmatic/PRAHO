@@ -25,6 +25,7 @@ from apps.common.types import CurrencyCode
 from apps.common.validators import SecureInputValidator
 from apps.users.models import CustomerMembership
 
+from .erasure_guard import ERASED_ADDRESS_MESSAGE
 from .models import (
     Customer,
     CustomerAddress,
@@ -431,6 +432,18 @@ class CustomerNoteForm(forms.ModelForm):
 # ===============================================================================
 
 
+ERASED_ADDRESS_CODE = "erased_address"
+
+
+def refuse_erased_address(value: str) -> str:
+    """A contact email that is an erased person's address is a field error (#934); the write refuses it too."""
+    from apps.notifications.models import EmailSuppression  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+    if value and EmailSuppression.erased_among([value]):
+        raise ValidationError(ERASED_ADDRESS_MESSAGE, code=ERASED_ADDRESS_CODE)
+    return value
+
+
 class CustomerCreationForm(CountryDefaultsMixin, forms.Form):
     """
     Composite form for creating a customer with all profiles.
@@ -721,6 +734,9 @@ class CustomerCreationForm(CountryDefaultsMixin, forms.Form):
     def clean_cui(self) -> str:
         """🔒 The CUI as its digits, check digit verified (an RO prefix is accepted and dropped)."""
         return clean_cui_value(self.cleaned_data.get("cui"))
+
+    def clean_email(self) -> str:
+        return refuse_erased_address(self.cleaned_data.get("email") or "")
 
     def clean(self) -> dict[str, Any]:
         """Cross-field validation"""
@@ -1299,6 +1315,9 @@ class CustomerEditForm(CountryDefaultsMixin, forms.Form):
         if website:
             return cast(str, SecureInputValidator.validate_safe_url(website))
         return website or ""
+
+    def clean_primary_email(self) -> str:
+        return refuse_erased_address(self.cleaned_data.get("primary_email") or "")
 
     def clean(self) -> dict[str, Any]:
         """Cross-field validation including billing address"""

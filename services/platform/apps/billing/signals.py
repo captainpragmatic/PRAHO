@@ -1707,11 +1707,15 @@ def _send_invoice_created_email(invoice: Invoice) -> None:
     if plan_change_for_document(invoice_id=invoice.pk) is not None:
         return  # This standalone checkout publishes its one legal invoice-issued phase.
     with best_effort_atomic(logger=logger, scope="Invoice", message="Failed to send created email"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="invoice_created", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="invoice_created",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context={**_invoice_email_context(invoice), "invoice_lines": invoice.lines.all()},
         )
 
@@ -1723,11 +1727,15 @@ def _send_invoice_issued_email(invoice: Invoice) -> None:
     if publish_document_notice(invoice_id=invoice.pk, phase="invoice_issued"):
         return
     with best_effort_atomic(logger=logger, scope="Invoice", message="Failed to send issued email"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="invoice_issued",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context=_invoice_email_context(invoice),
             priority="high",
         )
@@ -1740,11 +1748,15 @@ def _send_payment_received_email(invoice: Invoice) -> None:
     if publish_document_notice(invoice_id=invoice.pk, phase="payment_received"):
         return
     with best_effort_atomic(logger=logger, scope="Invoice", message="Failed to send payment received email"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="payment_received", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="payment_received",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context=_invoice_email_context(invoice),
         )
 
@@ -1752,11 +1764,15 @@ def _send_payment_received_email(invoice: Invoice) -> None:
 def _send_invoice_overdue_email(invoice: Invoice) -> None:
     """Send overdue invoice notification"""
     with best_effort_atomic(logger=logger, scope="Invoice", message="Failed to send overdue email"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="invoice_overdue", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="invoice_overdue",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context={
                 **_invoice_email_context(invoice),
                 "days_overdue": (timezone.now() - invoice.due_at).days if invoice.due_at else 0,
@@ -1768,11 +1784,15 @@ def _send_invoice_overdue_email(invoice: Invoice) -> None:
 def _send_invoice_voided_email(invoice: Invoice) -> None:
     """Send invoice voided notification"""
     with best_effort_atomic(logger=logger, scope="Invoice", message="Failed to send voided email"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="invoice_voided", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="invoice_voided",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context=_invoice_email_context(invoice),
         )
 
@@ -1784,11 +1804,15 @@ def _send_payment_success_email(payment: Payment) -> None:
     if plan_change_for_document(proforma_id=payment.proforma_id, invoice_id=payment.invoice_id) is not None:
         return  # Its paid invoice owns the single durable payment-received message.
     with best_effort_atomic(logger=logger, scope="Payment Email", message="Failed to send notification"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(payment.customer_id, template_key="payment_success", document=payment)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="payment_success",
-            recipient=payment.customer.primary_email,
+            recipient=recipient,
             context={"payment": payment, "customer": payment.customer, "invoice": payment.invoice},
         )
 
@@ -1796,11 +1820,15 @@ def _send_payment_success_email(payment: Payment) -> None:
 def _send_payment_failed_email(payment: Payment) -> None:
     """Send payment failure notification"""
     with best_effort_atomic(logger=logger, scope="Payment Email", message="Failed to send notification"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(payment.customer_id, template_key="payment_failed", document=payment)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="payment_failed",
-            recipient=payment.customer.primary_email,
+            recipient=recipient,
             context={"payment": payment, "customer": payment.customer, "invoice": payment.invoice},
             priority="high",
         )
@@ -1809,11 +1837,15 @@ def _send_payment_failed_email(payment: Payment) -> None:
 def _send_payment_refund_email(payment: Payment) -> None:
     """Send payment refund notification"""
     with best_effort_atomic(logger=logger, scope="Payment Email", message="Failed to send notification"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(payment.customer_id, template_key="payment_refund", document=payment)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="payment_refund",
-            recipient=payment.customer.primary_email,
+            recipient=recipient,
             context={"payment": payment, "customer": payment.customer, "invoice": payment.invoice},
         )
 
@@ -1821,11 +1853,15 @@ def _send_payment_refund_email(payment: Payment) -> None:
 def _send_invoice_refund_confirmation(invoice: Invoice) -> None:
     """Send customer confirmation about invoice refund"""
     with best_effort_atomic(logger=logger, scope="Refund", message="Failed to send invoice refund confirmation"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(invoice.customer_id, template_key="invoice_refund_confirmation", document=invoice)
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="invoice_refund_confirmation",
-            recipient=invoice.bill_to_email or invoice.customer.primary_email,
+            recipient=recipient,
             context={"invoice": invoice, "customer": invoice.customer, "refund_amount": invoice.total},
             priority="high",
         )
@@ -1836,11 +1872,17 @@ def _send_invoice_refund_confirmation(invoice: Invoice) -> None:
 def _send_retry_success_email(retry_attempt: PaymentRetryAttempt) -> None:
     """Send retry success notification"""
     with best_effort_atomic(logger=logger, scope="Payment Email", message="Failed to send notification"):
+        from apps.customers.recipients import notice_recipient
         from apps.notifications.services import EmailService
 
+        recipient = notice_recipient(
+            retry_attempt.payment.customer_id, template_key="payment_retry_success", document=retry_attempt.payment
+        )
+        if recipient is None:
+            return  # Held: the customer has no contact email (#934)
         EmailService.send_template_email(
             template_key="payment_retry_success",
-            recipient=retry_attempt.payment.customer.primary_email,
+            recipient=recipient,
             context={
                 "retry_attempt": retry_attempt,
                 "payment": retry_attempt.payment,

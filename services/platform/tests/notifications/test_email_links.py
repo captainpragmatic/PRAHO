@@ -29,7 +29,11 @@ class CustomerEmailLinkTests(TestCase):
     def setUp(self) -> None:
         cache.clear()
         call_command("setup_email_templates", stdout=StringIO())
-        self.invoice = h.issued_invoice(h.customer())
+        customer = h.customer()
+        # A notice with no recipient is held before it is rendered (#934): the customer has a contact.
+        customer.primary_email = "billing@example.test"
+        customer.save(update_fields=["primary_email"])
+        self.invoice = h.issued_invoice(customer)
         Invoice.objects.filter(pk=self.invoice.pk).update(due_at=timezone.now() + timedelta(days=5))
         self.invoice.refresh_from_db()
 
@@ -60,7 +64,11 @@ class SeededEmailBrandTests(TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             self.assertTrue(SettingsService.update_setting("company.brand_name", "Acme Hosting").is_ok())
             self.assertTrue(SettingsService.update_setting("company.email_support", "help@acme.test").is_ok())
-        self.invoice = h.issued_invoice(h.customer())
+        customer = h.customer()
+        # A notice with no recipient is refused before it is rendered (#934): the customer has a contact.
+        customer.primary_email = "billing@example.test"
+        customer.save(update_fields=["primary_email"])
+        self.invoice = h.issued_invoice(customer)
 
     def _sent(self, send: Any) -> dict[str, Any]:
         with patch.object(EmailService, "send_email", return_value=EmailResult(success=True)) as sent:

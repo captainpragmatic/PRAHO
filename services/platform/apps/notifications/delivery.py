@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import smtplib
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import Any
@@ -19,11 +21,14 @@ from anymail.exceptions import (
 )
 from django.core.mail import BadHeaderError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
+from apps.common.encryption import DecryptionError
+from apps.common.model_secrets import decrypt_model_secret
 from apps.common.transactions import best_effort_atomic
 from apps.notifications.legacy import LegacyEmailRecoveryRequiredError
-from apps.notifications.models import EmailLog
+from apps.notifications.models import EmailAttachment, EmailLog, EmailSuppression, recipient_digest_term
 from apps.notifications.services import validate_email_log_subject
 from apps.settings.services import SettingsService, get_default_from_email
 
@@ -408,6 +413,117 @@ def permanent_provider_error(error: Exception) -> bool:
         and HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
         and status not in RETRYABLE_CLIENT_STATUSES
     )
+
+
+# What a stored message that named an erased person keeps (#751 follow-up): the row stays, as notices
+# reference it, with no recipient, subject, body or attachment name left.
+ERASED_EMAIL_ADDRESS = "erased@erased.invalid"
+ERASED_EMAIL_SUBJECT = "[erased]"
+ERASED_ATTACHMENT_NAME = "erased"
+ERASED_REFUSAL = "Recipient erased"
+CLAIM_LOST = "Claim lost before sending"
+_UNDELIVERED = ("queued", "sending", "failed")
+
+
+def emails_naming(addresses: Iterable[str], *, undelivered_only: bool = False) -> list[Any]:
+    """The stored messages naming any of these addresses in To, CC or BCC, by pk in order.
+
+    Found by the keyed digests of their recipients (normalised, so a display name or case does not hide
+    one), or by the To address of a row written before the digests existed.
+    """
+    names = Q()
+    for address in addresses:
+        if address:
+            names |= Q(recipient_hashes__contains=recipient_digest_term(address)) | Q(to_addr__iexact=address)
+    if not names:
+        return []
+    rows = EmailLog.objects.filter(names)
+    if undelivered_only:
+        rows = rows.filter(status__in=_UNDELIVERED)
+    return sorted(rows.values_list("pk", flat=True))
+
+
+def scrub_erased_emails(ids: Iterable[Any]) -> tuple[int, int]:
+    """Remove an erased person from these stored messages, in place. Returns (scrubbed, cancelled).
+
+    Recipients, subject, bodies, the provider's response and attachment names go; rows are never deleted.
+    A message not yet delivered is cancelled: it fails permanently and its claim is cleared, so a worker
+    that claimed it earlier records nothing. The provider id stays as a tombstone, so a late callback finds
+    the erased row and writes nothing.
+    """
+    ids = sorted(ids)
+    if not ids:
+        return 0, 0
+    with transaction.atomic():
+        # Locked in pk order, as a worker locks one row at a time: its claim and record writes then wait.
+        locked = list(
+            EmailLog.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", "status")
+        )
+        undelivered = [pk for pk, status in locked if status in _UNDELIVERED]
+        EmailLog.objects.filter(pk__in=undelivered).update(
+            status="failed",
+            claim_token=None,
+            lease_until=None,
+            next_attempt_at=None,
+            provider_response={"erased": True, "permanent_failure": True, "error": "Recipient erased (GDPR)"},
+        )
+        EmailLog.objects.filter(pk__in=ids).exclude(pk__in=undelivered).update(provider_response={"erased": True})
+        EmailLog.objects.filter(pk__in=ids).update(
+            to_addr=ERASED_EMAIL_ADDRESS,
+            reply_to="",
+            subject=ERASED_EMAIL_SUBJECT,
+            body_text="",
+            body_html="",
+            envelope=None,
+            recipient_hashes=None,
+            meta={"erased": True},
+        )
+        EmailAttachment.objects.filter(email_log_id__in=ids).update(filename=ERASED_ATTACHMENT_NAME)
+    return len(ids), len(undelivered)
+
+
+def _stored_recipients(row: EmailLog) -> list[str]:
+    """Every recipient the row stores, read leniently: one invalid entry does not hide the others.
+
+    The delivery check refuses a whole envelope for one bad entry; this read is for finding an erased
+    person, so it keeps every string it can read. An envelope no key opens leaves the To address.
+    """
+    found = [row.to_addr]
+    try:
+        data = json.loads(decrypt_model_secret(row, "envelope", row.envelope or ""))
+    except (DecryptionError, ValueError, TypeError):
+        return found
+    if isinstance(data, dict):
+        for key in ("to", "cc", "bcc"):
+            entries = data.get(key)
+            if isinstance(entries, list):
+                found.extend(entry for entry in entries if isinstance(entry, str))
+    return found
+
+
+def refuse_erased_dispatch(email_log_id: str, token: UUID | None) -> str | None:
+    """Why a claimed message must not be sent, or None to send it (#934).
+
+    A row that is gone, or no longer in this caller's claim, is refused before any recipient is read: the
+    erasure sweep cancels and scrubs a claimed row, and a row scrubbed between the claim renewal and the
+    provider call no longer names anyone to check. Its reason says which: a row the erasure scrubbed is
+    "Recipient erased", any other "Claim lost before sending". Otherwise the stored To, CC and BCC are
+    checked with a plain read; a hit locks the row in a short transaction and scrubs it while the claim is
+    still this caller's.
+    """
+    row = EmailLog.objects.filter(pk=email_log_id).first()
+    if row is None or token is None or row.status != "sending" or row.claim_token != token:
+        erased = row is not None and isinstance(row.provider_response, dict) and row.provider_response.get("erased")
+        logger.info(f"🔒 [Email] {email_log_id} not sent: it is no longer this sender's to send")
+        return ERASED_REFUSAL if erased else CLAIM_LOST
+    if not EmailSuppression.erased_among(_stored_recipients(row)):
+        return None
+    with transaction.atomic():
+        locked = EmailLog.objects.select_for_update().filter(pk=email_log_id).first()
+        if locked is not None and token is not None and locked.status == "sending" and locked.claim_token == token:
+            scrub_erased_emails([locked.pk])
+    logger.info(f"🔒 [Email] {email_log_id} not sent: a recipient is erased")
+    return ERASED_REFUSAL
 
 
 def record_sync_failure(email_log_id: str, error: Exception, token: UUID | None) -> None:

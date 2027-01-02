@@ -1,0 +1,8 @@
+{% load i18n ui_components %}
+<div id="erased-address-lift" class="mb-6">
+  {% if lifted %}
+    {% trans "The block is lifted, so the error below no longer applies. Save the form again to set this contact." as lifted_message %}{% alert lifted_message variant="success" %}
+  {% else %}
+    {% trans "This address had no block to lift." as no_block_message %}{% alert no_block_message variant="info" %}
+  {% endif %}
+</div>

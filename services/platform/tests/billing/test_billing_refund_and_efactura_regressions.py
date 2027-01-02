@@ -180,7 +180,7 @@ class ProformaEmailTests(TestCase):
             patch("apps.billing.pdf_generators.generate_proforma_pdf") as mock_pdf,
             patch("apps.notifications.services.EmailService.send_email", return_value=EmailResult(success=True)) as mock_send,
         ):
-            result = send_proforma_email(proforma, "test@example.com")
+            result = send_proforma_email(proforma)  # to the customer's live contact (#934)
             self.assertTrue(result)
             mock_send.assert_called_once()
             mock_pdf.assert_not_called()
@@ -579,11 +579,11 @@ class ProformaEmailResultTests(TestCase):
         email_result = EmailResult(success=False, error="Recipient suppressed")
 
         with patch("apps.notifications.services.EmailService.send_email", return_value=email_result) as mock_send:
-            result = send_proforma_email(proforma, "suppressed@example.com")
+            result = send_proforma_email(proforma)
 
         self.assertFalse(result)
         mock_send.assert_called_once()
-        self.assertEqual(mock_send.call_args.kwargs["to"], "suppressed@example.com")
+        self.assertEqual(mock_send.call_args.kwargs["to"], "cust@example.com")
 
     def test_email_service_success_returns_true(self):
         """EmailService returns success=True → send_proforma_email returns True."""
@@ -591,11 +591,11 @@ class ProformaEmailResultTests(TestCase):
         email_result = EmailResult(success=True)
 
         with patch("apps.notifications.services.EmailService.send_email", return_value=email_result) as mock_send:
-            result = send_proforma_email(proforma, "ok@example.com")
+            result = send_proforma_email(proforma)
 
         self.assertTrue(result)
         mock_send.assert_called_once()
-        self.assertEqual(mock_send.call_args.kwargs["to"], "ok@example.com")
+        self.assertEqual(mock_send.call_args.kwargs["to"], "cust@example.com")
 
 
 # ===============================================================================

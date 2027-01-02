@@ -68,7 +68,7 @@ def _fail_sql(*args: object, **kwargs: object) -> None:
 class InvoiceCreationPersistenceTests(TransactionTestCase):
     def setUp(self) -> None:
         self.queued = _quiet_delivery(self)
-        self.customer = CustomerFactory()
+        self.customer = CustomerFactory(primary_email="client@example.test")  # notices need a live contact (#934)
         self.currency = CurrencyFactory()
 
     def _assert_creation_survives(self, *, caller_atomic: bool) -> None:
@@ -123,7 +123,7 @@ class InvoiceMutableSavePersistenceTests(TransactionTestCase):
 class InvoiceSignalIsolationTests(TestCase):
     def setUp(self) -> None:
         self.queued = _quiet_delivery(self)
-        self.customer = CustomerFactory()
+        self.customer = CustomerFactory(primary_email="client@example.test")  # notices need a live contact (#934)
         self.currency = CurrencyFactory()
 
     def test_service_activation_savepoint_entry_error_propagates(self) -> None:
@@ -396,7 +396,7 @@ class InvoiceSignalPostgresTests(TransactionTestCase):
         if connection.vendor != "postgresql":
             self.skipTest("statement-aborts-transaction behavior requires PostgreSQL")
         self.queued = _quiet_delivery(self)
-        self.customer = CustomerFactory()
+        self.customer = CustomerFactory(primary_email="client@example.test")  # notices need a live contact (#934)
         self.currency = CurrencyFactory()
 
     def test_required_paid_at_sql_error_surfaces_to_caller_and_rolls_back_status(self) -> None:

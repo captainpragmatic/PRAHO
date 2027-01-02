@@ -318,6 +318,10 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
                 user.two_factor_secret = ""
                 fields.append("_two_factor_secret")
             user.save(update_fields=fields)
+            # The emailed link proved the mailbox: an erased person's block on it is lifted (#934).
+            from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007
+
+            EmailSuppressionService.lift_erased_block(user.email, actor=user, reason="password_set")
             # A setup secret shown before the reset must not be confirmable after it (ADR-0058).
             discard_pending_totp(user.pk)
             notify_credential_change(user.pk, "password_changed")

@@ -137,11 +137,13 @@ class CustomerRowAnonymisationTests(TestCase):
         self.assertEqual(CustomerTaxProfile.objects.get(pk=profile.pk).cnp, "1850101123451")
         self.assertEqual(ProformaInvoice.objects.get(pk=proforma.pk).bill_to_cnp, "1850101123451")
 
-    def test_an_individual_customer_with_another_owner_is_left_as_it_is(self) -> None:
+    def test_an_individual_customer_with_another_owner_keeps_its_record_but_not_the_erased_address(self) -> None:
         other = User.objects.create_user(email="second.owner@example.test", password="x-pass-123")
         CustomerMembership.objects.create(user=other, customer=self.customer, role="owner")
+        self.assertEqual(self.customer.primary_email, EMAIL)
 
         self.anonymise()
 
         self.customer.refresh_from_db()
-        self.assertEqual(self.customer.primary_email, EMAIL)
+        self.assertEqual(self.customer.name, "Ioana Rowe", "left to staff")
+        self.assertEqual(self.customer.primary_email, "", "its contact was the erased address (#934)")

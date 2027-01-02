@@ -1,0 +1,13 @@
+{% load i18n ui_components %}
+{% if erased_address %}
+  <div id="erased-address-lift" class="mb-6 rounded-lg border border-amber-700 bg-amber-900/30 p-4 text-sm text-amber-100">
+    <p>{% trans "The contact email below belongs to a person whose data was erased. It gets no mail and cannot be a contact while it is blocked." %}</p>
+    {# The panel alone is replaced, so the customer form below keeps what staff typed and can be saved again. #}
+    <form method="post" action="{% url 'customers:lift_erased_address' %}" hx-post="{% url 'customers:lift_erased_address' %}" hx-target="#erased-address-lift" hx-swap="outerHTML" hx-confirm="{% trans 'Lift the block on this address? It can then be a customer contact and get mail again.' %}" class="mt-3">
+      {% csrf_token %}
+      <input type="hidden" name="address" value="{{ erased_address }}">
+      <input type="hidden" name="next" value="{{ request.path }}">
+      {% trans "Lift the block on this address" as lift_label %}{% button lift_label type="submit" variant="secondary" %}
+    </form>
+  </div>
+{% endif %}

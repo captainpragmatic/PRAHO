@@ -57,6 +57,9 @@ class StornoTestCase(TestCase):
         cache.clear()
         call_command("setup_email_templates", stdout=StringIO())
         self.owner = h.customer()
+        # The customer's copy goes to its live contact (#934), the address the buyer snapshot records.
+        self.owner.primary_email = "billing@customer.test"
+        self.owner.save(update_fields=["primary_email"])
 
     def original(  # noqa: PLR0913  # One keyword per shape of original a test needs
         self,

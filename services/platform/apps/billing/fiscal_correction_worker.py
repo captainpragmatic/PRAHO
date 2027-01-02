@@ -598,21 +598,23 @@ def _send_credit_note_email(note: Invoice) -> tuple[bool, str]:
     The PDF is the document's own (ADR-0048): PRAHO's rendering of a built-in note, the provider's
     of a provider note. A provider fetch the rate gate defers raises, and is retried like a failed send.
     """
+    from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
     from apps.customers.services import get_customer_locale  # noqa: PLC0415  # ADR-0007 cross-app import
     from apps.notifications.attachments import AttachmentRef  # noqa: PLC0415  # ADR-0007 cross-app import
     from apps.notifications.services import EmailService  # noqa: PLC0415  # ADR-0007 cross-app import
 
     from .issuers.documents import get_invoice_pdf_bytes  # noqa: PLC0415
 
+    # The customer's live contact, never the buyer email frozen on the note (#934); with none it is held, once.
+    recipient = notice_recipient(note.customer_id, template_key="credit_note_issued", document=note)
+    if recipient is None:
+        return False, "No email address for the customer"
     pdf = get_invoice_pdf_bytes(note)
     if isinstance(pdf, Err):
         return False, f"The credit note's PDF is not available: {pdf.error}"
     customer = note.customer
     original = note.reverses_invoice
     assert original is not None  # A credit note always reverses an invoice.
-    recipient = note.bill_to_email or customer.primary_email
-    if not recipient:
-        return False, "No email address for the customer"
     assert note.issued_at is not None  # Issued before delivery is attempted.
     context = {
         "customer_name": customer.get_display_name(),

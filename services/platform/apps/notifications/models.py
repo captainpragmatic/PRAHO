@@ -16,13 +16,14 @@ import logging
 import re
 import uuid
 from datetime import timedelta
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from typing import Any, ClassVar
 
 from django.core.exceptions import ValidationError
 from django.core.validators import EmailValidator
 from django.db import IntegrityError, models, transaction
 from django.utils import timezone
+from django.utils.encoding import punycode
 from django.utils.translation import gettext_lazy as _
 
 from apps.common.constants import SUBJECT_PREVIEW_DISPLAY, SUBJECT_PREVIEW_LIMIT
@@ -160,6 +161,44 @@ def validate_email_subject(subject: str) -> None:
         raise ValidationError(_("Subject contains dangerous content"))
 
 
+# RFC 5322 dot-atom local part, and a quoted pair inside a quoted string.
+_DOT_ATOM = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$")
+_QUOTED_PAIR = re.compile(r"\\(.)")
+
+
+def normalize_recipient(address: str) -> str:
+    """The comparable form of one recipient entry, or "" when it is not exactly one mailbox.
+
+    `Name <Address@Example.com>`, padding and upper case all give `address@example.com`; a non-ASCII domain is
+    given in its ASCII (IDNA) form, the form the mail backends send. Every check that compares addresses (the
+    suppression hash, the recipient digest, an erased person's contacts) goes through this one function.
+    """
+    parsed = getaddresses([address])
+    mailbox = parsed[0][1].strip() if len(parsed) == 1 else ""
+    if not mailbox or any(space.isspace() for space in mailbox):
+        return ""
+    local, at, domain = mailbox.rpartition("@")
+    if not at or not local or not domain:
+        return ""
+    if len(local) > 1 and local.startswith('"') and local.endswith('"'):
+        # A quoted local part that needs no quotes is sent without them: "a.b"@x is a.b@x.
+        unquoted = _QUOTED_PAIR.sub(r"\1", local[1:-1])
+        if _DOT_ATOM.match(unquoted):
+            local = unquoted
+    elif "@" in local:
+        return ""
+    try:
+        domain = punycode(domain)
+    except UnicodeError:
+        return ""
+    return f"{local}@{domain}".lower()
+
+
+def suppression_hash(address: str) -> str:
+    """The suppression table's key for an address: SHA-256 of its normalised form (a plain address hashes as before)."""
+    return hashlib.sha256((normalize_recipient(address) or address.lower()).encode()).hexdigest()
+
+
 def recipient_digest(address: str) -> str:
     """A keyed digest of one recipient address, normalised: erasure finds a person's messages by it.
 
@@ -167,7 +206,7 @@ def recipient_digest(address: str) -> str:
     give the same digest.
     """
     _name, bare = parseaddr(address)
-    normalised = (bare or address).strip().lower()
+    normalised = normalize_recipient(address) or (bare or address).strip().lower()
     return hmac.new(get_key_hex("email-recipient-digest").encode(), normalised.encode(), "sha256").hexdigest()
 
 
@@ -833,6 +872,9 @@ class EmailSuppression(models.Model):
 
     # The reason an unsubscribe is recorded with: it sets the opt-out, never the block.
     OPT_OUT: ClassVar[str] = "unsubscribe"
+    # An erased person's address (#934): never expires, no other reason replaces it, and only proving the mailbox
+    # (or staff) lifts it, through lift_block(..., erased=True).
+    ERASED: ClassVar[str] = "erased"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
@@ -857,6 +899,7 @@ class EmailSuppression(models.Model):
         ("complaint", _("Spam Complaint")),
         ("manual", _("Manually Suppressed")),
         ("invalid", _("Invalid Email Address")),
+        ("erased", _("Erased Person's Address")),
     )
     reason = models.CharField(
         max_length=30,
@@ -926,9 +969,10 @@ class EmailSuppression(models.Model):
             provider: Email provider that reported the issue
             expires_days: Days until a delivery block expires (None = permanent)
         """
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
         now = timezone.now()
         opt_out = reason == cls.OPT_OUT
+        erased = reason == cls.ERASED
         expires_at = now + timedelta(days=expires_days) if expires_days and not opt_out else None
 
         # Use transaction with select_for_update to prevent TOCTOU race
@@ -936,11 +980,12 @@ class EmailSuppression(models.Model):
             # Try to get existing suppression with row lock
             existing = cls.objects.select_for_update().filter(email_hash=email_hash).first()
             if existing is None:
-                fields: dict[str, Any] = (
-                    {"reason": "", "bounce_count": 0, "marketing_opt_out_at": now}
-                    if opt_out
-                    else {"reason": reason, "provider": provider, "expires_at": expires_at, "last_bounce_at": now}
-                )
+                if opt_out:
+                    fields: dict[str, Any] = {"reason": "", "bounce_count": 0, "marketing_opt_out_at": now}
+                elif erased:
+                    fields = {"reason": reason, "provider": provider, "bounce_count": 0}
+                else:
+                    fields = {"reason": reason, "provider": provider, "expires_at": expires_at, "last_bounce_at": now}
                 try:
                     with transaction.atomic():
                         return cls.objects.create(email_hash=email_hash, **fields)
@@ -955,6 +1000,16 @@ class EmailSuppression(models.Model):
                     existing.save(update_fields=["marketing_opt_out_at"])
                 return existing
 
+            if erased:
+                # The block replaces any other, for good; the opt-out, if any, is left as it is. A stored copy
+                # of the address goes too, unread: the block keeps only the hash.
+                existing.reason, existing.provider, existing.expires_at = reason, provider, None
+                existing.email_encrypted = ""
+                existing.save(update_fields=["reason", "provider", "expires_at", "email_encrypted"])
+                return existing
+            if existing.reason == cls.ERASED:
+                return existing  # a later bounce or manual block never replaces an erased person's block
+
             # Update existing - increment bounce count atomically; the opt-out, if any, is left as it is.
             existing.reason = reason
             existing.provider = provider
@@ -968,14 +1023,18 @@ class EmailSuppression(models.Model):
             return existing
 
     @classmethod
-    def lift_block(cls, email_hash: str, *, expired_only: bool = False) -> tuple[bool, "EmailSuppression | None"]:
+    def lift_block(
+        cls, email_hash: str, *, expired_only: bool = False, erased: bool = False
+    ) -> tuple[bool, "EmailSuppression | None"]:
         """Lift an address's delivery block, decided on the locked row as it is now; an opt-out stays.
 
-        Returns whether a block was lifted, and the row left behind (None when no row is left).
+        An erased person's block is lifted only with ``erased=True``, and ``erased=True`` lifts nothing else: so
+        expiry and the generic unsuppress never lift it. Returns whether a block was lifted, and the row left behind
+        (None when no row is left).
         """
         with transaction.atomic():
             row = cls.objects.select_for_update().filter(email_hash=email_hash).first()
-            if row is None or not row.reason:
+            if row is None or not row.reason or (row.reason == cls.ERASED) != erased:
                 return False, row
             if expired_only and not (row.expires_at and row.expires_at < timezone.now()):
                 return False, row
@@ -993,7 +1052,7 @@ class EmailSuppression(models.Model):
         Ordinary mail is stopped by a live delivery block or a marketing opt-out; essential mail
         (security notices) only by a live delivery block.
         """
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
 
         suppression = cls.objects.filter(email_hash=email_hash).first()
         if suppression and suppression.reason and suppression.expires_at and suppression.expires_at < timezone.now():
@@ -1003,6 +1062,12 @@ class EmailSuppression(models.Model):
 
         blocked = bool(suppression.reason)
         return blocked if essential else blocked or suppression.marketing_opt_out_at is not None
+
+    @classmethod
+    def erased_among(cls, addresses: list[str] | tuple[str, ...]) -> bool:
+        """Whether any of these addresses is an erased person's: one read, no expiry cleanup, no lock, nothing logged."""
+        hashes = {suppression_hash(address) for address in addresses if normalize_recipient(address)}
+        return bool(hashes) and cls.objects.filter(email_hash__in=hashes, reason=cls.ERASED).exists()
 
 
 # ===============================================================================

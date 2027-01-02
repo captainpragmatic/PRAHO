@@ -17,7 +17,6 @@ Features:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import html
 import json
 import logging
@@ -25,12 +24,14 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from email.utils import parseaddr
 from typing import TYPE_CHECKING, Any, cast
 
 from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import EmailMessage, EmailMultiAlternatives
+from django.core.validators import validate_email
 from django.db import Error, transaction
 from django.template import Context, Template
 from django.utils import timezone
@@ -49,6 +50,8 @@ from apps.notifications.models import (
     EmailSuppression,
     EmailTemplate,
     PendingDeliveryEvent,
+    normalize_recipient,
+    suppression_hash,
     validate_email_subject,
     validate_template_content,
 )
@@ -186,6 +189,15 @@ def render_template_safely(template_content: str, context: dict[str, Any], *, au
 # ===============================================================================
 
 
+def sendable_address(entry: str) -> bool:
+    """Whether the worker's envelope check accepts this entry: a stored message it refuses is never sent."""
+    try:
+        validate_email(parseaddr(entry)[1])
+    except DjangoValidationError:
+        return False
+    return True
+
+
 class EmailSuppressionService:
     """
     Manage email suppression list for bounced/complained addresses.
@@ -207,7 +219,7 @@ class EmailSuppressionService:
         """
         if essential:
             return EmailSuppression.is_suppressed(email, essential=True)
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
         cache_key = f"{SUPPRESSION_CACHE_PREFIX}{email_hash}"
 
         # Check cache first
@@ -240,7 +252,7 @@ class EmailSuppressionService:
         )
 
         # Update cache
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        email_hash = suppression_hash(email)
         cache_key = f"{SUPPRESSION_CACHE_PREFIX}{email_hash}"
         cache.set(cache_key, True, timeout=cls.CACHE_TIMEOUT)
 
@@ -253,9 +265,66 @@ class EmailSuppressionService:
         )
 
     @classmethod
+    def deliverable(cls, addresses: list[str] | tuple[str, ...], *, essential: bool = False) -> list[str]:
+        """The entries of one recipient list (To, CC or BCC) that may receive a message, in order (#934).
+
+        An entry is dropped when it is empty, the address erasure writes, not exactly one mailbox, or suppressed.
+        An erased person's address is a live block, so essential mail drops it too.
+        """
+        from apps.audit.person_events import is_anonymized_placeholder  # noqa: PLC0415  # Cross-app (ADR-0007)
+
+        kept = []
+        for entry in addresses:
+            if not normalize_recipient(entry) or is_anonymized_placeholder(entry) or not sendable_address(entry):
+                logger.info("⚠️ [Email] Skipping a recipient that is not one real mailbox")
+            elif cls.is_suppressed(entry, essential=essential):
+                logger.info(f"Skipping suppressed email: {entry[:3]}***")
+            else:
+                kept.append(entry)
+        return kept
+
+    @classmethod
+    def lift_erased_block(cls, address: str, *, actor: User | None, reason: str) -> bool:
+        """Lift an erased person's block on `address`, in one transaction (#934). False, writing nothing: no block.
+
+        The suppression row first, then every undelivered message for the address is cancelled and scrubbed, so a
+        lift never releases old mail. A marketing opt-out stays. One `erased_address_released` event records the
+        acting user (staff, or the account that proved the mailbox) and the reason, with no address; if that write
+        fails, the lift fails with it.
+        """
+        from apps.audit.services import AuditService  # noqa: PLC0415  # Cross-app (ADR-0007)
+        from apps.notifications.delivery import emails_naming, scrub_erased_emails  # noqa: PLC0415  # Circular
+
+        address = normalize_recipient(address) or address
+        email_hash = suppression_hash(address)
+        with transaction.atomic():
+            blocked = (
+                EmailSuppression.objects.select_for_update()
+                .filter(email_hash=email_hash, reason=EmailSuppression.ERASED)
+                .exists()
+            )
+            if not blocked:
+                return False
+            scrub_erased_emails(emails_naming([address], undelivered_only=True))
+            lifted, _row = EmailSuppression.lift_block(email_hash, erased=True)
+            cache.delete(f"{SUPPRESSION_CACHE_PREFIX}{email_hash}")
+            AuditService.log_simple_event(
+                "erased_address_released",
+                user=actor,
+                description="An erased person's address was released for mail again",
+                metadata={"reason": reason},
+                actor_type="user" if actor is not None else "system",
+            )
+        logger.info(f"🔓 [Email] An erased address was released ({reason})")
+        return lifted
+
+    @classmethod
     def unsuppress_email(cls, email: str) -> bool:
-        """Lift an address's delivery block; a marketing opt-out stays, as only the person can withdraw it."""
-        email_hash = hashlib.sha256(email.lower().encode()).hexdigest()
+        """Lift an address's delivery block; a marketing opt-out stays, as only the person can withdraw it.
+
+        An erased person's block is not lifted here (EmailSuppression.lift_block).
+        """
+        email_hash = suppression_hash(email)
 
         lifted, _row = EmailSuppression.lift_block(email_hash)
 
@@ -613,13 +682,10 @@ class EmailService:
         # Normalize recipients
         recipients = [to] if isinstance(to, str) else to
 
-        # Check for suppressed addresses
-        active_recipients = []
-        for recipient in recipients:
-            if EmailSuppressionService.is_suppressed(recipient, essential=essential):
-                logger.info(f"Skipping suppressed email: {recipient[:3]}***")
-            else:
-                active_recipients.append(recipient)
+        # Every list is checked before anything is stored: CC and BCC obey the same blocks as To (#934).
+        active_recipients = EmailSuppressionService.deliverable(recipients, essential=essential)
+        cc = EmailSuppressionService.deliverable(cc or [], essential=essential)
+        bcc = EmailSuppressionService.deliverable(bcc or [], essential=essential)
 
         if not active_recipients:
             return EmailResult(
@@ -688,6 +754,16 @@ class EmailService:
         email_log = cls._create_email_log(message, provider=provider, status="sending")
         reserved = False
         try:
+            from apps.notifications.delivery import (  # noqa: PLC0415  # Circular
+                record_success,
+                refuse_erased_dispatch,
+                renew_claim,
+            )
+
+            # First, as the worker does: a block that landed after the entry check (#934).
+            refused = refuse_erased_dispatch(str(email_log.id), email_log.claim_token)
+            if refused is not None:
+                raise RuntimeError(refused)
             msg = compose_message(message, [part.as_tuple() for part in message.attachments])
             # Reserve before delivery so a failed store or exhausted budget
             # cannot send an uncounted email.
@@ -696,8 +772,6 @@ class EmailService:
             maximum = getattr(settings, "EMAIL_RATE_LIMIT", {}).get("MAX_PER_MINUTE", 50)
             if count > maximum:
                 raise DjangoValidationError(_("Rate limit exceeded"))
-            from apps.notifications.delivery import record_success, renew_claim  # noqa: PLC0415  # Circular
-
             if not renew_claim(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Claim lost before sending")
             from apps.infrastructure.node_maintenance_delivery import (  # noqa: PLC0415  # Deferred feature policy.
@@ -724,6 +798,10 @@ class EmailService:
 
             if not server_key_dispatch_allowed(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Move notice delivery is no longer permitted")
+            # Once more at the provider boundary; the reservation is given back below.
+            refused = refuse_erased_dispatch(str(email_log.id), email_log.claim_token)
+            if refused is not None:
+                raise RuntimeError(refused)
             msg.send(fail_silently=False)
             reserved = False
 
@@ -946,6 +1024,10 @@ class EmailService:
                 error=f"Template is inactive: {template_key}",
             )
 
+        # Before the unsubscribe token: a refused recipient leaves nothing behind that names the address (#934).
+        if not EmailSuppressionService.deliverable([recipient], essential=essential):
+            return EmailResult(success=False, error="All recipients are suppressed")
+
         try:
             # Sanitize and validate context
             safe_context = validate_template_context(context)
@@ -1085,9 +1167,14 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
+
+        recipient = notice_recipient(customer.pk, template_key="invoice_issued", document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key="invoice_issued",
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,
@@ -1112,9 +1199,14 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
+
+        recipient = notice_recipient(customer.pk, template_key="payment_received", document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key="payment_received",
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,
@@ -1146,9 +1238,14 @@ class EmailService:
 
         template_key = "payment_reminder" if days_until_due >= 0 else "payment_overdue"
 
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
+
+        recipient = notice_recipient(customer.pk, template_key=template_key, document=invoice)
+        if recipient is None:
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key=template_key,
-            recipient=invoice.bill_to_email or customer.primary_email,
+            recipient=recipient,
             context=context,
             locale=locale,
             customer=customer,

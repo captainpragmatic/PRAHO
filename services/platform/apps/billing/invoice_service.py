@@ -597,13 +597,23 @@ def send_invoice_email(invoice: Invoice, recipient_email: str | None = None) -> 
     """
     from django.core.mail import EmailMessage  # noqa: PLC0415  # Deferred: avoids circular import
 
+    from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+    from apps.notifications.models import EmailSuppression  # noqa: PLC0415  # ADR-0007 cross-app import
     from apps.settings.services import get_default_from_email  # noqa: PLC0415
 
     try:
-        email = recipient_email or (invoice.customer.primary_email if invoice.customer else None)
+        if recipient_email:
+            # An address given by the caller is sent to as given, unless it is an erased person's (#934).
+            if EmailSuppression.erased_among([recipient_email]):
+                logger.warning(f"⚠️ [Email] Invoice {invoice.number} not sent: the address is an erased person's")
+                return False
+            email: str | None = recipient_email
+        else:
+            # The customer's live contact, never the buyer email frozen on the invoice; with none it is held.
+            email = notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice)
 
         if not email:
-            logger.error(f"🔥 [Email] No recipient email for invoice {invoice.number}")
+            logger.warning(f"⚠️ [Email] Invoice {invoice.number} held: the customer has no contact email")
             return False
 
         # Generate PDF attachment
@@ -641,6 +651,14 @@ Best regards,
             "application/pdf",
         )
 
+        # Once more at the provider boundary: an erasure may have landed while the PDF was made (#934). The address
+        # may be blocked now, or, for the customer's own contact, no longer be its contact (an anonymised customer).
+        if EmailSuppression.erased_among([email]) or (
+            not recipient_email
+            and notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) != email
+        ):
+            logger.warning(f"⚠️ [Email] Invoice {invoice.number} not sent: its recipient changed while it was made")
+            return False
         email_message.send()
 
         logger.info(f"📧 [Email] Sent invoice {invoice.number} to {email}")

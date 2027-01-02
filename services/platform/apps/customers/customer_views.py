@@ -19,10 +19,12 @@ from django.db.models import BooleanField, Count, ExpressionWrapper, Prefetch, Q
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext_lazy as _
+from django.views.decorators.http import require_POST
 
 from apps.common.constants import SEARCH_QUERY_MIN_LENGTH
-from apps.common.decorators import staff_required
+from apps.common.decorators import admin_required, is_administrator, staff_required
 from apps.common.pagination import pagination_query
 from apps.common.rate_limiting import rate_limit
 from apps.common.types import Err
@@ -31,7 +33,8 @@ from apps.users.services import CustomerUserService, UserCreationRequest, UserLi
 
 from .customer_models import Customer
 from .customer_service import CustomerService
-from .forms import CustomerCreationForm, CustomerEditForm, CustomerUserAssignmentForm
+from .erasure_guard import ErasedAddressError
+from .forms import ERASED_ADDRESS_CODE, CustomerCreationForm, CustomerEditForm, CustomerUserAssignmentForm
 from .lifecycle import status_actions
 
 if TYPE_CHECKING:
@@ -80,11 +83,20 @@ def _handle_secure_error(request: HttpRequest, error: Exception, operation: str,
         )
 
 
+CONTACT_MISSING = "missing"
+
+
+def _contact_filter(request: HttpRequest) -> str:
+    """The `contact` list filter: "missing" (no contact email) or nothing."""
+    return CONTACT_MISSING if request.GET.get("contact", "").strip() == CONTACT_MISSING else ""
+
+
 def _build_customer_queryset(
     user: User,
     search_query: str = "",
     status_filter: str = "",
     type_filter: str = "",
+    contact_filter: str = "",
 ) -> tuple[Any, str, str, str]:
     """Build annotated, filtered customer queryset for list and HTMX views."""
     customers = CustomerService.get_accessible_customers(user)
@@ -100,6 +112,11 @@ def _build_customer_queryset(
     # Type filter
     if type_filter:
         customers = customers.filter(customer_type=type_filter)
+
+    # No contact email: notices to these customers are held until staff set one (#934). An anonymised
+    # customer is an erased person's own record, not one waiting for a contact.
+    if contact_filter == CONTACT_MISSING:
+        customers = customers.filter(primary_email="", anonymized_at__isnull=True)
 
     # Annotations for service/ticket counts
     customers = customers.annotate(
@@ -135,9 +152,10 @@ def customer_list(request: HttpRequest) -> HttpResponse:
     search_query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip()
     type_filter = request.GET.get("type", "").strip()
+    contact_filter = _contact_filter(request)
 
     customers, search_query, status_filter, type_filter = _build_customer_queryset(
-        user, search_query, status_filter, type_filter
+        user, search_query, status_filter, type_filter, contact_filter
     )
 
     # Compute stats before pagination (from unfiltered base)
@@ -197,6 +215,7 @@ def customer_list(request: HttpRequest) -> HttpResponse:
         "search_query": search_query,
         "status_filter": status_filter,
         "type_filter": type_filter,
+        "contact_filter": contact_filter,
         "total_customers": paginator.count,
         "total_count": total_count,
         "active_count": active_count,
@@ -219,19 +238,22 @@ def customer_search_htmx(request: HttpRequest) -> HttpResponse:
     search_query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip()
     type_filter = request.GET.get("type", "").strip()
+    contact_filter = _contact_filter(request)
 
     customers, search_query, status_filter, type_filter = _build_customer_queryset(
-        user, search_query, status_filter, type_filter
+        user, search_query, status_filter, type_filter, contact_filter
     )
 
-    # HTMX: first page only for real-time filtering
-    customers_page = customers[:25]
+    # HTMX: the first page, with links to the rest of the filtered list (they load the full page)
+    customers_page = Paginator(customers, 25).get_page(request.GET.get("page"))
 
     context = {
         "customers": customers_page,
         "search_query": search_query,
         "status_filter": status_filter,
         "type_filter": type_filter,
+        "contact_filter": contact_filter,
+        "extra_params": pagination_query(request),
     }
 
     return render(request, "customers/partials/customer_table.html", context)
@@ -412,6 +434,18 @@ def _handle_skip_user_for_customer(request: HttpRequest, customer: Customer) -> 
     messages.info(request, _("💡 You can assign users later from the customer detail page."))
 
 
+def _erased_address(request: HttpRequest, form: Any, field: str) -> str:
+    """The address a form refused as an erased person's, for the "lift the block" offer beside the error (#934).
+
+    Offered to administrators only, who alone may lift it; other staff keep the plain field error.
+    """
+    if not is_administrator(request.user):
+        return ""
+    if form is None or not form.is_bound or not form.has_error(field, code=ERASED_ADDRESS_CODE):
+        return ""
+    return str(form.data.get(field, "")).strip()
+
+
 def _handle_customer_create_post(request: HttpRequest) -> HttpResponse:
     """Handle POST request for customer creation with secure error handling."""
     form = CustomerCreationForm(request.POST)
@@ -436,6 +470,9 @@ def _handle_customer_create_post(request: HttpRequest) -> HttpResponse:
 
         return redirect("customers:detail", customer_id=customer.pk)
 
+    except ErasedAddressError as refused:
+        # Checked again at the write: the block landed after the form was validated (#934).
+        form.add_error("email", ValidationError(str(refused.args[0]), code=ERASED_ADDRESS_CODE))
     except Exception as e:
         _handle_secure_error(request, e, "customer_create", request.user.id)
 
@@ -447,11 +484,41 @@ def _render_customer_form(request: HttpRequest, form: CustomerCreationForm | Non
     if form is None:
         form = CustomerCreationForm()
 
+    # A re-rendered form keeps the account choice staff made; a fresh one starts at "create".
+    chosen = str(form.data.get("user_action", "")) if form.is_bound else ""
     context = {
         "form": form,
         "action": _("Create"),
+        "erased_address": _erased_address(request, form, "email"),
+        "user_action": chosen if chosen in {"create", "link", "skip"} else "create",
     }
     return render(request, "customers/form.html", context)
+
+
+@admin_required
+@require_POST
+def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
+    """An administrator lifts an erased person's block on an address, so it can be a contact and get mail again (#934).
+
+    Offered only beside the form error that refused the address. From the page, only the offer is replaced, so
+    staff save the form they filled in again; without HTMX it redirects back.
+    """
+    from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007 cross-app import
+
+    address = str(request.POST.get("address", "")).strip()
+    back = str(request.POST.get("next", ""))
+    if not url_has_allowed_host_and_scheme(back, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        back = reverse("customers:list")
+    user = cast("User", request.user)  # Safe due to @admin_required
+    lifted = bool(address) and EmailSuppressionService.lift_erased_block(address, actor=user, reason="staff")
+    if request.headers.get("HX-Request") == "true":
+        # Only the panel is replaced: the customer form on the page keeps what staff typed.
+        return render(request, "customers/partials/erased_address_lifted.html", {"lifted": lifted})
+    if lifted:
+        messages.success(request, _("✅ The address can be a contact and get mail again. Save the contact now."))
+    else:
+        messages.info(request, _("This address had no block to lift."))
+    return redirect(back)
 
 
 @staff_required
@@ -484,7 +551,12 @@ def customer_edit(request: HttpRequest, customer_id: int) -> HttpResponse:
         try:
             form = CustomerEditForm(customer, request.POST)
             if form.is_valid():
-                updated_customer = form.save(user=user)
+                try:
+                    updated_customer = form.save(user=user)
+                except ErasedAddressError as refused:
+                    # Checked again at the write: the block landed after the form was validated (#934).
+                    form.add_error("primary_email", ValidationError(str(refused.args[0]), code=ERASED_ADDRESS_CODE))
+                    return _render_customer_edit(request, customer, form)
                 messages.success(
                     request,
                     _('✅ Customer "{customer_name}" updated successfully').format(
@@ -500,9 +572,14 @@ def customer_edit(request: HttpRequest, customer_id: int) -> HttpResponse:
     else:
         form = CustomerEditForm(customer)
 
+    return _render_customer_edit(request, customer, form)
+
+
+def _render_customer_edit(request: HttpRequest, customer: Customer, form: CustomerEditForm) -> HttpResponse:
     context = {
         "form": form,
         "customer": customer,
+        "erased_address": _erased_address(request, form, "primary_email"),
         "title": _("Edit Customer"),
         "submit_text": _("Update Customer"),
         "breadcrumb_items": [

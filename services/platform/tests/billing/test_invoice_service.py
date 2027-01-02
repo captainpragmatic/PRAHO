@@ -51,6 +51,8 @@ def _make_invoice(  # noqa: PLR0913
     # Ensure the math holds: subtotal + tax must equal total
     actual_total = subtotal_cents + tax_cents
     customer = create_customer(customer_name)
+    customer.primary_email = "billing@example.test"  # a notice with no contact is held and audited (#934)
+    customer.save(update_fields=["primary_email"])
     currency = create_currency("RON")
     invoice = create_invoice(customer, currency, number=number, total_cents=actual_total)
     if status != "issued":

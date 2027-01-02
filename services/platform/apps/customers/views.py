@@ -20,6 +20,7 @@ from .customer_views import (
     customer_search_api,
     customer_search_htmx,
     customer_services_api,
+    lift_erased_address_block,
     security_logger,
 )
 
@@ -65,6 +66,7 @@ __all__ = [
     "customer_search_htmx",
     "customer_services_api",
     "customer_tax_profile",
+    "lift_erased_address_block",
     "remove_user",
     "security_logger",
     "toggle_user_status",
