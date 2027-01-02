@@ -490,6 +490,17 @@ class CustomerListContactFilterTests(TestCase):
         second = self.client.get(reverse("customers:list"), {"contact": "missing", "page": 2})
         self.assertEqual(len(self.listed(second)), 1)
 
+    def test_the_live_filter_links_to_the_rest_of_the_list(self):
+        for number in range(25):
+            Customer.objects.create(name=f"Quiet {number:02d} SRL", primary_email="", customer_type="company")
+        partial = self.client.get(reverse("customers:search_htmx"), {"contact": "missing"}, HTTP_HX_REQUEST="true")
+        self.assertEqual(len(self.listed(partial)), 25)
+        link = re.search(r'href="(\?page=2[^"]*)"', partial.content.decode())
+        self.assertIsNotNone(link, "the live result links to its second page")
+        self.assertIn("contact=missing", link.group(1).replace("&amp;", "&"))
+        second = self.client.get(reverse("customers:list") + link.group(1).replace("&amp;", "&"))
+        self.assertEqual(len(self.listed(second)), 1)
+
     def test_no_match_shows_the_filtered_empty_state(self):
         Customer.objects.filter(pk=self.no_contact.pk).update(primary_email="office@silent.example")
         response = self.client.get(reverse("customers:list"), {"contact": "missing"})

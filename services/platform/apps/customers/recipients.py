@@ -55,7 +55,8 @@ def hold_notice(customer_id: int, *, template_key: str, document: Model) -> None
     """Record that a notice about `document` was not sent: the customer has no contact email to send it to.
 
     One `notice_held` event per document and template: the document as its object, the customer and template in
-    its metadata, a system actor, and no address. Staff find the customer under "no contact email".
+    its metadata, a system actor, and no address. A customer whose contact is empty (an erasure cleared it) is
+    listed under "no contact email"; a contact the delivery check refuses shows in the list as written.
     """
     from django.contrib.contenttypes.models import ContentType  # noqa: PLC0415
 

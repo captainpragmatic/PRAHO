@@ -244,8 +244,8 @@ def customer_search_htmx(request: HttpRequest) -> HttpResponse:
         user, search_query, status_filter, type_filter, contact_filter
     )
 
-    # HTMX: first page only for real-time filtering
-    customers_page = customers[:25]
+    # HTMX: the first page, with links to the rest of the filtered list (they load the full page)
+    customers_page = Paginator(customers, 25).get_page(request.GET.get("page"))
 
     context = {
         "customers": customers_page,
@@ -253,6 +253,7 @@ def customer_search_htmx(request: HttpRequest) -> HttpResponse:
         "status_filter": status_filter,
         "type_filter": type_filter,
         "contact_filter": contact_filter,
+        "extra_params": pagination_query(request),
     }
 
     return render(request, "customers/partials/customer_table.html", context)
