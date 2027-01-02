@@ -16,6 +16,7 @@ from django.urls import reverse
 
 from apps.audit.models import AuditEvent
 from apps.audit.services import AuditService, GDPRDeletionService
+from apps.customers.models import Customer
 from apps.notifications.models import EmailLog, EmailSuppression
 from apps.notifications.services import EmailService, EmailSuppressionService
 from apps.users.models import User
@@ -97,6 +98,51 @@ class LiftErasedBlockTests(TestCase):
         self.assertRedirects(response, reverse("customers:list"), fetch_redirect_response=False)
         self.assertFalse(EmailSuppression.erased_among([ERASED]))
         self.assertEqual(self.released()[0].user_id, self.staff.pk)
+
+    def test_from_the_page_only_the_offer_is_replaced_so_the_form_keeps_its_values(self) -> None:
+        self.erase()
+        self.client.force_login(self.staff)
+        data = {
+            "user_action": "skip",
+            "first_name": "Returning",
+            "last_name": "Person",
+            "email": ERASED,
+            "phone": "+40721123456",
+            "customer_type": "company",
+            "company_name": "Returning Person SRL",
+            "address_line1": "Str. 1",
+            "city": "Cluj-Napoca",
+            "county": "Cluj",
+            "postal_code": "400001",
+            "country": "Romania",
+            "payment_terms": 30,
+            "credit_limit": 0,
+            "preferred_currency": "RON",
+            "data_processing_consent": True,
+        }
+        page = self.client.post(reverse("customers:create"), data)
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(list(page.context["form"].errors), ["email"], "refused for the address alone")
+        self.assertEqual(page.context["erased_address"], ERASED)
+        content = page.content.decode()
+        self.assertIn('id="erased-address-lift"', content)
+        self.assertIn('hx-target="#erased-address-lift"', content)
+        self.assertNotIn('hx-target="body"', content.split('id="erased-address-lift"', 1)[1].split("</form>", 1)[0])
+
+        response = self.client.post(
+            reverse("customers:lift_erased_address"),
+            {"address": ERASED, "next": reverse("customers:create")},
+            HTTP_HX_REQUEST="true",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "customers/partials/erased_address_lifted.html")
+        self.assertContains(response, 'id="erased-address-lift"')
+        self.assertContains(response, "Save the form again")
+        self.assertFalse(EmailSuppression.erased_among([ERASED]))
+        # Saving the same form again now creates the customer with the contact.
+        self.client.post(reverse("customers:create"), data)
+        self.assertEqual(Customer.objects.get(company_name="Returning Person SRL").primary_email, ERASED)
 
 
 class LiftCallersGuardTests(TestCase):

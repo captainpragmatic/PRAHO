@@ -491,7 +491,8 @@ def _render_customer_form(request: HttpRequest, form: CustomerCreationForm | Non
 def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
     """Staff lift an erased person's block on an address, so it can be a contact and get mail again (#934).
 
-    Offered only beside the form error that refused the address. Staff then save the contact as usual.
+    Offered only beside the form error that refused the address. From the page, only the offer is replaced, so
+    staff save the form they filled in again; without HTMX it redirects back.
     """
     from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007 cross-app import
 
@@ -500,7 +501,11 @@ def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
     if not url_has_allowed_host_and_scheme(back, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
         back = reverse("customers:list")
     user = cast("User", request.user)  # Safe due to @staff_required
-    if address and EmailSuppressionService.lift_erased_block(address, actor=user, reason="staff"):
+    lifted = bool(address) and EmailSuppressionService.lift_erased_block(address, actor=user, reason="staff")
+    if request.headers.get("HX-Request") == "true":
+        # Only the panel is replaced: the customer form on the page keeps what staff typed.
+        return render(request, "customers/partials/erased_address_lifted.html", {"lifted": lifted})
+    if lifted:
         messages.success(request, _("✅ The address can be a contact and get mail again. Save the contact now."))
     else:
         messages.info(request, _("This address had no block to lift."))
