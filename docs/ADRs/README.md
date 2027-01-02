@@ -36,6 +36,7 @@ providing a historical record of why the system is built the way it is.
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [ADR-0079](ADR-0079-an-erased-persons-address-gets-no-mail.md) | An erased person's address gets no mail | Accepted | 2027-01-02 |
 | [ADR-0077](ADR-0077-etckeeper-configuration-history.md) | /etc configuration history with etckeeper | Accepted | 2026-12-18 |
 | [ADR-0073](ADR-0073-customer-sftp.md) | Customer SFTP on Virtualmin nodes | Accepted | 2026-12-25 |
 | [ADR-0078](ADR-0078-tenant-isolation-on-virtualmin-nodes.md) | Tenant isolation on Virtualmin nodes | Accepted | 2026-12-19 |
@@ -194,6 +195,7 @@ Billing Ownership
 - [ADR-0058](ADR-0058-pending-totp-enrolment.md) — a TOTP secret waiting for its first code lives encrypted in its own row, reused while fresh; recovery codes are shown once and stored nowhere
 - [ADR-0060](ADR-0060-virtualmin-api-user-is-a-locked-down-master-admin.md) — the Virtualmin API user must be a master administrator; it is limited to the virtual-server module and locked by a per-user IP allow list and a firewall to the node admin allowlist
 - [ADR-0063](ADR-0063-no-malware-scanning.md) — attachments are type-checked from their bytes and only ever served as downloads; PRAHO does no malware scanning, and the quarantine fields that implied it are gone
+- [ADR-0079](ADR-0079-an-erased-persons-address-gets-no-mail.md) — an erasure blocks the person's address (an `erased` suppression, hashed, no copy kept), clears it as a contact and scrubs its stored mail; notices go to the customer's current contact or are held with an event, never to an address frozen on a document; the block lifts only when the mailbox is proven or staff lift it
 - [ADR-0021](ADR-0021-email-enumeration-prevention.md) — Email enumeration prevention
 - [ADR-0030](ADR-0030-rate-limiting-architecture.md) — Throttle architecture and startup validation
 - [ADR-0031](ADR-0031-api-token-authentication-strategy.md) — Token auth gaps and roadmap
@@ -247,8 +249,8 @@ Billing Ownership
 
 ## Statistics
 
-- **Total ADRs**: 75 (ADR-0001 through ADR-0068, ADR-0071, ADR-0073 to ADR-0078)
-- **Active**: 69 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
+- **Total ADRs**: 76 (ADR-0001 through ADR-0068, ADR-0071, ADR-0073 to ADR-0079)
+- **Active**: 70 (in the Active Decisions table: Accepted, Active, Implemented or Proposed)
 - **Partially Superseded**: 1
 - **Superseded / Historical**: 5
-- **Next available**: ADR-0079 (ADR-0069, ADR-0070 and ADR-0072 are reserved by #784/#785, #786 and #779)
+- **Next available**: ADR-0080 (ADR-0069, ADR-0070 and ADR-0072 are reserved by #784/#785, #786 and #779)

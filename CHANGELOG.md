@@ -176,6 +176,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **An erased person's address stops receiving mail (#934, [ADR-0079](docs/ADRs/ADR-0079-an-erased-persons-address-gets-no-mail.md)).** Before, an erasure anonymised the account but the address lived on as a company's contact, on issued documents and in queued mail, and notices kept going to it.
+  - The erasure blocks the address (no copy of it is kept), clears it where it is a customer's contact, and scrubs and cancels stored mail that names it. Sends refuse it when they are made and again right before delivery.
+  - **Behaviour change:** every customer notice now goes to the customer's current contact email, never to the buyer email frozen on an invoice or the customer email on an order. A customer whose documents carried a separate billing address gets its notices at its contact email. With no contact, the notice is held and recorded (`notice_held`), and nothing is sent.
+  - Staff find customers with no contact email with a new filter and badge on the customer list, and set a new contact as usual. Customer saves refuse the erased address as a contact.
+  - The block lifts when the person proves the mailbox (confirming a registration, or setting a password through an emailed link), or when staff lift it from the form that refused it. A lift cancels old queued mail first and is recorded (`erased_address_released`).
+  - Known limits are listed in the ADR: mail already being handed over at the moment of the erasure, a save that races it (blocked, cleared at the next notice), and account mail, which is outside the block.
+
 - **Native deploys no longer run the project user's build as root (#927 follow-up).** The pinned Ansible collections are installed as the project user into its own cache. Root copies them into a new root-owned release with a program from the deploying controller, refusing links that leave a collection, FIFOs, devices, extra hard links and files owned by anyone else. It validates the copy before switching `/opt/praho-ansible/collections` to it, and keeps the previous runtime on any failure. An unchanged rerun installs nothing and needs no network.
 
 - **Destructive actions on plain forms ask for confirmation again (#767).** htmx ignores `hx-confirm` on a form it does not submit, so applying or declining node hardening, destroying a VM, drain steps, restores, migration recovery, obligation release, review acceptance, e-Factura retries, deleting expired GDPR exports and publishing a legal document ran without the prompt. They now use the shared CSP-safe confirmation, and a template guardrail keeps it that way.

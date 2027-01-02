@@ -36323,3 +36323,48 @@ msgstr "Revocați accesul la fișiere pentru transfer"
 #: templates/provisioning/sftp_access.html:85
 msgid "Revoke file access for transfer? The node ends the account's open SFTP sessions."
 msgstr "Revocați accesul la fișiere pentru transfer? Nodul încheie sesiunile SFTP deschise ale contului."
+
+#: apps/billing/views.py:1599
+#, python-brace-format
+msgid "⚠️ Invoice #{invoice_number} was not sent: the customer has no contact email."
+msgstr "⚠️ Factura #{invoice_number} nu a fost trimisă: clientul nu are e-mail de contact."
+
+#: apps/customers/customer_views.py:513
+msgid "✅ The address can be a contact and get mail again. Save the contact now."
+msgstr "✅ Adresa poate fi din nou contact și poate primi e-mailuri. Salvați acum contactul."
+
+#: apps/customers/customer_views.py:515 templates/customers/partials/erased_address_lifted.html:6
+msgid "This address had no block to lift."
+msgstr "Această adresă nu avea niciun blocaj de ridicat."
+
+#: apps/customers/erasure_guard.py:53
+msgid "This email address belongs to a person whose data was erased, so it cannot be a contact. Staff can lift its block, or its owner can confirm it by registering or setting a password."
+msgstr "Această adresă de e-mail aparține unei persoane ale cărei date au fost șterse, deci nu poate fi contact. Personalul îi poate ridica blocajul, sau titularul o poate confirma înregistrându-se ori setând o parolă."
+
+#: apps/notifications/models.py:902
+msgid "Erased Person's Address"
+msgstr "Adresa unei persoane șterse"
+
+#: templates/customers/partials/contact_filter.html:6
+msgid "Any contact"
+msgstr "Orice contact"
+
+#: templates/customers/partials/contact_filter.html:7 templates/customers/partials/customer_table.html:65 templates/customers/partials/customer_table.html:187
+msgid "No contact email"
+msgstr "Fără e-mail de contact"
+
+#: templates/customers/partials/erased_address_lift.html:4
+msgid "The contact email below belongs to a person whose data was erased. It gets no mail and cannot be a contact while it is blocked."
+msgstr "E-mailul de contact de mai jos aparține unei persoane ale cărei date au fost șterse. Nu primește e-mailuri și nu poate fi contact cât timp este blocat."
+
+#: templates/customers/partials/erased_address_lift.html:6
+msgid "Lift the block on this address? It can then be a customer contact and get mail again."
+msgstr "Ridicați blocajul acestei adrese? Va putea fi apoi contactul unui client și va primi din nou e-mailuri."
+
+#: templates/customers/partials/erased_address_lift.html:10
+msgid "Lift the block on this address"
+msgstr "Ridicați blocajul acestei adrese"
+
+#: templates/customers/partials/erased_address_lifted.html:4
+msgid "The block is lifted, so the error below no longer applies. Save the form again to set this contact."
+msgstr "Blocajul a fost ridicat, deci eroarea de mai jos nu mai este valabilă. Salvați din nou formularul pentru a seta acest contact."
