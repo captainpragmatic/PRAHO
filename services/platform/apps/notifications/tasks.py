@@ -147,9 +147,9 @@ def _pre_send_refusal(email_log_id: str, token: UUID | None) -> dict[str, Any] |
     if not server_key_dispatch_allowed(email_log_id, token):
         return {"success": False, "error": "Move notice delivery is no longer permitted", "retry_scheduled": False}
     # Last, at the provider boundary: a block that landed while the message was made again (#934).
-    refused = refuse_erased_dispatch(email_log_id, token)
-    if refused is not None:
-        return _dispatch_refusal(refused)
+    reason = refuse_erased_dispatch(email_log_id, token)
+    if reason is not None:
+        return _dispatch_refusal(reason)
     return None
 
 
@@ -171,9 +171,9 @@ def _rebuild(
     from apps.notifications.services import compose_message, stored_message  # noqa: PLC0415  # Circular
 
     email_log_id = str(email_log.pk)
-    refused = refuse_erased_dispatch(email_log_id, token)
-    if refused is not None:
-        return None, _dispatch_refusal(refused)
+    reason = refuse_erased_dispatch(email_log_id, token)
+    if reason is not None:
+        return None, _dispatch_refusal(reason)
     try:
         attachments = regenerate_attachments(email_log) if legacy_attachments is None else legacy_attachments
     except AttachmentRefusedError as refused:

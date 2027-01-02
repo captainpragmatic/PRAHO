@@ -141,6 +141,21 @@ class WorkerRefusalTests(ErasedDispatchCase):
         self.assertEqual(result["error"], "Recipient erased")
         self.assertEqual(mail.outbox, [])
 
+    def test_a_claim_taken_over_before_the_provider_call_is_reported_as_lost(self) -> None:
+        email_log_id = self.store(to=[LIVE])
+        replacement = uuid4()
+
+        def taken_over(email_log_id: str, token: Any) -> bool:
+            EmailLog.objects.filter(pk=email_log_id).update(claim_token=replacement)
+            return True
+
+        with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=taken_over):
+            result = send_email_task(email_log_id)
+        self.assertEqual(result, {"success": False, "error": "Claim lost before sending", "retry_scheduled": False})
+        row = EmailLog.objects.get(pk=email_log_id)
+        self.assertEqual((row.status, row.claim_token), ("sending", replacement), "left to its new owner")
+        self.assertEqual(mail.outbox, [])
+
     def test_an_erased_copy_beside_an_invalid_legacy_copy_is_still_found(self) -> None:
         email_log_id = self.store(to=[LIVE], bcc=[ERASED])
         row = EmailLog.objects.get(pk=email_log_id)
@@ -223,6 +238,23 @@ class SynchronousRefusalTests(ErasedDispatchCase):
         with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=erased_meanwhile):
             result = self.send_now()
         self.assertEqual(result.error, "Recipient erased")
+        self.assertEqual(mail.outbox, [])
+
+    @freeze_time("2027-01-02 10:00:30")
+    def test_a_claim_taken_over_before_the_provider_call_is_reported_as_lost(self) -> None:
+        replacement = uuid4()
+
+        def taken_over(email_log_id: str, token: Any) -> bool:
+            EmailLog.objects.filter(pk=email_log_id).update(claim_token=replacement)
+            return True
+
+        _allowed, remaining = EmailRateLimiter.check_rate_limit()
+        with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=taken_over):
+            result = self.send_now()
+        self.assertEqual(result.error, "Claim lost before sending")
+        row = EmailLog.objects.get(pk=result.email_log_id)
+        self.assertEqual((row.status, row.claim_token), ("sending", replacement))
+        self.assertEqual(EmailRateLimiter.check_rate_limit(), (True, remaining), "the reservation is given back")
         self.assertEqual(mail.outbox, [])
 
     @freeze_time("2027-01-02 10:00:30")
