@@ -173,8 +173,6 @@ def normalize_recipient(address: str) -> str:
     given in its ASCII (IDNA) form, the form the mail backends send. Every check that compares addresses (the
     suppression hash, the recipient digest, an erased person's contacts) goes through this one function.
     """
-    if not isinstance(address, str):
-        return ""
     parsed = getaddresses([address])
     mailbox = parsed[0][1].strip() if len(parsed) == 1 else ""
     if not mailbox or any(space.isspace() for space in mailbox):

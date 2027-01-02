@@ -189,7 +189,7 @@ def render_template_safely(template_content: str, context: dict[str, Any], *, au
 # ===============================================================================
 
 
-def _sendable(entry: str) -> bool:
+def sendable_address(entry: str) -> bool:
     """Whether the worker's envelope check accepts this entry: a stored message it refuses is never sent."""
     try:
         validate_email(parseaddr(entry)[1])
@@ -275,7 +275,7 @@ class EmailSuppressionService:
 
         kept = []
         for entry in addresses:
-            if not normalize_recipient(entry) or is_anonymized_placeholder(entry) or not _sendable(entry):
+            if not normalize_recipient(entry) or is_anonymized_placeholder(entry) or not sendable_address(entry):
                 logger.info("⚠️ [Email] Skipping a recipient that is not one real mailbox")
             elif cls.is_suppressed(entry, essential=essential):
                 logger.info(f"Skipping suppressed email: {entry[:3]}***")

@@ -31,6 +31,7 @@ def notice_recipient(customer_id: int, *, template_key: str, document: Model) ->
     """
     from apps.audit.person_events import is_anonymized_placeholder  # noqa: PLC0415  # Cross-app (ADR-0007)
     from apps.notifications.models import EmailSuppression, normalize_recipient  # noqa: PLC0415  # Cross-app
+    from apps.notifications.services import sendable_address  # noqa: PLC0415  # Cross-app (ADR-0007)
 
     customer = Customer.all_objects.filter(pk=customer_id).only("pk", "primary_email", "deleted_at", "anonymized_at")
     found = customer.first()
@@ -39,7 +40,7 @@ def notice_recipient(customer_id: int, *, template_key: str, document: Model) ->
     contact = (found.primary_email or "").strip()
     address = normalize_recipient(contact)
     erased = bool(address) and EmailSuppression.erased_among([address])
-    if address and not erased and not is_anonymized_placeholder(address):
+    if address and not erased and not is_anonymized_placeholder(address) and sendable_address(contact):
         return contact
     if erased:
         clear_erased_contact(customer_id, address)

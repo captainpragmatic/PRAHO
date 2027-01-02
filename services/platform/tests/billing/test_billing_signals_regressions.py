@@ -1793,7 +1793,13 @@ class TestEmailFunctions(TestCase):
         _send_invoice_created_email(invoice)
         mock_es.send_template_email.assert_called_once()
         self.assertEqual(mock_es.send_template_email.call_args.kwargs["template_key"], "invoice_created")
-        self.assertEqual(mock_es.send_template_email.call_args.kwargs["recipient"], invoice.bill_to_email)
+        # The customer's live contact, not the buyer email frozen on the invoice (#934).
+        self.assertEqual(mock_es.send_template_email.call_args.kwargs["recipient"], invoice.customer.primary_email)
+
+    def _payment(self):
+        invoice = self._invoice()
+        with patch("apps.notifications.services.EmailService.send_template_email"):
+            return _make_payment(invoice.customer, invoice=invoice)
 
     @patch("apps.notifications.services.EmailService")
     def test_send_invoice_created_email_fallback(self, mock_es):
@@ -1818,21 +1824,21 @@ class TestEmailFunctions(TestCase):
 
     @patch("apps.notifications.services.EmailService")
     def test_send_invoice_overdue_email(self, mock_es):
-        invoice = MagicMock()
+        invoice = self._invoice()
         invoice.due_at = timezone.now() - timedelta(days=5)
         _send_invoice_overdue_email(invoice)
         mock_es.send_template_email.assert_called_once()
 
     @patch("apps.notifications.services.EmailService")
     def test_send_invoice_overdue_email_no_due_at(self, mock_es):
-        invoice = MagicMock()
+        invoice = self._invoice()
         invoice.due_at = None
         _send_invoice_overdue_email(invoice)
         mock_es.send_template_email.assert_called_once()
 
     @patch("apps.notifications.services.EmailService")
     def test_send_invoice_voided_email(self, mock_es):
-        invoice = MagicMock()
+        invoice = self._invoice()
         _send_invoice_voided_email(invoice)
         mock_es.send_template_email.assert_called_once()
 
@@ -1848,26 +1854,26 @@ class TestEmailFunctions(TestCase):
 
     @patch("apps.notifications.services.EmailService")
     def test_send_payment_failed_email(self, mock_es):
-        payment = MagicMock()
+        payment = self._payment()
         _send_payment_failed_email(payment)
         mock_es.send_template_email.assert_called_once()
 
     @patch("apps.notifications.services.EmailService")
     def test_send_payment_refund_email(self, mock_es):
-        payment = MagicMock()
+        payment = self._payment()
         _send_payment_refund_email(payment)
         mock_es.send_template_email.assert_called_once()
 
     @patch("apps.notifications.services.EmailService")
     def test_send_invoice_refund_confirmation(self, mock_es):
-        invoice = MagicMock()
-        invoice.bill_to_email = "test@example.com"
+        invoice = self._invoice()
         _send_invoice_refund_confirmation(invoice)
         mock_es.send_template_email.assert_called_once()
 
     @patch("apps.notifications.services.EmailService")
     def test_send_retry_success_email(self, mock_es):
         retry = MagicMock()
+        retry.payment = self._payment()
         _send_retry_success_email(retry)
         mock_es.send_template_email.assert_called_once()
 

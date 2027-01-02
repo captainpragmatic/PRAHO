@@ -120,7 +120,7 @@ class InvoiceEmailRomanianDateTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.currency = CurrencyFactory(code="RON")
-        cls.customer = CustomerFactory()
+        cls.customer = CustomerFactory(primary_email="client@example.test")  # notices need a live contact (#934)
 
     def _invoice(self, **kwargs):
         defaults = {

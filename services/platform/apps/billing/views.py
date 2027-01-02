@@ -13,6 +13,8 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from apps.users.models import User
 
 from http import HTTPStatus
@@ -1574,6 +1576,38 @@ def invoice_pdf(request: HttpRequest, pk: int) -> HttpResponse:
     return response
 
 
+def _invoice_send_outcome(
+    request: HttpRequest, invoice: Invoice, *, email_sent: bool, held: Callable[[], bool]
+) -> HttpResponse:
+    """After staff "send invoice" ran its sends: stamp and answer, unless the contact went meanwhile (#934)."""
+    if not email_sent and held():
+        # The contact went between the first check and the send: held, so nothing is stamped.
+        return _invoice_send_held(request, invoice)
+
+    invoice.sent_at = timezone.now()
+    invoice.save(update_fields=["sent_at"])
+
+    if email_sent:
+        messages.success(
+            request,
+            _("✅ Invoice #{invoice_number} has been sent successfully!").format(invoice_number=invoice.number),
+        )
+        return JsonResponse({"success": True})
+    messages.warning(request, _("⚠️ Invoice saved but email delivery may have failed."))
+    return JsonResponse({"success": True, "warning": "Email delivery uncertain"})
+
+
+def _invoice_send_held(request: HttpRequest, invoice: Invoice) -> HttpResponse:
+    """Staff "send invoice" with no customer contact: nothing sent, nothing stamped (#934)."""
+    messages.warning(
+        request,
+        _("⚠️ Invoice #{invoice_number} was not sent: the customer has no contact email.").format(
+            invoice_number=invoice.number
+        ),
+    )
+    return JsonResponse({"error": "Held: the customer has no contact email"}, status=409)
+
+
 @billing_staff_required
 def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
     """
@@ -1593,15 +1627,12 @@ def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
         from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # Deferred: avoids circular import
         from apps.notifications.services import EmailService  # noqa: PLC0415  # Deferred: avoids circular import
 
+        def held() -> bool:
+            return notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) is None
+
         # The customer's live contact first: with none, nothing is sent and nothing is stamped (#934).
-        if notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) is None:
-            messages.warning(
-                request,
-                _("⚠️ Invoice #{invoice_number} was not sent: the customer has no contact email.").format(
-                    invoice_number=invoice.number
-                ),
-            )
-            return JsonResponse({"error": "Held: the customer has no contact email"}, status=409)
+        if held():
+            return _invoice_send_held(request, invoice)
 
         # Send via both the direct email and template-based notification
         try:
@@ -1617,19 +1648,7 @@ def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
             )
             return JsonResponse({"error": str(exc)}, status=422)
         EmailService.send_invoice_created(invoice)
-
-        invoice.sent_at = timezone.now()
-        invoice.save(update_fields=["sent_at"])
-
-        if email_sent:
-            messages.success(
-                request,
-                _("✅ Invoice #{invoice_number} has been sent successfully!").format(invoice_number=invoice.number),
-            )
-            return JsonResponse({"success": True})
-        else:
-            messages.warning(request, _("⚠️ Invoice saved but email delivery may have failed."))
-            return JsonResponse({"success": True, "warning": "Email delivery uncertain"})
+        return _invoice_send_outcome(request, invoice, email_sent=email_sent, held=held)
 
     return JsonResponse({"error": "Invalid method"}, status=405)
 

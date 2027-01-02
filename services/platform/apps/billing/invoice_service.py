@@ -651,6 +651,10 @@ Best regards,
             "application/pdf",
         )
 
+        # Once more at the provider boundary: an erasure may have landed while the PDF was made (#934).
+        if EmailSuppression.erased_among([email]):
+            logger.warning(f"⚠️ [Email] Invoice {invoice.number} not sent: the address was erased meanwhile")
+            return False
         email_message.send()
 
         logger.info(f"📧 [Email] Sent invoice {invoice.number} to {email}")

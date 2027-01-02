@@ -69,7 +69,9 @@ class NoticeRecipientTests(TestCase):
         self.assertNotIn("@", f"{event.description} {event.metadata}")
 
     def test_a_placeholder_or_a_malformed_contact_is_held(self) -> None:
-        for index, contact in enumerate(("anonymized_0a1b2c3d@example.com", "not-an-address", "a@x.ro, b@y.ro")):
+        for index, contact in enumerate(
+            ("anonymized_0a1b2c3d@example.com", "not-an-address", "a@x.ro, b@y.ro", "a@b", "invalid@-")
+        ):
             with self.subTest(contact=contact):
                 customer = _company(contact)
                 invoice = create_invoice(customer, number=f"INV-NOTICE-P{index}")

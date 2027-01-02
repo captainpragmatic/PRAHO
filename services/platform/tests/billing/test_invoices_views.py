@@ -460,6 +460,27 @@ class InvoiceSendHeldTestCase(TestCase):
         )
         self.client.force_login(self.user)
 
+    def test_a_contact_that_goes_after_the_check_is_held_and_nothing_is_stamped(self):
+        from apps.customers import recipients  # noqa: PLC0415
+
+        Customer.objects.filter(pk=self.customer.pk).update(primary_email='send-held@test.ro')
+        asked = recipients.notice_recipient
+        calls = []
+
+        def contact_goes_after_the_first_answer(*args, **kwargs):
+            if calls:
+                Customer.objects.filter(pk=self.customer.pk).update(primary_email='')
+            calls.append(args)
+            return asked(*args, **kwargs)
+
+        with patch.object(recipients, 'notice_recipient', side_effect=contact_goes_after_the_first_answer):
+            response = self.client.post(reverse('billing:invoice_send', kwargs={'pk': self.invoice.pk}))
+
+        self.assertEqual(response.status_code, 409)
+        self.invoice.refresh_from_db()
+        self.assertIsNone(self.invoice.sent_at)
+        self.assertEqual(mail.outbox, [])
+
     def test_no_contact_is_held_and_nothing_is_stamped(self):
         from apps.audit.models import AuditEvent  # noqa: PLC0415
         from apps.notifications.models import EmailLog  # noqa: PLC0415
