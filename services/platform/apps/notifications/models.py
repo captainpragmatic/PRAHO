@@ -1003,9 +1003,11 @@ class EmailSuppression(models.Model):
                 return existing
 
             if erased:
-                # The block replaces any other, for good; the opt-out, if any, is left as it is.
+                # The block replaces any other, for good; the opt-out, if any, is left as it is. A stored copy
+                # of the address goes too, unread: the block keeps only the hash.
                 existing.reason, existing.provider, existing.expires_at = reason, provider, None
-                existing.save(update_fields=["reason", "provider", "expires_at"])
+                existing.email_encrypted = ""
+                existing.save(update_fields=["reason", "provider", "expires_at", "email_encrypted"])
                 return existing
             if existing.reason == cls.ERASED:
                 return existing  # a later bounce or manual block never replaces an erased person's block

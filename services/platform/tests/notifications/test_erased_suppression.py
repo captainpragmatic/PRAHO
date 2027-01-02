@@ -60,6 +60,23 @@ class ErasedBlockTests(TestCase):
                 self.assertEqual(row.marketing_opt_out_at is not None, opted_out)
                 self.assertEqual(EmailSuppression.objects.count(), 1)
 
+    def test_the_block_drops_a_stored_copy_of_the_address_readable_or_not(self) -> None:
+        for stored in ("readable", "unreadable"):
+            with self.subTest(stored=stored):
+                EmailSuppression.objects.all().delete()
+                row = EmailSuppression(
+                    email_hash=suppression_hash(ADDRESS), reason="hard_bounce", email_encrypted=ADDRESS
+                )
+                row.save()
+                EmailSuppression.suppress(ADDRESS, "unsubscribe")
+                if stored == "unreadable":
+                    EmailSuppression.objects.filter(pk=row.pk).update(email_encrypted="aes:v1:bm90LXJlYWRhYmxl")
+                self.assertNotEqual(_row().email_encrypted, "")
+                EmailSuppression.suppress(ADDRESS, EmailSuppression.ERASED)
+                erased = _row()
+                self.assertEqual((erased.reason, erased.email_encrypted), ("erased", ""))
+                self.assertIsNotNone(erased.marketing_opt_out_at)
+
     def test_a_later_bounce_or_manual_block_leaves_the_block_as_it_is(self) -> None:
         EmailSuppression.suppress(ADDRESS, EmailSuppression.ERASED)
         EmailSuppression.suppress(ADDRESS, "hard_bounce")
