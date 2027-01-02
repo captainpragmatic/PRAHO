@@ -36338,8 +36338,8 @@ msgid "This address had no block to lift."
 msgstr "Această adresă nu avea niciun blocaj de ridicat."
 
 #: apps/customers/erasure_guard.py:53
-msgid "This email address belongs to a person whose data was erased, so it cannot be a contact. Staff can lift its block, or its owner can confirm it by registering or setting a password."
-msgstr "Această adresă de e-mail aparține unei persoane ale cărei date au fost șterse, deci nu poate fi contact. Personalul îi poate ridica blocajul, sau titularul o poate confirma înregistrându-se ori setând o parolă."
+msgid "This email address belongs to a person whose data was erased, so it cannot be a contact. An administrator can lift its block, or its owner can confirm it by registering or setting a password."
+msgstr "Această adresă de e-mail aparține unei persoane ale cărei date au fost șterse, deci nu poate fi contact. Un administrator îi poate ridica blocajul, sau titularul o poate confirma înregistrându-se ori setând o parolă."
 
 #: apps/notifications/models.py:902
 msgid "Erased Person's Address"

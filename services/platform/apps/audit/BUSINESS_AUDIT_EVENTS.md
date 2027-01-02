@@ -178,7 +178,6 @@ See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 | `email_template_updated` | low | no | yes | notifications |
 | `email_webhook_invalid_signature` | low | no | yes | notifications |
 | `emergency_contact_updated` | low | no | no | audit |
-| `erased_address_released` | low | no | no | notifications |
 | `expired_trials_processed` | low | no | no | billing |
 | `export` | low | no | no | audit |
 | `external_sync_completed` | low | no | no | integrations |
@@ -599,6 +598,7 @@ See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 | `cookie_consent_updated` | high | no | yes | audit |
 | `customer_contact_cleared` | low | no | yes | customers |
 | `data_anonymization_completed` | high | no | yes | audit |
+| `erased_address_released` | high | yes | no | notifications |
 | `marketing_consent_granted` | high | no | yes | audit |
 | `marketing_consent_withdrawn` | high | yes | yes | audit |
 

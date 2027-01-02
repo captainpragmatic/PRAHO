@@ -52,11 +52,12 @@ Other customer mail that reads the contact directly (status and currency notices
 contact is empty, and writes no hold. **This changes behaviour:** a customer whose documents carried a separate billing
 address now gets its notices at its contact email. A per-document delivery address is a separate decision.
 
-### 5. The block stays until the mailbox is proven or staff lift it
+### 5. The block stays until the mailbox is proven or an administrator lifts it
 
 A customer save refuses an erased person's address as its contact (`ErasedAddressError`): a field error on the staff
 forms, a generic 400 on the portal routes. Confirming a registration or setting a password through an emailed link
-proves the person controls the mailbox, and lifts the block. Staff can lift it from the form that refused it.
+proves the person controls the mailbox, and lifts the block. An administrator can lift it from the form that refused
+it; other staff see only the field error.
 `EmailSuppressionService.lift_erased_block()` is the only way the block goes: it cancels and scrubs undelivered mail
 for the address first, keeps a marketing opt-out, and writes an `erased_address_released` event with the acting user
 and the reason, and no address.

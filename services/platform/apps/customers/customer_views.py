@@ -24,7 +24,7 @@ from django.utils.translation import gettext_lazy as _
 from django.views.decorators.http import require_POST
 
 from apps.common.constants import SEARCH_QUERY_MIN_LENGTH
-from apps.common.decorators import staff_required
+from apps.common.decorators import admin_required, is_administrator, staff_required
 from apps.common.pagination import pagination_query
 from apps.common.rate_limiting import rate_limit
 from apps.common.types import Err
@@ -434,8 +434,13 @@ def _handle_skip_user_for_customer(request: HttpRequest, customer: Customer) -> 
     messages.info(request, _("💡 You can assign users later from the customer detail page."))
 
 
-def _erased_address(form: Any, field: str) -> str:
-    """The address a form refused as an erased person's, for the "lift the block" offer beside the error (#934)."""
+def _erased_address(request: HttpRequest, form: Any, field: str) -> str:
+    """The address a form refused as an erased person's, for the "lift the block" offer beside the error (#934).
+
+    Offered to administrators only, who alone may lift it; other staff keep the plain field error.
+    """
+    if not is_administrator(request.user):
+        return ""
     if form is None or not form.is_bound or not form.has_error(field, code=ERASED_ADDRESS_CODE):
         return ""
     return str(form.data.get(field, "")).strip()
@@ -484,16 +489,16 @@ def _render_customer_form(request: HttpRequest, form: CustomerCreationForm | Non
     context = {
         "form": form,
         "action": _("Create"),
-        "erased_address": _erased_address(form, "email"),
+        "erased_address": _erased_address(request, form, "email"),
         "user_action": chosen if chosen in {"create", "link", "skip"} else "create",
     }
     return render(request, "customers/form.html", context)
 
 
-@staff_required
+@admin_required
 @require_POST
 def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
-    """Staff lift an erased person's block on an address, so it can be a contact and get mail again (#934).
+    """An administrator lifts an erased person's block on an address, so it can be a contact and get mail again (#934).
 
     Offered only beside the form error that refused the address. From the page, only the offer is replaced, so
     staff save the form they filled in again; without HTMX it redirects back.
@@ -504,7 +509,7 @@ def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
     back = str(request.POST.get("next", ""))
     if not url_has_allowed_host_and_scheme(back, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
         back = reverse("customers:list")
-    user = cast("User", request.user)  # Safe due to @staff_required
+    user = cast("User", request.user)  # Safe due to @admin_required
     lifted = bool(address) and EmailSuppressionService.lift_erased_block(address, actor=user, reason="staff")
     if request.headers.get("HX-Request") == "true":
         # Only the panel is replaced: the customer form on the page keeps what staff typed.
@@ -574,7 +579,7 @@ def _render_customer_edit(request: HttpRequest, customer: Customer, form: Custom
     context = {
         "form": form,
         "customer": customer,
-        "erased_address": _erased_address(form, "primary_email"),
+        "erased_address": _erased_address(request, form, "primary_email"),
         "title": _("Edit Customer"),
         "submit_text": _("Update Customer"),
         "breadcrumb_items": [

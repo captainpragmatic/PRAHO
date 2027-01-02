@@ -51,7 +51,7 @@ class CustomerErasedError(PermissionDenied):
 
 ERASED_ADDRESS_MESSAGE = _(
     "This email address belongs to a person whose data was erased, so it cannot be a contact. "
-    "Staff can lift its block, or its owner can confirm it by registering or setting a password."
+    "An administrator can lift its block, or its owner can confirm it by registering or setting a password."
 )
 
 

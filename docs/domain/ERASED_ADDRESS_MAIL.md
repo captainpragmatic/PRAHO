@@ -36,8 +36,8 @@ A failed erasure rolls all of it back.
   contact is set; other notices are not sent again.
 - **Set a new contact.** Edit the customer and save a new contact email. The next notice goes to it.
 - **The same person comes back.** Confirming a new registration or setting a password through an emailed link
-  lifts the block on their address. Staff can also lift it from the form that refused it: the offer beside the
-  error asks for confirmation, then staff save the form again.
+  lifts the block on their address. An administrator can also lift it from the form that refused it: the offer
+  beside the error asks for confirmation, then they save the form again. Other staff see only the field error.
 
 ## Records
 

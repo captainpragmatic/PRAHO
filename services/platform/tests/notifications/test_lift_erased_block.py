@@ -70,6 +70,7 @@ class LiftErasedBlockTests(TestCase):
         self.assertIsNotNone(EmailSuppression.objects.get().marketing_opt_out_at)
         (event,) = self.released()
         self.assertEqual((event.user_id, event.metadata.get("reason")), (self.staff.pk, "staff"))
+        self.assertEqual((event.category, event.severity, event.requires_review), ("privacy", "high", True))
         self.assertNotIn("@", f"{event.description} {event.metadata} {event.old_values} {event.new_values}")
         # The block is gone; the opt-out still stops ordinary mail, not essential mail.
         self.assertTrue(EmailService.send_email(to=[ERASED], subject="Hello", body_text="Body", essential=True).success)
@@ -145,6 +146,52 @@ class LiftErasedBlockTests(TestCase):
         # Saving the same form again now creates the customer with the contact.
         self.client.post(reverse("customers:create"), data)
         self.assertEqual(Customer.objects.get(company_name="Returning Person SRL").primary_email, ERASED)
+
+    def test_only_an_administrator_may_lift_it(self) -> None:
+        self.erase()
+        support = User.objects.create_user(
+            email="support@example.test", password="support-pass-123", is_staff=True, staff_role="support"
+        )
+        self.client.force_login(support)
+        url = reverse("customers:lift_erased_address")
+        for headers in ({}, {"HTTP_HX_REQUEST": "true"}):
+            with self.subTest(htmx=bool(headers)):
+                response = self.client.post(url, {"address": ERASED, "next": reverse("customers:list")}, **headers)
+                self.assertEqual(response.status_code, 403)
+                self.assertNotIn(b"no block to lift", response.content)
+        self.assertTrue(EmailSuppression.erased_among([ERASED]))
+        self.assertEqual(self.released(), [])
+
+    def test_other_staff_keep_the_plain_field_error_with_no_offer(self) -> None:
+        self.erase()
+        support = User.objects.create_user(
+            email="support@example.test", password="support-pass-123", is_staff=True, staff_role="support"
+        )
+        self.client.force_login(support)
+        data = {
+            "user_action": "skip",
+            "first_name": "Returning",
+            "last_name": "Person",
+            "email": ERASED,
+            "phone": "+40721123456",
+            "customer_type": "company",
+            "company_name": "Returning Person SRL",
+            "address_line1": "Str. 1",
+            "city": "Cluj-Napoca",
+            "county": "Cluj",
+            "postal_code": "400001",
+            "country": "Romania",
+            "payment_terms": 30,
+            "credit_limit": 0,
+            "preferred_currency": "RON",
+            "data_processing_consent": True,
+        }
+        page = self.client.post(reverse("customers:create"), data)
+        self.assertEqual(page.status_code, 200)
+        self.assertTrue(page.context["form"].has_error("email", code="erased_address"))
+        self.assertEqual(page.context["erased_address"], "")
+        self.assertNotContains(page, 'id="erased-address-lift"')
+        self.assertNotContains(page, reverse("customers:lift_erased_address"))
 
 
 class LiftCallersGuardTests(TestCase):

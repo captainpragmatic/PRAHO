@@ -195,7 +195,7 @@ Billing Ownership
 - [ADR-0058](ADR-0058-pending-totp-enrolment.md) — a TOTP secret waiting for its first code lives encrypted in its own row, reused while fresh; recovery codes are shown once and stored nowhere
 - [ADR-0060](ADR-0060-virtualmin-api-user-is-a-locked-down-master-admin.md) — the Virtualmin API user must be a master administrator; it is limited to the virtual-server module and locked by a per-user IP allow list and a firewall to the node admin allowlist
 - [ADR-0063](ADR-0063-no-malware-scanning.md) — attachments are type-checked from their bytes and only ever served as downloads; PRAHO does no malware scanning, and the quarantine fields that implied it are gone
-- [ADR-0079](ADR-0079-an-erased-persons-address-gets-no-mail.md) — an erasure blocks the person's address (an `erased` suppression, hashed, no copy kept), clears it as a contact and scrubs its stored mail; notices go to the customer's current contact or are held with an event, never to an address frozen on a document; the block lifts only when the mailbox is proven or staff lift it
+- [ADR-0079](ADR-0079-an-erased-persons-address-gets-no-mail.md) — an erasure blocks the person's address (an `erased` suppression, hashed, no copy kept), clears it as a contact and scrubs its stored mail; notices go to the customer's current contact or are held with an event, never to an address frozen on a document; the block lifts only when the mailbox is proven or an administrator lifts it
 - [ADR-0021](ADR-0021-email-enumeration-prevention.md) — Email enumeration prevention
 - [ADR-0030](ADR-0030-rate-limiting-architecture.md) — Throttle architecture and startup validation
 - [ADR-0031](ADR-0031-api-token-authentication-strategy.md) — Token auth gaps and roadmap
