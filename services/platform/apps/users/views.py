@@ -509,6 +509,10 @@ class SecurePasswordResetConfirmView(PasswordResetConfirmView):
         try:
             with transaction.atomic():
                 user = form.save()
+                # The emailed link proved the mailbox: an erased person's block on it is lifted (#934).
+                from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007
+
+                EmailSuppressionService.lift_erased_block(user.email, actor=user, reason="password_set")
                 UserLoginLog.objects.create(
                     user=user, ip_address=client_ip, user_agent=user_agent, status="password_reset_completed"
                 )

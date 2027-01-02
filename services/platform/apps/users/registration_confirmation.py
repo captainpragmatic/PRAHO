@@ -248,7 +248,7 @@ def confirm(  # noqa: PLR0913  # One argument per value the mailbox holder suppl
             return Err(refusal)
 
         result = SecureUserRegistrationService.create_customer_owner_unchecked(
-            user_data, dict(row.customer_data), request_ip, user_agent
+            user_data, dict(row.customer_data), request_ip, user_agent, mailbox_proven=True
         )
         if isinstance(result, Err):
             # The core rolled its own savepoint back, so no user or customer exists. Only its

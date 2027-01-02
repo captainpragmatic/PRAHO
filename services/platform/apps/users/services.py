@@ -412,12 +412,15 @@ class SecureUserRegistrationService:
         customer_data: dict[str, Any],
         request_ip: str | None = None,
         user_agent: str | None = None,
+        *,
+        mailbox_proven: bool = False,
     ) -> Result[tuple[User, Customer], str]:
         """Create the user, the customer and the owner membership, without the decorator's checks.
 
         Callers validate first. `submit_pending_registration` does so through its decorator, which
         also charges the per-IP registration budget. Confirming a pending registration validates
-        itself and must not charge that budget a second time.
+        itself and must not charge that budget a second time. ``mailbox_proven``: the caller confirmed
+        the address through a link sent to it, so an erased person's block on it is lifted (#934).
         """
         try:
             # Business writes get their own savepoint: a failure discards a partial user and
@@ -439,6 +442,13 @@ class SecureUserRegistrationService:
                     terms_document=user_data.get("terms_document"),
                     # Security: No admin fields can be injected due to validation
                 )
+
+                if mailbox_proven:
+                    # The person proved the mailbox is theirs: lifted in this savepoint, so a failed creation
+                    # undoes the lift, its scrub and its event (#934).
+                    from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007
+
+                    EmailSuppressionService.lift_erased_block(user.email, actor=user, reason="registration_confirmed")
 
                 # Step 2: Create customer organization with validated data
                 customer = Customer.objects.create(

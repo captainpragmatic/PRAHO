@@ -28,7 +28,7 @@ from apps.billing.proforma_models import ProformaInvoice
 from apps.customers.contact_models import CustomerAddress
 from apps.customers.credit_service import CustomerCreditService
 from apps.customers.customer_models import Customer
-from apps.customers.erasure_guard import GUARDED_MODELS, UNGUARDED_SCRUBS, CustomerErasedError
+from apps.customers.erasure_guard import GUARDED_MODELS, UNGUARDED_SCRUBS, CustomerErasedError, ErasedAddressError
 from apps.customers.profile_models import CustomerTaxProfile
 from apps.orders.models import Order
 from apps.users.models import CustomerMembership, User
@@ -200,7 +200,11 @@ class StaleWritersAreRefusedTests(TestCase):
         CustomerMembership.objects.create(user=other, customer=self.customer, role="owner")
         _erase(self.person)
         self.assertIsNone(Customer.all_objects.get(pk=self.customer.pk).anonymized_at)
-        self.stale_customer.save()  # Still someone else's record: nothing refuses it
+        # Still someone else's record, so it is not refused as erased; but its stale contact is the erased
+        # person's address, which no save writes back (#934).
+        with self.assertRaises(ErasedAddressError):
+            self.stale_customer.save()
+        self.stale_customer.save(update_fields=["primary_phone"])
 
 
 class EveryScrubHasItsGuardTests(TestCase):

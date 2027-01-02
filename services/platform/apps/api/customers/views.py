@@ -49,6 +49,7 @@ from apps.common.request_ip import get_safe_client_ip
 from apps.common.validators import SecureInputValidator
 from apps.customers.contact_models import CustomerAddress
 from apps.customers.contact_service import AddressData, ContactService
+from apps.customers.erasure_guard import ErasedAddressError
 from apps.customers.models import Customer, CustomerTaxProfile
 from apps.provisioning.service_models import Service
 from apps.users.mfa import staff_must_enrol
@@ -251,6 +252,20 @@ class CustomerServicesViewSet(ReadOnlyAPIViewSet):
 # ===============================================================================
 
 
+def _save_company(serializer: CustomerCreationSerializer, user: User) -> Response:
+    try:
+        result = serializer.save()
+    except ErasedAddressError:
+        return _contact_refused()
+
+    logger.info(f"✅ [Customer Creation] Company '{result['customer']['company_name']}' created by user {user.email}")
+
+    return Response(
+        {"success": True, "customer_id": result["customer"]["id"], "message": "Company created successfully"},
+        status=status.HTTP_201_CREATED,
+    )
+
+
 @api_view(["POST"])
 @authentication_classes([])  # No DRF authentication - HMAC handled by middleware
 @permission_classes([AllowAny])  # HMAC auth via @require_portal_authentication below
@@ -328,16 +343,7 @@ def customer_create_api(request: HttpRequest) -> Response:
         serializer = CustomerCreationSerializer(data=company_data, context={"request": request, "user": user})
 
         if serializer.is_valid():
-            result = serializer.save()
-
-            logger.info(
-                f"✅ [Customer Creation] Company '{result['customer']['company_name']}' created by user {user.email}"
-            )
-
-            return Response(
-                {"success": True, "customer_id": result["customer"]["id"], "message": "Company created successfully"},
-                status=status.HTTP_201_CREATED,
-            )
+            return _save_company(serializer, user)
         else:
             logger.warning(
                 f"⚠️ [Customer Creation] Validation failed for user {user.email}: {list(serializer.errors.keys())}"
@@ -986,6 +992,8 @@ def update_customer_billing_address(  # noqa: C901, PLR0911, PLR0912, PLR0915  #
 
         return Response({"success": True, "message": "Billing address updated successfully"}, status=status.HTTP_200_OK)
 
+    except ErasedAddressError:
+        return _contact_refused()
     except Exception as e:
         logger.error(f"🔥 [Billing Address API] Update failed for customer {customer.id}: {e}")
         return Response(
@@ -1540,6 +1548,21 @@ def customer_update(request: HttpRequest, customer: Customer) -> Response:
     if refusal is not None:
         return refusal
 
+    try:
+        return _apply_customer_update(customer, data)
+    except ErasedAddressError:
+        return _contact_refused()
+
+
+def _contact_refused() -> Response:
+    """A contact email that is an erased person's address is refused with a generic answer (#934)."""
+    return Response(
+        {"success": False, "error": "This email address cannot be used as the contact."},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _apply_customer_update(customer: Customer, data: dict[str, Any]) -> Response:
     update_fields = []
     with transaction.atomic():
         # Locked and re-read: the change the owners are told about is the one this write makes.

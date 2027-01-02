@@ -284,6 +284,41 @@ class EmailSuppressionService:
         return kept
 
     @classmethod
+    def lift_erased_block(cls, address: str, *, actor: User | None, reason: str) -> bool:
+        """Lift an erased person's block on `address`, in one transaction (#934). False, writing nothing: no block.
+
+        The suppression row first, then every undelivered message for the address is cancelled and scrubbed, so a
+        lift never releases old mail. A marketing opt-out stays. One `erased_address_released` event records the
+        acting user (staff, or the account that proved the mailbox) and the reason, with no address; if that write
+        fails, the lift fails with it.
+        """
+        from apps.audit.services import AuditService  # noqa: PLC0415  # Cross-app (ADR-0007)
+        from apps.notifications.delivery import emails_naming, scrub_erased_emails  # noqa: PLC0415  # Circular
+
+        address = normalize_recipient(address) or address
+        email_hash = suppression_hash(address)
+        with transaction.atomic():
+            blocked = (
+                EmailSuppression.objects.select_for_update()
+                .filter(email_hash=email_hash, reason=EmailSuppression.ERASED)
+                .exists()
+            )
+            if not blocked:
+                return False
+            scrub_erased_emails(emails_naming([address], undelivered_only=True))
+            lifted, _row = EmailSuppression.lift_block(email_hash, erased=True)
+            cache.delete(f"{SUPPRESSION_CACHE_PREFIX}{email_hash}")
+            AuditService.log_simple_event(
+                "erased_address_released",
+                user=actor,
+                description="An erased person's address was released for mail again",
+                metadata={"reason": reason},
+                actor_type="user" if actor is not None else "system",
+            )
+        logger.info(f"🔓 [Email] An erased address was released ({reason})")
+        return lifted
+
+    @classmethod
     def unsuppress_email(cls, email: str) -> bool:
         """Lift an address's delivery block; a marketing opt-out stays, as only the person can withdraw it.
 
@@ -1132,11 +1167,11 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
-        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
 
         recipient = notice_recipient(customer.pk, template_key="invoice_issued", document=invoice)
         if recipient is None:
-            return EmailResult(success=False, error="Notice held: the customer has no contact email")
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key="invoice_issued",
             recipient=recipient,
@@ -1164,11 +1199,11 @@ class EmailService:
             "invoice_url": _portal_invoice_url(invoice),
         }
 
-        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
 
         recipient = notice_recipient(customer.pk, template_key="payment_received", document=invoice)
         if recipient is None:
-            return EmailResult(success=False, error="Notice held: the customer has no contact email")
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key="payment_received",
             recipient=recipient,
@@ -1203,11 +1238,11 @@ class EmailService:
 
         template_key = "payment_reminder" if days_until_due >= 0 else "payment_overdue"
 
-        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # ADR-0007 cross-app import
+        from apps.customers.recipients import NOTICE_HELD_ERROR, notice_recipient  # noqa: PLC0415  # ADR-0007
 
         recipient = notice_recipient(customer.pk, template_key=template_key, document=invoice)
         if recipient is None:
-            return EmailResult(success=False, error="Notice held: the customer has no contact email")
+            return EmailResult(success=False, error=NOTICE_HELD_ERROR)
         return cls.send_template_email(
             template_key=template_key,
             recipient=recipient,

@@ -25,6 +25,7 @@ from apps.common.performance.rate_limiting import forwarded_client_ip
 from apps.common.security_errors import RateLimitFailure
 from apps.common.types import Err
 from apps.common.validators import SecureInputValidator
+from apps.customers.erasure_guard import ErasedAddressError
 from apps.customers.models import Customer, CustomerAddress, CustomerTaxProfile
 from apps.users.models import CustomerMembership
 from apps.users.services import SecureUserRegistrationService
@@ -366,6 +367,8 @@ class CustomerCreationSerializer(serializers.Serializer):
                     }
                 }
 
+        except ErasedAddressError:
+            raise  # The route answers it with a generic 400 (#934)
         except Exception as e:
             logger.error(f"🔥 [Customer Creation] Failed to create customer: {e}")
             raise serializers.ValidationError({"non_field_errors": ["Failed to create company"]}) from e

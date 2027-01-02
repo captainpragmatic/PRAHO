@@ -19,7 +19,9 @@ from django.db.models import BooleanField, Count, ExpressionWrapper, Prefetch, Q
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext_lazy as _
+from django.views.decorators.http import require_POST
 
 from apps.common.constants import SEARCH_QUERY_MIN_LENGTH
 from apps.common.decorators import staff_required
@@ -31,7 +33,8 @@ from apps.users.services import CustomerUserService, UserCreationRequest, UserLi
 
 from .customer_models import Customer
 from .customer_service import CustomerService
-from .forms import CustomerCreationForm, CustomerEditForm, CustomerUserAssignmentForm
+from .erasure_guard import ErasedAddressError
+from .forms import ERASED_ADDRESS_CODE, CustomerCreationForm, CustomerEditForm, CustomerUserAssignmentForm
 from .lifecycle import status_actions
 
 if TYPE_CHECKING:
@@ -412,6 +415,13 @@ def _handle_skip_user_for_customer(request: HttpRequest, customer: Customer) -> 
     messages.info(request, _("💡 You can assign users later from the customer detail page."))
 
 
+def _erased_address(form: Any, field: str) -> str:
+    """The address a form refused as an erased person's, for the "lift the block" offer beside the error (#934)."""
+    if form is None or not form.is_bound or not form.has_error(field, code=ERASED_ADDRESS_CODE):
+        return ""
+    return str(form.data.get(field, "")).strip()
+
+
 def _handle_customer_create_post(request: HttpRequest) -> HttpResponse:
     """Handle POST request for customer creation with secure error handling."""
     form = CustomerCreationForm(request.POST)
@@ -436,6 +446,9 @@ def _handle_customer_create_post(request: HttpRequest) -> HttpResponse:
 
         return redirect("customers:detail", customer_id=customer.pk)
 
+    except ErasedAddressError as refused:
+        # Checked again at the write: the block landed after the form was validated (#934).
+        form.add_error("email", ValidationError(str(refused.args[0]), code=ERASED_ADDRESS_CODE))
     except Exception as e:
         _handle_secure_error(request, e, "customer_create", request.user.id)
 
@@ -450,8 +463,30 @@ def _render_customer_form(request: HttpRequest, form: CustomerCreationForm | Non
     context = {
         "form": form,
         "action": _("Create"),
+        "erased_address": _erased_address(form, "email"),
     }
     return render(request, "customers/form.html", context)
+
+
+@staff_required
+@require_POST
+def lift_erased_address_block(request: HttpRequest) -> HttpResponse:
+    """Staff lift an erased person's block on an address, so it can be a contact and get mail again (#934).
+
+    Offered only beside the form error that refused the address. Staff then save the contact as usual.
+    """
+    from apps.notifications.services import EmailSuppressionService  # noqa: PLC0415  # ADR-0007 cross-app import
+
+    address = str(request.POST.get("address", "")).strip()
+    back = str(request.POST.get("next", ""))
+    if not url_has_allowed_host_and_scheme(back, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        back = reverse("customers:list")
+    user = cast("User", request.user)  # Safe due to @staff_required
+    if address and EmailSuppressionService.lift_erased_block(address, actor=user, reason="staff"):
+        messages.success(request, _("✅ The address can be a contact and get mail again. Save the contact now."))
+    else:
+        messages.info(request, _("This address had no block to lift."))
+    return redirect(back)
 
 
 @staff_required
@@ -484,7 +519,12 @@ def customer_edit(request: HttpRequest, customer_id: int) -> HttpResponse:
         try:
             form = CustomerEditForm(customer, request.POST)
             if form.is_valid():
-                updated_customer = form.save(user=user)
+                try:
+                    updated_customer = form.save(user=user)
+                except ErasedAddressError as refused:
+                    # Checked again at the write: the block landed after the form was validated (#934).
+                    form.add_error("primary_email", ValidationError(str(refused.args[0]), code=ERASED_ADDRESS_CODE))
+                    return _render_customer_edit(request, customer, form)
                 messages.success(
                     request,
                     _('✅ Customer "{customer_name}" updated successfully').format(
@@ -500,9 +540,14 @@ def customer_edit(request: HttpRequest, customer_id: int) -> HttpResponse:
     else:
         form = CustomerEditForm(customer)
 
+    return _render_customer_edit(request, customer, form)
+
+
+def _render_customer_edit(request: HttpRequest, customer: Customer, form: CustomerEditForm) -> HttpResponse:
     context = {
         "form": form,
         "customer": customer,
+        "erased_address": _erased_address(form, "primary_email"),
         "title": _("Edit Customer"),
         "submit_text": _("Update Customer"),
         "breadcrumb_items": [

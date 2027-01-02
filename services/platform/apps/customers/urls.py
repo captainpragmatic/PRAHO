@@ -17,6 +17,7 @@ urlpatterns = [
     path("<int:customer_id>/services/", views.customer_services_api, name="services_api"),
     # Customer CRUD
     path("create/", views.customer_create, name="create"),
+    path("erased-address/lift/", views.lift_erased_address_block, name="lift_erased_address"),
     path("<int:customer_id>/", views.customer_detail, name="detail"),
     path("<int:customer_id>/edit/", views.customer_edit, name="edit"),
     path("<int:customer_id>/delete/", views.customer_delete, name="delete"),

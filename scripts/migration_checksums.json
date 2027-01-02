@@ -32,6 +32,7 @@
     "services/platform/apps/audit/migrations/0029_sftp_transfer_and_password_actions.py": "d4b8ebe90d40ac15762152915e9cc071e2283c087ae29bb55a74459540804337",
     "services/platform/apps/audit/migrations/0030_customer_contact_cleared_action.py": "b62a9ca576bfd94423fe16f330726f33908d6624ecb4d3ac5511a07eceec9721",
     "services/platform/apps/audit/migrations/0031_notice_held_action.py": "c7f99ff1c9646774d3809ffb69203a73bac89b1c10c5eef4dbdc4177f66667f8",
+    "services/platform/apps/audit/migrations/0032_erased_address_released_action.py": "71fd95da3891a0bbedfa17700575b7239daae1b55a39fa25fc7ba76b02a5d0ea",
     "services/platform/apps/billing/migrations/0001_initial.py": "8407779156bb0295475690a2c80e9a420f83d95abd30b64c855f8e261406ff29",
     "services/platform/apps/billing/migrations/0002_initial.py": "2a80143877f926a7c0e6df8635e319cfc3cb37905319fa4e222954adbc6d9278",
     "services/platform/apps/billing/migrations/0003_postgres_event_storage_indexes.py": "4f8d67e96f6b4898764ccb27b73c4d0ec4a3c62fde4e61de20836f82f5ba2677",

@@ -7,7 +7,7 @@ when some code writes it; the list is read from the code, so it cannot drift fro
 classification (category, severity, sensitivity, review) comes from `apps/audit/classification.py`.
 See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 
-613 actions, in 9 categories.
+614 actions, in 9 categories.
 
 ## Account management
 
@@ -178,6 +178,7 @@ See ADR-0016 for what must be audited and ADR-0043 for what an event may hold.
 | `email_template_updated` | low | no | yes | notifications |
 | `email_webhook_invalid_signature` | low | no | yes | notifications |
 | `emergency_contact_updated` | low | no | no | audit |
+| `erased_address_released` | low | no | no | notifications |
 | `expired_trials_processed` | low | no | no | billing |
 | `export` | low | no | no | audit |
 | `external_sync_completed` | low | no | no | integrations |

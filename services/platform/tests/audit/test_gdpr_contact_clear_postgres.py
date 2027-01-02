@@ -20,6 +20,7 @@ from django.test import TransactionTestCase
 from apps.audit.models import AuditEvent
 from apps.audit.services import GDPRDeletionService
 from apps.customers.customer_models import Customer
+from apps.customers.erasure_guard import ErasedAddressError
 from apps.notifications.models import EmailLog, EmailSuppression, suppression_hash
 from apps.notifications.services import EmailService
 from apps.users.models import CustomerMembership, User
@@ -165,7 +166,8 @@ class ErasureLockOrderTests(TransactionTestCase):
     def staff_edit(self, stale: Customer) -> Callable[[], None]:
         def run() -> None:
             stale.primary_phone = "+40722000111"
-            stale.save()  # the staff form saves the instance it read, every field
+            with transaction.atomic():  # as the staff form does
+                stale.save()  # the staff form saves the instance it read, every field
 
         return run
 
@@ -196,6 +198,13 @@ class ErasureLockOrderTests(TransactionTestCase):
             threads.append(self.start("writer", self.staff_edit(stale)))
             self.wait_until_blocked("writer")
         finally:
-            self.finish(threads, release)
+            release.set()
+            for thread in threads:
+                thread.join(30)
+                self.assertFalse(thread.is_alive(), "A writer did not finish")
         self.assertTrue(self.results["eraser"])
         self.assertTrue(EmailSuppression.erased_among([EMAIL]))
+        # The stale save that waited for the erasure is refused: it would write the erased address back.
+        self.assertEqual([type(error) for error in self.errors], [ErasedAddressError])
+        customer = Customer.objects.get(pk=self.company.pk)
+        self.assertEqual((customer.primary_email, customer.primary_phone), ("", ""))
