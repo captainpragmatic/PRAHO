@@ -485,16 +485,48 @@ class InvoiceSendHeldTestCase(TestCase):
         from apps.notifications.services import EmailResult, EmailService  # noqa: PLC0415
 
         Customer.objects.filter(pk=self.customer.pk).update(primary_email='send-held@test.ro')
+
+        def queued_then_the_contact_goes(invoice):
+            Customer.objects.filter(pk=self.customer.pk).update(primary_email='')
+            return EmailResult(success=True)
+
         with (
             patch('apps.billing.invoice_service.generate_invoice_pdf', side_effect=RuntimeError('provider down')),
-            patch.object(EmailService, 'send_invoice_created', return_value=EmailResult(success=True)),
+            patch.object(EmailService, 'send_invoice_created', side_effect=queued_then_the_contact_goes),
         ):
             response = self.client.post(reverse('billing:invoice_send', kwargs={'pk': self.invoice.pk}))
 
+        # The notice was queued: the outcome is what the sends did, not what the contact is afterwards.
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json().get('warning'), 'Email delivery uncertain')
         self.invoice.refresh_from_db()
         self.assertIsNotNone(self.invoice.sent_at)
+
+    def test_both_sends_held_is_held_even_if_the_contact_is_back_by_then(self):
+        from apps.notifications.services import EmailService  # noqa: PLC0415
+
+        Customer.objects.filter(pk=self.customer.pk).update(primary_email='send-held@test.ro')
+        notify = EmailService.send_invoice_created
+
+        def direct_send_finds_no_contact(invoice):
+            Customer.objects.filter(pk=self.customer.pk).update(primary_email='')
+            return False
+
+        def held_then_the_contact_is_back(invoice):
+            result = notify(invoice)
+            Customer.objects.filter(pk=self.customer.pk).update(primary_email='send-held@test.ro')
+            return result
+
+        with (
+            patch('apps.billing.invoice_service.send_invoice_email', side_effect=direct_send_finds_no_contact),
+            patch.object(EmailService, 'send_invoice_created', side_effect=held_then_the_contact_is_back),
+        ):
+            response = self.client.post(reverse('billing:invoice_send', kwargs={'pk': self.invoice.pk}))
+
+        self.assertEqual(response.status_code, 409)
+        self.invoice.refresh_from_db()
+        self.assertIsNone(self.invoice.sent_at)
+        self.assertEqual(mail.outbox, [])
 
     def test_no_contact_is_held_and_nothing_is_stamped(self):
         from apps.audit.models import AuditEvent  # noqa: PLC0415
