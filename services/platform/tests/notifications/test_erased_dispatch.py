@@ -9,6 +9,7 @@ claim sends nothing and leaves the row to its owner.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -25,6 +26,7 @@ from apps.notifications.delivery import emails_naming, refuse_erased_dispatch, s
 from apps.notifications.models import EmailAttachment, EmailLog, EmailSuppression
 from apps.notifications.services import EmailRateLimiter, EmailService
 from apps.notifications.tasks import send_email_task
+from apps.users.models import User
 
 ERASED = "erased.person@example.ro"
 LIVE = "live.person@example.ro"
@@ -37,6 +39,14 @@ def _test_source(source_id: str) -> tuple[str, bytes, str]:
 
 def _block(address: str = ERASED) -> None:
     EmailSuppression.suppress(address, EmailSuppression.ERASED)
+
+
+def _erase(address: str) -> None:
+    """The person with this address is erased through the real path: the sweep scrubs what names them."""
+    person = User.objects.create_user(email=address, password="x-pass-123")
+    request = GDPRDeletionService.create_deletion_request(user=person, deletion_type="anonymize").unwrap()
+    result = GDPRDeletionService.process_deletion_request(request)
+    assert result.is_ok(), result
 
 
 class ErasedDispatchCase(TestCase):
@@ -117,6 +127,29 @@ class WorkerRefusalTests(ErasedDispatchCase):
                 self.assert_scrubbed(email_log_id)
         self.assertEqual(mail.outbox, [])
 
+    def test_an_erasure_that_completes_after_the_claim_renewal_stops_the_send(self) -> None:
+        email_log_id = self.store(to=[LIVE])
+
+        def erased_meanwhile(email_log_id: str, token: Any) -> bool:
+            _erase(LIVE)  # the sweep scrubs the claimed row: its recipients are no longer readable
+            row = EmailLog.objects.get(pk=email_log_id)
+            assert (row.status, row.claim_token) == ("failed", None), (row.status, row.claim_token)
+            return True
+
+        with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=erased_meanwhile):
+            result = send_email_task(email_log_id)
+        self.assertEqual(result["error"], "Recipient erased")
+        self.assertEqual(mail.outbox, [])
+
+    def test_an_erased_copy_beside_an_invalid_legacy_copy_is_still_found(self) -> None:
+        email_log_id = self.store(to=[LIVE], bcc=[ERASED])
+        row = EmailLog.objects.get(pk=email_log_id)
+        row.envelope = json.dumps({"to": [LIVE], "cc": ["invalid@-"], "bcc": [ERASED]})  # written before entry checks
+        row.save(update_fields=["envelope"])
+        _block()
+        self.assertEqual(send_email_task(email_log_id)["error"], "Recipient erased")
+        self.assert_scrubbed(email_log_id)
+
     def test_a_message_with_no_erased_recipient_is_sent_as_before(self) -> None:
         email_log_id = self.store(to=[LIVE], cc=["copy@example.ro"])
         _block()
@@ -174,6 +207,16 @@ class SynchronousRefusalTests(ErasedDispatchCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error, "Recipient erased")
         self.assert_scrubbed(result.email_log_id)
+        self.assertEqual(mail.outbox, [])
+
+    def test_an_erasure_that_completes_before_the_provider_call_stops_the_send(self) -> None:
+        def erased_meanwhile(email_log_id: str, token: Any) -> bool:
+            _erase(LIVE)
+            return True
+
+        with patch("apps.billing.plan_change_delivery.plan_change_dispatch_allowed", side_effect=erased_meanwhile):
+            result = self.send_now()
+        self.assertEqual(result.error, "Recipient erased")
         self.assertEqual(mail.outbox, [])
 
     @freeze_time("2027-01-02 10:00:30")

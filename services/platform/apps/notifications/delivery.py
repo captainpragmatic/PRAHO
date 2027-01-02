@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import smtplib
 from collections.abc import Iterable
@@ -24,8 +25,9 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.common.encryption import DecryptionError
+from apps.common.model_secrets import decrypt_model_secret
 from apps.common.transactions import best_effort_atomic
-from apps.notifications.legacy import LegacyEmailRecoveryRequiredError, delivery_envelope
+from apps.notifications.legacy import LegacyEmailRecoveryRequiredError
 from apps.notifications.models import EmailAttachment, EmailLog, EmailSuppression, recipient_digest_term
 from apps.notifications.services import validate_email_log_subject
 from apps.settings.services import SettingsService, get_default_from_email
@@ -480,22 +482,37 @@ def scrub_erased_emails(ids: Iterable[Any]) -> tuple[int, int]:
 
 
 def _stored_recipients(row: EmailLog) -> list[str]:
+    """Every recipient the row stores, read leniently: one invalid entry does not hide the others.
+
+    The delivery check refuses a whole envelope for one bad entry; this read is for finding an erased
+    person, so it keeps every string it can read. An envelope no key opens leaves the To address.
+    """
+    found = [row.to_addr]
     try:
-        envelope = delivery_envelope(row)
-    except DecryptionError:
-        return [row.to_addr]  # An envelope no key opens: the To address stored beside it
-    return [*envelope["to"], *envelope["cc"], *envelope["bcc"]]
+        data = json.loads(decrypt_model_secret(row, "envelope", row.envelope or ""))
+    except (DecryptionError, ValueError, TypeError):
+        return found
+    if isinstance(data, dict):
+        for key in ("to", "cc", "bcc"):
+            entries = data.get(key)
+            if isinstance(entries, list):
+                found.extend(entry for entry in entries if isinstance(entry, str))
+    return found
 
 
 def refuse_erased_dispatch(email_log_id: str, token: UUID | None) -> bool:
-    """Whether a stored message names an erased person in To, CC or BCC (#934). If it does, it is not sent.
+    """Whether a claimed message must not be sent because of an erasure (#934). True: send nothing.
 
-    The check is a plain read. A hit locks the row in a short transaction and scrubs it while the claim is
-    still this caller's; True either way, so a caller that lost its claim sends nothing and leaves the row
-    to its owner.
+    A row that is gone, or no longer in this caller's claim, is True: the erasure sweep cancels and scrubs
+    a claimed row, and a row scrubbed between the claim renewal and the provider call no longer names
+    anyone to check. Otherwise the stored To, CC and BCC are checked with a plain read; a hit locks the row
+    in a short transaction and scrubs it while the claim is still this caller's.
     """
     row = EmailLog.objects.filter(pk=email_log_id).first()
-    if row is None or not EmailSuppression.erased_among(_stored_recipients(row)):
+    if row is None or token is None or row.status != "sending" or row.claim_token != token:
+        logger.info(f"🔒 [Email] {email_log_id} not sent: it is no longer this sender's to send")
+        return True
+    if not EmailSuppression.erased_among(_stored_recipients(row)):
         return False
     with transaction.atomic():
         locked = EmailLog.objects.select_for_update().filter(pk=email_log_id).first()
