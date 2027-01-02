@@ -421,6 +421,7 @@ ERASED_EMAIL_ADDRESS = "erased@erased.invalid"
 ERASED_EMAIL_SUBJECT = "[erased]"
 ERASED_ATTACHMENT_NAME = "erased"
 ERASED_REFUSAL = "Recipient erased"
+CLAIM_LOST = "Claim lost before sending"
 _UNDELIVERED = ("queued", "sending", "failed")
 
 
@@ -500,26 +501,29 @@ def _stored_recipients(row: EmailLog) -> list[str]:
     return found
 
 
-def refuse_erased_dispatch(email_log_id: str, token: UUID | None) -> bool:
-    """Whether a claimed message must not be sent because of an erasure (#934). True: send nothing.
+def refuse_erased_dispatch(email_log_id: str, token: UUID | None) -> str | None:
+    """Why a claimed message must not be sent, or None to send it (#934).
 
-    A row that is gone, or no longer in this caller's claim, is True: the erasure sweep cancels and scrubs
-    a claimed row, and a row scrubbed between the claim renewal and the provider call no longer names
-    anyone to check. Otherwise the stored To, CC and BCC are checked with a plain read; a hit locks the row
-    in a short transaction and scrubs it while the claim is still this caller's.
+    A row that is gone, or no longer in this caller's claim, is refused before any recipient is read: the
+    erasure sweep cancels and scrubs a claimed row, and a row scrubbed between the claim renewal and the
+    provider call no longer names anyone to check. Its reason says which: a row the erasure scrubbed is
+    "Recipient erased", any other "Claim lost before sending". Otherwise the stored To, CC and BCC are
+    checked with a plain read; a hit locks the row in a short transaction and scrubs it while the claim is
+    still this caller's.
     """
     row = EmailLog.objects.filter(pk=email_log_id).first()
     if row is None or token is None or row.status != "sending" or row.claim_token != token:
+        erased = row is not None and isinstance(row.provider_response, dict) and row.provider_response.get("erased")
         logger.info(f"🔒 [Email] {email_log_id} not sent: it is no longer this sender's to send")
-        return True
+        return ERASED_REFUSAL if erased else CLAIM_LOST
     if not EmailSuppression.erased_among(_stored_recipients(row)):
-        return False
+        return None
     with transaction.atomic():
         locked = EmailLog.objects.select_for_update().filter(pk=email_log_id).first()
         if locked is not None and token is not None and locked.status == "sending" and locked.claim_token == token:
             scrub_erased_emails([locked.pk])
     logger.info(f"🔒 [Email] {email_log_id} not sent: a recipient is erased")
-    return True
+    return ERASED_REFUSAL
 
 
 def record_sync_failure(email_log_id: str, error: Exception, token: UUID | None) -> None:

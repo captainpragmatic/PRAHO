@@ -175,7 +175,7 @@ class ClaimTests(ErasedDispatchCase):
     def test_no_erased_recipient_refuses_nothing_and_writes_nothing(self) -> None:
         email_log_id, token = self._claimed()
         before = EmailLog.objects.filter(pk=email_log_id).values().get()
-        self.assertFalse(refuse_erased_dispatch(email_log_id, token))
+        self.assertIsNone(refuse_erased_dispatch(email_log_id, token))
         self.assertEqual(EmailLog.objects.filter(pk=email_log_id).values().get(), before)
 
     def test_a_caller_that_lost_its_claim_sends_nothing_and_leaves_the_row(self) -> None:
@@ -184,10 +184,16 @@ class ClaimTests(ErasedDispatchCase):
         before = EmailLog.objects.filter(pk=email_log_id).values().get()
         for stale in (uuid4(), None):
             with self.subTest(stale=stale):
-                self.assertTrue(refuse_erased_dispatch(email_log_id, stale))
+                self.assertEqual(refuse_erased_dispatch(email_log_id, stale), "Claim lost before sending")
                 self.assertEqual(EmailLog.objects.filter(pk=email_log_id).values().get(), before)
-        self.assertTrue(refuse_erased_dispatch(email_log_id, token))
+        self.assertEqual(refuse_erased_dispatch(email_log_id, token), "Recipient erased")
         self.assert_scrubbed(email_log_id)
+        self.assertEqual(refuse_erased_dispatch(email_log_id, token), "Recipient erased", "a scrubbed row says why")
+
+    def test_a_lost_claim_with_no_erased_recipient_is_not_reported_as_an_erasure(self) -> None:
+        email_log_id, _token = self._claimed()
+        self.assertEqual(refuse_erased_dispatch(email_log_id, uuid4()), "Claim lost before sending")
+        self.assertEqual(refuse_erased_dispatch(str(uuid4()), uuid4()), "Claim lost before sending")
 
 
 @override_settings(EMAIL_RATE_LIMIT={"MAX_PER_MINUTE": 50})

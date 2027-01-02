@@ -720,15 +720,15 @@ class EmailService:
         reserved = False
         try:
             from apps.notifications.delivery import (  # noqa: PLC0415  # Circular
-                ERASED_REFUSAL,
                 record_success,
                 refuse_erased_dispatch,
                 renew_claim,
             )
 
             # First, as the worker does: a block that landed after the entry check (#934).
-            if refuse_erased_dispatch(str(email_log.id), email_log.claim_token):
-                raise RuntimeError(ERASED_REFUSAL)
+            refused = refuse_erased_dispatch(str(email_log.id), email_log.claim_token)
+            if refused is not None:
+                raise RuntimeError(refused)
             msg = compose_message(message, [part.as_tuple() for part in message.attachments])
             # Reserve before delivery so a failed store or exhausted budget
             # cannot send an uncounted email.
@@ -764,8 +764,9 @@ class EmailService:
             if not server_key_dispatch_allowed(str(email_log.id), email_log.claim_token):
                 raise RuntimeError("Move notice delivery is no longer permitted")
             # Once more at the provider boundary; the reservation is given back below.
-            if refuse_erased_dispatch(str(email_log.id), email_log.claim_token):
-                raise RuntimeError(ERASED_REFUSAL)
+            refused = refuse_erased_dispatch(str(email_log.id), email_log.claim_token)
+            if refused is not None:
+                raise RuntimeError(refused)
             msg.send(fail_silently=False)
             reserved = False
 
