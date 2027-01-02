@@ -44,10 +44,12 @@ messages, in that order.
 
 ### 4. Notices go to the customer's current contact
 
-Every customer notice asks `notice_recipient()`: the customer's live contact email, or nothing. The address frozen
-on an issued document (an invoice's `bill_to_email`, an order's `customer_email`) is never a recipient, and a
-structural test keeps it so. With no usable contact the notice is held: nothing is sent, and one `notice_held` event
-names the document and template. **This changes behaviour:** a customer whose documents carried a separate billing
+Every document and payment notice (invoices, proformas, credit notes, orders, payments, plan changes) asks
+`notice_recipient()`: the customer's live contact email, or nothing. The address frozen on an issued document (an
+invoice's `bill_to_email`, an order's `customer_email`) is never a recipient, and a structural test keeps it so. With
+no usable contact the notice is held: nothing is sent, and one `notice_held` event names the document and template.
+Other customer mail that reads the contact directly (status and currency notices) is refused at entry when the
+contact is empty, and writes no hold. **This changes behaviour:** a customer whose documents carried a separate billing
 address now gets its notices at its contact email. A per-document delivery address is a separate decision.
 
 ### 5. The block stays until the mailbox is proven or staff lift it
@@ -61,8 +63,10 @@ and the reason, and no address.
 
 ### 6. Staff can see it
 
-The customer list has a "no contact email" filter (`contact=missing`) and badge. A held notice is not repeated for
-the same document; the filter is the standing signal.
+The customer list has a "no contact email" filter (`contact=missing`) and badge. A `notice_held` event is written
+once per document and template. Whether a held notice is tried again depends on its workflow: the credit-note sweep
+retries communication, so a held credit note goes out once a contact is set; other notices are sent once, at their
+event. The filter is the standing signal.
 
 `customer_contact_cleared`, `notice_held` and `erased_address_released` are erasure proof actions.
 
@@ -79,8 +83,9 @@ the same document; the filter is the standing signal.
 - **L6.** The guarantee is prospective; only the account's current address is blocked; the hash is unkeyed.
 - **L7.** An existing deadlock shape between a delivery callback and a worker on an expired suppression row can now
   involve an erasure. PostgreSQL ends one side; a failed erasure rolls back whole and is run again.
-- **L8.** Stored copies that send nothing are not cleaned here: unsubscribe tokens, buffered provider callbacks,
-  queued password-reset tasks, a gift's recorded target.
+- **L8.** Stored copies that send nothing are not cleaned here: unsubscribe tokens, a provider callback buffered
+  after the erasure's sweep (the sweep deletes those already buffered), queued password-reset tasks, a gift's
+  recorded target.
 
 ## Not built
 

@@ -20,17 +20,20 @@ A failed erasure rolls all of it back.
 
 - **Sending.** `EmailSuppressionService.deliverable()` drops the address at entry; `refuse_erased_dispatch()` stops a
   message that got past entry before the provider call.
-- **Notices.** Every customer notice asks `notice_recipient()` (`apps/customers/recipients.py`) for the customer's
-  current contact. A customer with no usable contact gets nothing, and `hold_notice()` writes one `notice_held`
-  event per document and template, with no address. Issued documents keep the buyer email they were issued with;
-  it is never used to send.
+- **Notices.** Every document and payment notice asks `notice_recipient()` (`apps/customers/recipients.py`) for
+  the customer's current contact. A customer with no usable contact gets nothing, and `hold_notice()` writes one
+  `notice_held` event per document and template, with no address. Issued documents keep the buyer email they were
+  issued with; it is never used to send. Other customer mail that reads the contact directly (status and currency
+  notices) is refused at entry when the contact is empty, and writes no hold.
 - **Contacts.** A customer save refuses an erased person's address as its contact (`ErasedAddressError`, in
   `apps/customers/erasure_guard.py`). Staff see a field error; portal routes answer a generic 400.
 
 ## What staff do
 
 - **Find customers waiting for a contact.** Customers, filter "No contact email" (`?contact=missing`). Rows without
-  a contact carry the same badge. There is no other alert: each later notice writes another hold.
+  a contact carry the same badge. There is no other alert: each later document or payment notice writes its own
+  hold, once per document and template. The credit-note sweep retries a held credit note, so it goes out once a
+  contact is set; other notices are not sent again.
 - **Set a new contact.** Edit the customer and save a new contact email. The next notice goes to it.
 - **The same person comes back.** Confirming a new registration or setting a password through an emailed link
   lifts the block on their address. Staff can also lift it from the form that refused it: the offer beside the
