@@ -125,6 +125,8 @@ class LiftErasedBlockTests(TestCase):
         self.assertEqual(list(page.context["form"].errors), ["email"], "refused for the address alone")
         self.assertEqual(page.context["erased_address"], ERASED)
         content = page.content.decode()
+        # Saved again as it stands, the form must not switch to creating an account staff did not ask for.
+        self.assertIn("x-data=\"{ userAction: 'skip' }\"", content)
         self.assertIn('id="erased-address-lift"', content)
         self.assertIn('hx-target="#erased-address-lift"', content)
         self.assertNotIn('hx-target="body"', content.split('id="erased-address-lift"', 1)[1].split("</form>", 1)[0])
@@ -138,7 +140,7 @@ class LiftErasedBlockTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, "customers/partials/erased_address_lifted.html")
         self.assertContains(response, 'id="erased-address-lift"')
-        self.assertContains(response, "Save the form again")
+        self.assertContains(response, "no longer applies")
         self.assertFalse(EmailSuppression.erased_among([ERASED]))
         # Saving the same form again now creates the customer with the contact.
         self.client.post(reverse("customers:create"), data)

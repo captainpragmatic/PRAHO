@@ -479,10 +479,13 @@ def _render_customer_form(request: HttpRequest, form: CustomerCreationForm | Non
     if form is None:
         form = CustomerCreationForm()
 
+    # A re-rendered form keeps the account choice staff made; a fresh one starts at "create".
+    chosen = str(form.data.get("user_action", "")) if form.is_bound else ""
     context = {
         "form": form,
         "action": _("Create"),
         "erased_address": _erased_address(form, "email"),
+        "user_action": chosen if chosen in {"create", "link", "skip"} else "create",
     }
     return render(request, "customers/form.html", context)
 
