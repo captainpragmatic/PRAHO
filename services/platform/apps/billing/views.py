@@ -13,8 +13,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from apps.users.models import User
 
 from http import HTTPStatus
@@ -1576,12 +1574,9 @@ def invoice_pdf(request: HttpRequest, pk: int) -> HttpResponse:
     return response
 
 
-def _invoice_send_outcome(
-    request: HttpRequest, invoice: Invoice, *, email_sent: bool, held: Callable[[], bool]
-) -> HttpResponse:
-    """After staff "send invoice" ran its sends: stamp and answer, unless the contact went meanwhile (#934)."""
-    if not email_sent and held():
-        # The contact went between the first check and the send: held, so nothing is stamped.
+def _invoice_send_outcome(request: HttpRequest, invoice: Invoice, *, email_sent: bool, held: bool) -> HttpResponse:
+    """After staff "send invoice" ran its sends: stamp and answer, unless both sends were held (#934)."""
+    if held:
         return _invoice_send_held(request, invoice)
 
     invoice.sent_at = timezone.now()
@@ -1624,14 +1619,14 @@ def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
             UnsupportedDocumentAdjustmentError,
         )
         from apps.billing.invoice_service import send_invoice_email  # noqa: PLC0415  # Deferred: avoids circular import
-        from apps.customers.recipients import notice_recipient  # noqa: PLC0415  # Deferred: avoids circular import
+        from apps.customers.recipients import (  # noqa: PLC0415  # Deferred: avoids circular import
+            NOTICE_HELD_ERROR,
+            notice_recipient,
+        )
         from apps.notifications.services import EmailService  # noqa: PLC0415  # Deferred: avoids circular import
 
-        def held() -> bool:
-            return notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) is None
-
         # The customer's live contact first: with none, nothing is sent and nothing is stamped (#934).
-        if held():
+        if notice_recipient(invoice.customer_id, template_key="invoice_issued", document=invoice) is None:
             return _invoice_send_held(request, invoice)
 
         # Send via both the direct email and template-based notification
@@ -1647,7 +1642,9 @@ def invoice_send(request: HttpRequest, pk: int) -> HttpResponse:
                 ),
             )
             return JsonResponse({"error": str(exc)}, status=422)
-        EmailService.send_invoice_created(invoice)
+        notification = EmailService.send_invoice_created(invoice)
+        # Held only when both sends refused for want of a contact (the contact went after the check above).
+        held = not email_sent and notification.error == NOTICE_HELD_ERROR
         return _invoice_send_outcome(request, invoice, email_sent=email_sent, held=held)
 
     return JsonResponse({"error": "Invalid method"}, status=405)

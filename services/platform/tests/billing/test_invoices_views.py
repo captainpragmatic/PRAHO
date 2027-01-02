@@ -481,6 +481,21 @@ class InvoiceSendHeldTestCase(TestCase):
         self.assertIsNone(self.invoice.sent_at)
         self.assertEqual(mail.outbox, [])
 
+    def test_a_failed_direct_send_beside_a_queued_notice_is_not_reported_as_held(self):
+        from apps.notifications.services import EmailResult, EmailService  # noqa: PLC0415
+
+        Customer.objects.filter(pk=self.customer.pk).update(primary_email='send-held@test.ro')
+        with (
+            patch('apps.billing.invoice_service.generate_invoice_pdf', side_effect=RuntimeError('provider down')),
+            patch.object(EmailService, 'send_invoice_created', return_value=EmailResult(success=True)),
+        ):
+            response = self.client.post(reverse('billing:invoice_send', kwargs={'pk': self.invoice.pk}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json().get('warning'), 'Email delivery uncertain')
+        self.invoice.refresh_from_db()
+        self.assertIsNotNone(self.invoice.sent_at)
+
     def test_no_contact_is_held_and_nothing_is_stamped(self):
         from apps.audit.models import AuditEvent  # noqa: PLC0415
         from apps.notifications.models import EmailLog  # noqa: PLC0415

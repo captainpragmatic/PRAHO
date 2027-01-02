@@ -25,6 +25,7 @@ from apps.billing.invoice_models import DOCUMENT_KIND_CREDIT_NOTE, Invoice
 from apps.billing.models import Payment
 from apps.billing.payment_models import PaymentRetryAttempt
 from apps.customers.customer_models import Customer
+from apps.customers.recipients import NOTICE_HELD_ERROR
 from apps.notifications.services import EmailResult, EmailService
 from apps.orders import signals as order_signals
 from apps.orders.models import Order, OrderItem
@@ -137,6 +138,17 @@ class NoticeSiteTests(TestCase):
                     ).exists(),
                     key,
                 )
+
+    def test_a_held_facade_send_answers_with_the_held_error(self) -> None:
+        Customer.objects.filter(pk=self.customer.pk).update(primary_email="")
+        for send in (
+            EmailService.send_invoice_created,
+            EmailService.send_invoice_paid,
+            EmailService.send_payment_reminder,
+        ):
+            with self.subTest(send=send.__name__):
+                result = send(self.invoice)
+                self.assertEqual((result.success, result.error), (False, NOTICE_HELD_ERROR))
 
     def test_the_credit_note_goes_to_the_live_contact_or_is_held_once(self) -> None:
         note = Invoice.objects.create(

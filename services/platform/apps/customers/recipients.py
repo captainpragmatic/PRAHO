@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The error a notice send answers with when it was held: callers tell a held notice from a failed send by it.
+NOTICE_HELD_ERROR = "Notice held: the customer has no contact email"
+
 
 def notice_recipient(customer_id: int, *, template_key: str, document: Model) -> str | None:
     """The address a notice about `document` goes to: the customer's live contact, read now, or None.
