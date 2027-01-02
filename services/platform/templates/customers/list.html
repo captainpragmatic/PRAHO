@@ -71,9 +71,9 @@
   <div class="bg-slate-800/50 border border-slate-700 rounded-lg p-4">
     <form hx-get="{{ search_htmx_url }}"
           hx-target="#customers-container"
-          hx-trigger="keyup changed delay:600ms from:#search, change from:select[name='status'], change from:select[name='type']"
+          hx-trigger="keyup changed delay:600ms from:#search, change from:select[name='status'], change from:select[name='type'], change from:select[name='contact']"
           hx-sync="this:replace"
-          hx-params="q,status,type"
+          hx-params="q,status,type,contact"
           hx-indicator="#loading-indicator"
           class="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4">
       <div class="flex-1">
@@ -101,6 +101,9 @@
 
       <!-- Type Filter -->
       {% include "customers/partials/type_filter.html" %}
+
+      <!-- Contact Filter (#934: notices to a customer with no contact email are held) -->
+      {% include "customers/partials/contact_filter.html" %}
     </form>
   </div>
 

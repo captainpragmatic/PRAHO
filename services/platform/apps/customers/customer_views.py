@@ -83,11 +83,20 @@ def _handle_secure_error(request: HttpRequest, error: Exception, operation: str,
         )
 
 
+CONTACT_MISSING = "missing"
+
+
+def _contact_filter(request: HttpRequest) -> str:
+    """The `contact` list filter: "missing" (no contact email) or nothing."""
+    return CONTACT_MISSING if request.GET.get("contact", "").strip() == CONTACT_MISSING else ""
+
+
 def _build_customer_queryset(
     user: User,
     search_query: str = "",
     status_filter: str = "",
     type_filter: str = "",
+    contact_filter: str = "",
 ) -> tuple[Any, str, str, str]:
     """Build annotated, filtered customer queryset for list and HTMX views."""
     customers = CustomerService.get_accessible_customers(user)
@@ -103,6 +112,11 @@ def _build_customer_queryset(
     # Type filter
     if type_filter:
         customers = customers.filter(customer_type=type_filter)
+
+    # No contact email: notices to these customers are held until staff set one (#934). An anonymised
+    # customer is an erased person's own record, not one waiting for a contact.
+    if contact_filter == CONTACT_MISSING:
+        customers = customers.filter(primary_email="", anonymized_at__isnull=True)
 
     # Annotations for service/ticket counts
     customers = customers.annotate(
@@ -138,9 +152,10 @@ def customer_list(request: HttpRequest) -> HttpResponse:
     search_query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip()
     type_filter = request.GET.get("type", "").strip()
+    contact_filter = _contact_filter(request)
 
     customers, search_query, status_filter, type_filter = _build_customer_queryset(
-        user, search_query, status_filter, type_filter
+        user, search_query, status_filter, type_filter, contact_filter
     )
 
     # Compute stats before pagination (from unfiltered base)
@@ -200,6 +215,7 @@ def customer_list(request: HttpRequest) -> HttpResponse:
         "search_query": search_query,
         "status_filter": status_filter,
         "type_filter": type_filter,
+        "contact_filter": contact_filter,
         "total_customers": paginator.count,
         "total_count": total_count,
         "active_count": active_count,
@@ -222,9 +238,10 @@ def customer_search_htmx(request: HttpRequest) -> HttpResponse:
     search_query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip()
     type_filter = request.GET.get("type", "").strip()
+    contact_filter = _contact_filter(request)
 
     customers, search_query, status_filter, type_filter = _build_customer_queryset(
-        user, search_query, status_filter, type_filter
+        user, search_query, status_filter, type_filter, contact_filter
     )
 
     # HTMX: first page only for real-time filtering
@@ -235,6 +252,7 @@ def customer_search_htmx(request: HttpRequest) -> HttpResponse:
         "search_query": search_query,
         "status_filter": status_filter,
         "type_filter": type_filter,
+        "contact_filter": contact_filter,
     }
 
     return render(request, "customers/partials/customer_table.html", context)

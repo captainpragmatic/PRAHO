@@ -16,6 +16,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
 
+from apps.audit.services import GDPRDeletionService
 from apps.customers.contact_models import CustomerAddress
 from apps.customers.models import Customer
 from apps.customers.profile_models import CustomerTaxProfile
@@ -429,3 +430,79 @@ class CustomerListNewButtonRoleGateTests(TestCase):
         content = response.content.decode()
         # The create URL should not appear in header action
         self.assertNotIn("New Customer", content)
+
+
+class CustomerListContactFilterTests(TestCase):
+    """#934: staff find customers with no contact email (an erasure cleared it, or none was given)."""
+
+    def setUp(self):
+        self.staff_user = User.objects.create_user(
+            email="staff@example.com", password="staffpass123", is_staff=True, staff_role="admin"
+        )
+        self.with_contact = Customer.objects.create(
+            name="Reachable SRL", primary_email="office@reachable.example", customer_type="company"
+        )
+        self.no_contact = Customer.objects.create(name="Silent SRL", primary_email="", customer_type="company")
+        # An erased person's own customer is anonymised: it is not a customer waiting for a contact.
+        person = User.objects.create_user(email="gone.person@example.com", password="x-pass-123")
+        self.erased = Customer.objects.create(
+            name="Gone Person", primary_email="gone.person@example.com", customer_type="individual"
+        )
+        CustomerMembership.objects.create(customer=self.erased, user=person, role="owner")
+        request = GDPRDeletionService.create_deletion_request(user=person, deletion_type="anonymize").unwrap()
+        self.assertTrue(GDPRDeletionService.process_deletion_request(request).is_ok())
+        self.erased.refresh_from_db()
+        self.assertIsNotNone(self.erased.anonymized_at)
+        self.client = Client()
+        self.client.force_login(self.staff_user)
+
+    def listed(self, response) -> set[int]:
+        return {customer.pk for customer in response.context["customers"]}
+
+    def test_the_first_render_lists_only_customers_without_a_contact(self):
+        response = self.client.get(reverse("customers:list"), {"contact": "missing"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.listed(response), {self.no_contact.pk})
+        self.assertEqual(response.context["contact_filter"], "missing")
+        self.assertContains(response, '<option value="missing" selected>', html=False)
+
+    def test_the_filter_is_sent_by_the_live_search(self):
+        response = self.client.get(reverse("customers:list"))
+        content = response.content.decode()
+        self.assertRegex(content, r'hx-params="[^"]*\bcontact\b')
+        self.assertIn("change from:select[name='contact']", content)
+        partial = self.client.get(reverse("customers:search_htmx"), {"contact": "missing"}, HTTP_HX_REQUEST="true")
+        self.assertEqual(self.listed(partial), {self.no_contact.pk})
+        self.assertEqual(partial.context["contact_filter"], "missing")
+
+    def test_an_unknown_value_filters_nothing(self):
+        response = self.client.get(reverse("customers:list"), {"contact": "bogus"})
+        self.assertEqual(self.listed(response), {self.with_contact.pk, self.no_contact.pk, self.erased.pk})
+        self.assertEqual(response.context["contact_filter"], "")
+
+    def test_pages_keep_the_filter(self):
+        for number in range(25):
+            Customer.objects.create(name=f"Quiet {number:02d} SRL", primary_email="", customer_type="company")
+        response = self.client.get(reverse("customers:list"), {"contact": "missing"})
+        self.assertEqual(response.context["customers"].paginator.count, 26)
+        self.assertIn("contact=missing", response.context["extra_params"])
+        self.assertContains(response, "contact=missing")
+        second = self.client.get(reverse("customers:list"), {"contact": "missing", "page": 2})
+        self.assertEqual(len(self.listed(second)), 1)
+
+    def test_no_match_shows_the_filtered_empty_state(self):
+        Customer.objects.filter(pk=self.no_contact.pk).update(primary_email="office@silent.example")
+        response = self.client.get(reverse("customers:list"), {"contact": "missing"})
+        self.assertEqual(self.listed(response), set())
+        self.assertContains(response, "No Customers Found")
+
+    def test_a_row_without_a_contact_carries_a_badge(self):
+        response = self.client.get(reverse("customers:search_htmx"), HTTP_HX_REQUEST="true")
+        content = response.content.decode()
+        rows = {
+            name: content.split(name, 1)[1].split("</tr>", 1)[0]
+            for name in ("Reachable SRL", "Silent SRL")
+        }
+        self.assertIn("No contact email", rows["Silent SRL"])
+        self.assertNotIn("No contact email", rows["Reachable SRL"])
+        self.assertEqual(content.count("No contact email"), 2, "once in the table row, once on the mobile card")

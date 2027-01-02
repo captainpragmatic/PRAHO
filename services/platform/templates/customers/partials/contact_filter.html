@@ -1,0 +1,8 @@
+{% load i18n %}
+
+{# tmpl-allow TMPL003: two literal options (every customer, or those with no contact email); select components take a view-built options list #}
+<select aria-label="{% trans 'Contact email' %}" name="contact"
+  class="px-3 py-2 border border-slate-600 rounded-lg bg-slate-700 text-white focus:outline-none focus:ring-2 focus:ring-primary">
+  <option value="">{% trans 'Any contact' %}</option>
+  <option value="missing"{% if contact_filter == 'missing' %} selected{% endif %}>{% trans 'No contact email' %}</option>
+</select>
